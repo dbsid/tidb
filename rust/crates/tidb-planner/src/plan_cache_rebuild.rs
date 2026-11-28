@@ -383,9 +383,16 @@ impl fmt::Display for PlanCacheRebuildError {
 
 impl std::error::Error for PlanCacheRebuildError {}
 
+#[derive(Clone, Copy)]
+enum DeferredEvaluation {
+    DuringRebuild,
+    OnUpdateRow,
+}
+
 fn bind_expression(
     expression: &mut Expression,
     context: &CachedPlanRebuildContext<'_>,
+    evaluation: DeferredEvaluation,
 ) -> Result<(), PlanCacheRebuildError> {
     match expression {
         Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {
@@ -405,7 +412,10 @@ fn bind_expression(
                 return Ok(());
             }
             if let Some(deferred) = constant.deferred_expr.as_mut() {
-                bind_expression(deferred, context)?;
+                bind_expression(deferred, context, evaluation)?;
+                if matches!(evaluation, DeferredEvaluation::OnUpdateRow) {
+                    return Ok(());
+                }
                 let evaluator = context
                     .deferred_evaluator
                     .ok_or(PlanCacheRebuildError::MissingDeferredEvaluator)?;
@@ -418,7 +428,7 @@ fn bind_expression(
         }
         Expression::ScalarFunction(function) => {
             for argument in &mut function.args {
-                bind_expression(argument, context)?;
+                bind_expression(argument, context, evaluation)?;
             }
             function.invalidate_cached_arguments();
             Ok(())
@@ -431,7 +441,7 @@ fn bind_conditions(
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
     for condition in conditions {
-        bind_expression(condition, context)?;
+        bind_expression(condition, context, DeferredEvaluation::DuringRebuild)?;
     }
     Ok(())
 }
@@ -446,7 +456,7 @@ fn bind_aggregate_expressions(
     for function in functions {
         bind_conditions(&mut function.base.args, context)?;
         for item in &mut function.order_by_items {
-            bind_expression(&mut item.expr, context)?;
+            bind_expression(&mut item.expr, context, DeferredEvaluation::DuringRebuild)?;
         }
     }
     bind_conditions(group_by, context)
@@ -522,12 +532,12 @@ fn bind_plan_expressions(
         }
         PhysicalPlan::Sort(sort) => {
             for item in &mut sort.by_items {
-                bind_expression(&mut item.expr, context)?;
+                bind_expression(&mut item.expr, context, DeferredEvaluation::DuringRebuild)?;
             }
         }
         PhysicalPlan::TopN(topn) => {
             for item in &mut topn.by_items {
-                bind_expression(&mut item.expr, context)?;
+                bind_expression(&mut item.expr, context, DeferredEvaluation::DuringRebuild)?;
             }
         }
         PhysicalPlan::HashAgg(aggregation) => bind_aggregate_expressions(
@@ -541,8 +551,11 @@ fn bind_plan_expressions(
             context,
         )?,
         PhysicalPlan::Dml(dml) => {
+            // Go's rebuildRange(Update) rebuilds the SELECT source. Its SET
+            // expressions read the current parameters and session state when
+            // UpdateExec evaluates each matching row.
             for expression in dml.update_expressions.iter_mut().flatten() {
-                bind_expression(expression, context)?;
+                bind_expression(expression, context, DeferredEvaluation::OnUpdateRow)?;
             }
         }
         PhysicalPlan::Limit(_)
