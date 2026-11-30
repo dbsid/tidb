@@ -31,7 +31,7 @@ use tidb_expr::schema::Schema;
 use tidb_planner_core_operator_physicalop::PushedDownLimit;
 use tidb_txnkv::{Handle, IntHandle};
 
-use super::{IndexWorker, LookupTask, Shared, TaskDone};
+use super::{IndexWorker, QueuedLookup, Shared, TaskDone};
 
 /// A client no extraction reaches.
 #[derive(Debug)]
@@ -261,7 +261,7 @@ fn test_adaptive_limit_pending_handles() {
     cancel.cancel();
     canceled_worker.ctx = canceled_ctx;
     let (result_tx, _result_rx) = sync_channel::<TaskDone>(4);
-    let (work_tx, _work_rx) = sync_channel::<LookupTask>(4);
+    let (work_tx, _work_rx) = sync_channel::<QueuedLookup>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1]);
     let error = canceled_worker
         .fetch_handles(&mut source, None, &mut chk, &[0], &result_tx, &work_tx)
@@ -279,7 +279,7 @@ fn test_adaptive_limit_reservation_exit_paths() {
     let controller = new_controller(2);
     let mut worker = new_extraction_worker(Some(Arc::clone(&controller)), 2);
     let (result_tx, _result_rx) = sync_channel::<TaskDone>(4);
-    let (work_tx, _work_rx) = sync_channel::<LookupTask>(4);
+    let (work_tx, _work_rx) = sync_channel::<QueuedLookup>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1]);
     source.error = Some("adaptive limit extraction failed");
     let error = worker
@@ -302,13 +302,13 @@ fn test_adaptive_limit_reservation_exit_paths() {
     let controller = new_controller(2);
     let mut worker = new_extraction_worker(Some(Arc::clone(&controller)), 2);
     let (result_tx, result_rx) = sync_channel::<TaskDone>(4);
-    let (work_tx, work_rx) = sync_channel::<LookupTask>(4);
+    let (work_tx, work_rx) = sync_channel::<QueuedLookup>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1]);
     assert!(worker.fetch_handles(&mut source, None, &mut chk, &[0], &result_tx, &work_tx).unwrap());
     let done = result_rx.try_recv().expect("one dispatched task");
     assert_eq!(done.adaptive_limit_reservation, 1);
     assert_eq!(done.handles, 1);
-    assert_eq!(work_rx.try_recv().expect("one table task").handles.len(), 1);
+    assert_eq!(work_rx.try_recv().expect("one table task").0.handles.len(), 1);
     assert_eq!(controller.snapshot().lookup_reserved, 1);
     // Go `completeAdaptiveLookupTask` of the fully consumed task.
     controller.complete_lookup(done.adaptive_limit_reservation, done.handles, 1);
@@ -330,7 +330,7 @@ fn test_adaptive_limit_reservation_exit_paths() {
     let mut worker = new_extraction_worker(Some(Arc::clone(&controller)), 2);
     let (result_tx, result_rx) = sync_channel::<TaskDone>(4);
     drop(result_rx);
-    let (work_tx, _work_rx) = sync_channel::<LookupTask>(4);
+    let (work_tx, _work_rx) = sync_channel::<QueuedLookup>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1, 2]);
     assert!(!worker.fetch_handles(&mut source, None, &mut chk, &[0], &result_tx, &work_tx).unwrap());
     assert_eq!(controller.snapshot().lookup_reserved, 0);
