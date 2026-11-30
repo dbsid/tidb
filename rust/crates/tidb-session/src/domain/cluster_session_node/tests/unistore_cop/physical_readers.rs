@@ -145,3 +145,26 @@ fn bare_count_star_over_covering_primary_answers() {
     assert_eq!(q(&mut tk, "SELECT COUNT(*) FROM t USE INDEX (PRIMARY)"), [["1"]]);
     assert_eq!(q(&mut tk, "SELECT 1 FROM t LIMIT 1"), [["1"]]);
 }
+
+#[test]
+fn one_lookup_worker_drains_more_table_tasks_than_the_result_channel_holds() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 878);
+    exec_all(&mut tk, &[
+        "CREATE TABLE lookup_tasks (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, KEY ia(a))",
+        "SET tidb_index_lookup_size = 1, tidb_index_lookup_concurrency = 1",
+    ]);
+    let query = "SELECT b FROM lookup_tasks FORCE INDEX (ia) WHERE a > 0 ORDER BY a";
+    assert!(plan_lines(&mut tk, query).iter().any(|line| line.contains("IndexLookUp")));
+    assert!(q(&mut tk, query).is_empty());
+
+    // The result channel holds 50 tasks. A single worker must service its
+    // table queue while it is still publishing later index results.
+    let values = (1..=64)
+        .map(|i| format!("({i},{i},{i})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    rows(&mut tk, &format!("INSERT INTO lookup_tasks VALUES {values}"));
+    let expected: Vec<_> = (1..=64).map(|i| vec![i.to_string()]).collect();
+    assert_eq!(q(&mut tk, query), expected);
+}
