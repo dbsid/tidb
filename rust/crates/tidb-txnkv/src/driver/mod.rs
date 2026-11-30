@@ -20,3 +20,6 @@ pub mod transaction_error;
 
 #[cfg(test)]
 mod keyspace_test;
+
+#[cfg(test)]
+mod timestamp_test;

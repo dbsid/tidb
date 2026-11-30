@@ -340,8 +340,7 @@ where
             Some(start_ts) => start_ts,
             None => self
                 .store
-                .get_timestamp_async()
-                .wait()
+                .get_timestamp()
                 .map_err(OptimisticCoordinatorError::Timestamp)?,
         };
         if start_ts == 0 {

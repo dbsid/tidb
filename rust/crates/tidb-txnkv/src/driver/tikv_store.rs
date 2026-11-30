@@ -530,6 +530,16 @@ impl<PdC: PdClient> TikvStore<PdC> {
             .map_err(|error| error.to_string())
     }
 
+    /// Go `KVStore.Begin` requests its start timestamp from the installed oracle.
+    pub fn get_timestamp(&self) -> Result<u64, String> {
+        let oracle = self.store.get_oracle();
+        let option = tikv_client::oracle::OracleOption {
+            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+        };
+        self.block_on(oracle.get_timestamp(&option))
+            .map_err(|error| error.to_string())
+    }
+
     /// Go `oracle.GetLowResolutionTimestampAsync`: the oracle's cached last
     /// timestamp, refreshed every `tidb_low_resolution_tso_update_interval`.
     pub fn get_low_resolution_timestamp_async(&self) -> StoreTimestampFuture {
