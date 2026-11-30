@@ -151,6 +151,7 @@ pub struct StatementVarSnapshot {
     allow_derive_topn: bool,
     hashagg_partial_concurrency: usize,
     hashagg_final_concurrency: usize,
+    inline_bounded_hashagg: bool,
     block_encryption_mode: crate::BlockEncryptionMode,
     ddl_cdc_write_source: u64,
     ddl_reorg_priority: i64,
@@ -979,12 +980,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let executor_concurrency = self.session_vars().executor_concurrency();
         // Go `SessionVars.HashAggPartialConcurrency` / `HashAggFinalConcurrency`:
         // an unset (non-positive) value falls back to `tidb_executor_concurrency`.
-        let resolved_concurrency = |concurrency: i64| {
-            Some(concurrency)
-                .filter(|value| *value > 0)
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(executor_concurrency)
-        };
+        let configured_concurrency =
+            |value: i64| usize::try_from(value).ok().filter(|value| *value > 0);
+        let partial = configured_concurrency(self.session_vars().hash_agg_partial_concurrency());
+        let final_ = configured_concurrency(self.session_vars().hash_agg_final_concurrency());
+        static INLINE_BOUNDED_HASHAGG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("TIDB_EXPERIMENTAL_INLINE_BOUNDED_HASHAGG").as_deref() == Ok("1")
+        });
         let index_lookup_push_down_policy = match self.session_vars().index_lookup_push_down_policy() {
             "force" => tidb_sessionctx::IndexLookUpPushDownPolicy::Force,
             "affinity-force" => tidb_sessionctx::IndexLookUpPushDownPolicy::AffinityForce,
@@ -1169,8 +1171,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             },
             allow_derive_topn: self.session_vars().allow_derive_topn(),
             apply_cache_capacity: self.session_vars().mem_quota_apply_cache(),
-            hashagg_partial_concurrency: resolved_concurrency(self.session_vars().hash_agg_partial_concurrency()),
-            hashagg_final_concurrency: resolved_concurrency(self.session_vars().hash_agg_final_concurrency()),
+            hashagg_partial_concurrency: partial.unwrap_or(executor_concurrency),
+            hashagg_final_concurrency: final_.unwrap_or(executor_concurrency),
+            inline_bounded_hashagg: *INLINE_BOUNDED_HASHAGG && partial.is_none() && final_.is_none(),
             block_encryption_mode: self
                 .session_vars()
                 .get_system("block_encryption_mode")
@@ -1626,6 +1629,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                             .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_VECTORIZED_EXPRESSION)
                             .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("ON")),
                     )
+                    .with_inline_bounded_hashagg(snapshot.inline_bounded_hashagg)
                     .with_hashagg_concurrency(
                         hashagg_partial_concurrency,
                         hashagg_final_concurrency,
@@ -2069,6 +2073,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                         .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_VECTORIZED_EXPRESSION)
                         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("ON")),
                 )
+                .with_inline_bounded_hashagg(snapshot.inline_bounded_hashagg)
                 .with_hashagg_concurrency(hashagg_partial_concurrency, hashagg_final_concurrency)
                 .with_join_reorder_through_proj(join_reorder_through_proj)
                 .with_join_reorder_through_sel(join_reorder_through_sel)

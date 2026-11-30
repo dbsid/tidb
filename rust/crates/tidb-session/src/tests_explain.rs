@@ -2897,6 +2897,74 @@ fn explain_analyze_registers_executor_runtime_stats() {
     assert!(agg.contains("}, final_worker:{wall_time:"), "{agg}");
 }
 
+/// A small integer-handle interval bounds the *input*, including when the
+/// estimate predates a prepared execution. A small result alone does not.
+#[test]
+fn bounded_hashagg_uses_the_caller_only_with_inherited_worker_counts() {
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE t (id BIGINT PRIMARY KEY CLUSTERED, grp INT)")
+        .unwrap();
+    session
+        .run("INSERT INTO t VALUES (-3,1), (1,1), (2,2), (3,2), (5000,7)")
+        .unwrap();
+    let query = "SELECT /*+ hash_agg() */ DISTINCT grp FROM t WHERE id BETWEEN";
+    let parallel = |session: &mut Session, range: &str| {
+        let rows = row_text(session.run(&format!("EXPLAIN ANALYZE {query} {range} ORDER BY grp")));
+        let agg = rows
+            .iter()
+            .find(|row| row[0].contains("HashAgg_") && row[3] == "root")
+            .unwrap_or_else(|| panic!("missing root hash aggregate: {rows:?}"));
+        assert_eq!(
+            agg[5].contains("partial_worker:{"),
+            agg[5].contains("final_worker:{")
+        );
+        agg[5].contains("partial_worker:{")
+    };
+    let enabled = std::env::var("TIDB_EXPERIMENTAL_INLINE_BOUNDED_HASHAGG").as_deref() == Ok("1");
+    assert_eq!(
+        parallel(&mut session, "-3 AND 3"),
+        !enabled,
+        "bounded input with inherited worker counts"
+    );
+    assert!(
+        parallel(&mut session, "-3 AND 5000"),
+        "a wide input still uses workers"
+    );
+
+    session
+        .run(&format!("PREPARE s FROM '{query} ? AND ? ORDER BY grp'"))
+        .unwrap();
+    for (lo, hi, expected) in [
+        (-3, 3, vec!["1", "2"]),
+        (3, 5000, vec!["2", "7"]),
+        (100, 101, vec![]),
+    ] {
+        session.run(&format!("SET @lo = {lo}, @hi = {hi}")).unwrap();
+        let rows = row_text(session.run("EXECUTE s USING @lo, @hi"));
+        assert_eq!(
+            rows.into_iter()
+                .map(|row| row[0].clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    // An explicit worker count wins even if it equals the inherited value.
+    session
+        .run("SET tidb_hashagg_partial_concurrency = 5")
+        .unwrap();
+    assert!(parallel(&mut session, "-3 AND 3"));
+    session
+        .run("SET tidb_hashagg_partial_concurrency = -1, tidb_hashagg_final_concurrency = 5")
+        .unwrap();
+    assert!(parallel(&mut session, "-3 AND 3"));
+    session
+        .run("SET tidb_hashagg_partial_concurrency = 1, tidb_hashagg_final_concurrency = 1")
+        .unwrap();
+    assert!(!parallel(&mut session, "-3 AND 5000"));
+}
+
 /// Go `getRuntimeInfoStr`'s memory and disk cells: the operator's own tracker
 /// (`StmtCtx.MemTracker.SearchTrackerWithoutLock(p.ID())`) formatted by
 /// `FormatBytes`, `N/A` without one. Go's `EXPLAIN ANALYZE` of a sorted read

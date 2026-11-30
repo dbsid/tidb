@@ -2824,6 +2824,14 @@ context_configuration! {
         self
     }
 
+    /// Allows the executor to use serial HashAgg for a bounded input when the
+    /// connection-thread experiment is enabled and both worker counts are inherited.
+    #[must_use]
+    pub fn with_inline_bounded_hashagg(mut self, enabled: bool) -> Self {
+        self.concurrency.inline_bounded_hashagg = enabled;
+        self
+    }
+
     /// Attaches Go's two resolved HashAgg worker counts.
     ///
     /// Go's cost model reads `HashAggFinalConcurrency()` directly from the
@@ -3618,12 +3626,13 @@ struct ExecutorConcurrency {
     executor: usize,
     hashagg_partial: usize,
     hashagg_final: usize,
+    inline_bounded_hashagg: bool,
 }
 
 impl Default for ExecutorConcurrency {
     fn default() -> Self {
         let concurrency = tidb_vardef::defaults::DEF_EXECUTOR_CONCURRENCY as usize;
-        Self { executor: concurrency, hashagg_partial: concurrency, hashagg_final: concurrency }
+        Self { executor: concurrency, hashagg_partial: concurrency, hashagg_final: concurrency, inline_bounded_hashagg: false }
     }
 }
 
@@ -5614,6 +5623,12 @@ impl StmtContext {
         } else {
             self.concurrency.executor
         }
+    }
+
+    /// Whether small hash aggregates may run on the calling thread.
+    #[must_use]
+    pub fn inline_bounded_hashagg(&self) -> bool {
+        self.concurrency.inline_bounded_hashagg
     }
 
     /// Go `SessionVars.HashAggPartialConcurrency()` and

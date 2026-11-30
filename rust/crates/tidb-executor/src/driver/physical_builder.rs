@@ -1549,6 +1549,65 @@ fn resolved_descriptors(descriptors: &[AggFuncDesc], child_schema: &Schema) -> R
     Ok(Some(resolved_all))
 }
 
+/// A bounded root LIMIT or a scan of a single, short integer-handle range
+/// can feed at most one chunk into the root aggregate. Use the rebound scan
+/// keys here: estimates can outlive the parameters used to prepare a plan.
+fn hashagg_input_fits_chunk(plan: &PhysicalPlan, max_rows: usize) -> bool {
+    let [input] = plan.children() else {
+        return false;
+    };
+    if let PhysicalPlan::Limit(limit) = input {
+        return limit.partition_by.is_empty() && limit.count <= max_rows as u64;
+    }
+    let PhysicalPlan::TableReader(reader) = input else {
+        return false;
+    };
+    if reader.is_common_handle || reader.store_type != tidb_kv::store_type::StoreType::TiKv {
+        return false;
+    }
+    let Some(mut source) = reader.table_plan.as_deref() else {
+        return false;
+    };
+    loop {
+        match source {
+            PhysicalPlan::TableScan(scan) => {
+                if !scan.range_info.is_empty()
+                    || scan.access_condition.iter().any(Expression::is_correlated)
+                    || scan
+                        .table
+                        .as_ref()
+                        .is_none_or(|table| table.read().get_partition_info().is_some())
+                {
+                    return false;
+                }
+                let [range] = scan.ranges.as_slice() else {
+                    return false;
+                };
+                use tidb_datatype::Datum;
+                let (low, high) = match (range.low_val.as_slice(), range.high_val.as_slice()) {
+                    ([Datum::Int(low)], [Datum::Int(high)]) => {
+                        (i128::from(*low), i128::from(*high))
+                    }
+                    ([Datum::UInt(low)], [Datum::UInt(high)]) => {
+                        (i128::from(*low), i128::from(*high))
+                    }
+                    _ => return false,
+                };
+                // Counting both endpoints is conservative for an open range.
+                return high >= low && high - low < max_rows as i128;
+            }
+            PhysicalPlan::Selection(_) | PhysicalPlan::Projection(_) => {}
+            PhysicalPlan::HashAgg(agg) if !agg.group_by_items.is_empty() => {}
+            PhysicalPlan::StreamAgg(agg) if !agg.group_by_items.is_empty() => {}
+            _ => return false,
+        }
+        let [child] = source.children() else {
+            return false;
+        };
+        source = child;
+    }
+}
+
 /// Go `buildHashAggFromChildExec`: the HashAgg Go's TiDB tier runs, under
 /// the same conditions as [`build_stream_agg_from_child_exec`]. A parallel
 /// one splits each function into its partial and final halves (an AVG's
@@ -1575,6 +1634,9 @@ fn build_hash_agg_from_child_exec(
     let (partial_concurrency, final_concurrency) = ctx.hashagg_concurrency();
     // Both concurrencies at 1 (or non-positive): no parallel execution.
     if final_concurrency == 0 || partial_concurrency == 0 || (final_concurrency == 1 && partial_concurrency == 1) {
+        is_unparallel_exec = true;
+    }
+    if ctx.inline_bounded_hashagg() && hashagg_input_fits_chunk(plan, child.max_chunk_size()) {
         is_unparallel_exec = true;
     }
     let Some(resolved) = resolved_descriptors(descriptors, &child_schema)? else {
