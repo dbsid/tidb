@@ -402,7 +402,10 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 };
                 match validator.validate_read_timestamp_sync(version, false, &option) {
                     Some(Ok(())) => None,
-                    Some(Err(err)) => return Some(Err(crate::Error::Oracle(err))),
+                    Some(Err(err)) => {
+                        crate::stats::observe_snapshot_command("get", internal, Duration::ZERO);
+                        return Some(Err(crate::Error::Oracle(err)));
+                    }
                     None => Some((Arc::clone(validator), option)),
                 }
             } else {
@@ -431,6 +434,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 isolation_level: mu.isolation_level.into(),
                 task_id: mu.task_id,
                 request_source: mu.request_source.context_value(),
+                request_origin: crate::store::get_default_request_origin() as i32,
                 max_execution_duration_ms: duration_ms,
                 busy_threshold_ms,
                 resource_control_context: resource_group_name
@@ -666,15 +670,15 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         crate::stats::observe_snapshot_regions(internal, 1);
         let entry = (!response.not_found && !response.value.is_empty())
             .then(|| ValueEntry::new(response.value, response.commit_ts));
-        if version != u64::MAX {
-            self.write_mu()
-                .cache
-                .update_point(Key::from(request.key), entry.clone());
-        }
         if let Some(validator) = visibility_validator {
             if let Err(err) = validator.check_visibility(version).await {
                 return Some(Err(err));
             }
+        }
+        if version != u64::MAX {
+            self.write_mu()
+                .cache
+                .update_point(Key::from(request.key), entry.clone());
         }
         if let Err(err) = crate::transaction::transaction::ensure_snapshot_commit_ts(
             return_commit_ts,

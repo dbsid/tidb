@@ -4739,6 +4739,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         let commit_details = crate::util::commit_details_from_context(&trace_context).cloned();
         let write_keys = mutations.len();
 
+        let mut fast_initial_ambiguous_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut fast_one_pc_fallback: Option<bool> = None;
         // Direct zero-Committer fast path for single-mutation optimistic 1PC commits
         // (e.g. autocommit single-row UPDATE/INSERT). Bypasses 3 extra ART walks,
         // HashSet allocations, CommitSettings/Committer construction, RetryBackoffer,
@@ -4813,15 +4815,24 @@ impl<PdC: PdClient> Transaction<PdC> {
                     let current_timestamp = self.timestamp.version().saturating_add(
                         crate::oracle::compose_ts(elapsed_ms as i64, 0),
                     );
-                    if let (Some(checker), Some(schema_version)) = (
+                    let schema_ok = match (
                         &self.commit_settings.schema_lease_checker,
                         &self.commit_settings.schema_version,
                     ) {
-                        checker.check_by_schema_version(
-                            current_timestamp,
-                            schema_version.as_ref(),
-                        )?;
+                        (Some(checker), Some(schema_version)) => checker
+                            .check_by_schema_version(current_timestamp, schema_version.as_ref())
+                            .is_ok(),
+                        _ => true,
+                    };
+                    if !schema_ok {
+                        latest_ts_ok = false;
                     }
+                }
+                if latest_ts_ok {
+                    let elapsed_ms = self.start_instant.elapsed().as_millis();
+                    let current_timestamp = self.timestamp.version().saturating_add(
+                        crate::oracle::compose_ts(elapsed_ms as i64, 0),
+                    );
                     let max_commit_ts = current_timestamp
                         .saturating_add(crate::oracle::compose_ts(safe_window_ms, 0));
                     let lock_ttl = DEFAULT_LOCK_TTL.saturating_add(elapsed_ms as u64);
@@ -4930,8 +4941,24 @@ impl<PdC: PdClient> Transaction<PdC> {
                                     "MinCommitTs must be 0 when 1pc falls back to 2pc".to_owned(),
                                 ));
                             }
+                            fast_one_pc_fallback = Some(self.options.async_commit);
                             self.options.try_one_pc = false;
                             self.options.async_commit = false;
+                            mutations = request.mutations;
+                        }
+                        Err(ref error) if is_transaction_transport_error(error) => {
+                            fast_initial_ambiguous_keys
+                                .extend(request.mutations.iter().map(|m| m.key.clone()));
+                            mutations = request.mutations;
+                        }
+                        Ok(ref response)
+                            if response
+                                .region_error
+                                .as_ref()
+                                .is_some_and(|e| e.undetermined_result.is_some()) =>
+                        {
+                            fast_initial_ambiguous_keys
+                                .extend(request.mutations.iter().map(|m| m.key.clone()));
                             mutations = request.mutations;
                         }
                         _ => {
@@ -4968,7 +4995,13 @@ impl<PdC: PdClient> Transaction<PdC> {
         .with_constraint_check_keys(self.buffer.constraint_check_keys())
         .with_for_update_ts_constraints(self.for_update_ts_constraints.clone())
         .with_stashed_assertion(stashed_assertion)
-        .with_auto_heartbeat_starter(auto_heartbeat_starter);
+        .with_auto_heartbeat_starter(auto_heartbeat_starter)
+        .with_initial_ambiguous_keys(fast_initial_ambiguous_keys);
+        let committer = if let Some(was_async) = fast_one_pc_fallback {
+            committer.with_prior_one_pc_fallback(was_async)
+        } else {
+            committer
+        };
         let committer = if self.is_pipelined() {
             committer.with_pipelined_commit_detail()
         } else {
@@ -7162,6 +7195,9 @@ where
     });
     context.peer = Some(route.leader_peer.clone());
     context.priority = priority.into();
+    if context.request_origin == kvrpcpb::RequestOrigin::Unknown as i32 {
+        context.request_origin = crate::store::get_default_request_origin() as i32;
+    }
     if context.resource_control_context.is_none() {
         if let Some(name) = resource_group_name.filter(|name| !name.is_empty()) {
             context.resource_control_context = Some(kvrpcpb::ResourceControlContext {
@@ -7888,6 +7924,8 @@ struct Committer<PdC: PdClient = PdRpcClient> {
     #[new(default)]
     tried_one_pc: bool,
     #[new(default)]
+    initial_ambiguous_keys: BTreeSet<Vec<u8>>,
+    #[new(default)]
     min_commit_ts: MinCommitTsManager,
     #[new(default)]
     max_commit_ts: u64,
@@ -7946,6 +7984,7 @@ impl<PdC: PdClient> Clone for Committer<PdC> {
             binlog_skipped: self.binlog_skipped,
             tried_async_commit: self.tried_async_commit,
             tried_one_pc: self.tried_one_pc,
+            initial_ambiguous_keys: self.initial_ambiguous_keys.clone(),
             min_commit_ts: self.min_commit_ts.clone(),
             max_commit_ts: self.max_commit_ts,
             txn_file_chunks: self.txn_file_chunks.clone(),
@@ -8083,6 +8122,17 @@ impl<PdC: PdClient> Committer<PdC> {
 
     fn with_auto_heartbeat_starter(mut self, starter: Option<AutoHeartbeatStarter>) -> Self {
         self.auto_heartbeat_starter = starter;
+        self
+    }
+
+    fn with_initial_ambiguous_keys(mut self, keys: BTreeSet<Vec<u8>>) -> Self {
+        self.initial_ambiguous_keys = keys;
+        self
+    }
+
+    fn with_prior_one_pc_fallback(mut self, tried_async_commit: bool) -> Self {
+        self.tried_one_pc = true;
+        self.tried_async_commit = tried_async_commit;
         self
     }
 
@@ -10509,7 +10559,7 @@ impl<PdC: PdClient> Committer<PdC> {
             Vec::new()
         };
 
-        let mut initial_ambiguous_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut initial_ambiguous_keys: BTreeSet<Vec<u8>> = std::mem::take(&mut self.initial_ambiguous_keys);
         let mut fast_succeeded_min_commit_ts: u64 = 0;
         let mut fast_disabled_async_commit = false;
         let ttl_refresh_threshold = crate::config::with_global_config(|cfg| {

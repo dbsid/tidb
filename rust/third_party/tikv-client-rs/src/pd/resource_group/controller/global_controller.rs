@@ -213,6 +213,7 @@ pub struct ResourceGroupsController {
     pub(crate) client_unique_id: u64,
     pub(crate) provider: Arc<dyn ResourceGroupProvider>,
     pub(crate) groups_controller: RwLock<HashMap<String, Arc<GroupCostController>>>,
+    controller_id: u64,
     groups_generation: std::sync::atomic::AtomicU64,
     pub(crate) request_source_states: Mutex<HashMap<String, Arc<RequestSourceMetricsState>>>,
     /// Go's `ruConfig` and its concurrency-safe copy `safeRuConfig`: the
@@ -368,6 +369,11 @@ impl ResourceGroupsController {
             client_unique_id,
             provider,
             groups_controller: RwLock::new(HashMap::new()),
+            controller_id: {
+                static NEXT_CONTROLLER_ID: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                NEXT_CONTROLLER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             groups_generation: std::sync::atomic::AtomicU64::new(1),
             request_source_states: Mutex::new(HashMap::new()),
             calculators: vec![
@@ -784,55 +790,68 @@ impl ResourceGroupsController {
         f: impl FnOnce(&GroupCostController) -> R,
     ) -> Option<R> {
         thread_local! {
-            static LAST_GROUP: std::cell::RefCell<(usize, u64, String, Option<Arc<GroupCostController>>)> =
+            static LAST_GROUP: std::cell::RefCell<(u64, u64, String, Option<Arc<GroupCostController>>)> =
                 std::cell::RefCell::new((0, 0, String::new(), None));
         }
-        let self_ptr = self as *const Self as usize;
+        let cid = self.controller_id;
         let gen = self.groups_generation.load(std::sync::atomic::Ordering::Acquire);
         LAST_GROUP.with(|cell| {
-            let mut cached = cell.borrow_mut();
-            if cached.0 == self_ptr && cached.1 == gen && cached.2 == name {
-                return cached.3.as_deref().map(f);
+            if let Ok(cached) = cell.try_borrow() {
+                if cached.0 == cid && cached.1 == gen && cached.2 == name {
+                    return cached.3.as_deref().map(f);
+                }
             }
-            let guard = self
-                .groups_controller
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let fresh_gen = self.groups_generation.load(std::sync::atomic::Ordering::Acquire);
-            let found = guard.get(name).cloned();
-            drop(guard);
-            cached.0 = self_ptr;
-            cached.1 = fresh_gen;
-            cached.2.clear();
-            cached.2.push_str(name);
-            cached.3 = found;
-            cached.3.as_deref().map(f)
+            let (fresh_gen, found) = {
+                let guard = self
+                    .groups_controller
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                (
+                    self.groups_generation.load(std::sync::atomic::Ordering::Acquire),
+                    guard.get(name).cloned(),
+                )
+            };
+            if let Ok(mut cached) = cell.try_borrow_mut() {
+                cached.0 = cid;
+                cached.1 = fresh_gen;
+                cached.2.clear();
+                cached.2.push_str(name);
+                cached.3 = found.clone();
+            }
+            found.as_deref().map(f)
         })
     }
 
     pub(crate) fn load_group_controller(&self, name: &str) -> Option<Arc<GroupCostController>> {
         thread_local! {
-            static LAST_GROUP: std::cell::RefCell<(usize, u64, String, Option<Arc<GroupCostController>>)> =
+            static LAST_GROUP: std::cell::RefCell<(u64, u64, String, Option<Arc<GroupCostController>>)> =
                 std::cell::RefCell::new((0, 0, String::new(), None));
         }
-        let self_ptr = self as *const Self as usize;
+        let cid = self.controller_id;
         let gen = self.groups_generation.load(std::sync::atomic::Ordering::Acquire);
         LAST_GROUP.with(|cell| {
-            let mut cached = cell.borrow_mut();
-            if cached.0 == self_ptr && cached.1 == gen && cached.2 == name {
-                return cached.3.clone();
+            if let Ok(cached) = cell.try_borrow() {
+                if cached.0 == cid && cached.1 == gen && cached.2 == name {
+                    return cached.3.clone();
+                }
             }
-            let guard = self
-                .groups_controller
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let fresh_gen = self.groups_generation.load(std::sync::atomic::Ordering::Acquire);
-            let found = guard.get(name).cloned();
-            cached.0 = self_ptr;
-            cached.1 = fresh_gen;
-            cached.2.clear();
-            cached.2.push_str(name);
-            cached.3 = found.clone();
+            let (fresh_gen, found) = {
+                let guard = self
+                    .groups_controller
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                (
+                    self.groups_generation.load(std::sync::atomic::Ordering::Acquire),
+                    guard.get(name).cloned(),
+                )
+            };
+            if let Ok(mut cached) = cell.try_borrow_mut() {
+                cached.0 = cid;
+                cached.1 = fresh_gen;
+                cached.2.clear();
+                cached.2.push_str(name);
+                cached.3 = found.clone();
+            }
             found
         })
     }

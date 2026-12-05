@@ -206,20 +206,23 @@ impl tidb_memory::ActionOnExceed for RateLimitAction {
     }
 }
 
+#[cfg(test)]
 tokio::task_local! {
     static SMALL_INDEX_LOOKUP: ();
 }
 
-/// Mark the bounded index and table reads that may overlap their first
-/// Region RPCs on the owning SQL thread.
-pub fn with_small_region_reads<T>(read: impl FnOnce() -> T) -> T {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ENABLED.get_or_init(|| {
-        std::env::var("TIDB_EXPERIMENTAL_SHARED_REGION_BATCH").as_deref() == Ok("1")
-    }) {
-        SMALL_INDEX_LOOKUP.sync_scope((), read)
-    } else {
-        read()
+#[inline]
+fn in_grouped_connection_read() -> bool {
+    if tikv_client::connection_thread::in_serve() {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        SMALL_INDEX_LOOKUP.try_with(|_| ()).is_ok()
+    }
+    #[cfg(not(test))]
+    {
+        false
     }
 }
 
@@ -290,8 +293,7 @@ impl<R: tidb_kv::Response> CopIterator<R> {
         };
         let grouped = (2..=16).contains(&tasks)
             && tasks <= source.concurrency()
-            && (tikv_client::connection_thread::in_serve()
-                || SMALL_INDEX_LOOKUP.try_with(|_| ()).is_ok());
+            && in_grouped_connection_read();
         let lite = if tasks == 1 || grouped {
             token.filter(|token| {
                 token
