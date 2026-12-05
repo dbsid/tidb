@@ -130,7 +130,7 @@ type StmtSummary struct {
 	//   - When both are needed, acquire windowLock before the record mutex. Code
 	//     holding only a record mutex must never try to acquire windowLock.
 	window     *stmtWindow
-	windowLock sync.Mutex
+	windowLock sync.RWMutex
 	storage    stmtStorage
 	closeWg    sync.WaitGroup
 	closed     atomic.Bool
@@ -352,6 +352,36 @@ func (s *StmtSummary) Add(info *stmtsummary.StmtExecInfo) {
 	}
 
 	k := stmtsummary.StmtDigestKeyPool.Get().(*stmtsummary.StmtDigestKey)
+	groupByUser := s.optGroupByUser.Load()
+	userForKey := ""
+	if groupByUser {
+		userForKey = info.User
+	}
+	k.Init(info.SchemaName, info.Digest, info.PrevSQLDigest, info.PlanDigest, info.ResourceGroupName, userForKey)
+
+	// Fast path: when the LRU window is below capacity, look up existing records
+	// under shared RLock. Every 64th hit falls through to Lock+Get to refresh
+	// LRU recency so hot digests stay near the head of the LRU before eviction.
+	s.windowLock.RLock()
+	if s.closed.Load() {
+		s.windowLock.RUnlock()
+		stmtsummary.StmtDigestKeyPool.Put(k)
+		return
+	}
+	if s.optGroupByUser.Load() == groupByUser && s.window.lru.Size() < s.window.lru.Capacity() {
+		if v, exist := s.window.lru.Peek(k); exist {
+			record := v.(*lockedStmtRecord)
+			if (record.peekHits.Add(1) & 63) != 0 {
+				s.windowLock.RUnlock()
+				record.Lock()
+				record.Add(info)
+				record.Unlock()
+				stmtsummary.StmtDigestKeyPool.Put(k)
+				return
+			}
+		}
+	}
+	s.windowLock.RUnlock()
 
 	// Add info to the current statistics window.
 	s.windowLock.Lock()
@@ -360,14 +390,16 @@ func (s *StmtSummary) Add(info *stmtsummary.StmtExecInfo) {
 		stmtsummary.StmtDigestKeyPool.Put(k)
 		return
 	}
-	// Decide userForKey under windowLock so SetGroupByUser's flag flip + clear
+	// Recheck userForKey under windowLock so SetGroupByUser's flag flip + clear
 	// is atomic w.r.t. Add; otherwise a post-clear insert could land under the
 	// wrong grouping mode.
-	userForKey := ""
-	if s.optGroupByUser.Load() {
-		userForKey = info.User
+	if curGroupByUser := s.optGroupByUser.Load(); curGroupByUser != groupByUser {
+		userForKey = ""
+		if curGroupByUser {
+			userForKey = info.User
+		}
+		k.Init(info.SchemaName, info.Digest, info.PrevSQLDigest, info.PlanDigest, info.ResourceGroupName, userForKey)
 	}
-	k.Init(info.SchemaName, info.Digest, info.PrevSQLDigest, info.PlanDigest, info.ResourceGroupName, userForKey)
 	var record *lockedStmtRecord
 	v, exist := s.window.lru.Get(k)
 	if exist {
@@ -735,6 +767,7 @@ func newEvictedAggregateRecord() *StmtRecord {
 type lockedStmtRecord struct {
 	sync.Mutex
 	*StmtRecord
+	peekHits atomic.Uint64
 }
 
 type mockStmtStorage struct {

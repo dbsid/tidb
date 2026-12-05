@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
@@ -44,13 +45,14 @@ type OOMAlarmVariablesInfo struct {
 
 // ProcessInfo is a struct used for show processlist statement.
 type ProcessInfo struct {
-	Time                time.Time
-	ExpensiveLogTime    time.Time
-	ExpensiveTxnLogTime time.Time
-	CurTxnCreateTime    time.Time
-	Plan                any
-	CursorTracker       cursor.Tracker
-	StmtCtx             *stmtctx.StatementContext
+	Time                    time.Time
+	ExpensiveLogTime        time.Time
+	ExpensiveTxnLogTime     time.Time
+	ExpensiveTxnLogTimeAtom *atomic.Int64
+	CurTxnCreateTime        time.Time
+	Plan                    any
+	CursorTracker           cursor.Tracker
+	StmtCtx                 *stmtctx.StatementContext
 	// SQLCPUUsage should be set nil for sleep command
 	SQLCPUUsage           *ppcpuusage.SQLCPUUsages
 	RefCountOfStmtCtx     *stmtctx.ReferenceCount

@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
@@ -346,7 +347,7 @@ func hashInt64Uint64Map(b []byte, m map[int64]uint64) []byte {
 // differentiate the cache key. In other cases, it will be 0.
 // All information that might affect the plan should be considered in this function.
 func NewPlanCacheKey(sctx sessionctx.Context, stmt *PlanCacheStmt) (key, binding string, cacheable bool, reason string, err error) {
-	return newPlanCacheKeyWithMatchedBinding(sctx, stmt, nil, false)
+	return newPlanCacheKeyWithMatchedBinding(sctx, stmt, nil, false, false)
 }
 
 func newPlanCacheKeyWithMatchedBinding(
@@ -354,6 +355,7 @@ func newPlanCacheKeyWithMatchedBinding(
 	stmt *PlanCacheStmt,
 	matchedBinding *bindinfo.Binding,
 	bindingMatched bool,
+	reuseBuf bool,
 ) (key, binding string, cacheable bool, reason string, err error) {
 	if !bindingMatched && stmt.PreparedAst != nil {
 		matchedBinding, bindingMatched, _ = bindinfo.MatchSQLBindingWithCache(sctx, stmt.PreparedAst.Stmt, &stmt.BindingInfo)
@@ -375,13 +377,6 @@ func newPlanCacheKeyWithMatchedBinding(
 
 	// rebuild key to exclude kv.TiFlash when stmt is not read only
 	vars := sctx.GetSessionVars()
-	if _, isolationReadContainTiFlash := vars.IsolationReadEngines[kv.TiFlash]; isolationReadContainTiFlash && !IsReadOnly(stmt.PreparedAst.Stmt, vars) {
-		delete(vars.IsolationReadEngines, kv.TiFlash)
-		defer func() {
-			vars.IsolationReadEngines[kv.TiFlash] = struct{}{}
-		}()
-	}
-
 	if stmt.StmtText == "" {
 		return "", "", false, "", errors.New("no statement text")
 	}
@@ -399,10 +394,7 @@ func newPlanCacheKeyWithMatchedBinding(
 	if stmtDB == "" {
 		stmtDB = vars.CurrentDB
 	}
-	timezoneOffset := 0
-	if vars.TimeZone != nil {
-		_, timezoneOffset = time.Now().In(vars.TimeZone).Zone()
-	}
+	timezoneOffset := vars.TimeZoneOffset()
 	connCharset, connCollation := vars.GetCharsetInfo()
 
 	// not allow to share the same plan among different users for safety.
@@ -443,7 +435,15 @@ func newPlanCacheKeyWithMatchedBinding(
 	// txn status
 	hashLen += 6
 
-	hash := make([]byte, 0, hashLen)
+	var hash []byte
+	if reuseBuf {
+		if cap(vars.PlanCacheKeyBuf) < hashLen {
+			vars.PlanCacheKeyBuf = make([]byte, 0, hashLen)
+		}
+		hash = vars.PlanCacheKeyBuf[:0]
+	} else {
+		hash = make([]byte, 0, hashLen)
+	}
 	// hashInitCap is not used, just for test purposes
 	hashInitCap := cap(hash)
 	hash = append(hash, userName...)
@@ -476,7 +476,7 @@ func newPlanCacheKeyWithMatchedBinding(
 	if _, ok := vars.IsolationReadEngines[kv.TiKV]; ok {
 		hash = append(hash, kv.TiKV.Name()...)
 	}
-	if _, ok := vars.IsolationReadEngines[kv.TiFlash]; ok {
+	if _, ok := vars.IsolationReadEngines[kv.TiFlash]; ok && stmt.IsReadOnlyCached() {
 		hash = append(hash, kv.TiFlash.Name()...)
 	}
 	hash = codec.EncodeInt(hash, int64(vars.SelectLimit))
@@ -521,16 +521,55 @@ func newPlanCacheKeyWithMatchedBinding(
 	// stats ver can affect cached plan, unless a binding is active and PlanCacheSkipStatsOnBinding
 	// is enabled — a binding pins the plan via hints, so stats changes cannot alter the chosen plan.
 	if vars.PlanCacheInvalidationOnFreshStats && (binding == "" || !vars.PlanCacheSkipStatsOnBinding) {
-		var statsVerHash uint64
-		for _, t := range stmt.tables {
-			statsVerHash += getLatestVersionFromStatsTable(sctx, t.Meta(), t.Meta().ID) // use '+' as the hash function for simplicity
+		var (
+			statsVerHash uint64
+			statsEpoch   uint64
+			epochProv    interface{ StatsCacheEpoch() uint64 }
+		)
+		if do := domain.GetDomain(sctx); do != nil {
+			if sh := do.StatsHandle(); sh != nil {
+				if ep, ok := sh.StatsCache.(interface{ StatsCacheEpoch() uint64 }); ok {
+					epochProv = ep
+					statsEpoch = ep.StatsCacheEpoch()
+				}
+			}
+		}
+		optObj := vars.GetOptObjective()
+		dynPrune := vars.StmtCtx.UseDynamicPartitionPrune()
+		if statsEpoch != 0 &&
+			stmt.cachedStatsEpoch == statsEpoch &&
+			stmt.cachedStatsSchemaVer == stmt.SchemaVersion &&
+			stmt.cachedStatsOptObj == optObj &&
+			stmt.cachedStatsDynPrune == dynPrune &&
+			stmt.cachedStatsTableCnt == len(stmt.tables) {
+			statsVerHash = stmt.cachedStatsVerHash
+		} else {
+			for _, t := range stmt.tables {
+				statsVerHash += getLatestVersionFromStatsTable(sctx, t.Meta(), t.Meta().ID) // use '+' as the hash function for simplicity
+			}
+			// Re-verify epoch after reading stats so we never cache a version hash
+			// observed during an in-flight asynchronous stats cache update.
+			if statsEpoch != 0 && epochProv != nil && epochProv.StatsCacheEpoch() == statsEpoch {
+				stmt.cachedStatsEpoch = statsEpoch
+				stmt.cachedStatsSchemaVer = stmt.SchemaVersion
+				stmt.cachedStatsOptObj = optObj
+				stmt.cachedStatsDynPrune = dynPrune
+				stmt.cachedStatsTableCnt = len(stmt.tables)
+				stmt.cachedStatsVerHash = statsVerHash
+			}
 		}
 		hash = codec.EncodeUint(hash, statsVerHash)
 	}
 
 	// handle dirty tables
 	dirtyTables := vars.StmtCtx.TblInfo2UnionScan
-	if len(dirtyTables) > 0 {
+	if len(dirtyTables) == 1 {
+		for t, dirty := range dirtyTables {
+			if dirty {
+				hash = codec.EncodeInt(hash, t.ID)
+			}
+		}
+	} else if len(dirtyTables) > 1 {
 		// Get int64 slice from pool
 		dirtyTableIDs := dirtyTableIDsPool.Get()[:0]
 		if cap(dirtyTableIDs) < len(dirtyTables) {
@@ -564,6 +603,9 @@ func newPlanCacheKeyWithMatchedBinding(
 		}
 	}
 
+	if reuseBuf {
+		vars.PlanCacheKeyBuf = hash
+	}
 	return string(hack.String(hash)), binding, true, "", nil
 }
 
@@ -836,6 +878,39 @@ type PlanCacheStmt struct {
 	// BindingInfo caches normalization results for binding matching across executions.
 	BindingInfo bindinfo.BindingMatchInfo
 
+	// TiDBOneMayChangeState caches sessiontrack.MayChangeSessionState(PreparedAst.Stmt):
+	// 0 = unset, 1 = false, 2 = true.
+	TiDBOneMayChangeState atomic.Uint32
+
+	// TiDBOneIsReadOnly caches ast.IsReadOnly(PreparedAst.Stmt, true):
+	// 0 = unset, 1 = false, 2 = true.
+	TiDBOneIsReadOnly atomic.Uint32
+
+	// Cached approxCompilePlanMemQuota (+1 encoding so 0 means unset).
+	TiDBOneCompileQuotaSel    atomic.Int64
+	TiDBOneCompileQuotaNonSel atomic.Int64
+
+	// Cached stats version hash for this statement's tables, validated by StatsCacheEpoch.
+	cachedStatsEpoch     uint64
+	cachedStatsSchemaVer int64
+	cachedStatsVerHash   uint64
+	cachedStatsOptObj    string
+	cachedStatsDynPrune  bool
+	cachedStatsTableCnt  int
+
+	// Single-session cached privilege check verification state (cleared on user/schema/priv change).
+	privToken     any
+	privSchemaVer int64
+	privUser      auth.UserIdentity
+	privUserValid bool
+
+	// 1-entry fast-hit cache for session LRUPlanCache lookups.
+	lastCache      *LRUPlanCache
+	lastCacheEpoch uint64
+	lastCacheKey   string
+	lastCacheVal   *PlanCacheValue
+	lastCacheHits  uint32
+
 	// the different between NormalizedSQL, NormalizedSQL4PC and StmtText:
 	//  for the query `select * from t where a>1 and b<?`, then
 	//  NormalizedSQL: select * from `t` where `a` > ? and `b` < ? --> constants are normalized to '?',
@@ -844,9 +919,27 @@ type PlanCacheStmt struct {
 	StmtText string
 
 	// dbName and tblName retain the table names used to resolve tbls.
-	dbName  []ast.CIStr
-	tblName []ast.CIStr
-	tbls    []table.Table
+	dbName               []ast.CIStr
+	tblName              []ast.CIStr
+	tbls                 []table.Table
+	tblsFromUnmodifiedIS bool
+}
+
+// IsReadOnlyCached returns ast.IsReadOnly(s.PreparedAst.Stmt, true) cached on the prepared statement.
+func (s *PlanCacheStmt) IsReadOnlyCached() bool {
+	if s == nil || s.PreparedAst == nil {
+		return false
+	}
+	if v := s.TiDBOneIsReadOnly.Load(); v != 0 {
+		return v == 2
+	}
+	ro := ast.IsReadOnly(s.PreparedAst.Stmt, true)
+	if ro {
+		s.TiDBOneIsReadOnly.Store(2)
+	} else {
+		s.TiDBOneIsReadOnly.Store(1)
+	}
+	return ro
 }
 
 // PrepareStmtCacheEntry is stored in the session-level prepare dedup cache.
@@ -893,6 +986,9 @@ func (s *PlanCacheStmt) Tbls() []table.Table { return s.tbls }
 
 // TableNames returns the table names used to resolve the statement's tables.
 func (s *PlanCacheStmt) TableNames() []ast.CIStr { return s.tblName }
+
+// HasSubquery reports whether the prepared statement contains any subquery.
+func (s *PlanCacheStmt) HasSubquery() bool { return s.hasSubquery }
 
 // SetDBNameAndTbls sets the table names and tbls fields, cloning the input slices
 // so that this PlanCacheStmt owns independent backing arrays. This is required

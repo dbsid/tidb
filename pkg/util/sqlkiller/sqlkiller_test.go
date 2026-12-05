@@ -15,6 +15,7 @@
 package sqlkiller
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/pingcap/log"
@@ -107,4 +108,35 @@ func TestSQLKillerConcurrentReset(t *testing.T) {
 		require.Equal(t, reason, desc)
 		assertChanClosed(t, killer.GetKillEventChan())
 	})
+}
+
+func TestSQLKillerCoarseClockLifecycle(t *testing.T) {
+	EnableCoarseClock()
+	defer DisableCoarseClock()
+	require.Greater(t, coarseNowNano.Load(), int64(0))
+
+	killer := &SQLKiller{}
+	alive := func() bool { return true }
+	killer.IsConnectionAlive.Store(&alive)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			RefreshCoarseClock()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			require.NoError(t, killer.HandleSignal())
+		}
+	}()
+	wg.Wait()
+
+	DisableCoarseClock()
+	require.Equal(t, int64(0), coarseNowNano.Load())
+	// Re-enable for the deferred DisableCoarseClock so refcount stays clean.
+	EnableCoarseClock()
 }

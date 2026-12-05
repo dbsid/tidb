@@ -62,7 +62,7 @@ type SQLKiller struct {
 	// If the query is in writeResultSet and Finish() can acquire rs.finishLock, we can assume the query is waiting for the client to receive data from the server over network I/O.
 	InWriteResultSet atomic.Bool
 
-	lastCheckTime     atomic.Pointer[time.Time]
+	lastCheckTime     atomic.Int64 // monotonic nanos since monotonicEpoch (+1), 0 means unset
 	IsConnectionAlive atomic.Pointer[func() bool]
 }
 
@@ -201,6 +201,41 @@ func (killer *SQLKiller) ClearFinishFunc() {
 	killer.Finish = nil
 }
 
+var (
+	monotonicEpoch     = time.Now()
+	coarseNowNano      atomic.Int64
+	coarseClockRunners atomic.Int32
+)
+
+func monotonicNowNano() int64 {
+	// +1 ensures 0 remains the unset sentinel for lastCheckTime.
+	return time.Since(monotonicEpoch).Nanoseconds() + 1
+}
+
+// EnableCoarseClock registers an external periodic ticker (such as
+// ExpensiveQueryHandle.Run) that refreshes the coarse monotonic clock via
+// RefreshCoarseClock, avoiding per-HandleSignal time.Since calls without
+// spawning an unstoppable goroutine. Call DisableCoarseClock when the ticker
+// exits.
+func EnableCoarseClock() {
+	coarseNowNano.Store(monotonicNowNano())
+	coarseClockRunners.Add(1)
+}
+
+// RefreshCoarseClock updates the cached coarse monotonic timestamp.
+func RefreshCoarseClock() {
+	coarseNowNano.Store(monotonicNowNano())
+}
+
+// DisableCoarseClock unregisters an external coarse-clock ticker. When no
+// tickers remain active, HandleSignal falls back to monotonicNowNano directly.
+func DisableCoarseClock() {
+	if coarseClockRunners.Add(-1) <= 0 {
+		coarseClockRunners.Store(0)
+		coarseNowNano.Store(0)
+	}
+}
+
 // HandleSignal handles the kill signal and return the error.
 func (killer *SQLKiller) HandleSignal() error {
 	failpoint.Inject("randomPanic", func(val failpoint.Value) {
@@ -220,18 +255,36 @@ func (killer *SQLKiller) HandleSignal() error {
 	// For performance reasons, the check interval should be at least `checkConnectionAliveDur`(1 second).
 	fn := killer.IsConnectionAlive.Load()
 	if fn != nil {
-		var checkConnectionAliveDur time.Duration = time.Second
-		now := time.Now()
 		if intest.InTest {
-			checkConnectionAliveDur = time.Millisecond
-		}
-		lastCheckTime := killer.lastCheckTime.Load()
-		if lastCheckTime == nil {
-			killer.lastCheckTime.Store(&now)
-		} else if now.Sub(*lastCheckTime) > checkConnectionAliveDur {
-			killer.lastCheckTime.Store(&now)
-			if !(*fn)() {
-				killer.sendKillSignal(QueryInterrupted)
+			const checkConnectionAliveDur int64 = int64(time.Millisecond)
+			now := monotonicNowNano()
+			lastCheckTime := killer.lastCheckTime.Load()
+			if lastCheckTime == 0 {
+				killer.lastCheckTime.Store(now)
+			} else if now-lastCheckTime > checkConnectionAliveDur {
+				killer.lastCheckTime.Store(now)
+				if !(*fn)() {
+					killer.sendKillSignal(QueryInterrupted)
+				}
+			}
+		} else {
+			const checkConnectionAliveDur int64 = int64(time.Second)
+			lastCheckTime := killer.lastCheckTime.Load()
+			coarse := coarseNowNano.Load()
+			if lastCheckTime == 0 {
+				if coarse > 0 {
+					killer.lastCheckTime.Store(coarse)
+				} else {
+					killer.lastCheckTime.Store(monotonicNowNano())
+				}
+			} else if coarse == 0 || coarse-lastCheckTime > checkConnectionAliveDur {
+				now := monotonicNowNano()
+				if now-lastCheckTime > checkConnectionAliveDur {
+					killer.lastCheckTime.Store(now)
+					if !(*fn)() {
+						killer.sendKillSignal(QueryInterrupted)
+					}
+				}
 			}
 		}
 	}
@@ -273,5 +326,5 @@ func (killer *SQLKiller) Reset() {
 	if status != UnspecifiedKillSignal {
 		logutil.BgLogger().Warn("kill finished", zap.Uint64("conn", killer.ConnID.Load()))
 	}
-	killer.lastCheckTime.Store(nil)
+	killer.lastCheckTime.Store(0)
 }

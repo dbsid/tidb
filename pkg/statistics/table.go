@@ -18,8 +18,10 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
+	syncatomic "sync/atomic"
 
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -224,6 +226,10 @@ type HistColl struct {
 	StatsVer int
 	Pseudo   bool
 
+	// Cached max(col.LastUpdateVersion, idx.LastUpdateVersion) + 1; 0 means uncomputed/invalidated.
+	// Accessed via sync/atomic on uint64 so HistColl stays copyable.
+	maxColIdxVer uint64
+
 	/*
 		Fields below are only used in a query, like for estimation, and they will be useless when stored in
 		the stats cache. (See GenerateHistCollFromColumnInfo() for details)
@@ -276,11 +282,36 @@ func NewHistCollWithColsAndIdxs(id int64, realtimeCnt, modifyCnt int64, cols map
 // SetCol sets the column with the given id.
 func (coll *HistColl) SetCol(id int64, col *Column) {
 	coll.columns[id] = col
+	syncatomic.StoreUint64(&coll.maxColIdxVer, 0)
 }
 
 // SetIdx sets the index with the given id.
 func (coll *HistColl) SetIdx(id int64, idx *Index) {
 	coll.indices[id] = idx
+	syncatomic.StoreUint64(&coll.maxColIdxVer, 0)
+}
+
+// MaxColIdxLastUpdateVersion returns the maximum LastUpdateVersion across all columns and indices,
+// caching the result atomically for repeated read-only lookups (e.g. plan cache key generation).
+func (coll *HistColl) MaxColIdxLastUpdateVersion() uint64 {
+	if cached := syncatomic.LoadUint64(&coll.maxColIdxVer); cached != 0 {
+		return cached - 1
+	}
+	var ver uint64
+	for _, col := range coll.columns {
+		if col.LastUpdateVersion > ver {
+			ver = col.LastUpdateVersion
+		}
+	}
+	for _, idx := range coll.indices {
+		if idx.LastUpdateVersion > ver {
+			ver = idx.LastUpdateVersion
+		}
+	}
+	if ver < math.MaxUint64 {
+		syncatomic.StoreUint64(&coll.maxColIdxVer, ver+1)
+	}
+	return ver
 }
 
 // GetCol gets the column with the given id.
@@ -328,12 +359,14 @@ func (coll *HistColl) IdxNum() int {
 // DelCol deletes the column with the given id.
 func (t *Table) DelCol(id int64) {
 	delete(t.columns, id)
+	syncatomic.StoreUint64(&t.maxColIdxVer, 0)
 	t.ColAndIdxExistenceMap.DeleteColNotFound(id)
 }
 
 // DelIdx deletes the index with the given id.
 func (t *Table) DelIdx(id int64) {
 	delete(t.indices, id)
+	syncatomic.StoreUint64(&t.maxColIdxVer, 0)
 	t.ColAndIdxExistenceMap.DeleteIdxNotFound(id)
 }
 

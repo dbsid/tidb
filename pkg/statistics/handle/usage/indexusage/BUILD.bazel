@@ -8,6 +8,7 @@ go_library(
     deps = [
         "//pkg/meta/model",
         "//pkg/statistics/handle/usage/collector",
+        "//pkg/util/intest",
     ],
 )
 
