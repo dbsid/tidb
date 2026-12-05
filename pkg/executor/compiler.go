@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/hex"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
@@ -40,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"github.com/pingcap/tidb/pkg/util/tracing"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 )
 
@@ -69,20 +72,51 @@ func (c *Compiler) Compile(ctx context.Context, stmtNode ast.StmtNode) (_ *ExecS
 		logutil.Logger(ctx).Error("compile SQL panic", zap.String("SQL", parser.Normalize(stmtNode.Text(), c.Ctx.GetSessionVars().EnableRedactLog)), zap.Stack("stack"), zap.Any("recover", r))
 	}()
 
-	c.Ctx.GetSessionVars().StmtCtx.IsReadOnly = plannercore.IsReadOnly(stmtNode, c.Ctx.GetSessionVars())
+	sessVars := c.Ctx.GetSessionVars()
+	stmtCtx := sessVars.StmtCtx
 
-	// Do preprocess and validate.
-	ret := &plannercore.PreprocessorReturn{}
-	nodeW := resolve.NewNodeW(stmtNode)
-	err = plannercore.Preprocess(
-		ctx,
-		c.Ctx,
-		nodeW,
-		plannercore.WithPreprocessorReturn(ret),
-		plannercore.InitTxnContextProvider,
-	)
-	if err != nil {
-		return nil, err
+	// Handle ExecuteStmt lookup once and skip full Preprocess / resolve.Context
+	// allocation on the hot non-stale in-transaction prepared-execute path.
+	var preparedObj *plannercore.PlanCacheStmt
+	var nodeW *resolve.NodeW
+	var ret plannercore.PreprocessorReturn
+	fastExecPreprocess := false
+	if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok {
+		if preparedObj, err = plannercore.GetPreparedStmt(execStmt, sessVars); err == nil && preparedObj != nil {
+			stmtCtx.IsReadOnly = preparedObj.IsReadOnlyCached()
+			if len(execStmt.UsingVars) == 0 && preparedObj.SnapshotTSEvaluator == nil &&
+				sessVars.InTxn() && !sessVars.TxnCtx.IsStaleness && sessVars.ReadStaleness == 0 {
+				fastExecPreprocess = true
+			}
+		} else {
+			stmtCtx.IsReadOnly = plannercore.IsReadOnly(stmtNode, sessVars)
+		}
+	} else {
+		stmtCtx.IsReadOnly = plannercore.IsReadOnly(stmtNode, sessVars)
+	}
+
+	if fastExecPreprocess {
+		nodeW = resolve.NewNodeWWithCtx(stmtNode, preparedObj.ResolveCtx)
+		c.Ctx.GetPlanCtx().SetReadonlyUserVarMap(nil)
+		ret.InfoSchema = sessiontxn.GetTxnManager(c.Ctx).GetTxnInfoSchema()
+	} else {
+		// Do preprocess and validate.
+		nodeW = resolve.NewNodeW(stmtNode)
+		err = plannercore.Preprocess(
+			ctx,
+			c.Ctx,
+			nodeW,
+			plannercore.WithPreprocessorReturn(&ret),
+			plannercore.InitTxnContextProvider,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok && preparedObj == nil {
+			if preparedObj, err = plannercore.GetPreparedStmt(execStmt, sessVars); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	failpoint.Inject("assertTxnManagerInCompile", func() {
@@ -94,16 +128,9 @@ func (c *Compiler) Compile(ctx context.Context, stmtNode ast.StmtNode) (_ *ExecS
 		}
 	})
 
-	is := sessiontxn.GetTxnManager(c.Ctx).GetTxnInfoSchema()
-	sessVars := c.Ctx.GetSessionVars()
-	stmtCtx := sessVars.StmtCtx
-	// handle the execute statement
-	var preparedObj *plannercore.PlanCacheStmt
-
-	if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok {
-		if preparedObj, err = plannercore.GetPreparedStmt(execStmt, sessVars); err != nil {
-			return nil, err
-		}
+	is := ret.InfoSchema
+	if is == nil {
+		is = sessiontxn.GetTxnManager(c.Ctx).GetTxnInfoSchema()
 	}
 	// CREATE MATERIALIZED VIEW plans its SELECT during DDL build; avoid strict-mode TiFlash removal for that step.
 	if _, ok := stmtNode.(*ast.CreateMaterializedViewStmt); ok {
@@ -161,8 +188,8 @@ func (c *Compiler) Compile(ctx context.Context, stmtNode ast.StmtNode) (_ *ExecS
 		StmtNode:      stmtNode,
 		Ctx:           c.Ctx,
 		OutputNames:   names,
-		Ti:            &TelemetryInfo{},
 	}
+	stmt.Ti = &stmt.ti
 	// Use cached plan if possible.
 	if preparedObj != nil && plannercore.IsSafeToReusePointGetExecutor(c.Ctx, is, preparedObj) {
 		if exec, isExec := finalPlan.(*plannercore.Execute); isExec {
@@ -221,6 +248,82 @@ func isPhysicalPlanNeedLowerPriority(p base.PhysicalPlan) bool {
 	return slices.ContainsFunc(p.Children(), isPhysicalPlanNeedLowerPriority)
 }
 
+type stmtNodeCounterKey struct {
+	vec           *prometheus.CounterVec
+	typeLabel     string
+	resourceGroup string
+}
+
+type stmtNodeDefSnapshot struct {
+	vec     *prometheus.CounterVec
+	sel     prometheus.Counter
+	upd     prometheus.Counter
+	ins     prometheus.Counter
+	del     prometheus.Counter
+	com     prometheus.Counter
+	beg     prometheus.Counter
+	execute prometheus.Counter
+}
+
+var (
+	stmtNodeCounterCache sync.Map // map[stmtNodeCounterKey]prometheus.Counter
+	stmtNodeCounterSize  atomic.Int32
+	stmtNodeDefSnap      atomic.Pointer[stmtNodeDefSnapshot]
+)
+
+func getStmtNodeDefSnap() *stmtNodeDefSnapshot {
+	vec := metrics.StmtNodeCounter
+	if s := stmtNodeDefSnap.Load(); s != nil && s.vec == vec {
+		return s
+	}
+	s := &stmtNodeDefSnapshot{
+		vec:     vec,
+		sel:     vec.WithLabelValues("Select", "", "default"),
+		upd:     vec.WithLabelValues("Update", "", "default"),
+		ins:     vec.WithLabelValues("Insert", "", "default"),
+		del:     vec.WithLabelValues("Delete", "", "default"),
+		com:     vec.WithLabelValues("Commit", "", "default"),
+		beg:     vec.WithLabelValues("Begin", "", "default"),
+		execute: vec.WithLabelValues("Execute", "", "default"),
+	}
+	stmtNodeDefSnap.Store(s)
+	return s
+}
+
+func getStmtNodeCounter(typeLabel, resourceGroup string) prometheus.Counter {
+	if resourceGroup == "default" {
+		s := getStmtNodeDefSnap()
+		switch typeLabel {
+		case "Select":
+			return s.sel
+		case "Update":
+			return s.upd
+		case "Insert":
+			return s.ins
+		case "Delete":
+			return s.del
+		case "Commit":
+			return s.com
+		case "Begin":
+			return s.beg
+		case "Execute":
+			return s.execute
+		}
+	}
+	vec := metrics.StmtNodeCounter
+	k := stmtNodeCounterKey{vec: vec, typeLabel: typeLabel, resourceGroup: resourceGroup}
+	if v, ok := stmtNodeCounterCache.Load(k); ok {
+		return v.(prometheus.Counter)
+	}
+	c := vec.WithLabelValues(typeLabel, "", resourceGroup)
+	if stmtNodeCounterSize.Load() < 256 {
+		if _, loaded := stmtNodeCounterCache.LoadOrStore(k, c); !loaded {
+			stmtNodeCounterSize.Add(1)
+		}
+	}
+	return c
+}
+
 // CountStmtNode records the number of statements with the same type.
 func CountStmtNode(ctx context.Context, stmtNode ast.StmtNode, resolveCtx *resolve.Context, inRestrictedSQL bool, resourceGroup string) {
 	if inRestrictedSQL {
@@ -242,7 +345,7 @@ func CountStmtNode(ctx context.Context, stmtNode ast.StmtNode, resolveCtx *resol
 			}
 		}
 	} else {
-		metrics.StmtNodeCounter.WithLabelValues(typeLabel, "", resourceGroup).Inc()
+		getStmtNodeCounter(typeLabel, resourceGroup).Inc()
 	}
 }
 

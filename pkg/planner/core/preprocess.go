@@ -133,6 +133,25 @@ func TryAddExtraLimit(ctx sessionctx.Context, node ast.StmtNode) ast.StmtNode {
 // preprocessReturn used to extract the infoschema for the tableName and the timestamp from the asof clause.
 func Preprocess(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW, preprocessOpt ...PreprocessOpt) error {
 	defer tracing.StartRegion(ctx, "planner.Preprocess").End()
+	if execStmt, ok := node.Node.(*ast.ExecuteStmt); ok && len(execStmt.UsingVars) == 0 {
+		v := preprocessor{
+			ctx:                ctx,
+			sctx:               sctx,
+			staleReadProcessor: staleread.NewStaleReadProcessor(ctx, sctx),
+			resolveCtx:         node.GetResolveContext(),
+		}
+		for _, optFn := range preprocessOpt {
+			optFn(&v)
+		}
+		if v.PreprocessorReturn == nil {
+			v.PreprocessorReturn = &PreprocessorReturn{}
+		}
+		v.stmtTp = TypeExecute
+		v.resolveExecuteStmt(execStmt)
+		v.ensureInfoSchema()
+		sctx.GetPlanCtx().SetReadonlyUserVarMap(nil)
+		return errors.Trace(v.err)
+	}
 	v := preprocessor{
 		ctx:                ctx,
 		sctx:               sctx,
@@ -2290,6 +2309,27 @@ func (p *preprocessor) hasAutoConvertWarning(colDef *ast.ColumnDef) bool {
 }
 
 func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanContext, dbName ast.CIStr, tbl table.Table, is infoschema.InfoSchema) (retTbl table.Table, err error) {
+	vars := sctx.GetSessionVars()
+	tableInfo := tbl.Meta()
+	if tableInfo.State == model.StatePublic && tableInfo.MaterializedViewBase == nil {
+		noLockNeeded := !vars.TxnCtx.EnableMDL ||
+			is.SchemaMetaVersion() == 0 ||
+			vars.SnapshotInfoschema != nil ||
+			vars.TxnCtx.IsStaleness ||
+			tableInfo.TempTableType == model.TempTableLocal ||
+			(IsAutoCommitTxn(vars) && vars.StmtCtx.IsReadOnly)
+		if !noLockNeeded && tableInfo.TempTableType != model.TempTableGlobal {
+			_, noLockNeeded = vars.GetRelatedTableForMDL().Load(tableInfo.ID)
+		}
+		if noLockNeeded {
+			if vars.StmtCtx.RelatedTableIDs == nil {
+				vars.StmtCtx.RelatedTableIDs = make(map[int64]struct{}, 4)
+			}
+			vars.StmtCtx.RelatedTableIDs[tableInfo.ID] = struct{}{}
+			return tbl, nil
+		}
+	}
+
 	skipLock := false
 	var lockedID int64
 
@@ -2306,41 +2346,40 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 		}
 
 		if err == nil {
-			if sctx.GetSessionVars().StmtCtx.RelatedTableIDs == nil {
-				sctx.GetSessionVars().StmtCtx.RelatedTableIDs = make(map[int64]struct{})
+			if vars.StmtCtx.RelatedTableIDs == nil {
+				vars.StmtCtx.RelatedTableIDs = make(map[int64]struct{})
 			}
-			sctx.GetSessionVars().StmtCtx.RelatedTableIDs[retTbl.Meta().ID] = struct{}{}
+			vars.StmtCtx.RelatedTableIDs[retTbl.Meta().ID] = struct{}{}
 		}
 
 		if lockedID != 0 && err != nil {
 			// because `err != nil`, the `retTbl` is `nil` and the `tbl` can also be `nil` here. We use the `lockedID` instead.
-			sctx.GetSessionVars().GetRelatedTableForMDL().Delete(lockedID)
+			vars.GetRelatedTableForMDL().Delete(lockedID)
 		}
 	}()
 
-	if !sctx.GetSessionVars().TxnCtx.EnableMDL {
+	if !vars.TxnCtx.EnableMDL {
 		return tbl, nil
 	}
 	if is.SchemaMetaVersion() == 0 {
 		return tbl, nil
 	}
-	if sctx.GetSessionVars().SnapshotInfoschema != nil {
+	if vars.SnapshotInfoschema != nil {
 		return tbl, nil
 	}
-	if sctx.GetSessionVars().TxnCtx.IsStaleness {
+	if vars.TxnCtx.IsStaleness {
 		return tbl, nil
 	}
-	if tbl.Meta().TempTableType == model.TempTableLocal {
+	if tableInfo.TempTableType == model.TempTableLocal {
 		// Don't attach, don't lock.
 		return tbl, nil
-	} else if tbl.Meta().TempTableType == model.TempTableGlobal {
+	} else if tableInfo.TempTableType == model.TempTableGlobal {
 		skipLock = true
 	}
-	if IsAutoCommitTxn(sctx.GetSessionVars()) && sctx.GetSessionVars().StmtCtx.IsReadOnly {
+	if IsAutoCommitTxn(vars) && vars.StmtCtx.IsReadOnly {
 		return tbl, nil
 	}
-	tableInfo := tbl.Meta()
-	if _, ok := sctx.GetSessionVars().GetRelatedTableForMDL().Load(tableInfo.ID); !ok {
+	if _, ok := vars.GetRelatedTableForMDL().Load(tableInfo.ID); !ok {
 		if se, ok := is.(*infoschema.SessionExtendedInfoSchema); ok && skipLock && se.MdlTables != nil {
 			if _, ok := se.MdlTables.TableByID(tableInfo.ID); ok {
 				// Already attach.
@@ -2358,9 +2397,21 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 		}
 		latestIS := sctx.GetLatestISWithoutSessExt().(infoschema.InfoSchema)
 		domainSchemaVer := latestIS.SchemaMetaVersion()
-		tbl, err = latestIS.TableByName(ctx, dbName, tableInfo.Name)
-		if err != nil {
-			return nil, err
+		// Fast path: when the current infoschema already matches the latest
+		// domain schema version and carries no MDL table override, tbl is
+		// already the exact table from latestIS, so avoid a redundant B-tree
+		// lookup in latestIS.TableByName.
+		sameLatestSchema := false
+		if se, ok := is.(*infoschema.SessionExtendedInfoSchema); ok {
+			sameLatestSchema = se.MdlTables == nil && se.LocalTemporaryTables == nil && se.InfoSchema != nil && se.InfoSchema.SchemaMetaVersion() == domainSchemaVer
+		} else {
+			sameLatestSchema = is.SchemaMetaVersion() == domainSchemaVer
+		}
+		if !sameLatestSchema {
+			tbl, err = latestIS.TableByName(ctx, dbName, tableInfo.Name)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if !skipLock {
 			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tbl.Meta().ID, domainSchemaVer)
@@ -2417,6 +2468,18 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 			logutil.BgLogger().Error("InfoSchema is not SessionExtendedInfoSchema", zap.Stack("stack"))
 			return nil, errors.New("InfoSchema is not SessionExtendedInfoSchema")
 		}
+		// Fast path: when no DDL changed the InfoSchema since this transaction started
+		// and tbl is already identical to the table in se.InfoSchema without an existing
+		// MDL override, skip copying into se.MdlTables and invalidating txn column maps.
+		if !skipLock && se.InfoSchema != nil && se.InfoSchema.SchemaMetaVersion() == domainSchemaVer && tbl.Meta() == tableInfo {
+			overridden := false
+			if se.MdlTables != nil {
+				_, overridden = se.MdlTables.TableByID(tableInfo.ID)
+			}
+			if !overridden {
+				goto afterMDLUpdate
+			}
+		}
 		db, _ := infoschema.SchemaByTable(latestIS, tbl.Meta())
 		err = se.UpdateTableInfo(db, tbl)
 		if err != nil {
@@ -2430,6 +2493,7 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 			curTxn.SetOption(kv.TableToColumnMaps, nil)
 		}
 	}
+afterMDLUpdate:
 	if mvBase := tbl.Meta().MaterializedViewBase; !skipLock && !sctx.GetSessionVars().StmtCtx.IsReadOnly &&
 		tbl.Meta().State == model.StatePublic && mvBase != nil && mvBase.MLogID != 0 {
 		// Writes also depend on the implicit MLog schema. Pin it in the same

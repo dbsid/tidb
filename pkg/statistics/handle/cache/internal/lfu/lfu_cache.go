@@ -40,8 +40,15 @@ type LFU struct {
 	// including those that have been evicted from the primary cache.
 	resultKeySet *keySetShard
 	cost         atomic.Int64
+	evictEpoch   atomic.Uint64
 	closed       atomic.Bool
 	closeOnce    sync.Once
+}
+
+// EvictEpoch returns a monotonic counter bumped whenever items are evicted,
+// rejected, exited, or capacity changes.
+func (s *LFU) EvictEpoch() uint64 {
+	return s.evictEpoch.Load()
 }
 
 // NewLFU creates a new LFU cache.
@@ -160,6 +167,7 @@ func (s *LFU) onReject(item *ristretto.Item) {
 		}
 	}()
 	s.dropMemory(item)
+	s.evictEpoch.Add(1)
 	metrics.RejectCounter.Inc()
 }
 
@@ -170,6 +178,7 @@ func (s *LFU) onEvict(item *ristretto.Item) {
 		}
 	}()
 	s.dropMemory(item)
+	s.evictEpoch.Add(1)
 	metrics.EvictCounter.Inc()
 }
 
@@ -221,6 +230,7 @@ func (s *LFU) onExit(val any) {
 		return
 	}
 	s.triggerEvict()
+	s.evictEpoch.Add(1)
 	// Subtract the memory usage of the table from the total memory usage.
 	s.addCost(-val.(*statistics.Table).MemoryUsage().TotalTrackingMemUsage())
 }
@@ -239,6 +249,7 @@ func (s *LFU) SetCapacity(maxCost int64) {
 	}
 	s.cache.UpdateMaxCost(cost)
 	s.triggerEvict()
+	s.evictEpoch.Add(1)
 	metrics.CapacityGauge.Set(float64(cost))
 	metrics.CostGauge.Set(float64(s.Cost()))
 }

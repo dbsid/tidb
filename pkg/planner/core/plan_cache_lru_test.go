@@ -100,7 +100,7 @@ func testLRUPCPut(t *testing.T) {
 	for i := range 2 {
 		bucket, exist := lru.buckets[keys[i]]
 		require.True(t, exist)
-		for element := range bucket {
+		for _, element := range bucket {
 			require.NotEqual(t, vals[i], element.Value.(*planCacheEntry).PlanValue)
 		}
 	}
@@ -306,7 +306,7 @@ func testLRUPCSetCapacity(t *testing.T) {
 	for i := range 2 {
 		bucket, exist := lru.buckets[keys[i]]
 		require.True(t, exist)
-		for element := range bucket {
+		for _, element := range bucket {
 			require.NotEqual(t, vals[i], element.Value.(*planCacheEntry).PlanValue)
 		}
 	}

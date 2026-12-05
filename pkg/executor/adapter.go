@@ -427,6 +427,7 @@ type ExecStmt struct {
 	OutputNames []*types.FieldName
 	PsStmt      *plannercore.PlanCacheStmt
 	Ti          *TelemetryInfo
+	ti          TelemetryInfo
 }
 
 // GetStmtNode returns the stmtNode inside Statement
@@ -630,24 +631,40 @@ func (a *ExecStmt) RebuildPlan(ctx context.Context) (int64, error) {
 
 // IsFastPlan exports for testing.
 func IsFastPlan(p base.Plan) bool {
-	if proj, ok := p.(*physicalop.PhysicalProjection); ok {
-		p = proj.Children()[0]
+	for {
+		switch x := p.(type) {
+		case *physicalop.PhysicalProjection:
+			p = x.Children()[0]
+		case *physicalop.PhysicalLock:
+			p = x.Children()[0]
+		case *physicalop.Update:
+			if x.SelectPlan == nil {
+				return false
+			}
+			p = x.SelectPlan
+		case *physicalop.Delete:
+			if x.SelectPlan == nil {
+				return false
+			}
+			p = x.SelectPlan
+		case *physicalop.Insert:
+			return x.SelectPlan == nil && len(x.Lists) <= 1
+		case *physicalop.PointGetPlan:
+			return true
+		case *physicalop.PhysicalTableDual:
+			// Plan of following SQL is PhysicalTableDual:
+			// select 1;
+			// select @@autocommit;
+			return true
+		case *plannercore.Set:
+			// Plan of following SQL is Set:
+			// set @a=1;
+			// set @@autocommit=1;
+			return true
+		default:
+			return false
+		}
 	}
-	switch p.(type) {
-	case *physicalop.PointGetPlan:
-		return true
-	case *physicalop.PhysicalTableDual:
-		// Plan of following SQL is PhysicalTableDual:
-		// select 1;
-		// select @@autocommit;
-		return true
-	case *plannercore.Set:
-		// Plan of following SQL is Set:
-		// set @a=1;
-		// set @@autocommit=1;
-		return true
-	}
-	return false
 }
 
 // Exec builds an Executor from a plan. If the Executor doesn't return result,
@@ -1322,23 +1339,23 @@ func (a *ExecStmt) handlePessimisticDML(ctx context.Context, e exec.Executor) (e
 		if len(keys) == 0 {
 			return nil, nil
 		}
-		lockCtx, err := newLockCtx(sctx, seVars.LockWaitTimeout, len(keys), shared)
+		lockCtx, err := acquireLockCtx(sctx, seVars.LockWaitTimeout, len(keys), shared)
 		if err != nil {
 			return nil, err
 		}
-		var lockKeyStats *util.LockKeysDetails
-		ctx = context.WithValue(ctx, util.LockKeysDetailCtxKey, &lockKeyStats)
+		defer releaseLockCtx(lockCtx)
 		startLocking := time.Now()
 		err = txn.LockKeys(ctx, lockCtx, keys...)
-		a.phaseLockDurations[0] += time.Since(startLocking)
+		lockDur := time.Since(startLocking)
+		a.phaseLockDurations[0] += lockDur
 		if e.RuntimeStats() != nil {
-			e.RuntimeStats().Record(time.Since(startLocking), 0)
+			e.RuntimeStats().Record(lockDur, 0)
 		}
-		if lockKeyStats != nil {
+		if lockCtx.Stats != nil {
 			if shared {
-				seVars.StmtCtx.MergeSharedLockKeysExecDetails(lockKeyStats)
+				seVars.StmtCtx.MergeSharedLockKeysExecDetails(lockCtx.Stats)
 			} else {
-				seVars.StmtCtx.MergeLockKeysExecDetails(lockKeyStats)
+				seVars.StmtCtx.MergeLockKeysExecDetails(lockCtx.Stats)
 			}
 		}
 		if err == nil {
@@ -1663,7 +1680,7 @@ var QueryReplacer = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ")
 
 func (a *ExecStmt) logAudit() {
 	sessVars := a.Ctx.GetSessionVars()
-	if sessVars.InRestrictedSQL {
+	if sessVars.InRestrictedSQL || !plugin.IsEnable(plugin.Audit) {
 		return
 	}
 
@@ -1711,58 +1728,183 @@ func formatSQL(sql string) string {
 	return QueryReplacer.Replace(sql)
 }
 
-func getPhaseDurationObserver(phase string, internal bool) prometheus.Observer {
-	if internal {
-		if ob, found := executor_metrics.PhaseDurationObserverMapInternal[phase]; found {
-			return ob
+type queryDurationMetricKey struct {
+	vec           *prometheus.HistogramVec
+	sqlType       string
+	dbName        string
+	resourceGroup string
+}
+
+type queryDurDefaultSnapshot struct {
+	vec     *prometheus.HistogramVec
+	sel     prometheus.Observer
+	upd     prometheus.Observer
+	ins     prometheus.Observer
+	del     prometheus.Observer
+	com     prometheus.Observer
+	beg     prometheus.Observer
+	execute prometheus.Observer
+}
+
+var (
+	queryDurationMetricCache sync.Map // map[queryDurationMetricKey]prometheus.Observer
+	queryDurationMetricCount atomic.Int32
+	queryDurDefSnap          atomic.Pointer[queryDurDefaultSnapshot]
+)
+
+func getQueryDurDefSnap() *queryDurDefaultSnapshot {
+	vec := metrics.QueryDurationHistogram
+	if s := queryDurDefSnap.Load(); s != nil && s.vec == vec {
+		return s
+	}
+	s := &queryDurDefaultSnapshot{
+		vec:     vec,
+		sel:     vec.WithLabelValues("Select", "", "default"),
+		upd:     vec.WithLabelValues("Update", "", "default"),
+		ins:     vec.WithLabelValues("Insert", "", "default"),
+		del:     vec.WithLabelValues("Delete", "", "default"),
+		com:     vec.WithLabelValues("Commit", "", "default"),
+		beg:     vec.WithLabelValues("Begin", "", "default"),
+		execute: vec.WithLabelValues("Execute", "", "default"),
+	}
+	queryDurDefSnap.Store(s)
+	return s
+}
+
+func getQueryDurationObserver(sqlType, dbName, rg string) prometheus.Observer {
+	if dbName == "" && rg == "default" {
+		s := getQueryDurDefSnap()
+		switch sqlType {
+		case "Select":
+			return s.sel
+		case "Update":
+			return s.upd
+		case "Insert":
+			return s.ins
+		case "Delete":
+			return s.del
+		case "Commit":
+			return s.com
+		case "Begin":
+			return s.beg
+		case "Execute":
+			return s.execute
 		}
-		return executor_metrics.ExecUnknownInternal
 	}
-	if ob, found := executor_metrics.PhaseDurationObserverMap[phase]; found {
-		return ob
+	vec := metrics.QueryDurationHistogram
+	k := queryDurationMetricKey{vec: vec, sqlType: sqlType, dbName: dbName, resourceGroup: rg}
+	if v, ok := queryDurationMetricCache.Load(k); ok {
+		return v.(prometheus.Observer)
 	}
-	return executor_metrics.ExecUnknown
+	obs := vec.WithLabelValues(sqlType, dbName, rg)
+	if queryDurationMetricCount.Load() < 256 {
+		if _, loaded := queryDurationMetricCache.LoadOrStore(k, obs); !loaded {
+			queryDurationMetricCount.Add(1)
+		}
+	}
+	return obs
 }
 
 func (a *ExecStmt) observePhaseDurations(internal bool, commitDetails *util.CommitDetails) {
-	for _, it := range []struct {
-		duration time.Duration
-		phase    string
-	}{
-		{a.phaseBuildDurations[0], executor_metrics.PhaseBuildFinal},
-		{a.phaseBuildDurations[1], executor_metrics.PhaseBuildLocking},
-		{a.phaseOpenDurations[0], executor_metrics.PhaseOpenFinal},
-		{a.phaseOpenDurations[1], executor_metrics.PhaseOpenLocking},
-		{a.phaseNextDurations[0], executor_metrics.PhaseNextFinal},
-		{a.phaseNextDurations[1], executor_metrics.PhaseNextLocking},
-		{a.phaseLockDurations[0], executor_metrics.PhaseLockFinal},
-		{a.phaseLockDurations[1], executor_metrics.PhaseLockLocking},
-	} {
-		if it.duration > 0 {
-			getPhaseDurationObserver(it.phase, internal).Observe(it.duration.Seconds())
+	if !internal {
+		if a.phaseBuildDurations[0] > 0 {
+			executor_metrics.ExecBuildFinal.Observe(a.phaseBuildDurations[0].Seconds())
 		}
+		if a.phaseBuildDurations[1] > 0 {
+			executor_metrics.ExecBuildLocking.Observe(a.phaseBuildDurations[1].Seconds())
+		}
+		if a.phaseOpenDurations[0] > 0 {
+			executor_metrics.ExecOpenFinal.Observe(a.phaseOpenDurations[0].Seconds())
+		}
+		if a.phaseOpenDurations[1] > 0 {
+			executor_metrics.ExecOpenLocking.Observe(a.phaseOpenDurations[1].Seconds())
+		}
+		if a.phaseNextDurations[0] > 0 {
+			executor_metrics.ExecNextFinal.Observe(a.phaseNextDurations[0].Seconds())
+		}
+		if a.phaseNextDurations[1] > 0 {
+			executor_metrics.ExecNextLocking.Observe(a.phaseNextDurations[1].Seconds())
+		}
+		if a.phaseLockDurations[0] > 0 {
+			executor_metrics.ExecLockFinal.Observe(a.phaseLockDurations[0].Seconds())
+		}
+		if a.phaseLockDurations[1] > 0 {
+			executor_metrics.ExecLockLocking.Observe(a.phaseLockDurations[1].Seconds())
+		}
+		if commitDetails != nil {
+			if commitDetails.PrewriteTime > 0 {
+				executor_metrics.ExecCommitPrewrite.Observe(commitDetails.PrewriteTime.Seconds())
+			}
+			if commitDetails.CommitTime > 0 {
+				executor_metrics.ExecCommitCommit.Observe(commitDetails.CommitTime.Seconds())
+			}
+			if commitDetails.GetCommitTsTime > 0 {
+				executor_metrics.ExecCommitWaitCommitTS.Observe(commitDetails.GetCommitTsTime.Seconds())
+			}
+			if commitDetails.GetLatestTsTime > 0 {
+				executor_metrics.ExecCommitWaitLatestTS.Observe(commitDetails.GetLatestTsTime.Seconds())
+			}
+			if commitDetails.LocalLatchTime > 0 {
+				executor_metrics.ExecCommitWaitLatch.Observe(commitDetails.LocalLatchTime.Seconds())
+			}
+			if commitDetails.WaitPrewriteBinlogTime > 0 {
+				executor_metrics.ExecCommitWaitBinlog.Observe(commitDetails.WaitPrewriteBinlogTime.Seconds())
+			}
+		}
+		if stmtDetailsRaw := a.GoCtx.Value(execdetails.StmtExecDetailKey); stmtDetailsRaw != nil {
+			if d := stmtDetailsRaw.(*execdetails.StmtExecDetails).WriteSQLRespDuration; d > 0 {
+				executor_metrics.ExecWriteResponse.Observe(d.Seconds())
+			}
+		}
+		return
+	}
+	if a.phaseBuildDurations[0] > 0 {
+		executor_metrics.ExecBuildFinalInternal.Observe(a.phaseBuildDurations[0].Seconds())
+	}
+	if a.phaseBuildDurations[1] > 0 {
+		executor_metrics.ExecBuildLockingInternal.Observe(a.phaseBuildDurations[1].Seconds())
+	}
+	if a.phaseOpenDurations[0] > 0 {
+		executor_metrics.ExecOpenFinalInternal.Observe(a.phaseOpenDurations[0].Seconds())
+	}
+	if a.phaseOpenDurations[1] > 0 {
+		executor_metrics.ExecOpenLockingInternal.Observe(a.phaseOpenDurations[1].Seconds())
+	}
+	if a.phaseNextDurations[0] > 0 {
+		executor_metrics.ExecNextFinalInternal.Observe(a.phaseNextDurations[0].Seconds())
+	}
+	if a.phaseNextDurations[1] > 0 {
+		executor_metrics.ExecNextLockingInternal.Observe(a.phaseNextDurations[1].Seconds())
+	}
+	if a.phaseLockDurations[0] > 0 {
+		executor_metrics.ExecLockFinalInternal.Observe(a.phaseLockDurations[0].Seconds())
+	}
+	if a.phaseLockDurations[1] > 0 {
+		executor_metrics.ExecLockLockingInternal.Observe(a.phaseLockDurations[1].Seconds())
 	}
 	if commitDetails != nil {
-		for _, it := range []struct {
-			duration time.Duration
-			phase    string
-		}{
-			{commitDetails.PrewriteTime, executor_metrics.PhaseCommitPrewrite},
-			{commitDetails.CommitTime, executor_metrics.PhaseCommitCommit},
-			{commitDetails.GetCommitTsTime, executor_metrics.PhaseCommitWaitCommitTS},
-			{commitDetails.GetLatestTsTime, executor_metrics.PhaseCommitWaitLatestTS},
-			{commitDetails.LocalLatchTime, executor_metrics.PhaseCommitWaitLatch},
-			{commitDetails.WaitPrewriteBinlogTime, executor_metrics.PhaseCommitWaitBinlog},
-		} {
-			if it.duration > 0 {
-				getPhaseDurationObserver(it.phase, internal).Observe(it.duration.Seconds())
-			}
+		if commitDetails.PrewriteTime > 0 {
+			executor_metrics.ExecCommitPrewriteInternal.Observe(commitDetails.PrewriteTime.Seconds())
+		}
+		if commitDetails.CommitTime > 0 {
+			executor_metrics.ExecCommitCommitInternal.Observe(commitDetails.CommitTime.Seconds())
+		}
+		if commitDetails.GetCommitTsTime > 0 {
+			executor_metrics.ExecCommitWaitCommitTSInternal.Observe(commitDetails.GetCommitTsTime.Seconds())
+		}
+		if commitDetails.GetLatestTsTime > 0 {
+			executor_metrics.ExecCommitWaitLatestTSInternal.Observe(commitDetails.GetLatestTsTime.Seconds())
+		}
+		if commitDetails.LocalLatchTime > 0 {
+			executor_metrics.ExecCommitWaitLatchInternal.Observe(commitDetails.LocalLatchTime.Seconds())
+		}
+		if commitDetails.WaitPrewriteBinlogTime > 0 {
+			executor_metrics.ExecCommitWaitBinlogInternal.Observe(commitDetails.WaitPrewriteBinlogTime.Seconds())
 		}
 	}
 	if stmtDetailsRaw := a.GoCtx.Value(execdetails.StmtExecDetailKey); stmtDetailsRaw != nil {
-		d := stmtDetailsRaw.(*execdetails.StmtExecDetails).WriteSQLRespDuration
-		if d > 0 {
-			getPhaseDurationObserver(executor_metrics.PhaseWriteResponse, internal).Observe(d.Seconds())
+		if d := stmtDetailsRaw.(*execdetails.StmtExecDetails).WriteSQLRespDuration; d > 0 {
+			executor_metrics.ExecWriteResponseInternal.Observe(d.Seconds())
 		}
 	}
 }
@@ -1844,7 +1986,7 @@ func (a *ExecStmt) FinishExecuteStmt(txnTS uint64, err error, hasMoreResults boo
 		// Include parsing before DurationParse is reset, and use one duration for all DB labels.
 		cost := sessVars.GetTotalCostDuration().Seconds()
 		for _, dbName := range metricsutil.GetDBNames(sessVars) {
-			metrics.QueryDurationHistogram.WithLabelValues(sqlType, dbName, sessVars.StmtCtx.ResourceGroupName).Observe(cost)
+			getQueryDurationObserver(sqlType, dbName, sessVars.StmtCtx.ResourceGroupName).Observe(cost)
 		}
 	}
 	// Reset DurationParse due to the next statement may not need to be parsed (not a text protocol query).
@@ -2017,22 +2159,33 @@ func (a *ExecStmt) recordLastQueryInfo(err error, statementRUTotal float64) {
 }
 
 func (a *ExecStmt) checkPlanReplayerCapture(txnTS uint64) {
+	se := a.Ctx
+	sessVars := se.GetSessionVars()
+	if sessVars.InRestrictedSQL || !sessVars.IsPlanReplayerCaptureEnabled() {
+		return
+	}
+	if !sessVars.EnablePlanReplayedContinuesCapture {
+		do := domain.GetDomain(se)
+		if do == nil {
+			return
+		}
+		if prh := do.GetPlanReplayerHandle(); prh == nil || !prh.HasTasks() {
+			return
+		}
+	}
 	source := kv.GetInternalSourceType(a.GoCtx)
 	// Analyze and foreground-priority statistics work use these request sources.
 	// Filter both so plan replayer capture skips all internal statistics work.
 	if source == kv.InternalTxnStats || source == kv.InternalTxnStatsForegroundPriority {
 		return
 	}
-	se := a.Ctx
-	if !se.GetSessionVars().InRestrictedSQL && se.GetSessionVars().IsPlanReplayerCaptureEnabled() {
-		stmtNode := a.GetStmtNode()
-		if se.GetSessionVars().EnablePlanReplayedContinuesCapture {
-			if checkPlanReplayerContinuesCaptureValidStmt(stmtNode) {
-				checkPlanReplayerContinuesCapture(se, stmtNode, txnTS)
-			}
-		} else {
-			checkPlanReplayerCaptureTask(se, stmtNode, txnTS)
+	stmtNode := a.GetStmtNode()
+	if sessVars.EnablePlanReplayedContinuesCapture {
+		if checkPlanReplayerContinuesCaptureValidStmt(stmtNode) {
+			checkPlanReplayerContinuesCapture(se, stmtNode, txnTS)
 		}
+	} else {
+		checkPlanReplayerCaptureTask(se, stmtNode, txnTS)
 	}
 }
 
@@ -2364,6 +2517,15 @@ func shouldSkipSlowLogForInternalMVMaintenance(sessVars *variable.SessionVars) b
 	return !vardef.MLogLogSlowPurge.Load() && sessVars.StmtCtx.StmtType == "PurgeMaterializedViewLog"
 }
 
+func asciiToLowerNoAlloc(s string) string {
+	for i := 0; i < len(s); i++ {
+		if (s[i] >= 'A' && s[i] <= 'Z') || s[i] >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
 // SummaryStmt collects statements for information_schema.statements_summary
 func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 	sessVars := a.Ctx.GetSessionVars()
@@ -2438,7 +2600,7 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 		sessVars.CacheStmtExecInfo = &stmtsummary.StmtExecInfo{}
 	}
 	stmtExecInfo := sessVars.CacheStmtExecInfo
-	stmtExecInfo.SchemaName = strings.ToLower(sessVars.CurrentDB)
+	stmtExecInfo.SchemaName = asciiToLowerNoAlloc(sessVars.CurrentDB)
 	stmtExecInfo.Charset = charset
 	stmtExecInfo.Collation = collation
 	stmtExecInfo.NormalizedSQL = normalizedSQL
@@ -2465,7 +2627,8 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 	stmtExecInfo.ExecRetryCount = a.retryCount
 	stmtExecInfo.WriteSQLRespDuration = writeSQLRespDuration
 	stmtExecInfo.ResultRows = stmtCtx.GetResultRowsCount()
-	stmtExecInfo.TiKVExecDetails = &tikvExecDetail
+	stmtExecInfo.CachedTiKVExecDetails = tikvExecDetail
+	stmtExecInfo.TiKVExecDetails = &stmtExecInfo.CachedTiKVExecDetails
 	stmtExecInfo.Prepared = a.isPreparedStmt
 	stmtExecInfo.KeyspaceName = keyspaceName
 	stmtExecInfo.KeyspaceID = keyspaceID

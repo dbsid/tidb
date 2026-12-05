@@ -115,6 +115,19 @@ func NewUserPrivileges(handle *Handle, extension *extension.Extensions) *UserPri
 	}
 }
 
+// PrivSnapshotToken returns an immutable pointer token representing the current
+// privilege cache snapshot when standard privilege checks alone govern access,
+// or nil if dynamic hooks/plugins require per-execution evaluation.
+func (p *UserPrivileges) PrivSnapshotToken() any {
+	if SkipWithGrant || len(p.extensionAccessCheckFuncs) > 0 || p.authPluginRequestVerification != nil || p.authPluginRequestDynamicVerification != nil {
+		return nil
+	}
+	if p.Handle == nil {
+		return nil
+	}
+	return p.Handle.Get()
+}
+
 // RequestDynamicVerificationWithUser implements the Manager interface.
 func (p *UserPrivileges) RequestDynamicVerificationWithUser(ctx context.Context, privName string, grantable bool, user *auth.UserIdentity) bool {
 	if SkipWithGrant {

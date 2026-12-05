@@ -85,7 +85,8 @@ type Tracker struct {
 	mu                   struct {
 		// The children memory trackers. If the Tracker is the Global Tracker, like executor.GlobalDiskUsageTracker,
 		// we wouldn't maintain its children in order to avoiding mutex contention.
-		children map[int][]*Tracker
+		children  map[int][]*Tracker
+		freeSlice []*Tracker
 		sync.Mutex
 	}
 	label int // Label of this "Tracker".
@@ -139,13 +140,55 @@ var (
 	mockConsumeAfterStateCheckInject func(*memArbitrator)
 )
 
+// IsAttachedTo reports whether this tracker is currently attached directly to parent.
+func (t *Tracker) IsAttachedTo(parent *Tracker) bool {
+	return t != nil && t.getParent() == parent
+}
+
+// ReusableChildren holds the internal children map and slice cache of a Tracker
+// so a reused StatementContext can avoid reallocating them across resets.
+type ReusableChildren struct {
+	children  map[int][]*Tracker
+	freeSlice []*Tracker
+}
+
+// TakeReusableChildren detaches the backing children map and slice cache from t.
+func (t *Tracker) TakeReusableChildren() ReusableChildren {
+	t.mu.Lock()
+	rc := ReusableChildren{
+		children:  t.mu.children,
+		freeSlice: t.mu.freeSlice,
+	}
+	t.mu.children = nil
+	t.mu.freeSlice = nil
+	t.mu.Unlock()
+	return rc
+}
+
+// RestoreReusableChildren installs previously saved children map and slice cache into a fresh Tracker.
+func (t *Tracker) RestoreReusableChildren(rc ReusableChildren) {
+	t.mu.children = rc.children
+	t.mu.freeSlice = rc.freeSlice
+}
+
 // InitTracker initializes a memory tracker.
 //  1. "label" is the label used in the usage string.
 //  2. "bytesLimit <= 0" means no limit.
 //
 // For the common tracker, isGlobal is default as false
 func InitTracker(t *Tracker, label int, bytesLimit int64, action ActionOnExceed) {
-	t.mu.children = nil
+	if len(t.mu.children) > 0 {
+		if t.mu.freeSlice == nil {
+			for _, s := range t.mu.children {
+				if cap(s) > 0 {
+					clear(s)
+					t.mu.freeSlice = s[:0]
+					break
+				}
+			}
+		}
+		clear(t.mu.children)
+	}
 	t.actionMuForHardLimit.actionOnExceed = action
 	t.actionMuForSoftLimit.actionOnExceed = nil
 	t.parent.Store(nil)
@@ -174,10 +217,16 @@ func NewTracker(label int, bytesLimit int64) *Tracker {
 	t := &Tracker{
 		label: label,
 	}
-	t.bytesLimit.Store(&bytesLimits{
-		bytesHardLimit: bytesLimit,
-		bytesSoftLimit: int64(float64(bytesLimit) * softScale),
-	})
+	if bytesLimit <= 0 {
+		t.bytesLimit.Store(&unlimitedBytesLimit)
+	} else if bytesLimit == DefMemQuotaQuery {
+		t.bytesLimit.Store(&defaultQueryQuota)
+	} else {
+		t.bytesLimit.Store(&bytesLimits{
+			bytesHardLimit: bytesLimit,
+			bytesSoftLimit: int64(float64(bytesLimit) * softScale),
+		})
+	}
 	t.actionMuForHardLimit.actionOnExceed = &LogOnExceed{}
 	t.isGlobal = false
 	return t
@@ -343,7 +392,13 @@ func (t *Tracker) AttachTo(parent *Tracker) {
 	if parent.mu.children == nil {
 		parent.mu.children = make(map[int][]*Tracker)
 	}
-	parent.mu.children[t.label] = append(parent.mu.children[t.label], t)
+	if s := parent.mu.children[t.label]; s == nil && parent.mu.freeSlice != nil {
+		s = parent.mu.freeSlice
+		parent.mu.freeSlice = nil
+		parent.mu.children[t.label] = append(s, t)
+	} else {
+		parent.mu.children[t.label] = append(s, t)
+	}
 	parent.mu.Unlock()
 
 	t.setParent(parent)
@@ -394,6 +449,9 @@ func (t *Tracker) remove(oldChild *Tracker) {
 				if len(children) > 0 {
 					t.mu.children[label] = children
 				} else {
+					if t.mu.freeSlice == nil && cap(children) > 0 && cap(children) <= 8 {
+						t.mu.freeSlice = children[:0]
+					}
 					delete(t.mu.children, label)
 				}
 				found = true

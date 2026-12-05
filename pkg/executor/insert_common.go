@@ -1397,11 +1397,15 @@ func (e *InsertValues) handleWarning(err error) {
 func (e *InsertValues) collectRuntimeStatsEnabled() bool {
 	if e.RuntimeStats() != nil {
 		if e.stats == nil {
+			var allocStats *autoid.AllocatorRuntimeStats
+			if e.Table == nil || tableNeedsAutoIDStats(e.Table.Meta()) {
+				allocStats = autoid.NewAllocatorRuntimeStats()
+			}
 			snapshotStats := &txnsnapshot.SnapshotRuntimeStats{}
 			e.stats = &InsertRuntimeStat{
 				BasicRuntimeStats:     e.RuntimeStats(),
 				SnapshotRuntimeStats:  snapshotStats,
-				AllocatorRuntimeStats: autoid.NewAllocatorRuntimeStats(),
+				AllocatorRuntimeStats: allocStats,
 			}
 		}
 		return true

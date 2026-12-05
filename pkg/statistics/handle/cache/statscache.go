@@ -48,6 +48,11 @@ type StatsCacheImpl struct {
 	atomic.Pointer[statsCache]
 
 	statsHandle types.StatsHandle
+	// cacheEpoch increments whenever the stats cache is mutated or replaced.
+	// inFlightUpdates > 0 suppresses epoch caching while an async Ristretto
+	// mutation is in progress.
+	cacheEpoch      atomic.Uint64
+	inFlightUpdates atomic.Int64
 }
 
 // NewStatsCacheImpl creates a new StatsCache.
@@ -60,9 +65,24 @@ func NewStatsCacheImpl(statsHandle types.StatsHandle) (types.StatsCache, error) 
 	result := &StatsCacheImpl{
 		statsHandle: statsHandle,
 	}
+	result.cacheEpoch.Store(1)
 	result.Store(newCache)
 
 	return result, nil
+}
+
+// StatsCacheEpoch returns a monotonically increasing version bumped on every
+// cache mutation, eviction, or replacement, or 0 while an async cache mutation
+// is in flight.
+func (s *StatsCacheImpl) StatsCacheEpoch() uint64 {
+	if s.inFlightUpdates.Load() > 0 {
+		return 0
+	}
+	sc := s.Load()
+	if sc == nil {
+		return 0
+	}
+	return s.cacheEpoch.Load() + sc.EvictEpoch()
 }
 
 // cacheOfBatchUpdate is a cache for batch update the stats cache.
@@ -286,6 +306,7 @@ func (s *StatsCacheImpl) Replace(cache types.StatsCache) {
 // replace replaces the cache with the new cache.
 func (s *StatsCacheImpl) replace(newCache *statsCache) {
 	old := s.Swap(newCache)
+	s.cacheEpoch.Add(1)
 	if old != nil {
 		old.Close()
 	}
@@ -294,7 +315,15 @@ func (s *StatsCacheImpl) replace(newCache *statsCache) {
 
 // UpdateStatsCache applies the updates and deletions to the current cache in place.
 func (s *StatsCacheImpl) UpdateStatsCache(cacheUpdate types.CacheUpdate) {
-	s.Load().Update(cacheUpdate.Updated, cacheUpdate.Deleted, cacheUpdate.Options.SkipMoveForward)
+	s.inFlightUpdates.Add(1)
+	s.cacheEpoch.Add(1)
+	defer func() {
+		s.cacheEpoch.Add(1)
+		s.inFlightUpdates.Add(-1)
+	}()
+	sc := s.Load()
+	sc.Update(cacheUpdate.Updated, cacheUpdate.Deleted, cacheUpdate.Options.SkipMoveForward)
+	sc.WaitForAsyncUpdates()
 }
 
 // Close closes this cache.
@@ -328,12 +357,28 @@ func (s *StatsCacheImpl) Get(tableID int64) (*statistics.Table, bool) {
 
 // Put puts this table stats into the cache.
 func (s *StatsCacheImpl) Put(id int64, t *statistics.Table) {
-	s.Load().put(id, t)
+	s.inFlightUpdates.Add(1)
+	s.cacheEpoch.Add(1)
+	defer func() {
+		s.cacheEpoch.Add(1)
+		s.inFlightUpdates.Add(-1)
+	}()
+	sc := s.Load()
+	sc.put(id, t)
+	sc.WaitForAsyncUpdates()
 }
 
 // TriggerEvict triggers the cache to evict some items.
 func (s *StatsCacheImpl) TriggerEvict() {
-	s.Load().TriggerEvict()
+	s.inFlightUpdates.Add(1)
+	s.cacheEpoch.Add(1)
+	defer func() {
+		s.cacheEpoch.Add(1)
+		s.inFlightUpdates.Add(-1)
+	}()
+	sc := s.Load()
+	sc.TriggerEvict()
+	sc.WaitForAsyncUpdates()
 }
 
 // WaitForAsyncUpdates blocks until buffered asynchronous cache writes are visible to later Get calls.
@@ -359,7 +404,15 @@ func (s *StatsCacheImpl) Len() int {
 
 // SetStatsCacheCapacity sets the cache's capacity.
 func (s *StatsCacheImpl) SetStatsCacheCapacity(c int64) {
-	s.Load().SetCapacity(c)
+	s.inFlightUpdates.Add(1)
+	s.cacheEpoch.Add(1)
+	defer func() {
+		s.cacheEpoch.Add(1)
+		s.inFlightUpdates.Add(-1)
+	}()
+	sc := s.Load()
+	sc.SetCapacity(c)
+	sc.WaitForAsyncUpdates()
 }
 
 // UpdateStatsHealthyMetrics refreshes handle_metrics.StatsHealthyGauges. We

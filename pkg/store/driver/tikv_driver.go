@@ -522,11 +522,18 @@ func (c *injectTraceClient) SendRequest(ctx context.Context, addr string, req *t
 	if info := tracing.TraceInfoFromContext(ctx); info != nil {
 		source := req.Context.SourceStmt
 		if source == nil {
-			source = &kvrpcpb.SourceStmt{}
-			req.Context.SourceStmt = source
+			if cached := info.CachedSourceStmt; cached != nil && cached.ConnectionId == info.ConnectionID && cached.SessionAlias == info.SessionAlias {
+				req.Context.SourceStmt = cached
+			} else {
+				req.Context.SourceStmt = &kvrpcpb.SourceStmt{
+					ConnectionId: info.ConnectionID,
+					SessionAlias: info.SessionAlias,
+				}
+			}
+		} else {
+			source.ConnectionId = info.ConnectionID
+			source.SessionAlias = info.SessionAlias
 		}
-		source.ConnectionId = info.ConnectionID
-		source.SessionAlias = info.SessionAlias
 	}
 	traceevent.CheckFlightRecorderDumpTrigger(ctx, "dump_trigger.suspicious_event.dev_debug", func(config *traceevent.DumpTriggerConfig) bool {
 		return config.Event.DevDebug.Type == traceevent.DevDebugTypeSendRequestTraceIDMissing
@@ -539,11 +546,18 @@ func (c *injectTraceClient) SendRequestAsync(ctx context.Context, addr string, r
 	if info := tracing.TraceInfoFromContext(ctx); info != nil {
 		source := req.Context.SourceStmt
 		if source == nil {
-			source = &kvrpcpb.SourceStmt{}
-			req.Context.SourceStmt = source
+			if cached := info.CachedSourceStmt; cached != nil && cached.ConnectionId == info.ConnectionID && cached.SessionAlias == info.SessionAlias {
+				req.Context.SourceStmt = cached
+			} else {
+				req.Context.SourceStmt = &kvrpcpb.SourceStmt{
+					ConnectionId: info.ConnectionID,
+					SessionAlias: info.SessionAlias,
+				}
+			}
+		} else {
+			source.ConnectionId = info.ConnectionID
+			source.SessionAlias = info.SessionAlias
 		}
-		source.ConnectionId = info.ConnectionID
-		source.SessionAlias = info.SessionAlias
 	}
 	c.Client.SendRequestAsync(ctx, addr, req, cb)
 }

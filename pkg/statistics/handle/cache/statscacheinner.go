@@ -158,3 +158,8 @@ func (sc *statsCache) TriggerEvict() {
 func (sc *statsCache) WaitForAsyncUpdates() {
 	sc.c.WaitForAsyncUpdates()
 }
+
+// EvictEpoch returns the monotonic eviction/capacity epoch of the underlying LFU cache.
+func (sc *statsCache) EvictEpoch() uint64 {
+	return sc.c.EvictEpoch()
+}

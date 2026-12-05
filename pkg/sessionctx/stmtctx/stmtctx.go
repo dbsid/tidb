@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/pingcap/failpoint"
 	distsqlctx "github.com/pingcap/tidb/pkg/distsql/context"
@@ -572,6 +573,8 @@ type StatementContext struct {
 	// RelatedTableIDs stores the IDs of tables used in statement.
 	RelatedTableIDs map[int64]struct{}
 
+	rgTaggerCache *[16]cachedRGTagger
+
 	// ForShareLockEnabledByNoop indicates whether the current statement contains `for share` clause
 	// and the `for share` execution is enabled by `tidb_enable_noop_functions`, no locks should be
 	// acquired in this case.
@@ -614,24 +617,41 @@ func NewStmtCtxWithTimeZone(tz *time.Location) *StatementContext {
 // Reset resets a statement context
 func (sc *StatementContext) Reset() bool {
 	// make sure no other goroutines still get locks.
+	muLocked := false
 	if sc.mu != nil {
 		if !sc.mu.TryLock() {
 			return false
 		}
-		defer sc.mu.Unlock()
+		muLocked = true
 	}
+	cacheLocked := false
 	if sc.stmtCache != nil {
 		if !sc.stmtCache.mu.TryLock() {
+			if muLocked {
+				sc.mu.Unlock()
+			}
 			return false
 		}
-		defer sc.stmtCache.mu.Unlock()
+		cacheLocked = true
 	}
+	staleLocked := false
 	if sc.StaleTSOProvider != nil {
 		if !sc.StaleTSOProvider.TryLock() {
+			if cacheLocked {
+				sc.stmtCache.mu.Unlock()
+			}
+			if muLocked {
+				sc.mu.Unlock()
+			}
 			return false
 		}
-		defer sc.StaleTSOProvider.Unlock()
+		staleLocked = true
 	}
+	memRC := sc.cache.MemTracker.TakeReusableChildren()
+	diskRC := sc.cache.DiskTracker.TakeReusableChildren()
+	mu := sc.mu
+	stmtCache := sc.stmtCache
+	staleTSO := sc.StaleTSOProvider
 	*sc = StatementContext{
 		ctxID:               contextutil.GenContextID(),
 		CTEStorageMap:       sc.CTEStorageMap,
@@ -642,10 +662,13 @@ func (sc *StatementContext) Reset() bool {
 		WarnHandler:         sc.WarnHandler,
 		ExtraWarnHandler:    sc.ExtraWarnHandler,
 		IndexUsageCollector: sc.IndexUsageCollector,
-		mu:                  sc.mu,
-		stmtCache:           sc.stmtCache,
-		StaleTSOProvider:    sc.StaleTSOProvider,
+		mu:                  mu,
+		stmtCache:           stmtCache,
+		StaleTSOProvider:    staleTSO,
+		rgTaggerCache:       sc.rgTaggerCache,
 	}
+	sc.cache.MemTracker.RestoreReusableChildren(memRC)
+	sc.cache.DiskTracker.RestoreReusableChildren(diskRC)
 	sc.mu = sc.mu.reset()
 	sc.affectedRows.Store(0)
 	sc.stmtCache = sc.stmtCache.reset()
@@ -663,6 +686,15 @@ func (sc *StatementContext) Reset() bool {
 		h.Reset()
 	} else {
 		sc.ExtraWarnHandler = contextutil.NewStaticWarnHandler(0)
+	}
+	if staleLocked {
+		staleTSO.Unlock()
+	}
+	if cacheLocked {
+		stmtCache.mu.Unlock()
+	}
+	if muLocked {
+		mu.Unlock()
 	}
 	return true
 }
@@ -967,12 +999,40 @@ func (sc *StatementContext) SetBinaryPlan(binaryPlan string) {
 	sc.binaryPlan = binaryPlan
 }
 
+type cachedRGTagger struct {
+	sqlDigest  *parser.Digest
+	planDigest *parser.Digest
+	keyspace   []byte
+	builder    *kv.ResourceGroupTagBuilder
+}
+
 // GetResourceGroupTagger returns the implementation of kv.ResourceGroupTagBuilder related to self.
 func (sc *StatementContext) GetResourceGroupTagger() *kv.ResourceGroupTagBuilder {
-	tagger := kv.NewResourceGroupTagBuilder(keyspace.GetKeyspaceNameBytesBySettings()).SetPlanDigest(sc.planDigest)
+	ks := keyspace.GetKeyspaceNameBytesBySettings()
+	var sqlDigest *parser.Digest
 	normalized, digest := sc.SQLDigest()
 	if len(normalized) > 0 {
-		tagger.SetSQLDigest(digest)
+		sqlDigest = digest
+	}
+	planDigest := sc.planDigest
+	if sc.rgTaggerCache == nil {
+		sc.rgTaggerCache = new([16]cachedRGTagger)
+	}
+	idx := ((uintptr(unsafe.Pointer(sqlDigest)) >> 4) ^ (uintptr(unsafe.Pointer(planDigest)) >> 5)) & 15
+	entry := &sc.rgTaggerCache[idx]
+	if entry.builder != nil && entry.sqlDigest == sqlDigest && entry.planDigest == planDigest && bytes.Equal(entry.keyspace, ks) {
+		return entry.builder
+	}
+	tagger := kv.NewResourceGroupTagBuilder(ks).SetPlanDigest(planDigest)
+	if sqlDigest != nil {
+		tagger.SetSQLDigest(sqlDigest)
+	}
+	tagger.FreezeProtoTagger()
+	*entry = cachedRGTagger{
+		sqlDigest:  sqlDigest,
+		planDigest: planDigest,
+		keyspace:   ks,
+		builder:    tagger,
 	}
 	return tagger
 }

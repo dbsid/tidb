@@ -80,9 +80,22 @@ func (eqh *Handle) Run() {
 								ongoingTxnDurationHistogramGeneral.Observe(txnCostTime.Seconds())
 							}
 						}
-						if time.Since(info.ExpensiveTxnLogTime) > 10*time.Minute && log.GetLevel() <= zapcore.WarnLevel {
+						var lastExpensiveTxnLog time.Time
+						if info.ExpensiveTxnLogTimeAtom != nil {
+							if ns := info.ExpensiveTxnLogTimeAtom.Load(); ns != 0 {
+								lastExpensiveTxnLog = time.Unix(0, ns)
+							}
+						} else {
+							lastExpensiveTxnLog = info.ExpensiveTxnLogTime
+						}
+						if time.Since(lastExpensiveTxnLog) > 10*time.Minute && log.GetLevel() <= zapcore.WarnLevel {
 							logExpensiveQuery(txnCostTime, info, "expensive_txn")
-							info.ExpensiveTxnLogTime = time.Now()
+							now := time.Now()
+							if info.ExpensiveTxnLogTimeAtom != nil {
+								info.ExpensiveTxnLogTimeAtom.Store(now.UnixNano())
+							} else {
+								info.ExpensiveTxnLogTime = now
+							}
 						}
 					}
 				}

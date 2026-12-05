@@ -23,6 +23,7 @@ import (
 
 	"github.com/opentracing/basictracer-go"
 	"github.com/opentracing/opentracing-go"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	clienttrace "github.com/tikv/client-go/v2/trace"
@@ -52,6 +53,9 @@ type TraceInfo struct {
 	TraceID []byte `json:"trace_id"`
 	// ConnectionID is the id of the connection
 	ConnectionID uint64 `json:"connection_id"`
+	// CachedSourceStmt is a pre-populated read-only SourceStmt initialized in
+	// ContextWithTraceInfo to avoid per-RPC SourceStmt allocations.
+	CachedSourceStmt *kvrpcpb.SourceStmt `json:"-"`
 }
 
 // NewRecordedTrace returns a Span which records directly via the specified
@@ -343,6 +347,24 @@ type Event struct {
 	Category TraceCategory
 }
 
+type noTracingSpanContext interface {
+	HasNoTracingSpan() bool
+}
+
+// HasRegionTracing reports whether StartRegionEx would record anything for ctx
+// via runtime/trace, opentracing, or General trace events. Callers on hot paths
+// can guard expensive region-name construction (such as reflection) with this.
+func HasRegionTracing(ctx context.Context) bool {
+	if trace.IsEnabled() || IsEnabled(General) {
+		return true
+	}
+	if fast, ok := ctx.(noTracingSpanContext); ok && fast.HasNoTracingSpan() {
+		return false
+	}
+	span := opentracing.SpanFromContext(ctx)
+	return span != nil && span.Tracer() != nil
+}
+
 // StartRegionEx returns Region together with the context.
 // Recommended usage is
 //
@@ -393,6 +415,12 @@ func TraceInfoFromContext(ctx context.Context) *TraceInfo {
 func ContextWithTraceInfo(ctx context.Context, info *TraceInfo) context.Context {
 	if info == nil {
 		return ctx
+	}
+	if info.CachedSourceStmt == nil || info.CachedSourceStmt.ConnectionId != info.ConnectionID || info.CachedSourceStmt.SessionAlias != info.SessionAlias {
+		info.CachedSourceStmt = &kvrpcpb.SourceStmt{
+			ConnectionId: info.ConnectionID,
+			SessionAlias: info.SessionAlias,
+		}
 	}
 	return context.WithValue(ctx, sqlTracingCtxKey, info)
 }

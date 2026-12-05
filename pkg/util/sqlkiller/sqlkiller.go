@@ -18,6 +18,7 @@ import (
 	"math/rand"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/pingcap/failpoint"
@@ -62,7 +63,7 @@ type SQLKiller struct {
 	// If the query is in writeResultSet and Finish() can acquire rs.finishLock, we can assume the query is waiting for the client to receive data from the server over network I/O.
 	InWriteResultSet atomic.Bool
 
-	lastCheckTime     atomic.Pointer[time.Time]
+	lastCheckTime     atomic.Int64 // unix nanos, 0 means unset
 	IsConnectionAlive atomic.Pointer[func() bool]
 }
 
@@ -201,6 +202,31 @@ func (killer *SQLKiller) ClearFinishFunc() {
 	killer.Finish = nil
 }
 
+var (
+	monotonicEpoch  = time.Now()
+	coarseClockOnce sync.Once
+	coarseNowNano   atomic.Int64
+)
+
+func monotonicNowNano() int64 {
+	// +1 ensures 0 remains the unset sentinel for lastCheckTime.
+	return time.Since(monotonicEpoch).Nanoseconds() + 1
+}
+
+func getCoarseNowNano() int64 {
+	coarseClockOnce.Do(func() {
+		coarseNowNano.Store(monotonicNowNano())
+		go func() {
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for range ticker.C {
+				coarseNowNano.Store(monotonicNowNano())
+			}
+		}()
+	})
+	return coarseNowNano.Load()
+}
+
 // HandleSignal handles the kill signal and return the error.
 func (killer *SQLKiller) HandleSignal() error {
 	failpoint.Inject("randomPanic", func(val failpoint.Value) {
@@ -220,18 +246,31 @@ func (killer *SQLKiller) HandleSignal() error {
 	// For performance reasons, the check interval should be at least `checkConnectionAliveDur`(1 second).
 	fn := killer.IsConnectionAlive.Load()
 	if fn != nil {
-		var checkConnectionAliveDur time.Duration = time.Second
-		now := time.Now()
-		if intest.InTest {
-			checkConnectionAliveDur = time.Millisecond
-		}
-		lastCheckTime := killer.lastCheckTime.Load()
-		if lastCheckTime == nil {
-			killer.lastCheckTime.Store(&now)
-		} else if now.Sub(*lastCheckTime) > checkConnectionAliveDur {
-			killer.lastCheckTime.Store(&now)
-			if !(*fn)() {
-				killer.sendKillSignal(QueryInterrupted)
+		if intest.InTest || testing.Testing() {
+			const checkConnectionAliveDur int64 = int64(time.Millisecond)
+			now := monotonicNowNano()
+			lastCheckTime := killer.lastCheckTime.Load()
+			if lastCheckTime == 0 {
+				killer.lastCheckTime.Store(now)
+			} else if now-lastCheckTime > checkConnectionAliveDur {
+				killer.lastCheckTime.Store(now)
+				if !(*fn)() {
+					killer.sendKillSignal(QueryInterrupted)
+				}
+			}
+		} else {
+			const checkConnectionAliveDur int64 = int64(time.Second)
+			lastCheckTime := killer.lastCheckTime.Load()
+			if lastCheckTime == 0 {
+				killer.lastCheckTime.Store(monotonicNowNano())
+			} else if getCoarseNowNano()-lastCheckTime > checkConnectionAliveDur {
+				now := monotonicNowNano()
+				if now-lastCheckTime > checkConnectionAliveDur {
+					killer.lastCheckTime.Store(now)
+					if !(*fn)() {
+						killer.sendKillSignal(QueryInterrupted)
+					}
+				}
 			}
 		}
 	}
@@ -273,5 +312,5 @@ func (killer *SQLKiller) Reset() {
 	if status != UnspecifiedKillSignal {
 		logutil.BgLogger().Warn("kill finished", zap.Uint64("conn", killer.ConnID.Load()))
 	}
-	killer.lastCheckTime.Store(nil)
+	killer.lastCheckTime.Store(0)
 }

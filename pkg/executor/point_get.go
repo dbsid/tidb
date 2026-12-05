@@ -20,7 +20,9 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -136,6 +138,7 @@ type PointGetExecutor struct {
 	lock             bool
 	lockWaitTime     int64
 	rowDecoder       *rowcodec.ChunkDecoder
+	pooledRowDecoder bool
 
 	columns []*model.ColumnInfo
 	// virtualColumnIndex records all the indices of virtual columns and sort them in definition
@@ -193,11 +196,38 @@ func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.
 	InitSnapshotWithSessCtx(e.snapshot, ctx, nil)
 }
 
+var pointGetDecoderPool = sync.Pool{
+	New: func() any {
+		return new(rowcodec.ChunkDecoder)
+	},
+}
+
+func pointGetDefVal(arg any, i int, chk *chunk.Chunk) error {
+	e := arg.(*PointGetExecutor)
+	colID := e.rowDecoder.Columns()[i].ID
+	if colID < 0 {
+		chk.AppendNull(i)
+		return nil
+	}
+	var ci *model.ColumnInfo
+	for _, col := range e.tblInfo.Columns {
+		if col.ID == colID {
+			ci = col
+			break
+		}
+	}
+	d, err := table.GetColOriginDefaultValue(e.Ctx().GetExprCtx(), ci)
+	if err != nil {
+		return err
+	}
+	chk.AppendDatum(i, &d)
+	return nil
+}
+
 // Init set fields needed for PointGetExecutor reuse, this does NOT change baseExecutor field
 // Note: since this function is also used by Recreated function, thus we can't rely on member field's default value
 // for example: we need to explicitly set e.stats to nil when e.RuntimeStats() is nil
 func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
-	decoder := NewRowDecoder(e.Ctx(), p.Schema(), p.TblInfo)
 	e.tblInfo = p.TblInfo
 	e.handle = p.Handle
 	e.idxInfo = p.IndexInfo
@@ -211,7 +241,21 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 		e.lock = false
 		e.lockWaitTime = 0
 	}
-	e.rowDecoder = decoder
+	var meta *rowcodec.ChunkDecoderMeta
+	if p.CachedMeta != nil {
+		meta = p.CachedMeta.RowDecoderMeta.Load()
+	}
+	if meta == nil || meta.SchemaPtr != unsafe.Pointer(p.Schema()) || meta.TblInfoPtr != unsafe.Pointer(p.TblInfo) {
+		meta = NewRowDecoderMeta(p.Schema(), p.TblInfo)
+		if p.CachedMeta != nil {
+			p.CachedMeta.RowDecoderMeta.Store(meta)
+		}
+	}
+	if e.rowDecoder == nil {
+		e.rowDecoder = pointGetDecoderPool.Get().(*rowcodec.ChunkDecoder)
+		e.pooledRowDecoder = true
+	}
+	rowcodec.InitChunkDecoderWithArg(e.rowDecoder, meta, e, pointGetDefVal, e.Ctx().GetSessionVars().Location())
 	e.partitionDefIdx = p.PartitionIdx
 	e.columns = p.Columns
 	e.buildVirtualColumnInfo()
@@ -239,7 +283,19 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 
 	if p.IndexInfo != nil {
 		sctx := sessVars.StmtCtx
-		sctx.IndexNames = append(sctx.IndexNames, p.TblInfo.Name.O+":"+p.IndexInfo.Name.O)
+		var idxName string
+		if p.CachedMeta != nil {
+			if cached := p.CachedMeta.IndexFullName.Load(); cached != nil {
+				idxName = *cached
+			} else {
+				idxName = p.TblInfo.Name.O + ":" + p.IndexInfo.Name.O
+				s := idxName
+				p.CachedMeta.IndexFullName.Store(&s)
+			}
+		} else {
+			idxName = p.TblInfo.Name.O + ":" + p.IndexInfo.Name.O
+		}
+		sctx.IndexNames = append(sctx.IndexNames, idxName)
 	}
 }
 
@@ -295,6 +351,12 @@ func (e *PointGetExecutor) Close() error {
 		} else {
 			e.indexUsageReporter.ReportPointGetIndexUsageForHandle(e.tblInfo, physicalTableID, kvReqTotal, rows)
 		}
+	}
+	if e.pooledRowDecoder && e.rowDecoder != nil {
+		*e.rowDecoder = rowcodec.ChunkDecoder{}
+		pointGetDecoderPool.Put(e.rowDecoder)
+		e.rowDecoder = nil
+		e.pooledRowDecoder = false
 	}
 	e.done = false
 	return nil
@@ -616,10 +678,11 @@ func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
 			return nil, err
 		}
 
-		lockCtx, err := newLockCtx(e.Ctx(), lockWaitTime, 1, false)
+		lockCtx, err := acquireLockCtx(e.Ctx(), lockWaitTime, 1, false)
 		if err != nil {
 			return nil, err
 		}
+		defer releaseLockCtx(lockCtx)
 		lockCtx.LockOnlyIfExists = lockOnlyIfExists
 		lockCtx.InitReturnValues(1)
 		err = doLockKeys(ctx, e.Ctx(), lockCtx, key)

@@ -1121,9 +1121,14 @@ func EncodeTableIndexPrefix(tableID, idxID int64) kv.Key {
 // EncodeTablePrefix encodes the table prefix to generate a key
 func EncodeTablePrefix(tableID int64) kv.Key {
 	key := make([]byte, 0, tablePrefixLength+idLen)
-	key = append(key, tablePrefix...)
-	key = codec.EncodeInt(key, tableID)
-	return key
+	return AppendTablePrefix(key, tableID)
+}
+
+// AppendTablePrefix appends the table prefix ("t[tableID]") to buf.
+func AppendTablePrefix(buf []byte, tableID int64) []byte {
+	buf = append(buf, tablePrefix...)
+	buf = codec.EncodeInt(buf, tableID)
+	return buf
 }
 
 // appendTableRecordPrefix appends table record prefix  "t[tableID]_r".
