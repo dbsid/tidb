@@ -9620,4 +9620,30 @@ mod stmt_ctx_recycle_tests {
         clear_recycled_stmt_ctx_for_session(uid);
         assert!(take_recycled_stmt_ctx(key_select).is_none());
     }
+
+    #[test]
+    fn test_stmt_ctx_recycle_resets_shared_state() {
+        let uid = 987_654_322_u64;
+        clear_recycled_stmt_ctx_for_session(uid);
+        let key = StmtCtxRecycleKey { session_uid: uid, fingerprint: 33 };
+
+        let mut ctx = StmtContext::default();
+        ctx.set_recycle_slot_key(Some(key));
+        let ptr_before = Arc::as_ptr(ctx.data_arc());
+        ctx.set_read_from_table_cache();
+        ctx.set_found_rows(42);
+        ctx.set_ignore_calc_found_rows();
+        assert!(ctx.read_from_table_cache());
+        assert_eq!(ctx.found_rows(), Some(42));
+        assert!(ctx.ignore_calc_found_rows());
+        drop(ctx);
+
+        let recycled = take_recycled_stmt_ctx(key).expect("recycled slot hit");
+        assert_eq!(Arc::as_ptr(recycled.data_arc()), ptr_before);
+        assert!(!recycled.read_from_table_cache(), "read_from_table_cache must not leak");
+        assert_eq!(recycled.found_rows(), None, "found_rows must not leak");
+        assert!(!recycled.ignore_calc_found_rows(), "ignore_calc_found_rows must not leak");
+        drop(recycled);
+        clear_recycled_stmt_ctx_for_session(uid);
+    }
 }

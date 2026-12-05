@@ -1617,3 +1617,79 @@ pub fn deferred_rebuild_context(
             .with_prepared_params(std::sync::Arc::from(values))
     })
 }
+
+
+#[cfg(test)]
+mod prefix_signed_int_eq_tests {
+    use super::*;
+    use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+
+    fn make_range(val: i64) -> tidb_ranger::types::Range {
+        tidb_ranger::types::Range {
+            low_val: vec![Datum::Int(val)].into(),
+            high_val: vec![Datum::Int(val)].into(),
+            collators: vec![tidb_charset::Collation::Binary],
+            low_exclude: false,
+            high_exclude: false,
+        }
+    }
+
+    fn make_eq_cond(col: tidb_expr::column::Column, val: i64, const_code: FieldTypeCode) -> Expression {
+        let mut const_ft = FieldType::new(const_code);
+        const_ft.set_collation(tidb_charset::Collation::Binary);
+        let bool_ft = FieldType::new(FieldTypeCode::LongLong);
+        tidb_expr::new_function_base(
+            &tidb_exprctx::NoColumns,
+            "eq",
+            bool_ft,
+            vec![
+                Expression::Column(col),
+                Expression::Constant(tidb_expr::constant::Constant::new(Datum::Int(val), const_ft)),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn plan_cache_prefix_signed_int_eq_guards_bounds_and_const_type() {
+        let mut tiny_ft = FieldType::new(FieldTypeCode::Tiny);
+        tiny_ft.set_collation(tidb_charset::Collation::Binary);
+        let col = tidb_expr::column::Column::new(1, tiny_ft);
+        let cols = [col.clone()];
+        let col_lens = [tidb_ranger::checker::UNSPECIFIED_LENGTH];
+
+        // 1. In-bounds TINYINT updates range in place.
+        let mut ranges = vec![make_range(5)];
+        let cond_ok = make_eq_cond(col.clone(), 42, FieldTypeCode::LongLong);
+        assert!(try_update_prefix_signed_int_eq_in_place(
+            &[cond_ok],
+            &cols,
+            &col_lens,
+            &mut ranges,
+        ));
+        assert_eq!(ranges[0].low_val[0], Datum::Int(42));
+        assert_eq!(ranges[0].high_val[0], Datum::Int(42));
+
+        // 2. Out-of-bounds TINYINT (300) must fall back to full ranger.
+        let mut ranges_oob = vec![make_range(5)];
+        let cond_oob = make_eq_cond(col.clone(), 300, FieldTypeCode::LongLong);
+        assert!(!try_update_prefix_signed_int_eq_in_place(
+            &[cond_oob],
+            &cols,
+            &col_lens,
+            &mut ranges_oob,
+        ));
+        assert_eq!(ranges_oob[0].low_val[0], Datum::Int(5));
+
+        // 3. Non-integer const_arg ret_type (Year) must fall back even when Datum is Int.
+        let mut ranges_year = vec![make_range(5)];
+        let cond_year = make_eq_cond(col, 25, FieldTypeCode::Year);
+        assert!(!try_update_prefix_signed_int_eq_in_place(
+            &[cond_year],
+            &cols,
+            &col_lens,
+            &mut ranges_year,
+        ));
+        assert_eq!(ranges_year[0].low_val[0], Datum::Int(5));
+    }
+}

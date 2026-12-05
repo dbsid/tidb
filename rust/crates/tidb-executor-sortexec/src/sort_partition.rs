@@ -468,7 +468,7 @@ impl SortPartition {
         // Fast path: single sort key over a single chunk with no active
         // failpoints. Hoists the column read view, raw byte buffer, and
         // nullness outside `go_sort_func_by` with zero allocations.
-        if !failpoints_active && by_items.len() == 1 && chunks.len() == 1 {
+        if !failpoints_active && by_items.len() == 1 && chunks.len() == 1 && chunks[0].sel().is_none() {
             if let (Some(cmp_kind), Some(col_idx)) = (
                 compare_funcs[0],
                 by_items[0]
@@ -587,7 +587,7 @@ impl SortPartition {
                 let column = usize::try_from(item.expr.as_column()?.index).ok()?;
                 chunks
                     .iter()
-                    .all(|chunk| column < chunk.num_cols())
+                    .all(|chunk| chunk.sel().is_none() && column < chunk.num_cols())
                     .then(|| chunks.iter().map(|chunk| chunk.column(column)).collect())
             })
             .collect();
@@ -896,4 +896,77 @@ pub fn spill_action(
 
 fn spill_error(error: tidb_chunk::chunk_in_disk::DiskError) -> ExecError {
     ExecError::SpillFailed(error.to_string())
+}
+
+
+#[cfg(test)]
+mod virtual_sel_tests {
+    use super::*;
+    use tidb_datatype::{FieldType, FieldTypeCode};
+    use tidb_expr::column::Column;
+    use tidb_expr::expression::Expression;
+
+    fn make_string_col_by_item() -> (FieldType, Vec<ByItems>, Vec<Option<ColumnComparator>>) {
+        let mut ft = FieldType::new(FieldTypeCode::VarString);
+        ft.set_collation(tidb_charset::Collation::Utf8Mb4Bin);
+        let mut col = Column::new(1, ft.clone());
+        col.index = 0;
+        let by = vec![ByItems {
+            expr: Expression::Column(col),
+            desc: false,
+        }];
+        let cmps = crate::compile_compare_funcs(&by);
+        (ft, by, cmps)
+    }
+
+    #[test]
+    fn sort_partition_honors_virtual_sel_vector() {
+        let (ft, by, cmps) = make_string_col_by_item();
+        let fields = vec![ft];
+        let parent = Tracker::new(LABEL_FOR_ROW_CONTAINER, -1);
+        let memory = StatementMemory::default();
+
+        // Single-chunk case (exercises the single-chunk ColumnComparator fast path guard):
+        // physical rows = ["charlie", "alpha", "bravo"], virtual sel = [0, 2] -> ["charlie", "bravo"]
+        // sorted order must be ["bravo", "charlie"], never leaking physical row 1 ("alpha").
+        let mut chk1 = Chunk::new(&fields, 4, 4);
+        chk1.append_string(0, "charlie");
+        chk1.append_string(0, "alpha");
+        chk1.append_string(0, "bravo");
+        chk1.set_sel(Some(vec![0, 2]));
+
+        let mut single = SortPartition::new(fields.clone(), &parent, memory.spill_storage());
+        single.add(chk1).unwrap();
+        single.sort(&by, &cmps, &tidb_exprctx::NoColumns).unwrap();
+
+        let mut out = Chunk::new(&fields, 4, 4);
+        single.append_sorted_rows_into(&mut out, 4).unwrap();
+        let got: Vec<String> = (0..out.num_rows())
+            .map(|r| out.get_row(r).get_string(0).to_string())
+            .collect();
+        assert_eq!(got, vec!["bravo".to_owned(), "charlie".to_owned()]);
+
+        // Multi-chunk case (exercises the column_views guard):
+        let mut c_a = Chunk::new(&fields, 4, 4);
+        c_a.append_string(0, "delta");
+        c_a.append_string(0, "aaa");
+        c_a.set_sel(Some(vec![0])); // logical: ["delta"]
+
+        let mut c_b = Chunk::new(&fields, 4, 4);
+        c_b.append_string(0, "zzz");
+        c_b.append_string(0, "beta");
+        c_b.set_sel(Some(vec![1])); // logical: ["beta"]
+
+        let mut multi = SortPartition::new(fields.clone(), &parent, memory.spill_storage());
+        multi.add(c_a).unwrap();
+        multi.add(c_b).unwrap();
+        multi.sort(&by, &cmps, &tidb_exprctx::NoColumns).unwrap();
+
+        let mut out2 = Chunk::new(&fields, 4, 4);
+        multi.append_sorted_rows_into(&mut out2, 4).unwrap();
+        let got2: Vec<String> = (0..out2.num_rows())
+            .map(|r| out2.get_row(r).get_string(0).to_string())
+            .collect();
+        assert_eq!(got2, vec!["beta".to_owned(), "delta".to_owned()]);
+    }
 }
