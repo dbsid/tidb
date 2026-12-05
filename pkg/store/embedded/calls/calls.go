@@ -54,9 +54,10 @@ var chanPool = sync.Pool{
 // its single Result has been received. Never call Release on an abandoned
 // channel whose callback may still send to it.
 func Release(ch chan Result) {
-	if ch != nil {
-		chanPool.Put(ch)
+	if ch == nil || cap(ch) != 1 || len(ch) != 0 {
+		return
 	}
+	chanPool.Put(ch)
 }
 
 // Add registers a call before it is submitted and returns its token and the

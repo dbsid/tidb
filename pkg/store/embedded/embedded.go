@@ -18,19 +18,23 @@
 //
 // TiKV is linked as a static library (tikv/cmd/tikv-embed) through cgo. After
 // Start, requests whose target is the local store are handed to TiKV in
-// process: client-go encodes the request once as a protobuf
-// BatchCommandsRequest.Request, TiKV executes it on its own thread pools and
-// passes the protobuf response to a completion callback. gRPC, HTTP/2
-// framing, the batch-commands stream envelope and the loopback socket are not
-// involved. Requests for other stores keep using gRPC.
+// process:
+//   - Fast point reads, single/multi-key pessimistic locks, and single-region
+//     non-paged unary DAG coprocessor requests run synchronously on the calling
+//     thread via zero-outer-protobuf C ABI calls (CallGetSync, CallBatchGetSync,
+//     CallPessimisticLockSync, CallCopSync) or CallWithCmd (tikv_embed_call_sync),
+//     subject to a bounded synchronous concurrency cap so OS threads cannot be
+//     exhausted.
+//   - Write commands (Prewrite, Commit, etc.) and any request that would block
+//     on lock waits, lease misses, admission control, or heavy scans fall back
+//     to Call (tikv_embed_submit with DefaultSyncWait = 0), which completes via
+//     the v2 borrowed-buffer completion callback while the caller waits on a
+//     channel. Cancellation (KILL), request timeouts, and context deadlines end
+//     the wait as they do for gRPC.
 //
-// A local call holds its OS thread for at most a short synchronous wait
-// (SetSyncWait): most requests finish within it and cost one thread wake-up.
-// A longer request (lock wait, large scan) is answered through a completion
-// callback while the caller waits on a channel, so cancellation (KILL), the
-// request timeout and the context deadline end the wait as they do for gRPC,
-// and long requests do not pin threads. In-flight local calls are capped
-// (SetMaxInFlight); above the cap requests use gRPC.
+// Total in-flight local calls (synchronous + asynchronous) are bounded by
+// SetMaxInFlight; requests above the cap fall back to gRPC. Requests for other
+// stores keep using gRPC.
 package embedded
 
 /*
@@ -39,11 +43,12 @@ package embedded
 #include <stdint.h>
 #include <stdlib.h>
 
+uint32_t tikv_embed_abi_version(void);
 int32_t tikv_embed_start(const char *const *argv, int32_t argc);
 int32_t tikv_embed_wait_ready(uint64_t timeout_ms);
 uint64_t tikv_embed_store_id(void);
-typedef void (*tikv_embed_done_fn)(uint64_t token, int32_t code, uint8_t *resp, size_t resp_len);
-void tikv_embed_set_done(tikv_embed_done_fn done);
+typedef void (*tikv_embed_done_fn)(uint64_t token, int32_t code, const uint8_t *resp, size_t resp_len);
+void tikv_embed_set_done_v2(tikv_embed_done_fn done);
 int32_t tikv_embed_submit(const uint8_t *req, size_t req_len, uint64_t token, uint64_t wait_us, uint8_t **resp, size_t *resp_len);
 int32_t tikv_embed_call_sync(const uint8_t *req, size_t req_len, uint8_t *out_buf, size_t out_cap, size_t *out_len, uint8_t **heap_out);
 
@@ -64,6 +69,7 @@ typedef struct {
 	int32_t priority;
 	int32_t isolation_level;
 	int32_t api_version;
+	int32_t request_origin;
 	uint32_t busy_threshold_ms;
 	uint8_t not_fill_cache;
 	uint8_t sync_log;
@@ -148,13 +154,19 @@ int32_t tikv_embed_stop(bool graceful, uint64_t timeout_ms);
 
 // Implemented in Go (callback.go).
 void tidbOneEmbedDone(uint64_t token, int32_t code, uint8_t *resp, size_t resp_len);
+static void tidbOneEmbedDoneBridge(uint64_t token, int32_t code, const uint8_t *resp, size_t resp_len) {
+	tidbOneEmbedDone(token, code, (uint8_t *)resp, resp_len);
+}
+static void tidbOneEmbedRegisterDone(void) {
+	tikv_embed_set_done_v2(tidbOneEmbedDoneBridge);
+}
 */
 import "C"
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -172,6 +184,8 @@ import (
 
 // Result codes of the C ABI, see tikv/cmd/tikv-embed/include/tikv_embed.h.
 const (
+	expectedABIVersion = 2
+
 	codeOK             = 0
 	codeUnavailable    = 1
 	codeBadRequest     = 2
@@ -181,11 +195,6 @@ const (
 	codeAlreadyStarted = 6
 	codePending        = 7
 	codeWouldBlock     = 8
-
-	pessResEmpty              = 0
-	pessResValue              = 1
-	pessResExistence          = 2
-	pessResLockedWithConflict = 3
 )
 
 const (
@@ -255,12 +264,13 @@ const DefaultSyncWait = time.Duration(0)
 
 // Store is the in-process TiKV. It implements tikv.LocalStore.
 type Store struct {
-	addr     string
-	storeID  uint64
-	stopped  atomic.Bool
-	calls    *calls.Pending
-	maxCalls atomic.Int64
-	syncWait atomic.Int64 // microseconds
+	addr         string
+	storeID      uint64
+	stopped      atomic.Bool
+	calls        *calls.Pending
+	syncInFlight atomic.Int64
+	maxCalls     atomic.Int64
+	syncWait     atomic.Int64 // microseconds
 }
 
 var _ tikv.LocalStore = (*Store)(nil)
@@ -268,6 +278,9 @@ var _ tikv.LocalStore = (*Store)(nil)
 // Start launches TiKV and blocks until it serves requests or readyTimeout
 // passes.
 func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
+	if got := uint32(C.tikv_embed_abi_version()); got != expectedABIVersion {
+		return nil, errors.Errorf("embedded TiKV ABI version mismatch: got %d, want %d", got, expectedABIVersion)
+	}
 	args := cfg.Args()
 	cArgs := make([]*C.char, len(args))
 	for i, a := range args {
@@ -298,7 +311,7 @@ func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 	if addr == "" {
 		addr = cfg.Addr
 	}
-	C.tikv_embed_set_done(C.tikv_embed_done_fn(C.tidbOneEmbedDone))
+	C.tidbOneEmbedRegisterDone()
 	s := &Store{addr: addr, storeID: uint64(C.tikv_embed_store_id()), calls: pending}
 	s.maxCalls.Store(DefaultMaxInFlight)
 	s.SetSyncWait(DefaultSyncWait)
@@ -314,8 +327,37 @@ func (s *Store) SetSyncWait(d time.Duration) { s.syncWait.Store(d.Microseconds()
 func (s *Store) SetMaxInFlight(n int64) { s.maxCalls.Store(n) }
 
 // InFlight returns the number of local calls TiKV has not answered yet,
-// including calls whose caller stopped waiting.
-func (s *Store) InFlight() int64 { return s.calls.InFlight() }
+// including active synchronous cgo calls and async calls whose caller stopped
+// waiting.
+func (s *Store) InFlight() int64 { return s.calls.InFlight() + s.syncInFlight.Load() }
+
+func (s *Store) syncLimit() int64 {
+	limit := int64(max(256, 8*runtime.GOMAXPROCS(0)))
+	if maxCalls := s.maxCalls.Load(); maxCalls > 0 && maxCalls < limit {
+		return maxCalls
+	}
+	return limit
+}
+
+func (s *Store) tryEnterSync() bool {
+	limit := s.syncLimit()
+	for {
+		cur := s.syncInFlight.Load()
+		if cur >= limit {
+			return false
+		}
+		if maxCalls := s.maxCalls.Load(); maxCalls > 0 && s.calls.InFlight()+cur >= maxCalls {
+			return false
+		}
+		if s.syncInFlight.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (s *Store) leaveSync() {
+	s.syncInFlight.Add(-1)
+}
 
 // StoreID returns the ID of the local store.
 func (s *Store) StoreID() uint64 { return s.storeID }
@@ -331,70 +373,36 @@ func (s *Store) IsLocal(addr string, storeID uint64) bool {
 	return addr == s.addr
 }
 
-type fastGetRespBundle struct {
-	resp kvrpcpb.GetResponse
-	det  kvrpcpb.ExecDetailsV2
-	td   kvrpcpb.TimeDetail
-	tdv2 kvrpcpb.TimeDetailV2
-	sd   kvrpcpb.ScanDetailV2
-	ruv2 kvrpcpb.RUV2
-}
-
-type fastBatchGetRespBundle struct {
-	resp  kvrpcpb.BatchGetResponse
-	det   kvrpcpb.ExecDetailsV2
-	td    kvrpcpb.TimeDetail
-	tdv2  kvrpcpb.TimeDetailV2
-	sd    kvrpcpb.ScanDetailV2
-	ruv2  kvrpcpb.RUV2
-	pairs [16]kvrpcpb.KvPair
-	ptrs  [16]*kvrpcpb.KvPair
-}
-
-type fastPessLockRespBundle struct {
-	resp        kvrpcpb.PessimisticLockResponse
-	det         kvrpcpb.ExecDetailsV2
-	td          kvrpcpb.TimeDetail
-	tdv2        kvrpcpb.TimeDetailV2
-	sd          kvrpcpb.ScanDetailV2
-	wd          kvrpcpb.WriteDetail
-	keyRes      kvrpcpb.PessimisticLockKeyResult
-	keyResSlice [1]*kvrpcpb.PessimisticLockKeyResult
-	vals        [1][]byte
-	notFounds   [1]bool
-}
-
-type fastPessLockBatchRespBundle struct {
-	resp        kvrpcpb.PessimisticLockResponse
-	det         kvrpcpb.ExecDetailsV2
-	td          kvrpcpb.TimeDetail
-	tdv2        kvrpcpb.TimeDetailV2
-	sd          kvrpcpb.ScanDetailV2
-	wd          kvrpcpb.WriteDetail
-	keyRes      [16]kvrpcpb.PessimisticLockKeyResult
-	keyResSlice [16]*kvrpcpb.PessimisticLockKeyResult
-	vals        [16][]byte
-	notFounds   [16]bool
-}
-
-type fastCopRespBundle struct {
-	resp coprocessor.Response
-	det  kvrpcpb.ExecDetailsV2
-	td   kvrpcpb.TimeDetail
-	tdv2 kvrpcpb.TimeDetailV2
-	sd   kvrpcpb.ScanDetailV2
-	ruv2 kvrpcpb.RUV2
+func copyCBytes(ptr *C.uint8_t, n C.size_t) []byte {
+	if ptr == nil || n == 0 {
+		return nil
+	}
+	src := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(n))
+	dst := make([]byte, len(src))
+	copy(dst, src)
+	return dst
 }
 
 func copyAndFreeHeapOut(heapOut *C.uint8_t, outLen C.size_t) []byte {
 	defer C.tikv_embed_free(heapOut, outLen)
-	if outLen == 0 {
-		return nil
+	return copyCBytes(heapOut, outLen)
+}
+
+func scratchSlice(sc *syncCallScratch, outLen C.size_t) ([]byte, bool) {
+	if outLen > C.size_t(len(sc.buf)) {
+		return nil, false
 	}
-	src := unsafe.Slice((*byte)(unsafe.Pointer(heapOut)), int(outLen))
-	dst := make([]byte, len(src))
-	copy(dst, src)
-	return dst
+	return sc.buf[:outLen], true
+}
+
+func syncErrMessage(sc *syncCallScratch, heapOut *C.uint8_t, outLen C.size_t) string {
+	if heapOut != nil {
+		return string(copyAndFreeHeapOut(heapOut, outLen))
+	}
+	if b, ok := scratchSlice(sc, outLen); ok {
+		return string(b)
+	}
+	return fmt.Sprintf("embedded TiKV returned out-of-bounds error length %d", uint64(outLen))
 }
 
 func boolToU8(b bool) C.uint8_t {
@@ -418,32 +426,11 @@ func bytesDataPtr(b []byte) *C.uint8_t {
 	return (*C.uint8_t)(unsafe.Pointer(&b[0]))
 }
 
-func canUseFastContext(c *kvrpcpb.Context) bool {
-	if c == nil || c.Peer == nil || c.RegionEpoch == nil {
-		return false
+func fillFastContext(ctx context.Context, c *kvrpcpb.Context, out *C.tikv_embed_ctx_t) (reqSrc, rgName string, ok bool) {
+	maxExecMs, ok := effectiveMaxExecutionDurationMs(ctx, c.MaxExecutionDurationMs)
+	if !ok {
+		return "", "", false
 	}
-	if c.ApiVersion != kvrpcpb.APIVersion_V1 {
-		return false
-	}
-	if c.Keyspace != nil && c.GetKeyspaceId() != ^uint32(0) {
-		return false
-	}
-	if c.ReplicaRead || c.StaleRead || c.IsRetryRequest ||
-		c.DiskFullOpt != 0 || c.KeyspaceName != "" ||
-		c.TraceContext != nil ||
-		len(c.ResourceGroupTag) != 0 ||
-		len(c.TraceId) != 0 || c.TraceControlFlags != 0 ||
-		c.SourceStmt != nil || c.TxnProtocolVersion != 0 ||
-		(c.ResourceControlContext != nil && c.ResourceControlContext.Penalty != nil) ||
-		len(c.ResolvedLocks) > 4 || len(c.CommittedLocks) != 0 ||
-		c.AppliedIndex != 0 ||
-		c.TxnSource != 0 {
-		return false
-	}
-	return true
-}
-
-func fillFastContext(c *kvrpcpb.Context, out *C.tikv_embed_ctx_t) (reqSrc, rgName string) {
 	var overridePriority uint64
 	if rc := c.ResourceControlContext; rc != nil {
 		rgName = rc.ResourceGroupName
@@ -462,7 +449,7 @@ func fillFastContext(c *kvrpcpb.Context, out *C.tikv_embed_ctx_t) (reqSrc, rgNam
 		peer_role:                 C.int32_t(c.Peer.Role),
 		term:                      C.uint64_t(c.Term),
 		cluster_id:                C.uint64_t(c.ClusterId),
-		max_execution_duration_ms: C.uint64_t(c.MaxExecutionDurationMs),
+		max_execution_duration_ms: C.uint64_t(maxExecMs),
 		override_priority:         C.uint64_t(overridePriority),
 		buckets_version:           C.uint64_t(c.BucketsVersion),
 		task_id:                   C.uint64_t(c.TaskId),
@@ -470,6 +457,7 @@ func fillFastContext(c *kvrpcpb.Context, out *C.tikv_embed_ctx_t) (reqSrc, rgNam
 		priority:                  C.int32_t(c.Priority),
 		isolation_level:           C.int32_t(c.IsolationLevel),
 		api_version:               C.int32_t(c.ApiVersion),
+		request_origin:            C.int32_t(c.RequestOrigin),
 		busy_threshold_ms:         C.uint32_t(c.BusyThresholdMs),
 		not_fill_cache:            boolToU8(c.NotFillCache),
 		sync_log:                  boolToU8(c.SyncLog),
@@ -477,7 +465,7 @@ func fillFastContext(c *kvrpcpb.Context, out *C.tikv_embed_ctx_t) (reqSrc, rgNam
 		record_scan_stat:          boolToU8(c.RecordScanStat),
 		resolved_locks_len:        C.uint8_t(len(c.ResolvedLocks)),
 	}
-	return c.RequestSource, rgName
+	return c.RequestSource, rgName, true
 }
 
 // CallGetSync executes a point Get synchronously over the zero-protobuf C ABI.
@@ -492,8 +480,16 @@ func (s *Store) CallGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *k
 	if s.stopped.Load() {
 		return nil, true, tikv.ErrLocalStoreUnavailable
 	}
+	if !s.tryEnterSync() {
+		return nil, false, nil
+	}
+	defer s.leaveSync()
 	sc := syncBufPool.Get().(*syncCallScratch)
-	reqSrc, rgName := fillFastContext(reqCtx, &sc.cCtx)
+	reqSrc, rgName, ok := fillFastContext(ctx, reqCtx, &sc.cCtx)
+	if !ok {
+		syncBufPool.Put(sc)
+		return nil, true, errors.WithStack(context.DeadlineExceeded)
+	}
 	var (
 		outLen  C.size_t
 		heapOut *C.uint8_t
@@ -520,8 +516,13 @@ func (s *Store) CallGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *k
 			}
 		} else if meta.not_found == 0 {
 			if outLen > 0 {
-				val = make([]byte, outLen)
-				copy(val, sc.buf[:outLen])
+				src, ok := scratchSlice(sc, outLen)
+				if !ok {
+					syncBufPool.Put(sc)
+					return nil, true, errors.Errorf("embedded TiKV returned out-of-bounds get value length %d", uint64(outLen))
+				}
+				val = make([]byte, len(src))
+				copy(val, src)
 			} else {
 				val = []byte{}
 			}
@@ -562,12 +563,7 @@ func (s *Store) CallGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *k
 		syncBufPool.Put(sc)
 		return nil, true, tikv.ErrLocalStoreUnavailable
 	case codeError:
-		var msg string
-		if heapOut != nil {
-			msg = string(copyAndFreeHeapOut(heapOut, outLen))
-		} else {
-			msg = string(sc.buf[:outLen])
-		}
+		msg := syncErrMessage(sc, heapOut, outLen)
 		syncBufPool.Put(sc)
 		return nil, true, errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), msg)
 	default:
@@ -591,24 +587,20 @@ func (s *Store) CallBatchGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, r
 	if s.stopped.Load() {
 		return nil, true, tikv.ErrLocalStoreUnavailable
 	}
-	totalKeyBytes := 0
-	for _, k := range req.Keys {
-		totalKeyBytes += 4 + len(k)
+	if !s.tryEnterSync() {
+		return nil, false, nil
 	}
+	defer s.leaveSync()
 	sc := syncBufPool.Get().(*syncCallScratch)
-	reqSrc, rgName := fillFastContext(reqCtx, &sc.cCtx)
-	var packedKeys []byte
-	if totalKeyBytes <= len(sc.keysBuf) {
-		packedKeys = sc.keysBuf[:totalKeyBytes]
-	} else {
-		packedKeys = make([]byte, totalKeyBytes)
+	packedKeys, ok := packBatchGetKeys(req.Keys, sc.keysBuf[:])
+	if !ok {
+		syncBufPool.Put(sc)
+		return nil, false, nil
 	}
-	off := 0
-	for _, k := range req.Keys {
-		binary.LittleEndian.PutUint32(packedKeys[off:off+4], uint32(len(k)))
-		off += 4
-		copy(packedKeys[off:off+len(k)], k)
-		off += len(k)
+	reqSrc, rgName, ok := fillFastContext(ctx, reqCtx, &sc.cCtx)
+	if !ok {
+		syncBufPool.Put(sc)
+		return nil, true, errors.WithStack(context.DeadlineExceeded)
 	}
 	var (
 		outLen  C.size_t
@@ -627,62 +619,23 @@ func (s *Store) CallBatchGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, r
 	switch rc {
 	case codeOK:
 		meta := sc.meta
-		var (
-			raw     []byte
-			pairCnt int
-		)
+		var raw []byte
 		if heapOut != nil {
 			syncBufPool.Put(sc)
 			raw = copyAndFreeHeapOut(heapOut, outLen)
-			if len(raw) < 4 {
-				return nil, false, nil
-			}
-			pairCnt = int(binary.LittleEndian.Uint32(raw[:4]))
 		} else {
-			if outLen < 4 {
+			src, ok := scratchSlice(sc, outLen)
+			if !ok {
 				syncBufPool.Put(sc)
-				return nil, false, nil
+				return nil, true, errors.Errorf("embedded TiKV returned out-of-bounds batch get length %d", uint64(outLen))
 			}
-			pairCnt = int(binary.LittleEndian.Uint32(sc.buf[:4]))
-			if pairCnt > 0 {
-				raw = make([]byte, outLen)
-				copy(raw, sc.buf[:outLen])
-			}
+			raw = make([]byte, len(src))
+			copy(raw, src)
 			syncBufPool.Put(sc)
 		}
 		b := &fastBatchGetRespBundle{}
-		if pairCnt > 0 {
-			var (
-				pairs []kvrpcpb.KvPair
-				ptrs  []*kvrpcpb.KvPair
-			)
-			if pairCnt <= len(b.pairs) {
-				pairs = b.pairs[:pairCnt]
-				ptrs = b.ptrs[:pairCnt]
-			} else {
-				pairs = make([]kvrpcpb.KvPair, pairCnt)
-				ptrs = make([]*kvrpcpb.KvPair, pairCnt)
-			}
-			pos := 4
-			for i := 0; i < pairCnt; i++ {
-				if pos+16 > len(raw) {
-					return nil, false, nil
-				}
-				kLen := int(binary.LittleEndian.Uint32(raw[pos : pos+4]))
-				vLen := int(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
-				commitTs := binary.LittleEndian.Uint64(raw[pos+8 : pos+16])
-				pos += 16
-				if pos+kLen+vLen > len(raw) {
-					return nil, false, nil
-				}
-				pairs[i].Key = raw[pos : pos+kLen : pos+kLen]
-				pos += kLen
-				pairs[i].Value = raw[pos : pos+vLen : pos+vLen]
-				pos += vLen
-				pairs[i].CommitTs = commitTs
-				ptrs[i] = &pairs[i]
-			}
-			b.resp.Pairs = ptrs
+		if err := decodeBatchGetPairs(raw, b); err != nil {
+			return nil, true, err
 		}
 		totalNs := uint64(meta.total_rpc_wall_time_ns)
 		procNs := uint64(meta.process_wall_time_ns)
@@ -713,12 +666,7 @@ func (s *Store) CallBatchGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, r
 		syncBufPool.Put(sc)
 		return nil, true, tikv.ErrLocalStoreUnavailable
 	case codeError:
-		var msg string
-		if heapOut != nil {
-			msg = string(copyAndFreeHeapOut(heapOut, outLen))
-		} else {
-			msg = string(sc.buf[:outLen])
-		}
+		msg := syncErrMessage(sc, heapOut, outLen)
 		syncBufPool.Put(sc)
 		return nil, true, errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), msg)
 	default:
@@ -750,8 +698,16 @@ func (s *Store) CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Con
 	if s.stopped.Load() {
 		return nil, true, tikv.ErrLocalStoreUnavailable
 	}
+	if !s.tryEnterSync() {
+		return nil, false, nil
+	}
+	defer s.leaveSync()
 	sc := syncBufPool.Get().(*syncCallScratch)
-	reqSrc, rgName := fillFastContext(reqCtx, &sc.cCtx)
+	reqSrc, rgName, ok := fillFastContext(ctx, reqCtx, &sc.cCtx)
+	if !ok {
+		syncBufPool.Put(sc)
+		return nil, true, errors.WithStack(context.DeadlineExceeded)
+	}
 	var (
 		outLen  C.size_t
 		heapOut *C.uint8_t
@@ -788,8 +744,13 @@ func (s *Store) CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Con
 			}
 		} else {
 			if outLen > 0 {
-				val = make([]byte, outLen)
-				copy(val, sc.buf[:outLen])
+				src, ok := scratchSlice(sc, outLen)
+				if !ok {
+					syncBufPool.Put(sc)
+					return nil, true, errors.Errorf("embedded TiKV returned out-of-bounds pessimistic lock length %d", uint64(outLen))
+				}
+				val = make([]byte, len(src))
+				copy(val, src)
 			} else if (meta.key_result_type == pessResValue || meta.key_result_type == pessResLockedWithConflict) && meta.not_found == 0 {
 				val = []byte{}
 			}
@@ -812,11 +773,14 @@ func (s *Store) CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Con
 				b.keyRes.Existence = meta.key_existence != 0
 				b.keyRes.Value = val
 				b.keyRes.LockedWithConflictTs = uint64(meta.locked_with_conflict_ts)
+			default:
+				return nil, true, errors.Errorf("malformed embedded pessimistic lock response: unknown result type %d", meta.key_result_type)
 			}
 			b.keyResSlice[0] = &b.keyRes
 			b.resp.Results = b.keyResSlice[:]
 		} else {
 			switch meta.key_result_type {
+			case pessResEmpty:
 			case pessResExistence:
 				b.notFounds[0] = meta.key_existence == 0
 				b.resp.NotFounds = b.notFounds[:]
@@ -825,6 +789,8 @@ func (s *Store) CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Con
 				b.notFounds[0] = meta.not_found != 0
 				b.resp.Values = b.vals[:]
 				b.resp.NotFounds = b.notFounds[:]
+			default:
+				return nil, true, errors.Errorf("malformed embedded pessimistic lock response: unexpected result type %d", meta.key_result_type)
 			}
 		}
 		totalNs := uint64(meta.total_rpc_wall_time_ns)
@@ -848,12 +814,7 @@ func (s *Store) CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Con
 		syncBufPool.Put(sc)
 		return nil, true, tikv.ErrLocalStoreUnavailable
 	case codeError:
-		var msg string
-		if heapOut != nil {
-			msg = string(copyAndFreeHeapOut(heapOut, outLen))
-		} else {
-			msg = string(sc.buf[:outLen])
-		}
+		msg := syncErrMessage(sc, heapOut, outLen)
 		syncBufPool.Put(sc)
 		return nil, true, errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), msg)
 	default:
@@ -866,38 +827,26 @@ func (s *Store) CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Con
 }
 
 func (s *Store) callPessimisticLockBatchSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.PessimisticLockRequest) (*kvrpcpb.PessimisticLockResponse, bool, error) {
-	totalKeyBytes := 0
-	for _, m := range req.Mutations {
-		if m == nil || m.Op != kvrpcpb.Op_PessimisticLock {
-			return nil, false, nil
-		}
-		totalKeyBytes += 5 + len(m.Key)
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, true, errors.WithStack(err)
 	}
 	if s.stopped.Load() {
 		return nil, true, tikv.ErrLocalStoreUnavailable
 	}
-	sc := syncBufPool.Get().(*syncCallScratch)
-	reqSrc, rgName := fillFastContext(reqCtx, &sc.cCtx)
-	var packedKeys []byte
-	if totalKeyBytes <= len(sc.keysBuf) {
-		packedKeys = sc.keysBuf[:totalKeyBytes]
-	} else {
-		packedKeys = make([]byte, totalKeyBytes)
+	if !s.tryEnterSync() {
+		return nil, false, nil
 	}
-	off := 0
-	for _, m := range req.Mutations {
-		binary.LittleEndian.PutUint32(packedKeys[off:off+4], uint32(len(m.Key)))
-		if m.Assertion == kvrpcpb.Assertion_NotExist {
-			packedKeys[off+4] = 1
-		} else {
-			packedKeys[off+4] = 0
-		}
-		off += 5
-		copy(packedKeys[off:off+len(m.Key)], m.Key)
-		off += len(m.Key)
+	defer s.leaveSync()
+	sc := syncBufPool.Get().(*syncCallScratch)
+	packedKeys, ok := packPessLockMutations(req.Mutations, sc.keysBuf[:])
+	if !ok {
+		syncBufPool.Put(sc)
+		return nil, false, nil
+	}
+	reqSrc, rgName, ok := fillFastContext(ctx, reqCtx, &sc.cCtx)
+	if !ok {
+		syncBufPool.Put(sc)
+		return nil, true, errors.WithStack(context.DeadlineExceeded)
 	}
 	var (
 		outLen  C.size_t
@@ -930,122 +879,18 @@ func (s *Store) callPessimisticLockBatchSync(ctx context.Context, reqCtx *kvrpcp
 			syncBufPool.Put(sc)
 			raw = copyAndFreeHeapOut(heapOut, outLen)
 		} else {
-			if outLen < 4 {
+			src, ok := scratchSlice(sc, outLen)
+			if !ok {
 				syncBufPool.Put(sc)
-				return nil, true, errors.Errorf("malformed embedded pessimistic lock batch response (len=%d)", int(outLen))
+				return nil, true, errors.Errorf("embedded TiKV returned out-of-bounds pessimistic lock batch length %d", uint64(outLen))
 			}
-			raw = make([]byte, outLen)
-			copy(raw, sc.buf[:outLen])
+			raw = make([]byte, len(src))
+			copy(raw, src)
 			syncBufPool.Put(sc)
 		}
-		if len(raw) < 4 {
-			return nil, true, errors.Errorf("malformed embedded pessimistic lock batch response (len=%d)", len(raw))
-		}
-		resCnt := int(binary.LittleEndian.Uint32(raw[:4]))
 		b := &fastPessLockBatchRespBundle{}
-		if resCnt > 0 {
-			if req.WakeUpMode == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeForceLock {
-				var (
-					items []kvrpcpb.PessimisticLockKeyResult
-					ptrs  []*kvrpcpb.PessimisticLockKeyResult
-				)
-				if resCnt <= len(b.keyRes) {
-					items = b.keyRes[:resCnt]
-					ptrs = b.keyResSlice[:resCnt]
-				} else {
-					items = make([]kvrpcpb.PessimisticLockKeyResult, resCnt)
-					ptrs = make([]*kvrpcpb.PessimisticLockKeyResult, resCnt)
-				}
-				pos := 4
-				for i := 0; i < resCnt; i++ {
-					if pos+14 > len(raw) {
-						return nil, true, errors.Errorf("malformed embedded pessimistic lock batch response at item %d", i)
-					}
-					rtype := raw[pos]
-					flags := raw[pos+1]
-					vLen := int(binary.LittleEndian.Uint32(raw[pos+2 : pos+6]))
-					conflictTs := binary.LittleEndian.Uint64(raw[pos+6 : pos+14])
-					pos += 14
-					if pos+vLen > len(raw) {
-						return nil, true, errors.Errorf("malformed embedded pessimistic lock batch response value at item %d", i)
-					}
-					var val []byte
-					if vLen > 0 {
-						val = raw[pos : pos+vLen : pos+vLen]
-					} else if (rtype == pessResValue || rtype == pessResLockedWithConflict) && (flags&2) == 0 {
-						val = []byte{}
-					}
-					pos += vLen
-					switch rtype {
-					case pessResEmpty:
-						items[i].Type = kvrpcpb.PessimisticLockKeyResultType_LockResultNormal
-					case pessResValue:
-						items[i].Type = kvrpcpb.PessimisticLockKeyResultType_LockResultNormal
-						items[i].Existence = (flags & 1) != 0
-						items[i].Value = val
-					case pessResExistence:
-						items[i].Type = kvrpcpb.PessimisticLockKeyResultType_LockResultNormal
-						items[i].Existence = (flags & 1) != 0
-					case pessResLockedWithConflict:
-						items[i].Type = kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict
-						items[i].Existence = (flags & 1) != 0
-						items[i].Value = val
-						items[i].LockedWithConflictTs = conflictTs
-					}
-					ptrs[i] = &items[i]
-				}
-				b.resp.Results = ptrs
-			} else {
-				var (
-					vals      [][]byte
-					notFounds []bool
-					hasValues bool
-					hasNF     bool
-				)
-				if resCnt <= len(b.vals) {
-					vals = b.vals[:resCnt]
-					notFounds = b.notFounds[:resCnt]
-				} else {
-					vals = make([][]byte, resCnt)
-					notFounds = make([]bool, resCnt)
-				}
-				pos := 4
-				for i := 0; i < resCnt; i++ {
-					if pos+14 > len(raw) {
-						return nil, true, errors.Errorf("malformed embedded pessimistic lock batch response at item %d", i)
-					}
-					rtype := raw[pos]
-					flags := raw[pos+1]
-					vLen := int(binary.LittleEndian.Uint32(raw[pos+2 : pos+6]))
-					pos += 14
-					if pos+vLen > len(raw) {
-						return nil, true, errors.Errorf("malformed embedded pessimistic lock batch response value at item %d", i)
-					}
-					var val []byte
-					if vLen > 0 {
-						val = raw[pos : pos+vLen : pos+vLen]
-					} else if rtype == pessResValue && (flags&2) == 0 {
-						val = []byte{}
-					}
-					pos += vLen
-					switch rtype {
-					case pessResExistence:
-						hasNF = true
-						notFounds[i] = (flags & 1) == 0
-					case pessResValue:
-						hasValues = true
-						hasNF = true
-						vals[i] = val
-						notFounds[i] = (flags & 2) != 0
-					}
-				}
-				if hasValues {
-					b.resp.Values = vals
-				}
-				if hasNF {
-					b.resp.NotFounds = notFounds
-				}
-			}
+		if err := decodePessLockBatch(raw, len(req.Mutations), req.WakeUpMode, b); err != nil {
+			return nil, true, err
 		}
 		totalNs := uint64(meta.total_rpc_wall_time_ns)
 		b.td.TotalRpcWallTimeNs = totalNs
@@ -1068,12 +913,7 @@ func (s *Store) callPessimisticLockBatchSync(ctx context.Context, reqCtx *kvrpcp
 		syncBufPool.Put(sc)
 		return nil, true, tikv.ErrLocalStoreUnavailable
 	case codeError:
-		var msg string
-		if heapOut != nil {
-			msg = string(copyAndFreeHeapOut(heapOut, outLen))
-		} else {
-			msg = string(sc.buf[:outLen])
-		}
+		msg := syncErrMessage(sc, heapOut, outLen)
 		syncBufPool.Put(sc)
 		return nil, true, errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), msg)
 	default:
@@ -1085,11 +925,11 @@ func (s *Store) callPessimisticLockBatchSync(ctx context.Context, reqCtx *kvrpcp
 	}
 }
 
-// CallCopSync executes a single-region unary DAG Coprocessor request
+// CallCopSync executes a single-region non-paged unary DAG Coprocessor request
 // synchronously over the zero-outer-protobuf C ABI. When handled is false, the
 // caller falls back to the protobuf local path.
 func (s *Store) CallCopSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *coprocessor.Request) (*coprocessor.Response, bool, error) {
-	if req == nil || req.Tp != 103 || len(req.Tasks) != 0 || len(req.VersionedRanges) != 0 || len(req.TableShardInfos) != 0 || req.SchemaVer != 0 || req.IsTraceEnabled || len(req.Ranges) > 512 || !canUseFastContext(reqCtx) {
+	if !canUseFastCopRequest(reqCtx, req) {
 		return nil, false, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -1098,30 +938,20 @@ func (s *Store) CallCopSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *c
 	if s.stopped.Load() {
 		return nil, true, tikv.ErrLocalStoreUnavailable
 	}
-	totalRangeBytes := 0
-	for _, r := range req.Ranges {
-		if r == nil {
-			return nil, false, nil
-		}
-		totalRangeBytes += 8 + len(r.Start) + len(r.End)
+	if !s.tryEnterSync() {
+		return nil, false, nil
 	}
+	defer s.leaveSync()
 	sc := syncBufPool.Get().(*syncCallScratch)
-	reqSrc, rgName := fillFastContext(reqCtx, &sc.cCtx)
-	var packedRanges []byte
-	if totalRangeBytes <= len(sc.keysBuf) {
-		packedRanges = sc.keysBuf[:totalRangeBytes]
-	} else {
-		packedRanges = make([]byte, totalRangeBytes)
+	packedRanges, ok := packCopRanges(req.Ranges, sc.keysBuf[:])
+	if !ok {
+		syncBufPool.Put(sc)
+		return nil, false, nil
 	}
-	off := 0
-	for _, r := range req.Ranges {
-		binary.LittleEndian.PutUint32(packedRanges[off:off+4], uint32(len(r.Start)))
-		binary.LittleEndian.PutUint32(packedRanges[off+4:off+8], uint32(len(r.End)))
-		off += 8
-		copy(packedRanges[off:off+len(r.Start)], r.Start)
-		off += len(r.Start)
-		copy(packedRanges[off:off+len(r.End)], r.End)
-		off += len(r.End)
+	reqSrc, rgName, ok := fillFastContext(ctx, reqCtx, &sc.cCtx)
+	if !ok {
+		syncBufPool.Put(sc)
+		return nil, true, errors.WithStack(context.DeadlineExceeded)
 	}
 	var (
 		outLen  C.size_t
@@ -1152,8 +982,13 @@ func (s *Store) CallCopSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *c
 			data = copyAndFreeHeapOut(heapOut, outLen)
 		} else {
 			if outLen > 0 {
-				data = make([]byte, outLen)
-				copy(data, sc.buf[:outLen])
+				src, ok := scratchSlice(sc, outLen)
+				if !ok {
+					syncBufPool.Put(sc)
+					return nil, true, errors.Errorf("embedded TiKV returned out-of-bounds cop response length %d", uint64(outLen))
+				}
+				data = make([]byte, len(src))
+				copy(data, src)
 			}
 			syncBufPool.Put(sc)
 		}
@@ -1193,12 +1028,7 @@ func (s *Store) CallCopSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *c
 		syncBufPool.Put(sc)
 		return nil, true, tikv.ErrLocalStoreUnavailable
 	case codeError:
-		var msg string
-		if heapOut != nil {
-			msg = string(copyAndFreeHeapOut(heapOut, outLen))
-		} else {
-			msg = string(sc.buf[:outLen])
-		}
+		msg := syncErrMessage(sc, heapOut, outLen)
 		syncBufPool.Put(sc)
 		return nil, true, errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), msg)
 	default:
@@ -1232,6 +1062,10 @@ func (s *Store) callSync(req []byte, resp *tikvpb.BatchCommandsResponse_Response
 	if s.stopped.Load() {
 		return true, tikv.ErrLocalStoreUnavailable
 	}
+	if !s.tryEnterSync() {
+		return false, nil
+	}
+	defer s.leaveSync()
 	var reqPtr *C.uint8_t
 	if len(req) > 0 {
 		reqPtr = (*C.uint8_t)(unsafe.Pointer(&req[0]))
@@ -1256,18 +1090,23 @@ func (s *Store) callSync(req []byte, resp *tikvpb.BatchCommandsResponse_Response
 			data := copyAndFreeHeapOut(heapOut, outLen)
 			return true, resp.Unmarshal(data)
 		}
+		src, ok := scratchSlice(sc, outLen)
+		if !ok {
+			syncBufPool.Put(sc)
+			return true, errors.Errorf("embedded TiKV returned out-of-bounds response length %d", uint64(outLen))
+		}
 		if copyOwned {
 			// Coprocessor responses decode Data into sharedbytes.SharedBytes
 			// without copying, so give Unmarshal an owned slice before returning
 			// sc to the pool.
-			data := make([]byte, outLen)
-			copy(data, sc.buf[:outLen])
+			data := make([]byte, len(src))
+			copy(data, src)
 			syncBufPool.Put(sc)
 			return true, resp.Unmarshal(data)
 		}
 		// GetResponse, BatchGetResponse, and PessimisticLockResponse do not use
 		// sharedbytes.SharedBytes; Unmarshal copies all byte fields out of sc.buf.
-		err := resp.Unmarshal(sc.buf[:outLen])
+		err := resp.Unmarshal(src)
 		syncBufPool.Put(sc)
 		return true, err
 	case codeWouldBlock:
@@ -1277,12 +1116,7 @@ func (s *Store) callSync(req []byte, resp *tikvpb.BatchCommandsResponse_Response
 		syncBufPool.Put(sc)
 		return true, tikv.ErrLocalStoreUnavailable
 	case codeError:
-		var msg string
-		if heapOut != nil {
-			msg = string(copyAndFreeHeapOut(heapOut, outLen))
-		} else {
-			msg = string(sc.buf[:outLen])
-		}
+		msg := syncErrMessage(sc, heapOut, outLen)
 		syncBufPool.Put(sc)
 		return true, errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), msg)
 	default:
@@ -1302,7 +1136,7 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 	if s.stopped.Load() {
 		return tikv.ErrLocalStoreUnavailable
 	}
-	if max := s.maxCalls.Load(); max > 0 && s.calls.InFlight() >= max {
+	if max := s.maxCalls.Load(); max > 0 && s.InFlight() >= max {
 		return tikv.ErrLocalStoreUnavailable
 	}
 	token, ch := s.calls.Add()
@@ -1324,8 +1158,7 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 		if out != nil {
 			// Copy into Go memory: kvproto decodes some byte fields
 			// (sharedbytes.SharedBytes) without copying.
-			data = C.GoBytes(unsafe.Pointer(out), C.int(outLen))
-			C.tikv_embed_free(out, outLen)
+			data = copyAndFreeHeapOut(out, outLen)
 		}
 		if rc != codeOK {
 			return errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), data)
@@ -1384,7 +1217,7 @@ func (s *Store) HealthFeedback() (*kvrpcpb.HealthFeedback, time.Duration, error)
 	}
 	fb := &kvrpcpb.HealthFeedback{}
 	if out != nil && outLen > 0 {
-		if err := fb.Unmarshal(C.GoBytes(unsafe.Pointer(out), C.int(outLen))); err != nil {
+		if err := fb.Unmarshal(copyCBytes(out, outLen)); err != nil {
 			return nil, 0, err
 		}
 	}
