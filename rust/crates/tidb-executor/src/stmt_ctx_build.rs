@@ -1696,6 +1696,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                                 statement_timestamp,
                                 time_zone,
                                 dynamic_privilege: self.dynamic_privilege_check(),
+                                schema_read_only_write: self.schema_read_only_write_check(),
+                                sequence_read_only_check: self.sequence_read_only_check(),
                                 view_definer_privilege: self.view_definer_privilege_check(),
                                 session_privilege: self.session_privilege_check(),
                                 tiflash_cluster_info: self.tiflash_cluster_info(),
@@ -2096,6 +2098,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             connection_collation,
             default_collation_for_utf8mb4,
             dynamic_privilege: self.dynamic_privilege_check(),
+            schema_read_only_write: self.schema_read_only_write_check(),
+            sequence_read_only_check: self.sequence_read_only_check(),
             view_definer_privilege: self.view_definer_privilege_check(),
             session_privilege: self.session_privilege_check(),
             mdl_related_table: self.mdl_related_table_recorder(),
@@ -3242,6 +3246,16 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// while building and evaluating an extension function. `None` is an
     /// unrestricted session.
     fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck>;
+    /// Go `privilege.HasExplicitReplicaWriterAdmin` /
+    /// `CanWriteReadOnlySchema` for this session (bf712cf67f6).
+    fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
+        None
+    }
+    /// Go `sequenceOperator.checkReadOnly`'s latest-schema check for this
+    /// session (bf712cf67f6).
+    fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
+        None
+    }
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
     fn pessimistic_constraint_check_in_place(&self) -> bool;
     /// The node's followed cluster schema version, or 0 for a tier with no

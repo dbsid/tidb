@@ -165,6 +165,9 @@ pub struct PreparedPlanCacheEnvironment {
     pessimistic_transaction: bool,
     /// Go `NewPlanCacheKey` includes SharedLockPromotion.
     shared_lock_promotion: bool,
+    /// Go `vars.IsIsolation(ast.RepeatableRead)`, under which a read-only
+    /// statement keys its entry by its tables' revisions (40c5806c3f6).
+    repeatable_read: bool,
     autocommit: bool,
     invalidate_on_fresh_stats: bool,
     binding_sql: String,
@@ -261,6 +264,7 @@ impl PreparedPlanCacheEnvironment {
             in_transaction: false,
             pessimistic_transaction: false,
             shared_lock_promotion: false,
+            repeatable_read: false,
             autocommit: true,
             invalidate_on_fresh_stats: true,
             binding_sql: String::new(),
@@ -289,6 +293,19 @@ impl PreparedPlanCacheEnvironment {
         self.pessimistic_transaction = enabled;
         self.cached_hash = CachedEnvHash(std::sync::atomic::AtomicU64::new(0));
         self
+    }
+
+    /// Go `vars.IsIsolation(ast.RepeatableRead)` (40c5806c3f6).
+    #[must_use]
+    pub const fn with_repeatable_read(mut self, enabled: bool) -> Self {
+        self.repeatable_read = enabled;
+        self
+    }
+
+    /// Whether the session reads at repeatable read (40c5806c3f6).
+    #[must_use]
+    pub const fn repeatable_read(&self) -> bool {
+        self.repeatable_read
     }
 
     /// Go `NewPlanCacheKey`: promoted FOR SHARE plans cannot reuse no-op locks.
@@ -623,6 +640,11 @@ pub struct PhysicalPlanCacheKey {
     /// `GetPlanFromPlanCache` step 3 swapped in a table changed since the
     /// transaction began), so a plan built over an older definition misses.
     pub relate_version: PlanCacheInlineList<(i64, u64), 4>,
+    /// Go `PlanCacheStmt.snapshotVersion` (40c5806c3f6): under repeatable
+    /// read, a read-only statement over ordinary tables keys its entry by
+    /// their revisions (and `schema_version` is 0), so an unrelated schema
+    /// change keeps the plan.
+    pub snapshot_version: Option<Vec<(i64, u64)>>,
 }
 
 impl crate::plan_cache_lru::PlanCacheKey for PhysicalPlanCacheKey {
@@ -631,7 +653,9 @@ impl crate::plan_cache_lru::PlanCacheKey for PhysicalPlanCacheKey {
             - std::mem::size_of::<PreparedPlanCacheEnvironment>()
             + self.limit_values.capacity() * std::mem::size_of::<u64>()
             + self.dirty_tables.heap_bytes()
-            + self.relate_version.heap_bytes()) as i64
+            + self.relate_version.heap_bytes()
+            + self.snapshot_version.as_ref().map_or(0, |versions| versions.capacity() * std::mem::size_of::<(i64, u64)>()))
+            as i64
     }
 }
 
@@ -983,6 +1007,7 @@ pub fn generate_plan_cache_stmt_with_ast(
         table_names,
         contains_sequence_functions: statement_contains_sequence_functions(stmt),
         cached_table_meta: std::sync::Mutex::new(None),
+        read_only: stmt.is_read_only(true),
     }
 }
 
@@ -993,6 +1018,7 @@ struct PreparedPlanCacheEnvironmentSlot {
     vars_generation: u64,
     blacklist_generation: u64,
     autocommit: bool,
+    repeatable_read: bool,
     environment: Option<std::sync::Arc<PreparedPlanCacheEnvironment>>,
 }
 
@@ -1074,12 +1100,15 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
     let in_transaction = session.txn_active();
     let autocommit = session.is_autocommit_txn();
     let pessimistic_transaction = session.txn_is_pessimistic();
+    let repeatable_read =
+        session.get_session_vars().isolation_level_for_new_txn(in_transaction) == "REPEATABLE-READ";
     let slot_idx = usize::from(in_transaction) | (usize::from(pessimistic_transaction) << 1);
     if let Some(cached) = session.plan_cache_environment_memo().borrow().as_ref() {
         if let Some(slot) = cached.slots[slot_idx].as_ref() {
             if slot.vars_generation == vars_generation
                 && slot.blacklist_generation == blacklist_generation
                 && slot.autocommit == autocommit
+                && slot.repeatable_read == repeatable_read
             {
                 return slot.environment.clone();
             }
@@ -1112,6 +1141,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
                     .unwrap_or_default(),
             )
             .with_pessimistic_transaction(pessimistic_transaction)
+            .with_repeatable_read(repeatable_read)
             .with_shared_lock_promotion(session.get_session_vars().shared_lock_promotion())
             .with_foreign_key_checks(session.fk_checks_enabled())
             .with_session_state(
@@ -1183,6 +1213,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
         vars_generation,
         blacklist_generation,
         autocommit,
+        repeatable_read,
         environment: environment.clone(),
     });
     environment
