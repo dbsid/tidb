@@ -834,7 +834,10 @@ impl SessionPlanCache {
             .lock()
             .expect("plan cache schema version poisoned")
         {
-            key.schema_version = version;
+            // A snapshot-versioned key (40c5806c3f6) carries no schema version.
+            if key.snapshot_version.is_none() {
+                key.schema_version = version;
+            }
         }
         key
     }
@@ -1109,6 +1112,33 @@ pub fn relate_versions(
     versions
 }
 
+/// Go `planCacheSnapshotVersions` (40c5806c3f6): each table's revision when
+/// every one of them is an ordinary stored table, else none.
+#[must_use]
+pub fn plan_cache_snapshot_versions(
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    keys: &[tidb_infoschema::CatalogTableKey],
+) -> Option<Vec<(i64, u64)>> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut versions = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.get_by_key(key) else {
+            return None;
+        };
+        let info = table.meta();
+        let info = info.read();
+        if info.is_view() || info.temp_table_type != tidb_model::TempTableType::NONE {
+            return None;
+        }
+        versions.push((info.id, info.revision));
+    }
+    versions.sort_unstable();
+    versions.dedup();
+    Some(versions)
+}
+
 /// Go `planCachePreprocess`'s temporary-table refusal: no table is temporary.
 #[must_use]
 pub fn tables_cacheable(
@@ -1152,6 +1182,8 @@ pub struct PlanCacheStmt {
     /// from `table_keys` so repeated executions under the same `schema_version`
     /// skip `catalog.get_by_key` and `table.meta().read()`.
     pub(crate) cached_table_meta: std::sync::Mutex<Option<CachedPlanTableMeta>>,
+    /// Go `IsReadOnly(stmt.PreparedAst.Stmt, vars)`.
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1161,6 +1193,7 @@ pub(crate) struct CachedPlanTableMeta {
     relate_version: crate::plan_cache_utils::PlanCacheInlineList<(i64, u64), 4>,
     table_ids: crate::plan_cache_utils::PlanCacheInlineList<i64, 4>,
     partition_ids: Vec<(i64, Vec<i64>)>,
+    snapshot_versions: Option<Vec<(i64, u64)>>,
 }
 
 /// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
@@ -1199,6 +1232,19 @@ impl PlanCacheStmt {
         environment.stats_version_hash(catalog, &self.stats_table_keys)
     }
 
+    /// Go `planCachePreprocess`'s `stmt.snapshotVersion` (40c5806c3f6):
+    /// set at repeatable read for a read-only statement.
+    fn snapshot_version(
+        &self,
+        catalog: &SessionExtendedInfoSchema,
+        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+    ) -> Option<Vec<(i64, u64)>> {
+        if !environment.repeatable_read() || !self.read_only {
+            return None;
+        }
+        plan_cache_snapshot_versions(catalog, &self.table_keys)
+    }
+
     /// Go `DEALLOCATE` / `COM_STMT_CLOSE`: the current environment's entry,
     /// every parameter-type variant of it, is deleted.
     pub fn discard_cached_plan(
@@ -1207,9 +1253,10 @@ impl PlanCacheStmt {
         catalog: &SessionExtendedInfoSchema,
         environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
     ) {
+        let snapshot_version = self.snapshot_version(catalog, environment);
         cache.delete(&PhysicalPlanCacheKey {
             statement: self.cache_key.clone(),
-            schema_version: catalog.schema_version(),
+            schema_version: if snapshot_version.is_some() { 0 } else { catalog.schema_version() },
             stats_version_hash: self.stats_version_hash(catalog, environment),
             environment: std::sync::Arc::clone(environment),
             limit_values: if self.limit_parameter_orders.is_empty() {
@@ -1222,6 +1269,7 @@ impl PlanCacheStmt {
             },
             dirty_tables: crate::plan_cache_utils::PlanCacheInlineList::new(),
             relate_version: relate_versions_inline(catalog, &self.table_keys),
+            snapshot_version,
         });
     }
 
@@ -1258,6 +1306,8 @@ impl PlanCacheStmt {
             environment.hashes_fresh_statistics() && self.stats_table_keys == self.table_keys;
         let mut inline_stats_version_hash = 0u64;
         let can_use_meta_cache = !catalog.has_local_temporary_tables();
+        let want_snapshot_version = environment.repeatable_read() && self.read_only;
+        let mut snapshot_version: Option<Vec<(i64, u64)>> = None;
         let mut used_meta_cache = false;
         if can_use_meta_cache {
             if let Ok(guard) = self.cached_table_meta.lock() {
@@ -1266,6 +1316,9 @@ impl PlanCacheStmt {
                         return Ok(None);
                     }
                     relate_version = cached.relate_version.clone();
+                    if want_snapshot_version {
+                        snapshot_version = cached.snapshot_versions.clone();
+                    }
                     if !dirty_ids.is_empty() {
                         for &id in cached.table_ids.as_slice() {
                             let is_dirty = if let Some((_, pids)) =
@@ -1338,6 +1391,7 @@ impl PlanCacheStmt {
                             relate_version: crate::plan_cache_utils::PlanCacheInlineList::new(),
                             table_ids: crate::plan_cache_utils::PlanCacheInlineList::new(),
                             partition_ids: Vec::new(),
+                            snapshot_versions: None,
                         });
                     }
                 }
@@ -1345,6 +1399,10 @@ impl PlanCacheStmt {
             }
             relate_version.sort_and_dedup();
             dirty_tables.sort_and_dedup();
+            let computed_snapshot_versions = plan_cache_snapshot_versions(catalog, &self.table_keys);
+            if want_snapshot_version {
+                snapshot_version = computed_snapshot_versions.clone();
+            }
             if can_use_meta_cache {
                 if let Ok(mut guard) = self.cached_table_meta.lock() {
                     *guard = Some(CachedPlanTableMeta {
@@ -1353,6 +1411,7 @@ impl PlanCacheStmt {
                         relate_version: relate_version.clone(),
                         table_ids: cached_table_ids,
                         partition_ids: cached_partition_ids,
+                        snapshot_versions: computed_snapshot_versions,
                     });
                 }
             }
@@ -1397,12 +1456,13 @@ impl PlanCacheStmt {
         };
         let cache_key = PhysicalPlanCacheKey {
             statement: Arc::clone(&self.cache_key),
-            schema_version,
+            schema_version: if snapshot_version.is_some() { 0 } else { schema_version },
             stats_version_hash,
             environment: Arc::clone(environment),
             limit_values,
             dirty_tables,
             relate_version,
+            snapshot_version,
         };
         // Go: with the schema unchanged, `revalidateSQLCalcFoundRows`
         // re-applies `tidb_enable_noop_functions`; a statement that falls
