@@ -26,8 +26,10 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/statistics"
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/statistics/handle/globalstats"
+	"github.com/pingcap/tidb/pkg/statistics/handle/storage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/types"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -1282,4 +1284,89 @@ func TestGlobalStatsSampledNDV(t *testing.T) {
 		setSketches(fullSketch(0, 1, 2), sampledSketch(7, 3, 4, 5, 6, 7, 8, 9))
 		checkNDV(t, 9)
 	})
+}
+
+func TestGlobalStatsBatchChunkingAndCMSketchFiltering(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_partition_prune_mode = 'dynamic'")
+	tk.MustExec("create table t_batch (a int, b int, c varchar(32), key idx_b(b)) partition by hash(a) partitions 10")
+	for i := range 80 {
+		tk.MustExec("insert into t_batch values (?, ?, ?)", i, i%7, fmt.Sprintf("v%02d", i%11))
+	}
+
+	// Compare multi-chunk (limit=3 across 10 partitions) vs single-chunk (limit=256).
+	tk.MustExec("set @@tidb_analyze_version = 2")
+	restore := storage.SetStatsBatchPartitionLimitForTest(256)
+	tk.MustExec("analyze table t_batch all columns with 2 topn, 4 buckets")
+	require.NoError(t, dom.StatsHandle().Update(context.Background(), dom.InfoSchema()))
+	metaSingle := tk.MustQuery("show stats_meta where table_name='t_batch' and partition_name='global'").Rows()
+	histSingle := tk.MustQuery("show stats_histograms where table_name='t_batch' and partition_name='global'").Sort().Rows()
+	topNSingle := tk.MustQuery("show stats_topn where table_name='t_batch' and partition_name='global'").Sort().Rows()
+	bucketsSingle := tk.MustQuery("show stats_buckets where table_name='t_batch' and partition_name='global'").Sort().Rows()
+	restore()
+
+	restoreChunked := storage.SetStatsBatchPartitionLimitForTest(3)
+	defer restoreChunked()
+	tk.MustExec("analyze table t_batch all columns with 2 topn, 4 buckets")
+	require.NoError(t, dom.StatsHandle().Update(context.Background(), dom.InfoSchema()))
+	metaChunked := tk.MustQuery("show stats_meta where table_name='t_batch' and partition_name='global'").Rows()
+	histChunked := tk.MustQuery("show stats_histograms where table_name='t_batch' and partition_name='global'").Sort().Rows()
+	topNChunked := tk.MustQuery("show stats_topn where table_name='t_batch' and partition_name='global'").Sort().Rows()
+	bucketsChunked := tk.MustQuery("show stats_buckets where table_name='t_batch' and partition_name='global'").Sort().Rows()
+
+	require.Len(t, metaChunked, len(metaSingle))
+	require.Equal(t, metaSingle[0][5], metaChunked[0][5]) // row_count
+	require.Len(t, histChunked, len(histSingle))
+	for i := range histSingle {
+		// Compare column/index name, is_index, distinct_count, null_count, avg_col_size.
+		require.Equal(t, histSingle[i][3], histChunked[i][3])
+		require.Equal(t, histSingle[i][4], histChunked[i][4])
+		require.Equal(t, histSingle[i][6], histChunked[i][6])
+		require.Equal(t, histSingle[i][7], histChunked[i][7])
+		require.Equal(t, histSingle[i][8], histChunked[i][8])
+	}
+	require.Equal(t, topNSingle, topNChunked)
+	require.Equal(t, bucketsSingle, bucketsChunked)
+
+	// Verify CMSketchBatchFromStorage filters by requested hist_id and streams across chunks:
+	// corrupting an unrelated column's cm_sketch must NOT break merging another column,
+	// while valid cm_sketches on requested columns merge cleanly across chunks.
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_batch"))
+	require.NoError(t, err)
+	part0 := tbl.Meta().Partition.Definitions[0].ID
+	part5 := tbl.Meta().Partition.Definitions[5].ID
+	colA := tbl.Meta().Columns[0].ID
+	colC := tbl.Meta().Columns[2].ID
+	cmBytes, err := statistics.EncodeCMSketchWithoutTopN(statistics.NewCMSketch(5, 2048))
+	require.NoError(t, err)
+	tk.MustExec("update mysql.stats_histograms set cm_sketch = ? where table_id in (?, ?) and is_index = 0 and hist_id = ?", cmBytes, part0, part5, colA)
+	tk.MustExec("update mysql.stats_histograms set cm_sketch = 0xdeadbeef where table_id = ? and is_index = 0 and hist_id = ?", part0, colC)
+	// Merging only column `a` (hist_id != colC) must succeed despite corrupt cm_sketch on colC.
+	tk.MustExec("analyze table t_batch columns a with 2 topn, 4 buckets")
+	tk.MustQuery("show warnings").CheckNotContain("merge global stats failed")
+	// Clear corrupt cm_sketch before remaining checks.
+	tk.MustExec("update mysql.stats_histograms set cm_sketch = null where table_id = ? and is_index = 0 and hist_id = ?", part0, colC)
+
+	// Verify tidb_skip_missing_partition_stats ON vs OFF across multi-chunk batches.
+	tk.MustExec("analyze table t_batch all columns")
+	part4 := tbl.Meta().Partition.Definitions[4].ID
+	colB := tbl.Meta().Columns[1].ID
+	tk.MustExec("delete from mysql.stats_histograms where table_id = ? and is_index = 0 and hist_id = ?", part4, colB)
+
+	opts := map[ast.AnalyzeOptionType]uint64{ast.AnalyzeOptNumBuckets: 4, ast.AnalyzeOptNumTopN: 2}
+	tk.MustExec("set @@tidb_skip_missing_partition_stats = 0")
+	_, err = globalstats.MergePartitionStats2GlobalStats(tk.Session(), dom.StatsHandle(), opts, dom.InfoSchema(), tbl.Meta(), false, []int64{colB})
+	require.ErrorContains(t, err, "partition `p4` column `b`")
+	tk.MustExec("analyze table t_batch partition p0")
+	tk.MustQuery("show warnings").CheckContain("missing")
+
+	tk.MustExec("set @@tidb_skip_missing_partition_stats = 1")
+	merged, err := globalstats.MergePartitionStats2GlobalStats(tk.Session(), dom.StatsHandle(), opts, dom.InfoSchema(), tbl.Meta(), false, []int64{colB})
+	require.NoError(t, err)
+	require.Equal(t, []string{"partition `p4` column `b`"}, merged.MissingPartitionStats)
+	require.NotNil(t, merged.Hg[0])
+	tk.MustExec("analyze table t_batch partition p0")
+	tk.MustQuery("show warnings").CheckNotContain("merge global stats failed")
 }
