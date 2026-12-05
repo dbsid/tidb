@@ -4827,15 +4827,7 @@ func getLatestVersionFromStatsTable(ctx sessionctx.Context, tblInfo *model.Table
 
 	// 3. Not pseudo stats table. Return the max LastUpdateVersion among all Columns and Indices
 	// return statsTbl.LastAnalyzeVersion
-	statsTbl.ForEachColumnImmutable(func(_ int64, col *statistics.Column) bool {
-		version = max(version, col.LastUpdateVersion)
-		return false
-	})
-	statsTbl.ForEachIndexImmutable(func(_ int64, idx *statistics.Index) bool {
-		version = max(version, idx.LastUpdateVersion)
-		return false
-	})
-	return version
+	return statsTbl.MaxColIdxLastUpdateVersion()
 }
 
 // tryBuildCTE considers the input tn as a reference to a CTE and tries to build the logical plan for it like building

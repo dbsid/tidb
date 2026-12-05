@@ -190,6 +190,11 @@ func (l *SimpleLRUCache) Size() int {
 	return int(l.size)
 }
 
+// Capacity gets the configured cache capacity.
+func (l *SimpleLRUCache) Capacity() int {
+	return int(l.capacity)
+}
+
 // Values return all values in cache.
 func (l *SimpleLRUCache) Values() []Value {
 	values := make([]Value, 0, l.cache.Len())

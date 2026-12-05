@@ -40,6 +40,7 @@ go_test(
     deps = [
         "//pkg/statistics",
         "//pkg/statistics/handle/metrics",
+        "//pkg/statistics/handle/types",
         "@com_github_prometheus_client_golang//prometheus/testutil",
         "@com_github_stretchr_testify//require",
     ],

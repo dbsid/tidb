@@ -24,16 +24,21 @@ import (
 	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tidb/pkg/util/rowcodec"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/pingcap/tidb/pkg/util/topsql"
 	topsqlmock "github.com/pingcap/tidb/pkg/util/topsql/collector/mock"
@@ -491,3 +496,53 @@ func (m *mockResourceGroupProvider) Get(ctx context.Context, key []byte, opts ..
 }
 
 var _ rmclient.ResourceGroupProvider = (*mockResourceGroupProvider)(nil)
+
+func TestIsFastPlanExcludesForeignKeys(t *testing.T) {
+	pg := &physicalop.PointGetPlan{}
+	require.True(t, IsFastPlan(pg))
+	require.True(t, IsFastPlan(&physicalop.Update{SelectPlan: pg}))
+	require.True(t, IsFastPlan(&physicalop.Delete{SelectPlan: pg}))
+	require.True(t, IsFastPlan(&physicalop.Insert{Lists: [][]expression.Expression{{}}}))
+
+	require.False(t, IsFastPlan(&physicalop.Update{
+		SelectPlan: pg,
+		FKChecks:   map[int64][]*physicalop.FKCheck{1: {{}}},
+	}))
+	require.False(t, IsFastPlan(&physicalop.Delete{
+		SelectPlan: pg,
+		FKCascades: map[int64][]*physicalop.FKCascade{1: {{}}},
+	}))
+	require.False(t, IsFastPlan(&physicalop.Insert{
+		Lists:    [][]expression.Expression{{}},
+		FKChecks: []*physicalop.FKCheck{{}},
+	}))
+}
+
+func TestPointGetExecutorReopenRestoresPooledRowDecoder(t *testing.T) {
+	sctx := mock.NewContext()
+	ft := types.NewFieldType(mysql.TypeLonglong)
+	colInfo := &model.ColumnInfo{ID: 1, Name: ast.NewCIStr("id"), FieldType: *ft, State: model.StatePublic}
+	tblInfo := &model.TableInfo{ID: 10, Name: ast.NewCIStr("t"), Columns: []*model.ColumnInfo{colInfo}, PKIsHandle: true}
+	schema := expression.NewSchema(&expression.Column{ID: 1, RetType: ft})
+
+	e := &PointGetExecutor{
+		BaseExecutor:   exec.NewBaseExecutor(sctx, schema, 1),
+		tblInfo:        tblInfo,
+		rowDecoderMeta: NewRowDecoderMeta(schema, tblInfo),
+	}
+	e.rowDecoder = pointGetDecoderPool.Get().(*rowcodec.ChunkDecoder)
+	e.pooledRowDecoder = true
+	rowcodec.InitChunkDecoderWithArg(e.rowDecoder, e.rowDecoderMeta, e, pointGetDefVal, sctx.GetSessionVars().Location())
+
+	// Close returns the pooled decoder and sets rowDecoder to nil.
+	require.NoError(t, e.Close())
+	require.Nil(t, e.rowDecoder)
+	require.False(t, e.pooledRowDecoder)
+
+	// Re-entering ensureRowDecoder (called by Open / Next on reopen) must
+	// re-acquire and initialize the decoder without panicking.
+	e.ensureRowDecoder()
+	require.NotNil(t, e.rowDecoder)
+	require.True(t, e.pooledRowDecoder)
+	require.NoError(t, e.Close())
+}

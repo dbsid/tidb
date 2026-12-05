@@ -35,10 +35,12 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -622,4 +624,51 @@ func TestAdvisoryLockSetupFailureReleasesSession(t *testing.T) {
 	lock := &advisoryLock{session: se, ctx: context.Background(), clean: clean}
 	require.ErrorIs(t, lock.GetLock(t.Name(), 1), injectedErr)
 	require.True(t, cleaned, "failed lock setup must return the borrowed session")
+}
+
+func TestTxnManagerDynamicSlowThresholdAndRedact(t *testing.T) {
+	store, dom := CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, store.Close()) }()
+	defer dom.Close()
+
+	seRaw, err := CreateSession4Test(store)
+	require.NoError(t, err)
+	defer seRaw.Close()
+	se := seRaw.(*session)
+	mgr := newTxnManager(se)
+	vars := se.GetSessionVars()
+
+	// 1. Start txn with SlowTxnThreshold = 0; raise threshold mid-txn.
+	// OnTxnEnd must not log stale events or bogus ~292-year durations.
+	vars.SlowTxnThreshold = 0
+	require.NoError(t, mgr.EnterNewTxn(context.Background(), &sessiontxn.EnterNewTxnRequest{
+		Type: sessiontxn.EnterNewTxnDefault,
+	}))
+	require.False(t, mgr.trackingEvents)
+	require.True(t, mgr.enterTxnInstant.IsZero())
+
+	vars.SlowTxnThreshold = 1
+	stmt1 := &ast.SelectStmt{}
+	stmt1.SetText(nil, "select 12345")
+	require.NoError(t, mgr.OnStmtStart(context.Background(), stmt1))
+	require.Empty(t, mgr.events)
+	mgr.OnTxnEnd()
+	require.Empty(t, mgr.events)
+
+	// 2. Start txn with SlowTxnThreshold = 1 and EnableRedactLog = "ON",
+	// then disable redaction before commit. The captured event must preserve
+	// the per-statement redaction mode recorded at OnStmtStart.
+	vars.SlowTxnThreshold = 1
+	vars.EnableRedactLog = "ON"
+	require.NoError(t, mgr.EnterNewTxn(context.Background(), &sessiontxn.EnterNewTxnRequest{
+		Type: sessiontxn.EnterNewTxnDefault,
+	}))
+	require.True(t, mgr.trackingEvents)
+	require.NoError(t, mgr.OnStmtStart(context.Background(), stmt1))
+	require.Len(t, mgr.events, 2)
+	require.Equal(t, "ON", mgr.events[1].redact)
+	vars.EnableRedactLog = "OFF"
+	mgr.OnTxnEnd()
+	require.False(t, mgr.trackingEvents)
+	require.Empty(t, mgr.events)
 }

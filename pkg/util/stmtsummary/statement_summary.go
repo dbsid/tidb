@@ -91,8 +91,7 @@ func (key *StmtDigestKey) Hash() []byte {
 
 // stmtSummaryByDigestMap is a LRU cache that stores statement summaries.
 type stmtSummaryByDigestMap struct {
-	// It's rare to read concurrently, so RWMutex is not needed.
-	sync.Mutex
+	sync.RWMutex
 	summaryMap *kvcache.SimpleLRUCache
 	// beginTimeForCurInterval is the begin time for current summary.
 	beginTimeForCurInterval int64
@@ -133,7 +132,8 @@ type stmtSummaryByDigest struct {
 	stmtType      string
 	normalizedSQL string
 	tableNames    string
-	isInternal    bool
+	isInternal    atomic.Bool
+	peekHits      atomic.Uint64
 	bindingSQL    string
 	bindingDigest string
 }
@@ -317,6 +317,11 @@ type StmtExecInfo struct {
 	PlanCacheUnqualified string
 
 	LazyInfo StmtExecLazyInfo
+
+	// CachedTiKVExecDetails avoids heap-escaping a local util.ExecDetails on every SummaryStmt.
+	CachedTiKVExecDetails util.ExecDetails
+	// cachedKey reuses the digest key buffer on the fast RLock lookup path.
+	cachedKey StmtDigestKey
 }
 
 // StmtExecLazyInfo is the interface about getting lazy information for StmtExecInfo.
@@ -361,6 +366,12 @@ func newStmtSummaryByDigestMap() *stmtSummaryByDigestMap {
 
 // AddStatement adds a statement to StmtSummaryByDigestMap.
 func (ssMap *stmtSummaryByDigestMap) AddStatement(sei *StmtExecInfo) {
+	if !ssMap.Enabled() {
+		return
+	}
+	if sei.IsInternal && !ssMap.EnabledInternal() {
+		return
+	}
 	// All times are counted in seconds.
 	now := time.Now().Unix()
 
@@ -381,64 +392,105 @@ func (ssMap *stmtSummaryByDigestMap) AddStatement(sei *StmtExecInfo) {
 		historySize = ssMap.historySize()
 	}
 
+	groupByUser := ssMap.optGroupByUser.Load()
+	userForKey := ""
+	if groupByUser {
+		userForKey = sei.User
+	}
+	sei.cachedKey.Init(sei.SchemaName, sei.Digest, sei.PrevSQLDigest, sei.PlanDigest, sei.ResourceGroupName, userForKey)
+
+	// Fast path: read-only lookup under RLock when cache is below capacity, the
+	// interval has not rolled over, and the grouping mode has not changed. Every
+	// 64th hit falls through to Lock+Get to refresh LRU recency so hot digests
+	// stay near the head of the LRU before capacity is reached.
+	ssMap.RLock()
+	if ssMap.Enabled() &&
+		(!sei.IsInternal || ssMap.EnabledInternal()) &&
+		ssMap.optGroupByUser.Load() == groupByUser &&
+		ssMap.beginTimeForCurInterval > 0 &&
+		ssMap.beginTimeForCurInterval+intervalSeconds > now &&
+		ssMap.summaryMap.Size() < ssMap.summaryMap.Capacity() {
+		if value, exist := ssMap.summaryMap.Peek(&sei.cachedKey); exist {
+			beginTime := ssMap.beginTimeForCurInterval
+			summary := value.(*stmtSummaryByDigest)
+			if (summary.peekHits.Add(1) & 63) != 0 {
+				if !sei.IsInternal && summary.isInternal.Load() {
+					summary.isInternal.Store(false)
+				}
+				ssMap.RUnlock()
+				summary.add(sei, beginTime, intervalSeconds, historySize)
+				return
+			}
+		}
+	}
+	ssMap.RUnlock()
+
 	key := StmtDigestKeyPool.Get().(*StmtDigestKey)
 
-	var exist bool
+	var (
+		exist     bool
+		beginTime int64
+		summary   *stmtSummaryByDigest
+	)
 
-	// Using a global lock here instead of fine-grained locks because:
-	// 1. The critical sections are very short, making lock overhead potentially higher
-	// than the protected code execution time.
-	// 2. Previous implementation with layered locks reveals significant contention and
-	// poorer performance in benchmarks.
-	// A single coarse-grained lock reduces overall contention and may provide better
-	// performance in this specific case.
 	ssMap.Lock()
-	defer ssMap.Unlock()
 
 	// Decide userForKey under the lock so SetGroupByUser's flag flip + Clear
 	// is atomic w.r.t. AddStatement; otherwise a post-clear insert could land
 	// under the wrong grouping mode.
-	userForKey := ""
+	userForKey = ""
 	if ssMap.optGroupByUser.Load() {
 		userForKey = sei.User
 	}
 	key.Init(sei.SchemaName, sei.Digest, sei.PrevSQLDigest, sei.PlanDigest, sei.ResourceGroupName, userForKey)
 
 	// Check again. Statements could be added before disabling the flag and after Clear().
-	if !ssMap.Enabled() {
-		return
-	}
-	if sei.IsInternal && !ssMap.EnabledInternal() {
+	if !ssMap.Enabled() || (sei.IsInternal && !ssMap.EnabledInternal()) {
+		ssMap.Unlock()
+		StmtDigestKeyPool.Put(key)
 		return
 	}
 
+	metricsDirty := false
 	if ssMap.beginTimeForCurInterval+intervalSeconds <= now {
 		// `beginTimeForCurInterval` is a multiple of intervalSeconds, so that when the interval is a multiple
 		// of 60 (or 600, 1800, 3600, etc), begin time shows 'XX:XX:00', not 'XX:XX:01'~'XX:XX:59'.
 		ssMap.beginTimeForCurInterval = now / intervalSeconds * intervalSeconds
 		ssMap.currentWindowEvictedCount = 0
+		metricsDirty = true
 	}
 
-	beginTime := ssMap.beginTimeForCurInterval
+	beginTime = ssMap.beginTimeForCurInterval
 	var value kvcache.Value
 	value, exist = ssMap.summaryMap.Get(key)
-	var summary *stmtSummaryByDigest
 	if !exist {
-		// Lazy initialize it to release ssMap.mutex ASAP.
-		summary = new(stmtSummaryByDigest)
-		summary.isInternal = sei.IsInternal
+		// Initialize immutable identity fields and history before publication so
+		// concurrent readers and clearHistory() never observe a nil history or
+		// race on digest.
+		summary = &stmtSummaryByDigest{
+			digest:  sei.Digest,
+			history: list.New(),
+		}
+		summary.isInternal.Store(sei.IsInternal)
 		ssMap.summaryMap.Put(key, summary)
+		metricsDirty = true
 	} else {
 		summary = value.(*stmtSummaryByDigest)
-		summary.isInternal = summary.isInternal && sei.IsInternal
+		if !sei.IsInternal && summary.isInternal.Load() {
+			summary.isInternal.Store(false)
+		}
 	}
+	if metricsDirty {
+		ssMap.updateMetricsLocked()
+	}
+	ssMap.Unlock()
+
 	if summary != nil {
 		summary.add(sei, beginTime, intervalSeconds, historySize)
 	}
 	if exist {
 		StmtDigestKeyPool.Put(key)
 	}
-	ssMap.updateMetricsLocked()
 }
 
 // Clear removes all statement summaries.
@@ -468,7 +520,7 @@ func (ssMap *stmtSummaryByDigestMap) clearInternal() {
 		if !ok {
 			continue
 		}
-		if summary.(*stmtSummaryByDigest).isInternal {
+		if summary.(*stmtSummaryByDigest).isInternal.Load() {
 			ssMap.summaryMap.Delete(key)
 		}
 	}
@@ -484,7 +536,7 @@ func (ssMap *stmtSummaryByDigestMap) clearHistory() {
 	for _, value := range values {
 		ssbd := value.(*stmtSummaryByDigest)
 		ssbd.Lock()
-		if ssbd.history.Len() > 0 {
+		if ssbd.initialized && ssbd.history != nil && ssbd.history.Len() > 0 {
 			newHistory := list.New()
 			newHistory.PushBack(ssbd.history.Back().Value)
 			ssbd.history = newHistory
@@ -643,12 +695,16 @@ func (ssbd *stmtSummaryByDigest) init(sei *StmtExecInfo, _ int64, _ int64, _ int
 		planDigest = sei.LazyInfo.GetPlanDigest()
 	}
 	ssbd.schemaName = sei.SchemaName
-	ssbd.digest = sei.Digest
+	if ssbd.digest == "" {
+		ssbd.digest = sei.Digest
+	}
 	ssbd.planDigest = planDigest
 	ssbd.stmtType = sei.StmtCtx.StmtType
 	ssbd.normalizedSQL = formatSQL(sei.NormalizedSQL)
 	ssbd.tableNames = tableNames.String()
-	ssbd.history = list.New()
+	if ssbd.history == nil {
+		ssbd.history = list.New()
+	}
 	ssbd.initialized = true
 	ssbd.bindingSQL, ssbd.bindingDigest = sei.LazyInfo.GetBindingSQLAndDigest()
 }

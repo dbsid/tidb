@@ -22,6 +22,7 @@ import (
 	"math/rand"
 	"reflect"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -643,6 +645,31 @@ func TestUsedStatsInfoForTableWriteToSlowLog(t *testing.T) {
 	out = buf.String()
 	// TblInfo is nil so column/index names fall back to "ID <id>"; order: [index][column]
 	require.Equal(t, "t2:stats_meta_version=10[realtime_count=2000;modify_count=0][ID 1:allLoaded][ID 2:onlyCmsEvicted]", out)
+}
+
+func TestGetResourceGroupTaggerConcurrent(t *testing.T) {
+	sc := stmtctx.NewStmtCtx()
+	sc.InitSQLDigest("select * from t where id = ?", parser.NewDigest([]byte("sql_digest_1")))
+	sc.SetPlanDigest("Point_Get", parser.NewDigest([]byte("plan_digest_1")))
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				tagger := sc.GetResourceGroupTagger()
+				require.NotNil(t, tagger)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Reset must preserve race-free tagger caching across statements.
+	require.True(t, sc.Reset())
+	sc.InitSQLDigest("select * from t where id = ?", parser.NewDigest([]byte("sql_digest_2")))
+	sc.SetPlanDigest("Point_Get", parser.NewDigest([]byte("plan_digest_2")))
+	require.NotNil(t, sc.GetResourceGroupTagger())
 }
 
 func BenchmarkErrCtx(b *testing.B) {

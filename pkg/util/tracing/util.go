@@ -23,6 +23,7 @@ import (
 
 	"github.com/opentracing/basictracer-go"
 	"github.com/opentracing/opentracing-go"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	clienttrace "github.com/tikv/client-go/v2/trace"
@@ -46,6 +47,9 @@ func (cr CallbackRecorder) RecordSpan(sp basictracer.RawSpan) {
 
 // TraceInfo is the information for trace.
 type TraceInfo struct {
+	// CachedSourceStmt is a pre-populated read-only SourceStmt initialized in
+	// ContextWithTraceInfo to avoid per-RPC SourceStmt allocations.
+	CachedSourceStmt *kvrpcpb.SourceStmt `json:"-"`
 	// SessionAlias is the alias of session
 	SessionAlias string `json:"session_alias"`
 	// TraceID is the trace id for every SQL statement
@@ -343,6 +347,24 @@ type Event struct {
 	Category TraceCategory
 }
 
+type noTracingSpanContext interface {
+	HasNoTracingSpan() bool
+}
+
+// HasRegionTracing reports whether StartRegionEx would record anything for ctx
+// via runtime/trace, opentracing, or General trace events. Callers on hot paths
+// can guard expensive region-name construction (such as reflection) with this.
+func HasRegionTracing(ctx context.Context) bool {
+	if trace.IsEnabled() || IsEnabled(General) {
+		return true
+	}
+	if fast, ok := ctx.(noTracingSpanContext); ok && fast.HasNoTracingSpan() {
+		return false
+	}
+	span := opentracing.SpanFromContext(ctx)
+	return span != nil && span.Tracer() != nil
+}
+
 // StartRegionEx returns Region together with the context.
 // Recommended usage is
 //
@@ -393,6 +415,20 @@ func TraceInfoFromContext(ctx context.Context) *TraceInfo {
 func ContextWithTraceInfo(ctx context.Context, info *TraceInfo) context.Context {
 	if info == nil {
 		return ctx
+	}
+	if info.CachedSourceStmt == nil {
+		info.CachedSourceStmt = &kvrpcpb.SourceStmt{
+			ConnectionId: info.ConnectionID,
+			SessionAlias: info.SessionAlias,
+		}
+	} else if info.CachedSourceStmt.ConnectionId != info.ConnectionID || info.CachedSourceStmt.SessionAlias != info.SessionAlias {
+		// Copy into a new TraceInfo instead of mutating a potentially shared one.
+		cp := *info
+		cp.CachedSourceStmt = &kvrpcpb.SourceStmt{
+			ConnectionId: info.ConnectionID,
+			SessionAlias: info.SessionAlias,
+		}
+		info = &cp
 	}
 	return context.WithValue(ctx, sqlTracingCtxKey, info)
 }

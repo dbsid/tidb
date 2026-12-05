@@ -15,10 +15,12 @@
 package cache
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/statistics"
 	handle_metrics "github.com/pingcap/tidb/pkg/statistics/handle/metrics"
+	"github.com/pingcap/tidb/pkg/statistics/handle/types"
 	promtestutils "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -87,7 +89,7 @@ func TestUpdateStatsHealthyMetrics(t *testing.T) {
 	tableSmallTable := newMockTable(t, 6, false, 800, 500, fakeAnalyzeVersion) // healthy = 37.5 -> bucket [0,50)
 	tableHasnotAnalyzedAndSmall := newMockTable(t, 7, false, 800, 500, 0)      // never analyzed and small table -> unneeded analyze
 
-	sc, err := newStatsCache()
+	sc, err := newStatsCache(nil)
 	require.NoError(t, err)
 	defer sc.Close()
 	sc.Update([]*statistics.Table{tableHasnotAnalyzed, tableLowHealthy, tableMidHealthy, tableHighHealthy, tablePerfect, tablePseudo, tableSmallTable, tableHasnotAnalyzedAndSmall}, nil, false)
@@ -134,4 +136,65 @@ func resetHealthyGauges() {
 	for _, gauge := range handle_metrics.StatsHealthyGauges {
 		gauge.Set(0)
 	}
+}
+
+func TestStatsCacheEpochMonotonicAndConcurrentReplace(t *testing.T) {
+	scRaw, err := NewStatsCacheImpl(nil)
+	require.NoError(t, err)
+	sc := scRaw.(*StatsCacheImpl)
+	defer sc.Close()
+
+	prev := sc.StatsCacheEpoch()
+	require.Greater(t, prev, uint64(0))
+
+	// Put + SetStatsCacheCapacity + Clear must keep StatsCacheEpoch strictly increasing
+	// with no ABA drop when the underlying LFU cache is replaced after evictions.
+	tbl1 := newMockTable(t, 101, false, 1000, 10, 1)
+	sc.Put(101, tbl1)
+	e1 := sc.StatsCacheEpoch()
+	require.Greater(t, e1, prev)
+
+	sc.SetStatsCacheCapacity(1)
+	e2 := sc.StatsCacheEpoch()
+	require.Greater(t, e2, e1)
+
+	sc.Clear()
+	e3 := sc.StatsCacheEpoch()
+	require.Greater(t, e3, e2)
+
+	// Replace with another StatsCacheImpl and verify evictions on the replacement
+	// continue advancing sc's monotonic epoch.
+	otherRaw, err := NewStatsCacheImpl(nil)
+	require.NoError(t, err)
+	sc.Replace(otherRaw)
+	e4 := sc.StatsCacheEpoch()
+	require.Greater(t, e4, e3)
+
+	sc.SetStatsCacheCapacity(1024 * 1024)
+	e5 := sc.StatsCacheEpoch()
+	require.Greater(t, e5, e4)
+
+	// Concurrent UpdateStatsCache / Put / Clear / StatsCacheEpoch / Get must be race-free.
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			for i := range 50 {
+				tbl := newMockTable(t, id*100+int64(i), false, 100, 1, uint64(i+1))
+				sc.UpdateStatsCache(types.CacheUpdate{Updated: []*statistics.Table{tbl}})
+				_, _ = sc.Get(tbl.PhysicalID)
+				_ = sc.StatsCacheEpoch()
+			}
+		}(int64(g + 1))
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			sc.Clear()
+		}
+	}()
+	wg.Wait()
+	require.Greater(t, sc.StatsCacheEpoch(), e5)
 }
