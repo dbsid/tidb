@@ -61,6 +61,122 @@ pub type CompareFunc =
 /// every comparison.
 pub type ColumnCompareFunc = Box<dyn Fn(&Column, usize, &Column, usize) -> Ordering + Send + Sync>;
 
+/// Allocation-free, non-virtual column comparator mirroring [`get_column_compare_func`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColumnComparator {
+    /// Signed integer column.
+    Int64,
+    /// Unsigned integer column.
+    Uint64,
+    /// `FLOAT` column.
+    Float32,
+    /// `DOUBLE` column.
+    Float64,
+    /// Variable-width string/blob column under its collation.
+    String(Collator),
+    /// `DATE` / `DATETIME` / `TIMESTAMP` column.
+    Time,
+    /// `TIME` duration column.
+    Duration,
+    /// `DECIMAL` column.
+    Decimal,
+    /// `ENUM` / `SET` name+value column.
+    NameValue,
+    /// `BIT` column.
+    Bit,
+    /// `JSON` column.
+    Json,
+    /// `VECTOR` float32 column.
+    VectorFloat32,
+    /// Always-NULL column.
+    Null,
+}
+
+impl ColumnComparator {
+    /// Compares `left[left_row]` against `right[right_row]`.
+    #[inline]
+    #[must_use]
+    pub fn compare(self, left: &Column, left_row: usize, right: &Column, right_row: usize) -> Ordering {
+        match self {
+            Self::Int64 => column_null_order(left, left_row, right, right_row)
+                .unwrap_or_else(|| left.get_int64(left_row).cmp(&right.get_int64(right_row))),
+            Self::Uint64 => column_null_order(left, left_row, right, right_row)
+                .unwrap_or_else(|| left.get_uint64(left_row).cmp(&right.get_uint64(right_row))),
+            Self::Float32 => column_null_order(left, left_row, right, right_row).unwrap_or_else(|| {
+                cmp_float(
+                    f64::from(left.get_float32(left_row)),
+                    f64::from(right.get_float32(right_row)),
+                )
+            }),
+            Self::Float64 => column_null_order(left, left_row, right, right_row).unwrap_or_else(|| {
+                cmp_float(left.get_float64(left_row), right.get_float64(right_row))
+            }),
+            Self::String(collator) => column_null_order(left, left_row, right, right_row)
+                .unwrap_or_else(|| compare_column_strings(collator, left, left_row, right, right_row)),
+            Self::Time => column_null_order(left, left_row, right, right_row)
+                .unwrap_or_else(|| left.get_time(left_row).compare(right.get_time(right_row))),
+            Self::Duration => column_null_order(left, left_row, right, right_row).unwrap_or_else(|| {
+                left.get_duration(left_row, 0)
+                    .nanoseconds()
+                    .cmp(&right.get_duration(right_row, 0).nanoseconds())
+            }),
+            Self::Decimal => cmp_my_decimal_column(left, left_row, right, right_row),
+            Self::NameValue => cmp_name_value_column(left, left_row, right, right_row),
+            Self::Bit => cmp_bit_column(left, left_row, right, right_row),
+            Self::Json => {
+                if let Some(order) = cmp_borrowed_json(left, left_row, right, right_row) {
+                    return order;
+                }
+                column_null_order(left, left_row, right, right_row).unwrap_or_else(|| {
+                    compare_binary_json(&left.get_json(left_row), &right.get_json(right_row))
+                })
+            }
+            Self::VectorFloat32 => cmp_vector_column(left, left_row, right, right_row),
+            Self::Null => Ordering::Equal,
+        }
+    }
+}
+
+/// Compiles an allocation-free [`ColumnComparator`] for `field_type`.
+#[must_use]
+pub fn get_column_comparator(field_type: &FieldType) -> Option<ColumnComparator> {
+    let cmp = match field_type.code() {
+        FieldTypeCode::Tiny
+        | FieldTypeCode::Short
+        | FieldTypeCode::Int24
+        | FieldTypeCode::Long
+        | FieldTypeCode::LongLong
+        | FieldTypeCode::Year => {
+            if field_type.is_unsigned() {
+                ColumnComparator::Uint64
+            } else {
+                ColumnComparator::Int64
+            }
+        }
+        FieldTypeCode::Float => ColumnComparator::Float32,
+        FieldTypeCode::Double => ColumnComparator::Float64,
+        FieldTypeCode::String
+        | FieldTypeCode::VarString
+        | FieldTypeCode::Varchar
+        | FieldTypeCode::Blob
+        | FieldTypeCode::TinyBlob
+        | FieldTypeCode::MediumBlob
+        | FieldTypeCode::LongBlob => ColumnComparator::String(get_collator(field_type.collation_name())),
+        FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp => {
+            ColumnComparator::Time
+        }
+        FieldTypeCode::Duration => ColumnComparator::Duration,
+        FieldTypeCode::NewDecimal => ColumnComparator::Decimal,
+        FieldTypeCode::Set | FieldTypeCode::Enum => ColumnComparator::NameValue,
+        FieldTypeCode::Bit => ColumnComparator::Bit,
+        FieldTypeCode::Json => ColumnComparator::Json,
+        FieldTypeCode::VectorFloat32 => ColumnComparator::VectorFloat32,
+        FieldTypeCode::Null => ColumnComparator::Null,
+        _ => return None,
+    };
+    Some(cmp)
+}
+
 /// Compares two non-NULL variable-width string cells in already borrowed columns.
 #[inline]
 pub fn compare_column_strings(

@@ -1028,9 +1028,23 @@ impl Column {
     }
 
     /// Borrows variable-width bytes after the caller has checked the null bit.
+    /// Zero-copy slice borrow for one non-null variable-length cell when the
+    /// column's byte storage is not behind a shared RwLock.
     #[inline]
-    pub(crate) fn borrow_nonnull_var_cell(&self, row: usize) -> Option<&[u8]> {
+    pub fn borrow_nonnull_var_cell(&self, row: usize) -> Option<&[u8]> {
         self.data.try_borrow()?.get(self.var_byte_range(row))
+    }
+
+    /// Zero-copy borrow of the full backing byte slice when unshared.
+    #[inline]
+    pub fn borrow_var_data(&self) -> Option<&[u8]> {
+        self.data.try_borrow()
+    }
+
+    /// Slices `data` (obtained from [`Self::borrow_var_data`]) to `row_id`'s cell.
+    #[inline]
+    pub fn slice_var_cell<'a>(&self, data: &'a [u8], row_id: usize) -> &'a [u8] {
+        &data[self.var_byte_range(row_id)]
     }
 
     #[inline]

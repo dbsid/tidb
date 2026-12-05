@@ -483,6 +483,11 @@ impl Chunk {
         self.sel = sel;
     }
 
+    /// Takes the installed selection vector, leaving `None` in its place.
+    pub fn take_sel(&mut self) -> Option<Vec<usize>> {
+        self.sel.take()
+    }
+
     /// Go `SwapColumns`: swap only selection, column ownership, and virtual
     /// row count. Capacity, required rows, and incomplete state belong to the
     /// receiving chunk and deliberately remain in place.
@@ -918,6 +923,38 @@ impl Chunk {
 
     fn append_cell_between(destination: &mut ColumnSlot, source: &ColumnSlot, row: usize) {
         destination.append_cell_from(source, row);
+    }
+
+    /// Pre-reserves variable-length column storage for appending up to `rows`
+    /// rows from `src`, eliminating repeated reallocations on wide string rows.
+    pub fn reserve_var_bytes_from(&mut self, src: &Chunk, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        let src_rows = src.num_rows();
+        if src_rows == 0 {
+            return;
+        }
+        let col_count = self.num_cols().min(src.num_cols());
+        for col_idx in 0..col_count {
+            let src_col = src.column(col_idx);
+            if src_col.is_fixed() {
+                continue;
+            }
+            let src_data_len = src_col.data.len();
+            if src_data_len == 0 {
+                continue;
+            }
+            let est_bytes = if rows >= src_rows {
+                src_data_len
+            } else {
+                src_data_len.saturating_mul(rows) / src_rows
+            };
+            drop(src_col);
+            let mut dst_col = self.column_mut(col_idx);
+            let bitmap_delta = dst_col.calculate_len_delta_for_append_cell_n_times_for_null_bit_map(rows);
+            dst_col.reserve(bitmap_delta, est_bytes, rows);
+        }
     }
 
     /// Go `AppendRow`: append a whole row (from another chunk) to this chunk.

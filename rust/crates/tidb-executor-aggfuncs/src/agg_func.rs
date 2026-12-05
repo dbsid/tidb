@@ -139,6 +139,22 @@ pub trait AggFunc: Send + Sync {
 
     /// Go's duck-typed `SetTruncated` of a `GROUP_CONCAT`.
     fn set_truncated(&mut self, _t: std::sync::Arc<std::sync::atomic::AtomicI32>) {}
+
+    /// If this aggregate function is a simple `FirstRow` reading a direct input
+    /// column (`in_col`) and writing to `out_ordinal` without type conversion,
+    /// returns `(in_col, out_ordinal, kind)`.
+    fn direct_first_row_col(&self) -> Option<(usize, usize, DirectFirstRowKind)> {
+        None
+    }
+}
+
+/// Column storage kind for a direct `FirstRow` column pass-through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectFirstRowKind {
+    /// Directly copied `i64` integer column.
+    Int,
+    /// Directly copied variable-width string/bytes column.
+    String,
 }
 
 /// Go `AggPartialResultMapper`: each group key's partial results.
@@ -179,6 +195,23 @@ impl BaseAggFunc {
             | FieldTypeCode::Long | FieldTypeCode::LongLong | FieldTypeCode::Year => {
                 usize::try_from(column.index).ok()
             }
+            _ => None,
+        }
+    }
+
+    /// Returns the first argument's column index for a directly stored string/bytes column.
+    pub(crate) fn string_column_index(&self) -> Option<usize> {
+        let Expression::Column(column) = self.args.first()? else {
+            return None;
+        };
+        match column.ret_type.as_ref()?.code() {
+            FieldTypeCode::String
+            | FieldTypeCode::Varchar
+            | FieldTypeCode::VarString
+            | FieldTypeCode::TinyBlob
+            | FieldTypeCode::MediumBlob
+            | FieldTypeCode::LongBlob
+            | FieldTypeCode::Blob => usize::try_from(column.index).ok(),
             _ => None,
         }
     }

@@ -25,7 +25,7 @@ use tidb_datatype::{Datum, MyDecimal, MAX_DECIMAL_SCALE, MYDECIMAL_STRUCT_SIZE};
 use tidb_driver_error::ExecError;
 use tidb_serialization as util;
 
-use crate::agg_func::{append_rounded_decimal, deserialize_partial_result_common, deserialize_typed_partial_results, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, PartialResultString};
+use crate::agg_func::{append_rounded_decimal, deserialize_partial_result_common, deserialize_typed_partial_results, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, DirectFirstRowKind, PartialResult, PartialResultString};
 use crate::func_sum::eval_my_decimal;
 use crate::spill_serialize_helper::SerializeHelper;
 
@@ -266,6 +266,18 @@ impl AggFunc for FirstRow {
             let Some(&row) = rows_in_group.first() else {
                 return Ok(0);
             };
+            if let Some(col_idx) = self.base.string_column_index() {
+                if row.is_null(col_idx) {
+                    p.val = PartialResultString::default();
+                    p.is_null = true;
+                    p.got_first_row = true;
+                    return Ok(0);
+                }
+                p.val = PartialResultString::from_slice(&row.get_bytes(col_idx));
+                p.is_null = false;
+                p.got_first_row = true;
+                return Ok(p.val.len() as i64);
+            }
             let input = self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)?;
             p.val = PartialResultString::from_slice(input.go_bytes());
             p.is_null = input.is_null();
@@ -450,5 +462,19 @@ impl AggFunc for FirstRow {
             let state = helper.read_row(|pab| self.decode(pab))?;
             Some((Box::new(state), self.kind.size()))
         })
+    }
+
+    fn direct_first_row_col(&self) -> Option<(usize, usize, DirectFirstRowKind)> {
+        match self.kind {
+            FirstRowKind::String => self
+                .base
+                .string_column_index()
+                .map(|in_col| (in_col, self.base.ordinal, DirectFirstRowKind::String)),
+            FirstRowKind::Int => self
+                .base
+                .integer_column_index()
+                .map(|in_col| (in_col, self.base.ordinal, DirectFirstRowKind::Int)),
+            _ => None,
+        }
     }
 }

@@ -595,6 +595,30 @@ where
         }
     }
 
+    /// Looks up `key` by borrowed form, inserting `make_value()` (and owning
+    /// `key` via `make_key`) only on a miss, returning `(&mut V, delta, inserted)`.
+    pub fn get_or_insert_with_borrowed<Q>(
+        &mut self,
+        key: &Q,
+        make_key: impl FnOnce() -> K,
+        make_value: impl FnOnce() -> V,
+    ) -> (&mut V, i64, bool)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let hash = self.map.hasher().hash_one(key);
+        let next_len = self.map.len() + 1;
+        match self.map.raw_entry_mut().from_key_hashed_nocheck(hash, key) {
+            RawEntryMut::Occupied(entry) => (entry.into_mut(), 0, false),
+            RawEntryMut::Vacant(entry) => {
+                let (_, val) = entry.insert_hashed_nocheck(hash, make_key(), make_value());
+                let delta = self.usage.after_insert(next_len);
+                (val, delta, true)
+            }
+        }
+    }
+
     /// Inserts or replaces a value and reports allocation delta and insertion.
     pub fn set_ext(&mut self, key: K, value: V) -> (i64, bool) {
         let used = self.map.len();

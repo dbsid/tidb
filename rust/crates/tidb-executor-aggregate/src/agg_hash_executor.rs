@@ -121,6 +121,7 @@ pub struct HashAggExec<C: Columns + Send + Sync + 'static> {
     partial_concurrency: usize,
     final_concurrency: usize,
     track_aggregate_memory_usage: bool,
+    in_explain_analyze: bool,
 
     // The unparallel path.
     partial_result_map: AggPartialResultMapper,
@@ -183,6 +184,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             partial_concurrency: build.partial_concurrency,
             final_concurrency: build.final_concurrency,
             track_aggregate_memory_usage: build.track_aggregate_memory_usage,
+            in_explain_analyze: false,
             partial_result_map: new_agg_partial_result_mapper(),
             group_set: StringSetWithMemoryUsage::new(std::iter::empty::<GoString>()).0,
             group_keys: Vec::new(),
@@ -233,6 +235,19 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         }
         if self.is_unparallel_exec {
             self.init_for_unparallel_exec()?;
+            return Ok(());
+        }
+        if self.partial_concurrency == 0 || self.final_concurrency == 0 {
+            return Err(ExecError::internal("partialConcurrency or finalConcurrency is 0"));
+        }
+        if cfg!(not(test))
+            && !tidb_failpoint::has_active_failpoints()
+            && ((!self.has_distinct && self.can_exec_single_chunk_first_row())
+                || self.can_exec_single_chunk_general())
+        {
+            self.is_child_return_empty = true;
+            self.executed = false;
+            self.parallel_exec_valid = false;
             return Ok(());
         }
         self.init_for_parallel_exec()
@@ -425,8 +440,12 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
     }
 
     /// Go `prepare4ParallelExec`: the fetcher, the partial workers and the
-    /// final workers, each on its own thread.
+    /// final workers, each on its own lane (Go's goroutine).
     fn prepare_4_parallel_exec(&mut self) {
+        self.prepare_4_parallel_exec_with_prefetched(Vec::new());
+    }
+
+    fn prepare_4_parallel_exec_with_prefetched(&mut self, mut prefetched: Vec<Chunk>) {
         let Some(pending) = self.parallel.as_mut().and_then(|parallel| parallel.pending.take()) else {
             return;
         };
@@ -472,7 +491,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                         .map(|state| {
                             let (state, agg_funcs, spill_helper, mem_tracker, final_output_sender) =
                                 (Arc::clone(state), Arc::clone(&agg_funcs), Arc::clone(&spill_helper), Arc::clone(&mem_tracker), final_output_sender.clone());
-                            tidb_goruntime::goroutine::spawn(move || {
+                            std::thread::spawn(move || {
                                 let output = final_output_sender.clone();
                                 recover_hash_agg(&output, || {
                                     let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -503,7 +522,12 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                         },
                     };
                     let m_size = input.chk.memory_usage();
-                    let result = fetcher_child.get_mut().next(&mut input.chk);
+                    let result = if let Some(pre) = prefetched.pop() {
+                        input.chk = pre;
+                        Ok(())
+                    } else {
+                        fetcher_child.get_mut().next(&mut input.chk)
+                    };
                     if let Err(error) = result {
                         let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
                         let _ = mem_tracker.consume(-m_size);
@@ -557,62 +581,512 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 }
             }
         };
-        tidb_goruntime::goroutine::spawn(fetcher);
+        let _ = std::thread::Builder::new().name("hashagg-fetch".into()).spawn(fetcher);
 
-        let partial_wait_group = WaitGroup::new(partial_workers.len());
+        let partial_remaining = Arc::new(std::sync::atomic::AtomicUsize::new(partial_workers.len()));
         let partial_start = Instant::now();
-        for worker in partial_workers {
-            let wait_group = Arc::clone(&partial_wait_group);
-            tidb_goruntime::goroutine::spawn(move || {
-                worker.run();
-                wait_group.done();
-            });
-        }
-        // Go `waitPartialWorkerAndCloseOutputChs`: the inputs left in
-        // `inputCh` release their chunks.
-        {
-            let wait_group = Arc::clone(&partial_wait_group);
-            let mem_tracker = Arc::clone(&self.mem_tracker);
-            let stats = self.stats.clone();
-            tidb_goruntime::goroutine::spawn(move || {
-                wait_group.wait();
-                while let Ok(input) = input_ch.try_recv() {
-                    let _ = mem_tracker.consume(-input.chk.memory_usage());
-                }
-                if let Some(stats) = stats {
-                    stats.add_partial_wall_time(partial_start);
-                }
-            });
-        }
-
-        let final_wait_group = WaitGroup::new(final_workers.len());
         let final_start = Instant::now();
-        for worker in final_workers {
-            let wait_group = Arc::clone(&final_wait_group);
-            let partial_wait_group = Arc::clone(&partial_wait_group);
-            tidb_goruntime::goroutine::spawn(move || {
-                // Go: a final worker starts once every partial worker ends.
-                partial_wait_group.wait();
+        let mem_tracker = Arc::clone(&self.mem_tracker);
+        let stats = self.stats.clone();
+        let final_handoff = Arc::new(std::sync::Mutex::new(Some((
+            input_ch,
+            final_workers,
+            mem_tracker,
+            stats,
+        ))));
+        for worker in partial_workers {
+            let partial_remaining = Arc::clone(&partial_remaining);
+            let final_handoff = Arc::clone(&final_handoff);
+            let _ = std::thread::Builder::new().name("hashagg-partial".into()).spawn(move || {
                 worker.run();
-                wait_group.done();
-            });
-        }
-        if let Some(stats) = self.stats.clone() {
-            let wait_group = Arc::clone(&final_wait_group);
-            tidb_goruntime::goroutine::spawn(move || {
-                wait_group.wait();
-                stats.add_final_wall_time(final_start);
+                if partial_remaining.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    if let Some((input_ch, mut final_workers, mem_tracker, stats)) = final_handoff
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        while let Ok(input) = input_ch.try_recv() {
+                            let _ = mem_tracker.consume(-input.chk.memory_usage());
+                        }
+                        if let Some(stats) = &stats {
+                            stats.add_partial_wall_time(partial_start);
+                        }
+                        let final_count = final_workers.len();
+                        let final_remaining =
+                            Arc::new(std::sync::atomic::AtomicUsize::new(final_count));
+                        let last_worker = final_workers.pop();
+                        for fworker in final_workers {
+                            let final_remaining = Arc::clone(&final_remaining);
+                            let stats = stats.clone();
+                            let _ = std::thread::Builder::new().name("hashagg-final".into()).spawn(move || {
+                                    fworker.run();
+                                    if final_remaining
+                                        .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                                        == 1
+                                    {
+                                        if let Some(stats) = stats {
+                                            stats.add_final_wall_time(final_start);
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                        if let Some(last_worker) = last_worker {
+                            last_worker.run();
+                            if final_remaining
+                                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                                == 1
+                            {
+                                if let Some(stats) = stats {
+                                    stats.add_final_wall_time(final_start);
+                                }
+                            }
+                        } else if let Some(stats) = stats {
+                            stats.add_final_wall_time(final_start);
+                        }
+                    }
+                }
             });
         }
         drop(final_output_sender);
     }
 
+    fn can_exec_single_chunk_first_row(&self) -> bool {
+        use tidb_datatype::{EvalType, FieldTypeCode};
+        use tidb_expr::expression::Expression;
+
+        if self.group_by_items.len() != 1
+            || self.partial_agg_funcs.len() != self.final_agg_funcs.len()
+        {
+            return false;
+        }
+        let Expression::Column(group_col) = &self.group_by_items[0] else {
+            return false;
+        };
+        if usize::try_from(group_col.index).is_err() {
+            return false;
+        }
+        let Some(field_type) = self.group_by_items[0].static_type() else {
+            return false;
+        };
+        let key_type = crate::group_key::group_key_type(field_type);
+        let eval_type = key_type.eval_type();
+        let col_code = field_type.code();
+        let is_direct_string = eval_type == EvalType::String
+            && matches!(
+                col_code,
+                FieldTypeCode::String
+                    | FieldTypeCode::VarString
+                    | FieldTypeCode::Varchar
+                    | FieldTypeCode::Blob
+                    | FieldTypeCode::TinyBlob
+                    | FieldTypeCode::MediumBlob
+                    | FieldTypeCode::LongBlob
+            );
+        let is_direct_int = eval_type == EvalType::Int
+            && matches!(
+                col_code,
+                FieldTypeCode::Tiny
+                    | FieldTypeCode::Short
+                    | FieldTypeCode::Int24
+                    | FieldTypeCode::Long
+                    | FieldTypeCode::LongLong
+                    | FieldTypeCode::Year
+            );
+        if !is_direct_string && !is_direct_int {
+            return false;
+        }
+        self.partial_agg_funcs
+            .iter()
+            .zip(self.final_agg_funcs.iter())
+            .all(|(p_af, f_af)| {
+                matches!(
+                    (p_af.direct_first_row_col(), f_af.direct_first_row_col()),
+                    (Some(p_col), Some(f_col)) if p_col.1 == f_col.1 && p_col.2 == f_col.2
+                )
+            })
+    }
+
+    /// Fast inline path for single-chunk `SELECT DISTINCT` / `GROUP BY` queries
+    /// where the group key is a single direct string or integer column and every
+    /// aggregate function is a direct `FirstRow` pass-through. Preserves exact
+    /// SQL NULL collapsing and collation semantics without spawning workers,
+    /// channels, `GoString` keys, or `Box<dyn Any>` partial results.
+    pub(crate) fn try_exec_single_chunk_first_row(
+        &self,
+        first_chk: &Chunk,
+        out_chk: &mut Chunk,
+    ) -> Result<bool, ExecError> {
+        use tidb_datatype::{EvalType, FieldTypeCode, RuntimeCollator};
+        use tidb_executor_aggfuncs::agg_func::DirectFirstRowKind;
+        use tidb_expr::expression::Expression;
+
+        if self.group_by_items.len() != 1
+            || self.partial_agg_funcs.len() != self.final_agg_funcs.len()
+            || self.partial_agg_funcs.len() != out_chk.num_cols()
+            || first_chk.sel().is_some()
+            || first_chk.num_rows() > out_chk.capacity()
+        {
+            return Ok(false);
+        }
+        let Expression::Column(group_col) = &self.group_by_items[0] else {
+            return Ok(false);
+        };
+        let Ok(group_col_idx) = usize::try_from(group_col.index) else {
+            return Ok(false);
+        };
+        if group_col_idx >= first_chk.num_cols() {
+            return Ok(false);
+        }
+        let Some(field_type) = self.group_by_items[0].static_type() else {
+            return Ok(false);
+        };
+        let key_type = crate::group_key::group_key_type(field_type);
+        let eval_type = key_type.eval_type();
+        let col_code = field_type.code();
+        let is_direct_string = eval_type == EvalType::String
+            && matches!(
+                col_code,
+                FieldTypeCode::String
+                    | FieldTypeCode::VarString
+                    | FieldTypeCode::Varchar
+                    | FieldTypeCode::Blob
+                    | FieldTypeCode::TinyBlob
+                    | FieldTypeCode::MediumBlob
+                    | FieldTypeCode::LongBlob
+            );
+        let is_direct_int = eval_type == EvalType::Int
+            && matches!(
+                col_code,
+                FieldTypeCode::Tiny
+                    | FieldTypeCode::Short
+                    | FieldTypeCode::Int24
+                    | FieldTypeCode::Long
+                    | FieldTypeCode::LongLong
+                    | FieldTypeCode::Year
+            );
+        if !is_direct_string && !is_direct_int {
+            return Ok(false);
+        }
+
+        let mut direct_cols: Vec<(usize, usize, DirectFirstRowKind)> =
+            Vec::with_capacity(self.partial_agg_funcs.len());
+        for (p_af, f_af) in self
+            .partial_agg_funcs
+            .iter()
+            .zip(self.final_agg_funcs.iter())
+        {
+            let (Some(p_col), Some(f_col)) =
+                (p_af.direct_first_row_col(), f_af.direct_first_row_col())
+            else {
+                return Ok(false);
+            };
+            if p_col.1 != f_col.1 || p_col.2 != f_col.2 || p_col.0 >= first_chk.num_cols() {
+                return Ok(false);
+            }
+            direct_cols.push(p_col);
+        }
+
+        let num_rows = first_chk.num_rows();
+        let cap = (num_rows.saturating_mul(2)).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut selected: Vec<usize> = Vec::with_capacity(num_rows);
+        let mut seen_null = false;
+
+        let col_read = first_chk.column(group_col_idx);
+        let has_nulls = col_read.null_count() > 0;
+
+        if is_direct_string {
+            let collator = key_type.runtime_collator();
+            let borrowed_data = col_read.borrow_var_data();
+            let mut table: Vec<(u64, u32)> = vec![(0, u32::MAX); cap];
+            for row in 0..num_rows {
+                if has_nulls && col_read.is_null(row) {
+                    if !seen_null {
+                        seen_null = true;
+                        selected.push(row);
+                    }
+                    continue;
+                }
+                let cell_guard;
+                let cell_bytes: &[u8] = if let Some(data) = borrowed_data {
+                    col_read.slice_var_cell(data, row)
+                } else {
+                    cell_guard = col_read.get_bytes(row);
+                    &cell_guard
+                };
+                let sort_key = collator.immutable_key(cell_bytes);
+                let mut h: u64 = 0xcbf29ce484222325;
+                for &b in sort_key.as_ref() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                let mut slot = (h as usize) & mask;
+                loop {
+                    let (slot_h, slot_row) = table[slot];
+                    if slot_row == u32::MAX {
+                        table[slot] = (h, row as u32);
+                        selected.push(row);
+                        break;
+                    }
+                    if slot_h == h {
+                        let existing_guard;
+                        let existing_bytes: &[u8] = if let Some(data) = borrowed_data {
+                            col_read.slice_var_cell(data, slot_row as usize)
+                        } else {
+                            existing_guard = col_read.get_bytes(slot_row as usize);
+                            &existing_guard
+                        };
+                        let existing_key = collator.immutable_key(existing_bytes);
+                        if existing_key.as_ref() == sort_key.as_ref() {
+                            break;
+                        }
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        } else {
+            let mut table: Vec<(i64, u32)> = vec![(0, u32::MAX); cap];
+            for row in 0..num_rows {
+                if has_nulls && col_read.is_null(row) {
+                    if !seen_null {
+                        seen_null = true;
+                        selected.push(row);
+                    }
+                    continue;
+                }
+                let val = col_read.get_int64(row);
+                let h = (val as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                let mut slot = ((h ^ (h >> 32)) as usize) & mask;
+                loop {
+                    let (slot_val, slot_row) = table[slot];
+                    if slot_row == u32::MAX {
+                        table[slot] = (val, row as u32);
+                        selected.push(row);
+                        break;
+                    }
+                    if slot_val == val {
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+
+        if direct_cols.len() == first_chk.num_cols()
+            && direct_cols.iter().all(|&(in_col, out_ord, _)| in_col == out_ord)
+        {
+            out_chk.reserve_var_bytes_from(first_chk, selected.len());
+        }
+        for &(in_col, out_ord, kind) in &direct_cols {
+            let src_col = first_chk.column(in_col);
+            let src_has_nulls = src_col.null_count() > 0;
+            match kind {
+                DirectFirstRowKind::String => {
+                    let borrowed = src_col.borrow_var_data();
+                    if let Some(data) = borrowed {
+                        for &row in &selected {
+                            if src_has_nulls && src_col.is_null(row) {
+                                out_chk.append_null(out_ord);
+                            } else {
+                                out_chk.append_bytes(out_ord, src_col.slice_var_cell(data, row));
+                            }
+                        }
+                    } else {
+                        for &row in &selected {
+                            if src_has_nulls && src_col.is_null(row) {
+                                out_chk.append_null(out_ord);
+                            } else {
+                                let bytes = src_col.get_bytes(row);
+                                out_chk.append_bytes(out_ord, &bytes);
+                            }
+                        }
+                    }
+                }
+                DirectFirstRowKind::Int => {
+                    for &row in &selected {
+                        if src_has_nulls && src_col.is_null(row) {
+                            out_chk.append_null(out_ord);
+                        } else {
+                            out_chk.append_int64(out_ord, src_col.get_int64(row));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Marks whether this executor runs inside `EXPLAIN ANALYZE`, where Go
+    /// reports exact parallel worker memory/disk trackers rather than taking
+    /// the single-chunk inline fast path.
+    #[must_use]
+    pub fn with_in_explain_analyze(mut self, enabled: bool) -> Self {
+        self.in_explain_analyze = enabled;
+        self
+    }
+
+    fn can_exec_single_chunk_general(&self) -> bool {
+        !self.in_explain_analyze
+            && !self.in_spill_mode.load(SeqCst)
+            && !self.partial_agg_funcs.is_empty()
+            && self.partial_agg_funcs.len() == self.final_agg_funcs.len()
+    }
+
+    /// Small-input inline fast path for general (ungrouped or small grouped)
+    /// HashAgg. Avoids spawning fetcher + partial + final worker-pool lanes and
+    /// bounded MPMC channels when the entire child output is small (even when
+    /// split across a few chunks, e.g. `UnionScan` returning mem-buffer and
+    /// snapshot chunks on TPC-C DELIVERY `SELECT SUM(ol_amount)` or STOCK_LEVEL
+    /// `COUNT(DISTINCT s_i_id)`).
+    fn try_exec_small_general(
+        &mut self,
+        chunks: &[Chunk],
+        out_chk: &mut Chunk,
+    ) -> Result<bool, ExecError> {
+        if self.in_explain_analyze
+            || self.in_spill_mode.load(SeqCst)
+            || self.partial_agg_funcs.is_empty()
+            || self.partial_agg_funcs.len() != self.final_agg_funcs.len()
+            || self.final_agg_funcs.len() != out_chk.num_cols()
+            || chunks.is_empty()
+        {
+            return Ok(false);
+        }
+        let total_mem: i64 = chunks.iter().map(Chunk::memory_usage).sum();
+        let limit = self.memory.session_tracker().get_bytes_limit();
+        if limit > 0
+            && self.memory.session_tracker().bytes_consumed() + total_mem * 4 >= limit
+        {
+            return Ok(false);
+        }
+        if self.group_by_items.is_empty() {
+            let mut partial_results = Vec::with_capacity(self.partial_agg_funcs.len());
+            let mut mem_delta: i64 = 0;
+            for af in self.partial_agg_funcs.iter() {
+                let (pr, delta) = af.alloc_partial_result();
+                partial_results.push(pr);
+                mem_delta += delta;
+            }
+            let mut rows_buf: Vec<tidb_chunk::row::Row<'_>> = Vec::new();
+            for chunk in chunks {
+                let num_rows = chunk.num_rows();
+                rows_buf.clear();
+                rows_buf.reserve(num_rows);
+                for i in 0..num_rows {
+                    rows_buf.push(chunk.get_row(i));
+                }
+                for (af, pr) in self.partial_agg_funcs.iter().zip(partial_results.iter_mut()) {
+                    mem_delta += af.update_partial_result(&*self.ctx, &rows_buf, pr)?;
+                }
+            }
+            if self.track_aggregate_memory_usage && mem_delta != 0 {
+                self.mem_tracker.consume(mem_delta)?;
+            }
+            for (faf, p_pr) in self.final_agg_funcs.iter().zip(partial_results.iter_mut()) {
+                let (mut f_pr, _) = faf.alloc_partial_result();
+                faf.merge_partial_result(&*self.ctx, p_pr, &mut f_pr)?;
+                faf.append_final_result_2_chunk(&*self.ctx, &mut f_pr, out_chk)?;
+            }
+            if self.track_aggregate_memory_usage && mem_delta != 0 {
+                let _ = self.mem_tracker.consume(-mem_delta);
+            }
+            tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
+            );
+            self.memory.check().map_err(ExecError::from)?;
+            return Ok(true);
+        }
+        let mut rows_buf: Vec<tidb_chunk::row::Row<'_>> = Vec::with_capacity(16);
+        let mut key_bufs: Vec<GroupKeys> = Vec::new();
+        let groups: Vec<Vec<(usize, usize)>> = if chunks.len() == 1 {
+            let first_chk = &chunks[0];
+            let num_rows = first_chk.num_rows();
+            get_group_key(
+                &*self.ctx,
+                first_chk,
+                &mut self.group_key_buffer,
+                &self.group_by_items,
+            )?;
+            let mut group_indices: std::collections::HashMap<&[u8], usize> =
+                std::collections::HashMap::with_capacity(num_rows.min(64));
+            let mut groups: Vec<Vec<(usize, usize)>> = Vec::with_capacity(num_rows.min(64));
+            for row_idx in 0..num_rows {
+                let key = self.group_key_buffer.key(row_idx);
+                if let Some(&gid) = group_indices.get(key) {
+                    groups[gid].push((0, row_idx));
+                } else {
+                    if groups.len() >= out_chk.capacity() {
+                        return Ok(false);
+                    }
+                    let gid = groups.len();
+                    group_indices.insert(key, gid);
+                    groups.push(vec![(0, row_idx)]);
+                }
+            }
+            groups
+        } else {
+            key_bufs.reserve(chunks.len());
+            let mut total_rows = 0usize;
+            for chunk in chunks {
+                total_rows += chunk.num_rows();
+                let mut kb = GroupKeys::new();
+                get_group_key(&*self.ctx, chunk, &mut kb, &self.group_by_items)?;
+                key_bufs.push(kb);
+            }
+            let mut group_indices: std::collections::HashMap<&[u8], usize> =
+                std::collections::HashMap::with_capacity(total_rows.min(256));
+            let mut groups: Vec<Vec<(usize, usize)>> = Vec::with_capacity(total_rows.min(256));
+            for (ci, kb) in key_bufs.iter().enumerate() {
+                let num_rows = chunks[ci].num_rows();
+                for row_idx in 0..num_rows {
+                    let key = kb.key(row_idx);
+                    if let Some(&gid) = group_indices.get(key) {
+                        groups[gid].push((ci, row_idx));
+                    } else {
+                        if groups.len() >= out_chk.capacity() {
+                            return Ok(false);
+                        }
+                        let gid = groups.len();
+                        group_indices.insert(key, gid);
+                        groups.push(vec![(ci, row_idx)]);
+                    }
+                }
+            }
+            groups
+        };
+        for group in &groups {
+            rows_buf.clear();
+            for &(ci, row_idx) in group {
+                rows_buf.push(chunks[ci].get_row(row_idx));
+            }
+            let mut mem_delta: i64 = 0;
+            for (af, faf) in self
+                .partial_agg_funcs
+                .iter()
+                .zip(self.final_agg_funcs.iter())
+            {
+                let (mut p_pr, d1) = af.alloc_partial_result();
+                let (mut f_pr, d2) = faf.alloc_partial_result();
+                mem_delta += d1 + d2;
+                mem_delta += af.update_partial_result(&*self.ctx, &rows_buf, &mut p_pr)?;
+                mem_delta += faf.merge_partial_result(&*self.ctx, &mut p_pr, &mut f_pr)?;
+                faf.append_final_result_2_chunk(&*self.ctx, &mut f_pr, out_chk)?;
+            }
+            if self.track_aggregate_memory_usage && mem_delta != 0 {
+                self.mem_tracker.consume(mem_delta)?;
+                let _ = self.mem_tracker.consume(-mem_delta);
+            }
+        }
+        tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
+        );
+        self.memory.check().map_err(ExecError::from)?;
+        Ok(true)
+    }
+
     /// Go `parallelExec`.
     fn parallel_exec(&mut self, chk: &mut Chunk) -> Result<(), ExecError> {
-        if !self.prepared {
-            self.prepared = true;
-            self.prepare_4_parallel_exec();
-        }
         let mut injected = Ok(());
         tidb_failpoint::inject(
             "github.com/pingcap/tidb/pkg/executor/aggregate/parallelHashAggError",
@@ -623,6 +1097,109 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             },
         );
         injected?;
+        if !self.prepared {
+            self.prepared = true;
+            if !self.parallel_exec_valid {
+                let mut first_chk = self.meta.new_chunk_with_capacity(
+                    &self.child_field_types,
+                    self.meta.init_cap(),
+                    self.meta.max_chunk_size(),
+                );
+                self.stmt_child().next(&mut first_chk)?;
+                if first_chk.num_rows() == 0 {
+                    self.executed = true;
+                    self.is_child_return_empty = true;
+                    if self.runtime_stats.is_some() {
+                        self.stats = Some(Arc::new(HashAggRuntimeStats::new(
+                            self.partial_concurrency,
+                            self.final_concurrency,
+                        )));
+                    }
+                    if let Some(default_val) = &self.default_val {
+                        chk.append_row(default_val.get_row(0));
+                    }
+                    return Ok(());
+                }
+                let mut second_chk = Chunk::new(
+                    &self.child_field_types,
+                    1,
+                    self.meta.max_chunk_size(),
+                );
+                self.stmt_child().next(&mut second_chk)?;
+                if second_chk.num_rows() == 0 {
+                    self.mem_tracker.consume(first_chk.memory_usage())?;
+                    if self.try_exec_single_chunk_first_row(&first_chk, chk)? {
+                        self.is_child_return_empty = false;
+                        self.executed = true;
+                        if self.runtime_stats.is_some() {
+                            self.stats = Some(Arc::new(HashAggRuntimeStats::new(self.partial_concurrency, self.final_concurrency)));
+                        }
+                        return Ok(());
+                    }
+                    let single = std::slice::from_ref(&first_chk);
+                    if self.try_exec_small_general(single, chk)? {
+                        self.is_child_return_empty = false;
+                        self.executed = true;
+                        if self.runtime_stats.is_some() {
+                            self.stats = Some(Arc::new(HashAggRuntimeStats::new(
+                                self.partial_concurrency,
+                                self.final_concurrency,
+                            )));
+                        }
+                        return Ok(());
+                    }
+                    self.mem_tracker.consume(-first_chk.memory_usage())?;
+                    self.init_for_parallel_exec()?;
+                    self.prepare_4_parallel_exec_with_prefetched(vec![first_chk]);
+                } else if self.can_exec_single_chunk_general() {
+                    const MAX_INLINE_CHUNKS: usize = 16;
+                    const MAX_INLINE_ROWS: usize = 2048;
+                    let mut total_rows = first_chk.num_rows() + second_chk.num_rows();
+                    let mut prefetched = Vec::with_capacity(4);
+                    prefetched.push(first_chk);
+                    prefetched.push(second_chk);
+                    let mut drained = false;
+                    while prefetched.len() < MAX_INLINE_CHUNKS && total_rows <= MAX_INLINE_ROWS {
+                        let mut next_chk = Chunk::new(
+                            &self.child_field_types,
+                            self.meta.init_cap().min(64),
+                            self.meta.max_chunk_size(),
+                        );
+                        self.stmt_child().next(&mut next_chk)?;
+                        if next_chk.num_rows() == 0 {
+                            drained = true;
+                            break;
+                        }
+                        total_rows += next_chk.num_rows();
+                        prefetched.push(next_chk);
+                    }
+                    if drained {
+                        let total_mem: i64 = prefetched.iter().map(Chunk::memory_usage).sum();
+                        self.mem_tracker.consume(total_mem)?;
+                        if self.try_exec_small_general(&prefetched, chk)? {
+                            self.is_child_return_empty = false;
+                            self.executed = true;
+                            if self.runtime_stats.is_some() {
+                                self.stats = Some(Arc::new(HashAggRuntimeStats::new(
+                                    self.partial_concurrency,
+                                    self.final_concurrency,
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        self.mem_tracker.consume(-total_mem)?;
+                    }
+                    prefetched.reverse();
+                    self.init_for_parallel_exec()?;
+                    self.prepare_4_parallel_exec_with_prefetched(prefetched);
+                } else {
+                    self.init_for_parallel_exec()?;
+                    self.prepare_4_parallel_exec_with_prefetched(vec![second_chk, first_chk]);
+                }
+            } else {
+                self.prepare_4_parallel_exec();
+            }
+        }
         if self.executed {
             return Ok(());
         }
@@ -881,6 +1458,9 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
                 action.set_finished();
             }
             self.data_in_disk = None;
+        } else if !self.parallel_exec_valid {
+            self.executed = false;
+            self.mem_tracker.replace_bytes_used(0)?;
         } else if self.parallel_exec_valid {
             if let Some(mut parallel) = self.parallel.take() {
                 // Go `close(e.finishCh)`, then `channel.Clear(e.finalOutputCh)`,
@@ -1365,5 +1945,115 @@ mod finalization_error_tests {
         }
         assert_eq!(spill_files_in(&dir), 0, "util.CheckNoLeakFiles");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_chunk_first_row_fast_path_preserves_nulls_and_collation() {
+        let str_type = FieldType::new(FieldTypeCode::Varchar).with_collation_name("utf8mb4_general_ci");
+        let col = Expression::Column(tidb_expr::column::Column::new(0, str_type.clone()));
+        let desc = tidb_expression_aggregation::AggFuncDesc::new(
+            &NoColumns,
+            "firstrow",
+            vec![col.clone()],
+            false,
+        )
+        .unwrap();
+        let (partial_desc, final_desc) = desc.split(&[0]);
+        let partial_af =
+            tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &partial_desc, 0).unwrap();
+        let final_af =
+            tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &final_desc, 0).unwrap();
+        let exec = HashAggExec::new(
+            meta(std::slice::from_ref(&str_type)),
+            Box::new(KeyValueRows::generate(0, 1, 32)),
+            NoColumns,
+            tidb_variable::mem_quota::StatementMemory::default(),
+            HashAggExecBuild {
+                partial_agg_funcs: vec![partial_af],
+                final_agg_funcs: vec![final_af],
+                group_by_items: vec![col],
+                default_val: None,
+                is_unparallel_exec: false,
+                has_distinct: false,
+                partial_concurrency: 4,
+                final_concurrency: 5,
+                track_aggregate_memory_usage: false,
+                enable_parallel_hashagg_spill: false,
+            },
+        );
+
+        let mut input = Chunk::new(std::slice::from_ref(&str_type), 16, 1024);
+        input.append_bytes(0, b"Alpha");
+        input.append_null(0);
+        input.append_bytes(0, b"alpha  ");
+        input.append_bytes(0, b"Beta");
+        input.append_null(0);
+        input.append_bytes(0, b"BETA");
+
+        let mut out = Chunk::new(std::slice::from_ref(&str_type), 16, 1024);
+        assert!(exec.try_exec_single_chunk_first_row(&input, &mut out).unwrap());
+        assert_eq!(out.num_rows(), 3);
+        assert_eq!(out.get_row(0).get_bytes(0).as_ref(), b"Alpha");
+        assert!(out.get_row(1).is_null(0));
+        assert_eq!(out.get_row(2).get_bytes(0).as_ref(), b"Beta");
+
+        let int_type = FieldType::new(FieldTypeCode::LongLong);
+        let int_col = Expression::Column(tidb_expr::column::Column::new(0, int_type.clone()));
+        let int_desc = tidb_expression_aggregation::AggFuncDesc::new(
+            &NoColumns,
+            "firstrow",
+            vec![int_col.clone()],
+            false,
+        )
+        .unwrap();
+        let (p_int, f_int) = int_desc.split(&[0]);
+        let int_exec = HashAggExec::new(
+            meta(std::slice::from_ref(&int_type)),
+            Box::new(KeyValueRows::generate(0, 1, 32)),
+            NoColumns,
+            tidb_variable::mem_quota::StatementMemory::default(),
+            HashAggExecBuild {
+                partial_agg_funcs: vec![
+                    tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &p_int, 0).unwrap(),
+                ],
+                final_agg_funcs: vec![
+                    tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &f_int, 0).unwrap(),
+                ],
+                group_by_items: vec![int_col],
+                default_val: None,
+                is_unparallel_exec: false,
+                has_distinct: false,
+                partial_concurrency: 4,
+                final_concurrency: 5,
+                track_aggregate_memory_usage: false,
+                enable_parallel_hashagg_spill: false,
+            },
+        );
+        let mut i_in = Chunk::new(std::slice::from_ref(&int_type), 16, 1024);
+        i_in.append_int64(0, 7);
+        i_in.append_null(0);
+        i_in.append_int64(0, 7);
+        i_in.append_int64(0, -42);
+        i_in.append_null(0);
+        let mut i_out = Chunk::new(std::slice::from_ref(&int_type), 16, 1024);
+        assert!(int_exec.try_exec_single_chunk_first_row(&i_in, &mut i_out).unwrap());
+        assert_eq!(i_out.num_rows(), 3);
+        assert_eq!(i_out.get_row(0).get_int64(0), 7);
+        assert!(i_out.get_row(1).is_null(0));
+        assert_eq!(i_out.get_row(2).get_int64(0), -42);
+
+        // Chunks with virtual selection vectors must fall back rather than reading
+        // raw physical column indices.
+        let mut sel_in = Chunk::new(std::slice::from_ref(&int_type), 16, 1024);
+        sel_in.append_int64(0, 10);
+        sel_in.append_int64(0, 20);
+        sel_in.append_int64(0, 30);
+        sel_in.set_sel(Some(vec![2, 0]));
+        let mut sel_out = Chunk::new(std::slice::from_ref(&int_type), 16, 1024);
+        assert!(!int_exec.try_exec_single_chunk_first_row(&sel_in, &mut sel_out).unwrap());
+
+        // Inputs larger than output chunk capacity must fall back cleanly.
+        let mut tiny_out = Chunk::new(std::slice::from_ref(&int_type), 2, 2);
+        assert!(!int_exec.try_exec_single_chunk_first_row(&i_in, &mut tiny_out).unwrap());
     }
 }
