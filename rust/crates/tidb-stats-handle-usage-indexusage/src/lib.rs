@@ -19,7 +19,8 @@
 use tidb_jemalloc as _;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use chrono::{DateTime, TimeZone, Utc};
 use tidb_model::TableInfo;
@@ -159,6 +160,8 @@ fn merge(usage: &mut IndexUsage, delta: &IndexUsage) {
 pub struct Collector {
     collector: GlobalCollector<Arc<IndexUsage>>,
     index_usage: Arc<RwLock<IndexUsage>>,
+    worker_started: Arc<AtomicBool>,
+    live_sessions: Arc<RwLock<Vec<Weak<Mutex<IndexUsage>>>>>,
 }
 
 impl Collector {
@@ -179,29 +182,76 @@ impl Collector {
         Self {
             collector,
             index_usage,
+            worker_started: Arc::new(AtomicBool::new(false)),
+            live_sessions: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
     /// Go `Collector.GetIndexUsage`.
     pub fn get_index_usage(&self, table_id: i64, index_id: i64) -> Sample {
-        self.index_usage
+        let key = GlobalIndexId { table_id, index_id };
+        let mut merged = self
+            .index_usage
             .read()
             .expect("index usage lock poisoned")
-            .get(&GlobalIndexId { table_id, index_id })
-            .cloned()
-            .unwrap_or_default()
+            .get(&key)
+            .cloned();
+        let sessions = self
+            .live_sessions
+            .read()
+            .expect("live session index usage lock poisoned");
+        for weak in sessions.iter() {
+            if let Some(session_reported) = weak.upgrade() {
+                let guard = session_reported
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(sample) = guard.get(&key) {
+                    match &mut merged {
+                        Some(acc) => {
+                            acc.query_total = acc.query_total.wrapping_add(sample.query_total);
+                            acc.row_access_total =
+                                acc.row_access_total.wrapping_add(sample.row_access_total);
+                            acc.kv_req_total = acc.kv_req_total.wrapping_add(sample.kv_req_total);
+                            for (dst, src) in
+                                acc.percentage_access.iter_mut().zip(sample.percentage_access)
+                            {
+                                *dst = dst.wrapping_add(src);
+                            }
+                            if acc.last_used_at < sample.last_used_at {
+                                acc.last_used_at = sample.last_used_at;
+                            }
+                        }
+                        None => merged = Some(sample.clone()),
+                    }
+                }
+            }
+        }
+        merged.unwrap_or_default()
     }
 
     /// Go `Collector.SpawnSessionCollector`.
     pub fn spawn_session_collector(&self) -> SessionIndexUsageCollector {
+        let reported = Arc::new(Mutex::new(IndexUsage::new()));
+        {
+            let mut sessions = self
+                .live_sessions
+                .write()
+                .expect("live session index usage lock poisoned");
+            sessions.retain(|weak| weak.strong_count() > 0);
+            sessions.push(Arc::downgrade(&reported));
+        }
         SessionIndexUsageCollector {
             index_usage: Arc::new(take_index_usage()),
             collector: self.collector.spawn_session(),
+            worker_started: Arc::clone(&self.worker_started),
+            global_index_usage: Arc::clone(&self.index_usage),
+            reported,
         }
     }
 
     /// Go `Collector.StartWorker`.
     pub fn start_worker(&self) {
+        self.worker_started.store(true, Ordering::Release);
         self.collector.start_worker();
     }
 
@@ -212,17 +262,32 @@ impl Collector {
 
     /// Go `Collector.GCIndexUsage`.
     pub fn gc_index_usage(&self, table_meta_lookup: impl Fn(i64) -> Option<Arc<TableInfo>>) {
+        let keep = |id: &GlobalIndexId| {
+            table_meta_lookup(id.table_id).is_some_and(|table| {
+                table
+                    .indices
+                    .iter_deref()
+                    .any(|index| index.read().id == id.index_id)
+            })
+        };
         self.index_usage
             .write()
             .expect("index usage lock poisoned")
-            .retain(|id, _| {
-                table_meta_lookup(id.table_id).is_some_and(|table| {
-                    table
-                        .indices
-                        .iter_deref()
-                        .any(|index| index.read().id == id.index_id)
-                })
-            });
+            .retain(|id, _| keep(id));
+        let mut sessions = self
+            .live_sessions
+            .write()
+            .expect("live session index usage lock poisoned");
+        sessions.retain(|weak| {
+            let Some(session_reported) = weak.upgrade() else {
+                return false;
+            };
+            session_reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|id, _| keep(id));
+            true
+        });
     }
 }
 
@@ -230,6 +295,12 @@ impl Collector {
 pub struct SessionIndexUsageCollector {
     index_usage: Arc<IndexUsage>,
     collector: SessionCollector<Arc<IndexUsage>>,
+    worker_started: Arc<AtomicBool>,
+    global_index_usage: Arc<RwLock<IndexUsage>>,
+    /// Per-session reported accumulator read directly by `Collector::get_index_usage`
+    /// once the collector worker is active, avoiding cross-thread `crossbeam_channel`
+    /// `futex(WAKE)` syscalls and `INDEX_USAGE_POOL` mutex contention on every DML.
+    reported: Arc<Mutex<IndexUsage>>,
 }
 
 impl SessionIndexUsageCollector {
@@ -248,6 +319,18 @@ impl SessionIndexUsageCollector {
         if self.index_usage.is_empty() {
             return;
         }
+        if self.worker_started.load(Ordering::Acquire) {
+            let pending = Arc::get_mut(&mut self.index_usage)
+                .expect("pending index usage is unexpectedly shared");
+            let mut reported = self
+                .reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (id, sample) in pending.drain() {
+                update_by_key(&mut reported, id, sample);
+            }
+            return;
+        }
         if self.collector.send_delta(Arc::clone(&self.index_usage)) {
             self.index_usage = Arc::new(take_index_usage());
         }
@@ -255,12 +338,54 @@ impl SessionIndexUsageCollector {
 
     /// Go `SessionIndexUsageCollector.Flush`.
     pub fn flush(&mut self) {
+        if self.worker_started.load(Ordering::Acquire) {
+            let mut reported = self
+                .reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pending = Arc::get_mut(&mut self.index_usage)
+                .expect("pending index usage is unexpectedly shared");
+            if reported.is_empty() && pending.is_empty() {
+                return;
+            }
+            let mut target = self
+                .global_index_usage
+                .write()
+                .expect("index usage lock poisoned");
+            for (id, sample) in reported.drain() {
+                update_by_key(&mut target, id, sample);
+            }
+            for (id, sample) in pending.drain() {
+                update_by_key(&mut target, id, sample);
+            }
+            return;
+        }
         if self.index_usage.is_empty() {
             return;
         }
         self.collector
             .send_delta_sync(Arc::clone(&self.index_usage));
         self.index_usage = Arc::new(take_index_usage());
+    }
+}
+
+impl Drop for SessionIndexUsageCollector {
+    fn drop(&mut self) {
+        if !self.worker_started.load(Ordering::Acquire) {
+            return;
+        }
+        let mut reported = self
+            .reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reported.is_empty() {
+            return;
+        }
+        if let Ok(mut target) = self.global_index_usage.write() {
+            for (id, sample) in reported.drain() {
+                update_by_key(&mut target, id, sample);
+            }
+        }
     }
 }
 

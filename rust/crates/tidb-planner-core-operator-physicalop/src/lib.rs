@@ -110,6 +110,9 @@ pub struct BasePhysicalPlan {
     probe_parents: Vec<i32>,
     /// Go `TiFlashFineGrainedShuffleStreamCount`.
     pub tiflash_fine_grained_shuffle_stream_count: u64,
+    /// Clone-clearing lazy cache slot for rebuild/execution metadata (e.g.
+    /// resolved common-handle PK columns for cached `PhysicalTableScan`s).
+    pub exec_cache: PlanExecCacheSlot,
 }
 
 /// Go `PlanCostInit` + `PlanCostVer2`: `GetPlanCostVer2` stores the cost on
@@ -3706,6 +3709,40 @@ pub struct InsertExpressions {
 /// The cached physical root of an INSERT/UPDATE/DELETE whose source is a
 /// SELECT. Go's rebuild visitor descends into `SelectPlan` and otherwise has
 /// no DML-local range state to update.
+/// Thread-safe, clone-clearing lazy cache slot attached to cached physical plan
+/// nodes so executors can retain derived schema-versioned execution metadata
+/// across prepared statement cache hits without changing plan identity.
+#[derive(Default)]
+pub struct PlanExecCacheSlot(std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>);
+
+impl Clone for PlanExecCacheSlot {
+    fn clone(&self) -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+}
+
+impl std::fmt::Debug for PlanExecCacheSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlanExecCacheSlot")
+    }
+}
+
+impl PlanExecCacheSlot {
+    /// Returns the cached payload if already populated.
+    #[must_use]
+    pub fn get(&self) -> Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.0.get()
+    }
+
+    /// Populates the slot on first access and returns the stored payload.
+    pub fn get_or_init(
+        &self,
+        init: impl FnOnce() -> std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> &std::sync::Arc<dyn std::any::Any + Send + Sync> {
+        self.0.get_or_init(init)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalDmlRoot {
     /// The shared physical base.
@@ -3752,6 +3789,8 @@ pub struct PhysicalDmlRoot {
     /// foreign-key cascade's plan, built while the statement runs, continues
     /// the statement's plan ids.
     pub plan_id: i32,
+    /// Execution-side cached target layout for prepared INSERT statements.
+    pub cached_insert_layout: PlanExecCacheSlot,
 }
 
 /// The operation selected by Go's BuildOn{Insert,Update,Delete}FKTriggers.
@@ -5391,6 +5430,28 @@ impl PhysicalPlan {
         }
     }
 
+    /// Returns the shared schema handle and cached derived `FieldType` slice
+    /// without cloning `Schema` or `FieldType`s on cached plan executions.
+    #[must_use]
+    pub fn schema_and_ret_field_types(
+        &self,
+    ) -> Option<(std::sync::Arc<Schema>, std::sync::Arc<[tidb_datatype::FieldType]>)> {
+        let mut node = self;
+        loop {
+            if let Self::Sequence(_) = node {
+                if let Some(child) = node.children().last() {
+                    node = child;
+                    continue;
+                }
+                return node.base().base.schema_and_ret_field_types();
+            }
+            if let Some(pair) = node.base().base.schema_and_ret_field_types() {
+                return Some(pair);
+            }
+            node = node.children().first()?;
+        }
+    }
+
     /// Go `Plan.StatsInfo()` (`<11th>`, inherited from `baseimpl.Plan`).
     #[must_use]
     pub const fn stats_info(&self) -> Option<&StatsInfo> {
@@ -5862,6 +5923,7 @@ impl PhysicalPlan {
                 probe_parents: base.probe_parents.clone(),
                 tiflash_fine_grained_shuffle_stream_count: base
                     .tiflash_fine_grained_shuffle_stream_count,
+                exec_cache: PlanExecCacheSlot::default(),
             }
         }
         match self {
@@ -6212,6 +6274,7 @@ impl PhysicalPlan {
                 insert_select: op.insert_select.clone(),
                 insert_expressions: op.insert_expressions.clone(),
                 plan_id: op.plan_id,
+                cached_insert_layout: PlanExecCacheSlot::default(),
             }),
             Self::TopN(op) => Self::TopN(PhysicalTopN {
                 base: base_of(&op.base),

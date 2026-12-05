@@ -635,6 +635,37 @@ pub fn extract_eq_and_in_condition<'a>(
 }
 
 /// Extract the equality prefix using the current statement's constant evaluator.
+enum BoxedExprRef<'a> {
+    Borrowed(&'a Expression),
+    Owned(Box<Expression>),
+}
+
+impl<'a> BoxedExprRef<'a> {
+    #[inline]
+    fn as_ref(&self) -> &Expression {
+        match self {
+            Self::Borrowed(expr) => expr,
+            Self::Owned(expr) => expr,
+        }
+    }
+
+    #[inline]
+    fn to_cow(&self) -> Cow<'a, Expression> {
+        match self {
+            Self::Borrowed(expr) => Cow::Borrowed(expr),
+            Self::Owned(expr) => Cow::Owned((**expr).clone()),
+        }
+    }
+
+    #[inline]
+    fn into_owned(self) -> Expression {
+        match self {
+            Self::Borrowed(expr) => expr.clone(),
+            Self::Owned(expr) => *expr,
+        }
+    }
+}
+
 pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
     conditions: &'a [C],
     cols: &[tidb_expr::column::Column],
@@ -643,7 +674,11 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
     eval_expression: &ExpressionEvaluator<'_>,
 ) -> EqAndInExtraction<'a> {
     let mut builder = Builder::new(eval_expression);
-    let mut accesses: Vec<Option<Expression>> = vec![None; cols.len()];
+    // Go keeps the original expression pointer until intersection synthesizes
+    // an EQ/IN. Boxing the rare Owned variant keeps `Option<BoxedExprRef>` at
+    // 16 bytes instead of `size_of::<Expression>()` per column slot.
+    let mut accesses: Vec<Option<BoxedExprRef<'a>>> = Vec::with_capacity(cols.len());
+    accesses.resize_with(cols.len(), || None);
     let mut points: Vec<Vec<Point>> = vec![Vec::new(); cols.len()];
     let mut merged: Vec<bool> = vec![false; cols.len()];
     let mut new_conditions = Vec::with_capacity(conditions.len());
@@ -662,20 +697,26 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
         }
         let offset = offset as usize;
         if accesses[offset].is_none() {
-            accesses[offset] = Some(cond.borrow().clone());
+            accesses[offset] = Some(BoxedExprRef::Borrowed(cond.borrow()));
             continue;
         }
         // Multiple eq/in for one column: intersect their points.
-        let col_type = cols[offset].ret_type.clone().unwrap_or_else(|| {
-            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
-        });
-        let new_tp = super::ranger::new_field_type(&col_type);
+        let default_col_type;
+        let col_type = match cols[offset].ret_type.as_ref() {
+            Some(ft) => ft,
+            None => {
+                default_col_type =
+                    tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
+                &default_col_type
+            }
+        };
+        let new_tp = super::ranger::new_field_type(col_type);
         let collator = col_type.collation();
         if !merged[offset] {
             merged[offset] = true;
             // Original values kept: no prefix cut, no sort key.
             points[offset] = builder.build(
-                accesses[offset].as_ref().expect("set above"),
+                accesses[offset].as_ref().expect("set above").as_ref(),
                 &new_tp,
                 UNSPECIFIED_LENGTH,
                 false,
@@ -700,11 +741,9 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
     let mut parameters_overwritten = false;
     for i in 0..cols.len() {
         if !merged[i] {
-            // Taken rather than cloned: the two arms that reject the access
-            // drop it, and only the surviving arm needs a second copy.
             if let Some(access) = accesses[i].take() {
-                if all_eq_or_in(&access) {
-                    column_values[i] = extract_value_info(&access);
+                if all_eq_or_in(access.as_ref()) {
+                    column_values[i] = extract_value_info(access.as_ref());
                     // Go drops a NULL-valued access UNCONDITIONALLY (the
                     // detacher's first-column walk re-detaches it under the
                     // checker, where the prefix and single-scan rules
@@ -714,7 +753,7 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
                         .and_then(|info| info.value.as_ref())
                         .is_some_and(|value| matches!(value, Datum::Null))
                     {
-                        new_conditions.push(Cow::Owned(access.clone()));
+                        new_conditions.push(access.to_cow());
                         accesses[i] = Some(access);
                     }
                 }
@@ -753,7 +792,7 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
                         });
                     }
                 }
-                accesses[i] = Some(rebuilt);
+                accesses[i] = Some(BoxedExprRef::Owned(Box::new(rebuilt)));
                 // `a=@x and a=@y` collapses to `a=@x` only while @x == @y.
                 parameters_overwritten |= contains_mutable_const(conditions);
             }
@@ -766,12 +805,11 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
             new_conditions.push(Cow::Borrowed(conditions[i].borrow()));
         }
     }
-    // The equality chain is the longest all-set PREFIX. `accesses` is dead
-    // after this, so its members are moved into the chain rather than cloned;
-    // only a prefix-index access, which must also filter, needs a copy.
+    // Only the leading equality chain must own its expressions in the result.
     let mut chain: Vec<Expression> = Vec::new();
     for (i, access) in accesses.into_iter().enumerate() {
         let Some(access) = access else { break };
+        let access = access.into_owned();
         // A prefix-index access condition also filters.
         let is_full_length = lengths[i] == UNSPECIFIED_LENGTH
             || cols[i]
@@ -783,10 +821,9 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
         }
         chain.push(access);
     }
-    let new_conditions = new_conditions
-        .into_iter()
-        .filter(|cond| !contains(&chain, cond.as_ref()))
-        .collect();
+    if !chain.is_empty() {
+        new_conditions.retain(|cond| !contains(&chain, cond.as_ref()));
+    }
     let _ = range_point_cmp;
     EqAndInExtraction {
         accesses: chain,
@@ -831,7 +868,7 @@ pub struct RangeDetacher<'a> {
     /// Go `lengths`.
     pub lengths: &'a [i64],
     /// Go `newTpSlice`.
-    pub new_tp_slice: Vec<tidb_datatype::FieldType>,
+    pub new_tp_slice: Cow<'a, [tidb_datatype::FieldType]>,
     /// Go `mergeConsecutive`.
     pub merge_consecutive: bool,
     /// Go `convertToSortKey`.
@@ -891,9 +928,11 @@ impl RangeDetacher<'_> {
                 return Err(error);
             }
             let tmp_new_tp = if self.convert_to_sort_key {
-                super::ranger::convert_string_ft_to_binary_collate(&self.new_tp_slice[i])
+                Cow::Owned(super::ranger::convert_string_ft_to_binary_collate(
+                    &self.new_tp_slice[i],
+                ))
             } else {
-                self.new_tp_slice[i].clone()
+                Cow::Borrowed(&self.new_tp_slice[i])
             };
             let (new_ranges, fallback) = if i == 0 {
                 super::ranger::points_2_ranges(
@@ -943,11 +982,11 @@ impl RangeDetacher<'_> {
         }
         if eq_and_in_count == 0 || eq_and_in_count < access_conds.len() {
             let tmp_new_tp = if self.convert_to_sort_key {
-                super::ranger::convert_string_ft_to_binary_collate(
+                Cow::Owned(super::ranger::convert_string_ft_to_binary_collate(
                     &self.new_tp_slice[eq_and_in_count],
-                )
+                ))
             } else {
-                self.new_tp_slice[eq_and_in_count].clone()
+                Cow::Borrowed(&self.new_tp_slice[eq_and_in_count])
             };
             let (new_ranges, fallback) = if eq_and_in_count == 0 {
                 super::ranger::points_2_ranges(
@@ -1149,17 +1188,18 @@ pub fn detach_simple_cond_and_build_range_for_index_in(
 > {
     let new_tp_slice: Vec<tidb_datatype::FieldType> = cols
         .iter()
-        .map(|col| {
-            super::ranger::new_field_type(&col.ret_type.clone().unwrap_or_else(|| {
-                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
-            }))
+        .map(|col| match col.ret_type.as_ref() {
+            Some(ft) => super::ranger::new_field_type(ft),
+            None => super::ranger::new_field_type(&tidb_datatype::FieldType::new(
+                tidb_datatype::FieldTypeCode::LongLong,
+            )),
         })
         .collect();
     let mut detacher = RangeDetacher {
         eval_expression,
         cols,
         lengths,
-        new_tp_slice,
+        new_tp_slice: Cow::Owned(new_tp_slice),
         merge_consecutive: true,
         convert_to_sort_key: true,
         range_max_size,
@@ -1336,7 +1376,7 @@ impl RangeDetacher<'_> {
         let mut best: Option<CnfItemRangeResult> = None;
         let mut column_values: Vec<Option<ValueInfo>> = vec![None; self.cols.len()];
         for (i, cond) in conds.iter().enumerate() {
-            if tidb_expr::simple_expr::extract_columns(cond.borrow()).is_empty() {
+            if !tidb_expr::simple_expr::has_any_column(cond.borrow()) {
                 continue;
             }
             // Consecutive-merge OFF here: point ranges must stay points so
@@ -1345,7 +1385,7 @@ impl RangeDetacher<'_> {
                 eval_expression: self.eval_expression,
                 cols: self.cols,
                 lengths: self.lengths,
-                new_tp_slice: self.new_tp_slice.clone(),
+                new_tp_slice: Cow::Borrowed(&self.new_tp_slice),
                 merge_consecutive: false,
                 convert_to_sort_key: self.convert_to_sort_key,
                 range_max_size: self.range_max_size,
@@ -1524,13 +1564,11 @@ impl RangeDetacher<'_> {
         if eq_or_in_count > 0 {
             let new_cols = &self.cols[eq_or_in_count..];
             let new_lengths = &self.lengths[eq_or_in_count..];
-            let new_tps: Vec<tidb_datatype::FieldType> =
-                self.new_tp_slice[eq_or_in_count..].to_vec();
             let mut tail_detacher = RangeDetacher {
                 eval_expression: self.eval_expression,
                 cols: new_cols,
                 lengths: new_lengths,
-                new_tp_slice: new_tps,
+                new_tp_slice: Cow::Borrowed(&self.new_tp_slice[eq_or_in_count..]),
                 merge_consecutive: self.merge_consecutive,
                 convert_to_sort_key: self.convert_to_sort_key,
                 range_max_size: self.range_max_size,
@@ -1670,11 +1708,9 @@ impl RangeDetacher<'_> {
         // The first column's projected FieldType is arm-invariant: computing it
         // once instead of once per arm removes a FieldType clone (or a binary
         // collation conversion) from every DNF arm on the rebuild hot path.
-        let first_new_tp = if self.convert_to_sort_key {
-            super::ranger::convert_string_ft_to_binary_collate(&self.new_tp_slice[0])
-        } else {
-            self.new_tp_slice[0].clone()
-        };
+        let converted_first_tp = self
+            .convert_to_sort_key
+            .then(|| super::ranger::convert_string_ft_to_binary_collate(&self.new_tp_slice[0]));
         for (i, item) in dnf_items.iter().enumerate() {
             let is_and = matches!(item, Expression::ScalarFunction(sf)
                 if sf.func_name.lowercase() == "and");
@@ -1756,9 +1792,12 @@ impl RangeDetacher<'_> {
                     self.lengths[0],
                     self.convert_to_sort_key,
                 );
+                let first_new_tp = converted_first_tp
+                    .as_ref()
+                    .unwrap_or(&self.new_tp_slice[0]);
                 let (ranges, fallback) = super::ranger::points_2_ranges(
                     points,
-                    &first_new_tp,
+                    first_new_tp,
                     self.range_max_size,
                     self.eval_expression,
                     &mut self.skip_plan_cache_reason,
@@ -1847,6 +1886,426 @@ impl RangeDetacher<'_> {
 /// Go `DetachCondAndBuildRangeForIndex` (`detacher.go:1033`): the FULL
 /// entry with DNF consideration, consecutive-merge, and sort-key
 /// conversion.
+
+/// Fast zero-clone range builder for plan-cache rebuild over a single integer
+/// column (`PhysicalIndexScan` with 1 full-length int column or
+/// `PhysicalTableScan` with int handle).
+///
+/// Recognizes exact boolean combinations (`and` / `or`) of `eq`, `ge`, `gt`,
+/// `le`, `lt`, and `in` comparing `col` against already-evaluated constant
+/// integers (no deferred expressions, no NULLs, no type/sign overflow).
+/// Returns `Some(ranges)` only when 100% of `conditions` are consumed as
+/// finite closed/half-open integer intervals (so `access_conds.len() ==
+/// conditions.len()` and `remained_conds.is_empty()`), and `None` on any
+/// non-matching shape so the caller falls back cleanly to the full detacher.
+#[must_use]
+pub fn try_build_single_int_col_ranges_for_rebuild(
+    conditions: &[Expression],
+    col: &tidb_expr::column::Column,
+    col_len: i64,
+    range_max_size: i64,
+    merge_consecutive: bool,
+    is_table_handle: bool,
+) -> Option<super::types::Ranges> {
+    use tidb_datatype::{Datum, FieldTypeCode};
+
+    if conditions.is_empty() || col_len != UNSPECIFIED_LENGTH {
+        return None;
+    }
+    let col_tp = col.ret_type.as_ref()?;
+    let is_unsigned = col_tp.is_unsigned();
+    let (domain_min, domain_max): (i128, i128) = match (col_tp.code(), is_unsigned) {
+        (FieldTypeCode::Tiny, false) => (i8::MIN as i128, i8::MAX as i128),
+        (FieldTypeCode::Tiny, true) => (0, u8::MAX as i128),
+        (FieldTypeCode::Short, false) => (i16::MIN as i128, i16::MAX as i128),
+        (FieldTypeCode::Short, true) => (0, u16::MAX as i128),
+        (FieldTypeCode::Int24, false) => (-8_388_608, 8_388_607),
+        (FieldTypeCode::Int24, true) => (0, 16_777_215),
+        (FieldTypeCode::Long, false) => (i32::MIN as i128, i32::MAX as i128),
+        (FieldTypeCode::Long, true) => (0, u32::MAX as i128),
+        (FieldTypeCode::LongLong, false) => (i64::MIN as i128, i64::MAX as i128),
+        (FieldTypeCode::LongLong, true) => (0, u64::MAX as i128),
+        _ => return None,
+    };
+    let target_uid = col.unique_id;
+
+    #[derive(Clone, Copy)]
+    struct IntInterval {
+        low: i128,
+        low_excl: bool,
+        high: i128,
+        high_excl: bool,
+    }
+
+    let extract_int = |expr: &Expression| -> Option<i128> {
+        let Expression::Constant(c) = expr else {
+            return None;
+        };
+        if c.deferred_expr.is_some() {
+            return None;
+        }
+        if let Some(ft) = c.ret_type.as_ref() {
+            if !matches!(
+                ft.code(),
+                FieldTypeCode::Tiny
+                    | FieldTypeCode::Short
+                    | FieldTypeCode::Int24
+                    | FieldTypeCode::Long
+                    | FieldTypeCode::LongLong
+            ) {
+                return None;
+            }
+        }
+        match &c.value {
+            Datum::Int(v) => {
+                let v = i128::from(*v);
+                if v < domain_min || v > domain_max {
+                    None
+                } else {
+                    Some(v)
+                }
+            }
+            Datum::UInt(v) => {
+                let v = i128::from(*v);
+                if v < domain_min || v > domain_max {
+                    None
+                } else {
+                    Some(v)
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let is_target_col = |expr: &Expression| -> bool {
+        matches!(expr, Expression::Column(c) if c.unique_id == target_uid)
+    };
+
+    let intersect_one = |a: IntInterval, b: IntInterval| -> Option<IntInterval> {
+        let (low, low_excl) = if a.low > b.low {
+            (a.low, a.low_excl)
+        } else if b.low > a.low {
+            (b.low, b.low_excl)
+        } else {
+            (a.low, a.low_excl || b.low_excl)
+        };
+        let (high, high_excl) = if a.high < b.high {
+            (a.high, a.high_excl)
+        } else if b.high < a.high {
+            (b.high, b.high_excl)
+        } else {
+            (a.high, a.high_excl || b.high_excl)
+        };
+        if low > high || (low == high && (low_excl || high_excl)) {
+            return None;
+        }
+        if is_table_handle && (low_excl || high_excl) {
+            return None;
+        }
+        Some(IntInterval {
+            low,
+            low_excl,
+            high,
+            high_excl,
+        })
+    };
+
+    fn merge_intervals(intervals: &mut Vec<IntInterval>, merge_consecutive: bool) {
+        if intervals.len() <= 1 {
+            return;
+        }
+        intervals.sort_unstable_by(|a, b| {
+            a.low
+                .cmp(&b.low)
+                .then_with(|| a.low_excl.cmp(&b.low_excl))
+                .then_with(|| a.high.cmp(&b.high))
+                .then_with(|| b.high_excl.cmp(&a.high_excl))
+        });
+        let mut write = 0usize;
+        for read in 1..intervals.len() {
+            let cur = intervals[write];
+            let next = intervals[read];
+            let overlaps = cur.high > next.low
+                || (cur.high == next.low && (!cur.high_excl || !next.low_excl))
+                || (merge_consecutive
+                    && !cur.high_excl
+                    && !next.low_excl
+                    && cur.high.checked_add(1) == Some(next.low));
+            if overlaps {
+                let (high, high_excl) = if next.high > cur.high {
+                    (next.high, next.high_excl)
+                } else if cur.high > next.high {
+                    (cur.high, cur.high_excl)
+                } else {
+                    (cur.high, cur.high_excl && next.high_excl)
+                };
+                intervals[write].high = high;
+                intervals[write].high_excl = high_excl;
+            } else {
+                write += 1;
+                intervals[write] = next;
+            }
+        }
+        intervals.truncate(write + 1);
+    }
+
+    fn eval_expr(
+        expr: &Expression,
+        is_target_col: &impl Fn(&Expression) -> bool,
+        extract_int: &impl Fn(&Expression) -> Option<i128>,
+        intersect_one: &impl Fn(IntInterval, IntInterval) -> Option<IntInterval>,
+        domain_min: i128,
+        domain_max: i128,
+        is_table_handle: bool,
+        merge_consecutive: bool,
+    ) -> Option<(Vec<IntInterval>, bool)> {
+        let Expression::ScalarFunction(func) = expr else {
+            return None;
+        };
+        let name = func.func_name.lowercase();
+        match name {
+            "eq" | "ge" | "gt" | "le" | "lt" => {
+                if func.args.len() != 2 {
+                    return None;
+                }
+                let (op, val) = if is_target_col(&func.args[0]) {
+                    (name, extract_int(&func.args[1])?)
+                } else if is_target_col(&func.args[1]) {
+                    let flipped = match name {
+                        "ge" => "le",
+                        "gt" => "lt",
+                        "le" => "ge",
+                        "lt" => "gt",
+                        _ => "eq",
+                    };
+                    (flipped, extract_int(&func.args[0])?)
+                } else {
+                    return None;
+                };
+                if is_table_handle && matches!(op, "gt" | "lt") {
+                    return None;
+                }
+                let (interval, open) = match op {
+                    "eq" => (
+                        IntInterval {
+                            low: val,
+                            low_excl: false,
+                            high: val,
+                            high_excl: false,
+                        },
+                        false,
+                    ),
+                    "ge" => (
+                        IntInterval {
+                            low: val,
+                            low_excl: false,
+                            high: domain_max,
+                            high_excl: false,
+                        },
+                        true,
+                    ),
+                    "gt" => (
+                        IntInterval {
+                            low: val,
+                            low_excl: true,
+                            high: domain_max,
+                            high_excl: false,
+                        },
+                        true,
+                    ),
+                    "le" => (
+                        IntInterval {
+                            low: domain_min,
+                            low_excl: false,
+                            high: val,
+                            high_excl: false,
+                        },
+                        true,
+                    ),
+                    "lt" => (
+                        IntInterval {
+                            low: domain_min,
+                            low_excl: false,
+                            high: val,
+                            high_excl: true,
+                        },
+                        true,
+                    ),
+                    _ => return None,
+                };
+                Some((vec![interval], open))
+            }
+            "in" => {
+                if func.args.len() < 2 || !is_target_col(&func.args[0]) {
+                    return None;
+                }
+                let mut intervals = Vec::with_capacity(func.args.len() - 1);
+                for arg in &func.args[1..] {
+                    let v = extract_int(arg)?;
+                    intervals.push(IntInterval {
+                        low: v,
+                        low_excl: false,
+                        high: v,
+                        high_excl: false,
+                    });
+                }
+                merge_intervals(&mut intervals, is_table_handle);
+                Some((intervals, false))
+            }
+            "and" => {
+                if func.args.len() != 2 {
+                    return None;
+                }
+                let (lhs, l_open) = eval_expr(
+                    &func.args[0],
+                    is_target_col,
+                    extract_int,
+                    intersect_one,
+                    domain_min,
+                    domain_max,
+                    is_table_handle,
+                    merge_consecutive,
+                )?;
+                let (rhs, r_open) = eval_expr(
+                    &func.args[1],
+                    is_target_col,
+                    extract_int,
+                    intersect_one,
+                    domain_min,
+                    domain_max,
+                    is_table_handle,
+                    merge_consecutive,
+                )?;
+                if lhs.len() == 1 && rhs.len() == 1 {
+                    let inter = intersect_one(lhs[0], rhs[0]);
+                    let out = match inter {
+                        Some(iv) => vec![iv],
+                        None => Vec::new(),
+                    };
+                    let open = if out.is_empty() {
+                        false
+                    } else {
+                        let iv = out[0];
+                        (l_open || r_open) && (iv.low == domain_min || iv.high == domain_max)
+                    };
+                    return Some((out, open));
+                }
+                let mut out = Vec::with_capacity(lhs.len().max(rhs.len()));
+                for &a in &lhs {
+                    for &b in &rhs {
+                        if let Some(iv) = intersect_one(a, b) {
+                            out.push(iv);
+                        }
+                    }
+                }
+                merge_intervals(&mut out, is_table_handle);
+                let open = (l_open || r_open)
+                    && out
+                        .iter()
+                        .any(|iv| iv.low == domain_min || iv.high == domain_max);
+                Some((out, open))
+            }
+            "or" => {
+                if func.args.len() != 2 {
+                    return None;
+                }
+                let mut stack = Vec::with_capacity(16);
+                stack.push(&func.args[1]);
+                stack.push(&func.args[0]);
+                let mut combined = Vec::with_capacity(16);
+                let mut any_open = false;
+                while let Some(node) = stack.pop() {
+                    if let Expression::ScalarFunction(sf) = node {
+                        if sf.func_name.lowercase() == "or" && sf.args.len() == 2 {
+                            stack.push(&sf.args[1]);
+                            stack.push(&sf.args[0]);
+                            continue;
+                        }
+                    }
+                    let (mut part, open) = eval_expr(
+                        node,
+                        is_target_col,
+                        extract_int,
+                        intersect_one,
+                        domain_min,
+                        domain_max,
+                        is_table_handle,
+                        merge_consecutive,
+                    )?;
+                    any_open |= open;
+                    combined.append(&mut part);
+                }
+                merge_intervals(&mut combined, merge_consecutive);
+                Some((combined, any_open))
+            }
+            _ => None,
+        }
+    }
+
+    let (mut intervals, mut has_open) = eval_expr(
+        &conditions[0],
+        &is_target_col,
+        &extract_int,
+        &intersect_one,
+        domain_min,
+        domain_max,
+        is_table_handle,
+        merge_consecutive,
+    )?;
+    for cond in &conditions[1..] {
+        let (rhs, r_open) = eval_expr(
+            cond,
+            &is_target_col,
+            &extract_int,
+            &intersect_one,
+            domain_min,
+            domain_max,
+            is_table_handle,
+            merge_consecutive,
+        )?;
+        let mut next = Vec::with_capacity(intervals.len().max(rhs.len()));
+        for &a in &intervals {
+            for &b in &rhs {
+                if let Some(iv) = intersect_one(a, b) {
+                    next.push(iv);
+                }
+            }
+        }
+        merge_intervals(&mut next, is_table_handle);
+        intervals = next;
+        has_open = (has_open || r_open)
+            && intervals
+                .iter()
+                .any(|iv| iv.low == domain_min || iv.high == domain_max);
+    }
+
+    if has_open || intervals.is_empty() {
+        return None;
+    }
+
+    if range_max_size > 0 && (intervals.len() as i64).saturating_mul(256) > range_max_size {
+        return None;
+    }
+
+    let collator = col_tp.collation();
+    let mut ranges = super::types::Ranges::with_capacity(intervals.len());
+    for iv in intervals {
+        let (low_val, high_val) = if is_unsigned {
+            (Datum::UInt(iv.low as u64), Datum::UInt(iv.high as u64))
+        } else {
+            (Datum::Int(iv.low as i64), Datum::Int(iv.high as i64))
+        };
+        ranges.push(super::types::Range {
+            low_val: vec![low_val].into(),
+            low_exclude: iv.low_excl,
+            high_val: vec![high_val].into(),
+            high_exclude: iv.high_excl,
+            collators: vec![collator],
+        });
+    }
+    Some(ranges)
+}
+
 pub fn detach_cond_and_build_range_for_index(
     conditions: &[Expression],
     cols: &[tidb_expr::column::Column],
@@ -2003,17 +2462,18 @@ fn detach_cond_and_build_range(
 ) -> Result<DetachRangeResult, super::points::PointBuilderError> {
     let new_tp_slice: Vec<tidb_datatype::FieldType> = cols
         .iter()
-        .map(|col| {
-            super::ranger::new_field_type(&col.ret_type.clone().unwrap_or_else(|| {
-                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
-            }))
+        .map(|col| match col.ret_type.as_ref() {
+            Some(ft) => super::ranger::new_field_type(ft),
+            None => super::ranger::new_field_type(&tidb_datatype::FieldType::new(
+                tidb_datatype::FieldTypeCode::LongLong,
+            )),
         })
         .collect();
     let mut detacher = RangeDetacher {
         eval_expression,
         cols,
         lengths,
-        new_tp_slice,
+        new_tp_slice: Cow::Owned(new_tp_slice),
         merge_consecutive,
         convert_to_sort_key,
         range_max_size,
@@ -2315,6 +2775,8 @@ mod tests {
         let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true);
         assert!(result.accesses.is_empty());
         assert_eq!(result.new_conditions.len(), 1);
+
+        assert!(std::ptr::eq(result.new_conditions[0].as_ref(), &conds[0]));
 
         // a = 1 AND a = 2: provably empty.
         let conds = vec![
@@ -2938,4 +3400,135 @@ pub fn add_expr4_eq_and_in_condition(
         None => new_conditions.extend(accesses.into_iter().flatten()),
     }
     Ok(new_conditions)
+}
+
+#[cfg(test)]
+mod fast_rebuild_tests {
+    use super::*;
+
+    #[test]
+    fn fast_single_int_col_rebuild_matches_full_detacher_on_between_dnf_and_in() {
+        use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+        use tidb_expr::column::Column;
+        use tidb_expr::constant::Constant;
+        let col_tp = FieldType::new(FieldTypeCode::Long);
+        let col = Column::new(7, col_tp.clone());
+        let col_expr = Expression::Column(col.clone());
+        let c = |v: i64| {
+            Expression::Constant(Constant::new(Datum::Int(v), FieldType::new(FieldTypeCode::LongLong)))
+        };
+        let f = |name: &str, args: Vec<Expression>| {
+            tidb_expr::new_function_base(
+                &tidb_exprctx::PlanCacheParams(&[]),
+                name,
+                FieldType::new(FieldTypeCode::Tiny),
+                args,
+            )
+            .unwrap()
+        };
+
+        // 1. 10 OR'd BETWEENs (overlapping, touching, adjacent, inverted, disjoint)
+        let pairs = [
+            (100, 150),
+            (120, 180),
+            (180, 200),
+            (201, 210),
+            (50, 40), // inverted/empty
+            (10, 20),
+            (10, 20), // duplicate
+            (500, 505),
+            (300, 310),
+            (503, 520),
+        ];
+        let mut dnf: Option<Expression> = None;
+        for (lo, hi) in pairs {
+            let branch = f(
+                "and",
+                vec![
+                    f("ge", vec![col_expr.clone(), c(lo)]),
+                    f("le", vec![col_expr.clone(), c(hi)]),
+                ],
+            );
+            dnf = Some(match dnf {
+                None => branch,
+                Some(prev) => f("or", vec![prev, branch]),
+            });
+        }
+        let conds = vec![dnf.unwrap()];
+        let full = detach_cond_and_build_range_for_index(
+            &conds,
+            std::slice::from_ref(&col),
+            &[UNSPECIFIED_LENGTH],
+            0,
+        )
+        .unwrap();
+        let fast = try_build_single_int_col_ranges_for_rebuild(
+            &conds,
+            &col,
+            UNSPECIFIED_LENGTH,
+            0,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fast, full.ranges);
+
+        // 2. IN (unsorted, duplicates, adjacent)
+        let in_expr = vec![f(
+            "in",
+            vec![col_expr.clone(), c(42), c(7), c(8), c(42), c(1), c(99)],
+        )];
+        let full_in = detach_cond_and_build_range_for_index(
+            &in_expr,
+            std::slice::from_ref(&col),
+            &[UNSPECIFIED_LENGTH],
+            0,
+        )
+        .unwrap();
+        let fast_in = try_build_single_int_col_ranges_for_rebuild(
+            &in_expr,
+            &col,
+            UNSPECIFIED_LENGTH,
+            0,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fast_in, full_in.ranges);
+
+        // 3. Table-handle BETWEEN (two top-level CNF conds)
+        let tbl_conds = vec![
+            f("ge", vec![col_expr.clone(), c(1000)]),
+            f("le", vec![col_expr.clone(), c(1099)]),
+        ];
+        let full_tbl = crate::ranger::build_table_range(&tbl_conds, &col_tp, 0).unwrap();
+        let fast_tbl = try_build_single_int_col_ranges_for_rebuild(
+            &tbl_conds,
+            &col,
+            UNSPECIFIED_LENGTH,
+            0,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fast_tbl, full_tbl.ranges);
+
+        // 4. NULL constant falls back cleanly (returns None)
+        let null_cond = vec![f(
+            "eq",
+            vec![
+                col_expr,
+                Expression::Constant(Constant::new(Datum::Null, FieldType::new(FieldTypeCode::Null))),
+            ],
+        )];
+        assert!(try_build_single_int_col_ranges_for_rebuild(
+            &null_cond,
+            &col,
+            UNSPECIFIED_LENGTH,
+            0,
+            true,
+            false,
+        )
+        .is_none());
+    }
 }

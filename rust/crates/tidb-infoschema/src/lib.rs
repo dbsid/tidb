@@ -1838,8 +1838,37 @@ impl SessionExtendedInfoSchema {
         }
     }
 
+    #[inline]
+    fn lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(s.go_to_lower())
+        } else {
+            std::borrow::Cow::Borrowed(s)
+        }
+    }
+
     pub fn get_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
-        self.get_by_key(&CatalogTableKey::new(database, name))
+        let db = Self::lower_cow(database);
+        let tbl = Self::lower_cow(name);
+        self.table_handle_ref_by_strs(&db, &tbl).map(|entry| &**entry)
+    }
+
+    fn table_handle_ref_by_strs(&self, database: &str, table: &str) -> Option<&Arc<TableEntry>> {
+        self.local_temporary
+            .iter()
+            .find(|(local, _)| local.database == database && local.table == table)
+            .map(|(_, entry)| entry)
+            .or_else(|| {
+                self.schema
+                    .databases
+                    .get(database)
+                    .and_then(|db| db.tables.get(table))
+                    .or_else(|| {
+                        self.v2()
+                            .and_then(|v2| self.v2_pins.get_by_strs(v2, database, table).ok().flatten())
+                            .map(|t| &t.table)
+                    })
+            })
     }
 
     #[inline]
@@ -2201,7 +2230,7 @@ impl SessionExtendedInfoSchema {
         });
         local.or_else(|| {
             if let Some(v2) = self.v2() {
-                let Some(item) = v2.table_item_by_partition_id(physical_id).or_else(|| v2.table_item_by_id(physical_id)) else {
+                let Some(item) = v2.table_item_by_id(physical_id).or_else(|| v2.table_item_by_partition_id(physical_id)) else {
                     // Go `SessionExtendedInfoSchema.TableByID` reads `MdlTables`
                     // first: a table the transaction pinned that its snapshot
                     // lacks (an MLog created since it began) is only there.
@@ -2212,17 +2241,22 @@ impl SessionExtendedInfoSchema {
                         })
                     });
                 };
-                let key = CatalogTableKey::new(item.db_name.lowercase(), item.table_name.lowercase());
-                if let Some((database_name, database)) = self.schema.databases.get_key_value(&key.database) {
-                    if let Some(entry) = database.tables.get(&key.table) {
+                let db_lower = item.db_name.lowercase();
+                let tbl_lower = item.table_name.lowercase();
+                if let Some((database_name, database)) = self.schema.databases.get_key_value(db_lower) {
+                    if let Some(entry) = database.tables.get(tbl_lower) {
                         if let TableEntry::Kv(table) = entry.as_ref() {
                             return Some((database_name.as_str(), table));
                         }
                     }
                 }
-                let (key, table) = self.v2_pins.get_entry(v2, &key, false).ok()??;
+                let (key, table) = self
+                    .v2_pins
+                    .get_entry_by_strs(v2, db_lower, tbl_lower, false)
+                    .ok()??;
                 return match table.table.as_ref() {
-                    TableEntry::Kv(table) => Some((key.database.as_str(), table)), _ => None,
+                    TableEntry::Kv(table) => Some((key.database.as_str(), table)),
+                    _ => None,
                 };
             }
             let (database, _, entry) = self.v1_table_entry_by_id(physical_id)?;
@@ -2363,6 +2397,15 @@ impl SessionExtendedInfoSchema {
     /// (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
     /// A DML that changed `delta` rows adjusts the stored estimate.
     pub fn adjust_table_row_count(&mut self, database: &str, name: &str, delta: i64) {
+        if self
+            .schema
+            .databases
+            .get(database)
+            .and_then(|db| db.tables.get(name))
+            .is_none()
+        {
+            return;
+        }
         let Some(database) = Arc::make_mut(&mut self.schema_mut().databases).get_mut(database) else {
             return;
         };

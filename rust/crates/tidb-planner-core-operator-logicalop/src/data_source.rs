@@ -42,7 +42,7 @@ use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_datatype::Datum;
 use tidb_charset::Collation;
 use tidb_expr::column::Column;
-use tidb_expr::expr_util::normal_form::split_cnf_items;
+use tidb_expr::expr_util::normal_form::into_cnf_items;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::column_resolver::ColumnResolver;
 use tidb_expr::schema::Schema;
@@ -868,6 +868,65 @@ impl DataSource {
         vec![(handle.clone(), tidb_datatype::UNSPECIFIED_LENGTH)]
     }
 
+    /// Appends the column IDs of [`Self::handle_cols_to_append`] into `out`
+    /// without cloning `Column` entries, for callers such as index pruning that
+    /// only inspect column IDs.
+    pub fn extend_handle_col_ids_to_append(
+        &self,
+        index: &tidb_model::GoShared<tidb_model::IndexInfo>,
+        declared: &[Option<(Column, i64)>],
+        out: &mut Vec<i64>,
+    ) {
+        let index_info = index.read();
+        if index_info.unique || index_info.primary || declared.len() != index_info.columns.len() {
+            return;
+        }
+        if declared.iter().any(Option::is_none) {
+            return;
+        }
+        if self.is_common_handle() {
+            if self.common_handle_cols.is_empty()
+                || self.common_handle_lens.len() != self.common_handle_cols.len()
+            {
+                return;
+            }
+            if index_info.global
+                || index_info.mv_index
+                || index_info.is_columnar_index()
+                || self.has_v0_new_collation_string_handle()
+            {
+                return;
+            }
+            if self.common_handle_cols.iter().any(|handle| {
+                declared
+                    .iter()
+                    .flatten()
+                    .any(|(column, _)| column.unique_id == handle.unique_id)
+            }) {
+                return;
+            }
+            out.extend(self.common_handle_cols.iter().map(|col| col.id));
+            return;
+        }
+        drop(index_info);
+        let Some(handle) = self
+            .base
+            .base
+            .schema()
+            .and_then(|schema| self.get_pk_is_handle_col(schema))
+        else {
+            return;
+        };
+        if handle.ret_type.as_ref().is_some_and(|ty| ty.is_unsigned())
+            || declared.iter().flatten().any(|(column, _)| {
+                column.id == EXTRA_HANDLE_ID || column.unique_id == handle.unique_id
+            })
+        {
+            return;
+        }
+        out.push(handle.id);
+    }
+
     /// Usable leading index columns plus Go's eligible appended handle suffix.
     /// This is the ranger layout; physical scan output may need more columns.
     #[must_use]
@@ -1061,7 +1120,7 @@ impl DataSource {
             }
             has_partial_index = true;
             let predicates = parse_simple_expr(resolver, &metadata.read().condition_expr_string, &options)
-                .map(|expression| split_cnf_items(&expression));
+                .map(into_cnf_items);
             let Ok(predicates) = predicates else {
                 removed_ids.insert(metadata.read().id);
                 continue;
@@ -1555,12 +1614,14 @@ fn index_covers_column(
     let Some(column) = ds.columns.get(position) else {
         return false;
     };
-    if (ds.pk_is_handle() && column.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
-        || column.read().id == tidb_model::column::EXTRA_HANDLE_ID
-        || column.read().id == tidb_model::column::EXTRA_PHYS_TBL_ID
+    let column_info = column.read();
+    if (ds.pk_is_handle() && column_info.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
+        || column_info.id == tidb_model::column::EXTRA_HANDLE_ID
+        || column_info.id == tidb_model::column::EXTRA_PHYS_TBL_ID
     {
         return true;
     }
+    let col_name_lower = column_info.name.lowercase();
     let schema_column = ds
         .base
         .base
@@ -1578,7 +1639,7 @@ fn index_covers_column(
     if source_index.read().columns.iter_deref().any(|index_column| {
         let index_column = index_column.read();
         full_length(index_column.length)
-            && (tidb_mysql::lowercase_equal(index_column.name.original(), column.read().name.original())
+            && (index_column.name.lowercase() == col_name_lower
                 || schema_column.is_some_and(|schema_column| {
                     ds.schema_column_for_index_column(&index_column)
                         .is_some_and(|indexed| schema_column.equal_by_expr_and_id_column(indexed))

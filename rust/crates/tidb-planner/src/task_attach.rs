@@ -1471,7 +1471,7 @@ fn remove_mv_index_covered_conds(conds: &[Expression], task: &Task) -> Vec<Expre
             _ => return conds.to_vec(),
         }
     }
-    let hash = |condition: &Expression| condition.clone().hash_code().to_vec();
+    let hash = |condition: &Expression| condition.hash_code_bytes();
     let covered: std::collections::HashSet<Vec<u8>> = root.idx_merge_mv_covered_conds.iter().map(hash).collect();
     conds.iter().filter(|condition| !covered.contains(&hash(condition))).cloned().collect()
 }

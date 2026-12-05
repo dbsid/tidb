@@ -383,9 +383,16 @@ impl fmt::Display for PlanCacheRebuildError {
 
 impl std::error::Error for PlanCacheRebuildError {}
 
+#[derive(Clone, Copy)]
+enum DeferredEvaluation {
+    DuringRebuild,
+    OnUpdateRow,
+}
+
 fn bind_expression(
     expression: &mut Expression,
     context: &CachedPlanRebuildContext<'_>,
+    evaluation: DeferredEvaluation,
 ) -> Result<(), PlanCacheRebuildError> {
     match expression {
         Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {
@@ -405,7 +412,10 @@ fn bind_expression(
                 return Ok(());
             }
             if let Some(deferred) = constant.deferred_expr.as_mut() {
-                bind_expression(deferred, context)?;
+                bind_expression(deferred, context, evaluation)?;
+                if matches!(evaluation, DeferredEvaluation::OnUpdateRow) {
+                    return Ok(());
+                }
                 let evaluator = context
                     .deferred_evaluator
                     .ok_or(PlanCacheRebuildError::MissingDeferredEvaluator)?;
@@ -418,7 +428,7 @@ fn bind_expression(
         }
         Expression::ScalarFunction(function) => {
             for argument in &mut function.args {
-                bind_expression(argument, context)?;
+                bind_expression(argument, context, evaluation)?;
             }
             function.invalidate_cached_arguments();
             Ok(())
@@ -431,7 +441,7 @@ fn bind_conditions(
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
     for condition in conditions {
-        bind_expression(condition, context)?;
+        bind_expression(condition, context, DeferredEvaluation::DuringRebuild)?;
     }
     Ok(())
 }
@@ -446,7 +456,7 @@ fn bind_aggregate_expressions(
     for function in functions {
         bind_conditions(&mut function.base.args, context)?;
         for item in &mut function.order_by_items {
-            bind_expression(&mut item.expr, context)?;
+            bind_expression(&mut item.expr, context, DeferredEvaluation::DuringRebuild)?;
         }
     }
     bind_conditions(group_by, context)
@@ -522,12 +532,12 @@ fn bind_plan_expressions(
         }
         PhysicalPlan::Sort(sort) => {
             for item in &mut sort.by_items {
-                bind_expression(&mut item.expr, context)?;
+                bind_expression(&mut item.expr, context, DeferredEvaluation::DuringRebuild)?;
             }
         }
         PhysicalPlan::TopN(topn) => {
             for item in &mut topn.by_items {
-                bind_expression(&mut item.expr, context)?;
+                bind_expression(&mut item.expr, context, DeferredEvaluation::DuringRebuild)?;
             }
         }
         PhysicalPlan::HashAgg(aggregation) => bind_aggregate_expressions(
@@ -541,8 +551,21 @@ fn bind_plan_expressions(
             context,
         )?,
         PhysicalPlan::Dml(dml) => {
+            // Go's rebuildRange(Update) rebuilds the SELECT source. Its SET
+            // expressions read the current parameters and session state when
+            // UpdateExec evaluates each matching row.
             for expression in dml.update_expressions.iter_mut().flatten() {
-                bind_expression(expression, context)?;
+                bind_expression(expression, context, DeferredEvaluation::OnUpdateRow)?;
+            }
+            if let Some(insert_expressions) = dml.insert_expressions.as_mut() {
+                for row in &mut insert_expressions.lists {
+                    for expression in row.iter_mut().flatten() {
+                        bind_expression(expression, context, DeferredEvaluation::OnUpdateRow)?;
+                    }
+                }
+                for assign in &mut insert_expressions.on_duplicate {
+                    bind_expression(&mut assign.expr, context, DeferredEvaluation::OnUpdateRow)?;
+                }
             }
         }
         PhysicalPlan::Limit(_)
@@ -606,11 +629,124 @@ fn range_is_safe(
 }
 
 /// Go `buildRangeForTableScan`.
+/// Fast in-place range update for prefix signed-integer equality access
+/// conditions (`c0 = ? AND c1 = ? ...`) on a cached common-handle `TableScan`
+/// or `IndexScan` whose retained single range is already an exact point/prefix
+/// range of the same width. Returns `true` if `ranges[0]` was updated in place
+/// with exact parity to `detach_cond_and_build_range_for_index_in`.
+fn try_update_prefix_signed_int_eq_in_place(
+    access_conditions: &[Expression],
+    cols: &[tidb_expr::column::Column],
+    col_lens: &[i64],
+    ranges: &mut [tidb_ranger::types::Range],
+) -> bool {
+    let k = access_conditions.len();
+    if k == 0 || k > cols.len() || k > col_lens.len() || ranges.len() != 1 {
+        return false;
+    }
+    let existing = &mut ranges[0];
+    if existing.low_val.len() != k
+        || existing.high_val.len() != k
+        || existing.collators.len() != k
+        || existing.low_exclude
+        || existing.high_exclude
+    {
+        return false;
+    }
+    for i in 0..k {
+        if col_lens[i] != tidb_ranger::checker::UNSPECIFIED_LENGTH
+            || existing.collators[i] != tidb_charset::Collation::Binary
+            || existing.low_val[i] != existing.high_val[i]
+        {
+            return false;
+        }
+        let Some(rt) = cols[i].ret_type.as_ref() else {
+            return false;
+        };
+        if rt.is_unsigned() {
+            return false;
+        }
+        if !matches!(
+            rt.code(),
+            tidb_datatype::FieldTypeCode::Tiny
+                | tidb_datatype::FieldTypeCode::Short
+                | tidb_datatype::FieldTypeCode::Int24
+                | tidb_datatype::FieldTypeCode::Long
+                | tidb_datatype::FieldTypeCode::LongLong
+        ) {
+            return false;
+        }
+    }
+    let mut matched_vals: [Option<i64>; 8] = [None; 8];
+    if k > matched_vals.len() {
+        return false;
+    }
+    for cond in access_conditions {
+        let Expression::ScalarFunction(func) = cond else {
+            return false;
+        };
+        if func.func_name.lowercase() != "eq" || func.args.len() != 2 {
+            return false;
+        }
+        let (col_arg, const_arg) = match (&func.args[0], &func.args[1]) {
+            (Expression::Column(c), Expression::Constant(v)) => (c, v),
+            (Expression::Constant(v), Expression::Column(c)) => (c, v),
+            _ => return false,
+        };
+        if const_arg.deferred_expr.is_some() {
+            return false;
+        }
+        if let Some(ft) = const_arg.ret_type.as_ref() {
+            if !matches!(
+                ft.code(),
+                tidb_datatype::FieldTypeCode::Tiny
+                    | tidb_datatype::FieldTypeCode::Short
+                    | tidb_datatype::FieldTypeCode::Int24
+                    | tidb_datatype::FieldTypeCode::Long
+                    | tidb_datatype::FieldTypeCode::LongLong
+            ) {
+                return false;
+            }
+        }
+        let Datum::Int(iv) = const_arg.value else {
+            return false;
+        };
+        let Some(pos) = cols[..k].iter().position(|c| c.unique_id == col_arg.unique_id) else {
+            return false;
+        };
+        if matched_vals[pos].is_some() {
+            return false;
+        }
+        let rt = cols[pos].ret_type.as_ref().expect("checked above");
+        let in_bounds = match rt.code() {
+            tidb_datatype::FieldTypeCode::Tiny => (i8::MIN as i64..=i8::MAX as i64).contains(&iv),
+            tidb_datatype::FieldTypeCode::Short => (i16::MIN as i64..=i16::MAX as i64).contains(&iv),
+            tidb_datatype::FieldTypeCode::Int24 => (-8_388_608..=8_388_607).contains(&iv),
+            tidb_datatype::FieldTypeCode::Long => (i32::MIN as i64..=i32::MAX as i64).contains(&iv),
+            tidb_datatype::FieldTypeCode::LongLong => true,
+            _ => false,
+        };
+        if !in_bounds {
+            return false;
+        }
+        matched_vals[pos] = Some(iv);
+    }
+    for i in 0..k {
+        let Some(iv) = matched_vals[i] else {
+            return false;
+        };
+        existing.low_val[i] = Datum::Int(iv);
+        existing.high_val[i] = Datum::Int(iv);
+    }
+    true
+}
+
 fn rebuild_table_scan(
     scan: &mut PhysicalTableScan,
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
     let plan_id = scan.base.base.id();
+    bind_conditions(&mut scan.access_condition, context)?;
     let table = scan
         .table
         .as_ref()
@@ -618,49 +754,66 @@ fn rebuild_table_scan(
             plan_id,
             detail: "table scan has no table",
         })?
-        .read()
-        .clone();
-    bind_conditions(&mut scan.access_condition, context)?;
+        .read();
     let schema_columns = scan
         .base
         .base
         .schema()
         .map_or(&[][..], |schema| &schema.columns[..]);
     if table.is_common_handle {
-        let pk = tidb_table::tables::scan_from_infos::find_primary_index(&table).ok_or(
-            PlanCacheRebuildError::InvalidMetadata {
-                plan_id,
-                detail: "common-handle table has no primary index",
-            },
-        )?;
-        let pk = pk.read();
-        let mut pk_cols = Vec::with_capacity(pk.columns.len());
-        let mut pk_cols_len = Vec::with_capacity(pk.columns.len());
-        for col_info in pk.columns.iter_deref() {
-            let col_info = col_info.read();
-            let Some(table_column) = usize::try_from(col_info.offset)
-                .ok()
-                .and_then(|offset| table.columns.get(offset))
-            else {
-                continue;
-            };
-            let table_column_id = table_column.read().id;
-            if let Some(pk_col) = tidb_expr::column::column_by_id(schema_columns, table_column_id) {
-                // We need to consider the prefix index.
-                // For example: when we have 'a varchar(50), index idx(a(10))'
-                // So we will get 'colInfo.Length = 50' and 'pkCol.RetType.flen = 10'.
-                // In 'hasPrefix' function from 'util/ranger/ranger.go' file,
-                // we use 'columnLength == types.UnspecifiedLength' to check whether we have prefix index.
-                if col_info.length != tidb_datatype::UNSPECIFIED_LENGTH
-                    && Some(col_info.length) == pk_col.ret_type.as_ref().map(|ty| ty.flen())
-                {
-                    pk_cols_len.push(tidb_datatype::UNSPECIFIED_LENGTH);
-                } else {
-                    pk_cols_len.push(col_info.length);
-                }
-                pk_cols.push(pk_col.clone());
-            }
+        struct CachedCommonPk {
+            pk_cols: Vec<tidb_expr::column::Column>,
+            pk_cols_len: Vec<i64>,
         }
+        let cached_pk: std::sync::Arc<CachedCommonPk> = if let Some(slot) = scan
+            .base
+            .exec_cache
+            .get()
+            .filter(|s| s.is::<CachedCommonPk>())
+            .cloned()
+        {
+            drop(table);
+            slot.downcast::<CachedCommonPk>().expect("checked type")
+        } else {
+            let pk = tidb_table::tables::scan_from_infos::find_primary_index(&table).ok_or(
+                PlanCacheRebuildError::InvalidMetadata {
+                    plan_id,
+                    detail: "common-handle table has no primary index",
+                },
+            )?;
+            let pk = pk.read();
+            let mut pk_cols = Vec::with_capacity(pk.columns.len());
+            let mut pk_cols_len = Vec::with_capacity(pk.columns.len());
+            for col_info in pk.columns.iter_deref() {
+                let col_info = col_info.read();
+                let Some(table_column) = usize::try_from(col_info.offset)
+                    .ok()
+                    .and_then(|offset| table.columns.get(offset))
+                else {
+                    continue;
+                };
+                let table_column_id = table_column.read().id;
+                if let Some(pk_col) = tidb_expr::column::column_by_id(schema_columns, table_column_id) {
+                    if col_info.length != tidb_ranger::checker::UNSPECIFIED_LENGTH
+                        && Some(col_info.length) == pk_col.ret_type.as_ref().map(|ty| ty.flen())
+                    {
+                        pk_cols_len.push(tidb_ranger::checker::UNSPECIFIED_LENGTH);
+                    } else {
+                        pk_cols_len.push(col_info.length);
+                    }
+                    pk_cols.push(pk_col.clone());
+                }
+            }
+            drop(pk);
+            drop(table);
+            let created = std::sync::Arc::new(CachedCommonPk { pk_cols, pk_cols_len });
+            let _ = scan.base.exec_cache.get_or_init(|| {
+                std::sync::Arc::clone(&created) as std::sync::Arc<dyn std::any::Any + Send + Sync>
+            });
+            created
+        };
+        let pk_cols = &cached_pk.pk_cols;
+        let pk_cols_len = &cached_pk.pk_cols_len;
         if pk_cols.is_empty() {
             if !scan.access_condition.is_empty() {
                 return Err(PlanCacheRebuildError::RangeBuild(
@@ -668,11 +821,16 @@ fn rebuild_table_scan(
                 ));
             }
             scan.ranges = tidb_ranger::points::full_range();
-        } else {
+        } else if !try_update_prefix_signed_int_eq_in_place(
+            &scan.access_condition,
+            pk_cols,
+            pk_cols_len,
+            &mut scan.ranges,
+        ) {
             let result = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
                 &scan.access_condition,
-                &pk_cols,
-                &pk_cols_len,
+                pk_cols,
+                pk_cols_len,
                 0,
                 &|expr: &Expression| context.evaluate(expr),
                 context.ranger_options,
@@ -697,41 +855,64 @@ fn rebuild_table_scan(
             .then(|| table.get_pk_col_info())
             .flatten()
             .and_then(|pk_col_info| {
-                tidb_expr::column::column_by_id(schema_columns, pk_col_info.read().id).cloned()
+                tidb_expr::column::column_by_id(schema_columns, pk_col_info.read().id)
             });
         if let Some(pk_col) = pk_col {
             let pk_type =
                 pk_col
                     .ret_type
-                    .clone()
+                    .as_ref()
                     .ok_or(PlanCacheRebuildError::InvalidMetadata {
                         plan_id,
                         detail: "the primary key column has no type",
                     })?;
-            let result = tidb_ranger::ranger::build_table_range_in(
-                &scan.access_condition,
-                &pk_type,
-                0,
-                &|expr: &Expression| context.evaluate(expr),
-            )
-            .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
-            note_skipped(context, &result.skip_plan_cache_reason);
-            // Go hands `isSafeRange` the scan's OLD ranges as the rebuilt
-            // result here, so an integer handle only refuses when the
-            // previous execution's ranges were empty: `c1>=3 and c1<=1` still
-            // reuses the plan with no range, and the execution after it
-            // rebuilds again.
-            if !range_is_safe(
-                &scan.ranges,
-                &scan.ranges,
-                scan.access_condition.len(),
-                result.access_conds.len(),
-                result.remained_conds.len(),
-                true,
-            ) {
-                return Err(PlanCacheRebuildError::UnsafeRange { plan_id });
+            let fast_ranges =
+                tidb_ranger::detacher::try_build_single_int_col_ranges_for_rebuild(
+                    &scan.access_condition,
+                    pk_col,
+                    tidb_ranger::checker::UNSPECIFIED_LENGTH,
+                    0,
+                    true,
+                    true,
+                );
+            if let Some(ranges) = fast_ranges {
+                if !range_is_safe(
+                    &scan.ranges,
+                    &scan.ranges,
+                    scan.access_condition.len(),
+                    scan.access_condition.len(),
+                    0,
+                    true,
+                ) {
+                    return Err(PlanCacheRebuildError::UnsafeRange { plan_id });
+                }
+                scan.ranges = ranges;
+            } else {
+                let result = tidb_ranger::ranger::build_table_range_in(
+                    &scan.access_condition,
+                    pk_type,
+                    0,
+                    &|expr: &Expression| context.evaluate(expr),
+                )
+                .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
+                note_skipped(context, &result.skip_plan_cache_reason);
+                // Go hands `isSafeRange` the scan's OLD ranges as the rebuilt
+                // result here, so an integer handle only refuses when the
+                // previous execution's ranges were empty: `c1>=3 and c1<=1` still
+                // reuses the plan with no range, and the execution after it
+                // rebuilds again.
+                if !range_is_safe(
+                    &scan.ranges,
+                    &scan.ranges,
+                    scan.access_condition.len(),
+                    result.access_conds.len(),
+                    result.remained_conds.len(),
+                    true,
+                ) {
+                    return Err(PlanCacheRebuildError::UnsafeRange { plan_id });
+                }
+                scan.ranges = result.ranges;
             }
-            scan.ranges = result.ranges;
         } else {
             if !scan.access_condition.is_empty() {
                 return Err(PlanCacheRebuildError::RangeBuild(
@@ -764,29 +945,70 @@ fn rebuild_index_scan(
         ));
     }
     bind_conditions(&mut scan.access_condition, context)?;
-    let result = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+    if try_update_prefix_signed_int_eq_in_place(
         &scan.access_condition,
         &scan.idx_cols,
         &scan.idx_col_lens,
-        0,
-        &|expr: &Expression| context.evaluate(expr),
-        context.ranger_options,
-    )
-    .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
-    note_skipped(context, &result.skip_plan_cache_reason);
-    if !range_is_safe(
-        &scan.ranges,
-        &result.ranges,
-        scan.access_condition.len(),
-        result.access_conds.len(),
-        result.remained_conds.len(),
-        false,
+        &mut scan.ranges,
     ) {
-        return Err(PlanCacheRebuildError::UnsafeRange {
-            plan_id: scan.base.base.id(),
-        });
+        if !scan.group_by_col_idxs.is_empty() {
+            scan.grouped_ranges =
+                crate::find_best_task::dispatch::grouped_ranges(&scan.ranges, &scan.group_by_col_idxs)
+                    .map_err(PlanCacheRebuildError::RangeBuild)?;
+        }
+        return Ok(());
     }
-    scan.ranges = result.ranges;
+    let fast_ranges = if scan.idx_cols.len() == 1 && scan.idx_col_lens.len() == 1 {
+        tidb_ranger::detacher::try_build_single_int_col_ranges_for_rebuild(
+            &scan.access_condition,
+            &scan.idx_cols[0],
+            scan.idx_col_lens[0],
+            0,
+            true,
+            false,
+        )
+    } else {
+        None
+    };
+    if let Some(ranges) = fast_ranges {
+        if !range_is_safe(
+            &scan.ranges,
+            &ranges,
+            scan.access_condition.len(),
+            scan.access_condition.len(),
+            0,
+            false,
+        ) {
+            return Err(PlanCacheRebuildError::UnsafeRange {
+                plan_id: scan.base.base.id(),
+            });
+        }
+        scan.ranges = ranges;
+    } else {
+        let result = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+            &scan.access_condition,
+            &scan.idx_cols,
+            &scan.idx_col_lens,
+            0,
+            &|expr: &Expression| context.evaluate(expr),
+            context.ranger_options,
+        )
+        .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
+        note_skipped(context, &result.skip_plan_cache_reason);
+        if !range_is_safe(
+            &scan.ranges,
+            &result.ranges,
+            scan.access_condition.len(),
+            result.access_conds.len(),
+            result.remained_conds.len(),
+            false,
+        ) {
+            return Err(PlanCacheRebuildError::UnsafeRange {
+                plan_id: scan.base.base.id(),
+            });
+        }
+        scan.ranges = result.ranges;
+    }
     // Rebuild GroupedRanges if GroupByColIdxs is set
     scan.grouped_ranges =
         crate::find_best_task::dispatch::grouped_ranges(&scan.ranges, &scan.group_by_col_idxs)
@@ -803,12 +1025,53 @@ fn rebuild_point_ranges(
     rebuilt_range_info: &mut Option<String>,
 ) -> Result<(), PlanCacheRebuildError> {
     if let PointRangeRebuild::Constants(constants) = rebuild {
+        // Zero-allocation in-place fast path for single-row PointGet rebuilds
+        // whose existing range already has the right shape.
+        if constants.rows.len() == 1 && ranges.len() == 1 {
+            let row = &constants.rows[0];
+            if row.len() != constants.field_types.len() {
+                return Err(PlanCacheRebuildError::InvalidMetadata {
+                    plan_id,
+                    detail: "point key constants and their column types must be aligned",
+                });
+            }
+            let existing = &mut ranges[0];
+            if existing.low_val.len() == row.len()
+                && existing.high_val.len() == row.len()
+                && existing.collators.len() == row.len()
+                && !existing.low_exclude
+                && !existing.high_exclude
+            {
+                for (i, (part, field_type)) in row.iter().zip(&constants.field_types).enumerate() {
+                    let datum = if let Some(order) = part.marker {
+                        let parameter = context
+                            .parameters
+                            .get(order)
+                            .ok_or(PlanCacheRebuildError::MissingParameter(order as i64))?;
+                        let value = crate::point_get_value::point_get_value(field_type, parameter)
+                            .ok_or(PlanCacheRebuildError::ConstantChanged)?;
+                        match (constants.handle_batch, value) {
+                            (true, Datum::UInt(handle)) if row.len() == 1 => {
+                                Datum::Int(handle as i64)
+                            }
+                            (_, value) => value,
+                        }
+                    } else {
+                        part.value.clone()
+                    };
+                    existing.low_val[i] = datum.clone();
+                    existing.high_val[i] = datum;
+                    existing.collators[i] = tidb_charset::Collation::Binary;
+                }
+                return Ok(());
+            }
+        }
         // A batch may read fewer distinct keys than it planned; Go keeps the
         // repeats in the plan and its executor reads each key once.
         *ranges = rebuild_point_constants(constants, plan_id, context)?;
         return Ok(());
     }
-    let original = ranges.clone();
+    let original = &*ranges;
     let rebuilt = match rebuild {
         PointRangeRebuild::Table(rebuild) => {
             bind_conditions(&mut rebuild.access_conditions, context)?;

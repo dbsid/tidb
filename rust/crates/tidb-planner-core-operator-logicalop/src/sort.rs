@@ -220,7 +220,7 @@ pub fn prune_by_items(old: &[ByItems]) -> (Vec<ByItems>, Vec<Column>) {
     let mut parent_used_cols = Vec::new();
     let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
     for item in old {
-        let hash = item.expr.clone().hash_code().to_vec();
+        let hash = item.expr.hash_code_bytes();
         // Go records the hash BEFORE testing, so the first occurrence survives
         // and every later one is pruned.
         let hash_match = !seen.insert(hash);

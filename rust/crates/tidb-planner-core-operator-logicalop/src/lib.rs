@@ -626,6 +626,23 @@ impl LogicalPlan {
         self.children().first().and_then(Self::schema)
     }
 
+    /// Shared `Arc<Schema>` handle for zero-copy snapshots in PlanBuilder.
+    #[must_use]
+    pub fn schema_shared(&self) -> Option<&std::sync::Arc<Schema>> {
+        if let Self::Sequence(sequence) = self {
+            let child = sequence
+                .base
+                .children()
+                .last()
+                .expect("LogicalSequence.Schema requires a child");
+            return child.schema_shared();
+        }
+        if let Some(schema) = self.base().base.schema_shared() {
+            return Some(schema);
+        }
+        self.children().first().and_then(Self::schema_shared)
+    }
+
     /// Go's LAZY schema getter for schema producers
     /// (`logical_schema_producer.go:80-88`): when neither this operator nor a
     /// child materialized a schema, Go assigns `expression.NewSchema()` — an
@@ -660,6 +677,21 @@ impl LogicalPlan {
             return &[];
         }
         children.first().map_or(&[][..], Self::output_names)
+    }
+
+    /// Shared `Arc<Vec<FieldName>>` handle for zero-copy snapshots in PlanBuilder.
+    #[must_use]
+    pub fn output_names_shared(&self) -> Option<&std::sync::Arc<Vec<tidb_datatype::FieldName>>> {
+        if let Some(own) = self.base().base.output_names_shared() {
+            if !own.is_empty() {
+                return Some(own);
+            }
+        }
+        let children = self.children();
+        if self.is_schema_producer() && children.len() != 1 {
+            return None;
+        }
+        children.first().and_then(Self::output_names_shared)
     }
 
     /// Whether Go's operator embeds `LogicalSchemaProducer`, owning its

@@ -979,7 +979,7 @@ impl Session {
                 };
                 open_query(
                     query,
-                    Some(&mut *physical),
+                    Some(std::sync::Arc::make_mut(physical)),
                     catalog,
                     &current_db,
                     &stmt_ctx,
@@ -1032,7 +1032,7 @@ impl Session {
                     statement.clone(),
                     Some(privilege_requests),
                     Some(RetainedSelectPlan {
-                        physical,
+                        physical: std::sync::Arc::make_mut(physical),
                         schema_version: execution.schema_version(),
                         used: &mut used,
                     }),
@@ -1138,7 +1138,7 @@ impl Session {
                     sql,
                     statement.clone(),
                     Some(privilege_requests),
-                    physical,
+                    std::sync::Arc::make_mut(physical),
                 )?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
@@ -2543,7 +2543,7 @@ impl Session {
                                     .then(|| {
                                         tidb_executor::driver::open_query_meta_stmt_with_physical(
                                             query,
-                                            Some(&mut *physical),
+                                            Some(std::sync::Arc::make_mut(physical)),
                                             catalog,
                                             &current_db,
                                             &ctx,

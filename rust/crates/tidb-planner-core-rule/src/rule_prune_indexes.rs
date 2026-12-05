@@ -24,9 +24,38 @@ use tidb_planner_core_operator_logicalop::data_source::DataSource;
 
 const DEFAULT_MAX_INDEXES: usize = 10;
 
+/// Small integer ID set backed by a linear Vec (avoids SipHash HashSet
+/// allocation and hashing for the 0..16 column IDs typical of OLTP queries).
+#[derive(Default)]
+struct SmallIdSet(Vec<i64>);
+
+impl SmallIdSet {
+    #[inline]
+    fn insert(&mut self, id: i64) {
+        if !self.0.contains(&id) {
+            self.0.push(id);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: &i64) -> bool {
+        self.0.contains(id)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 #[derive(Clone)]
 struct IndexWithScore {
-    path: AccessPath,
+    path_idx: usize,
     interesting_count: usize,
     consecutive_column_ids: Vec<i64>,
     covered_column_ids: Vec<i64>,
@@ -58,9 +87,12 @@ impl IndexWithScore {
 
 /// Equality/IN-bound leading clustered-key columns are redundant access only
 /// when they are the index's entire coverage. They still contribute to scores.
-fn discounted_handle_prefix(source: &DataSource, interesting: &HashSet<i64>) -> HashSet<i64> {
+fn discounted_handle_prefix(source: &DataSource, interesting: &SmallIdSet) -> SmallIdSet {
     use tidb_expr::expression::Expression;
-    let mut bound = HashSet::new();
+    if interesting.is_empty() || source.pushed_down_conds.is_empty() {
+        return SmallIdSet::default();
+    }
+    let mut bound = SmallIdSet::default();
     for cond in &source.pushed_down_conds {
         let Expression::ScalarFunction(sf) = cond else {
             continue;
@@ -80,6 +112,9 @@ fn discounted_handle_prefix(source: &DataSource, interesting: &HashSet<i64>) -> 
             _ => {}
         }
     }
+    if bound.is_empty() {
+        return SmallIdSet::default();
+    }
     let mut key = Vec::new();
     if source.pk_is_handle() {
         if let Some(col) = source.table_columns.iter().find(|col| {
@@ -91,12 +126,12 @@ fn discounted_handle_prefix(source: &DataSource, interesting: &HashSet<i64>) -> 
         }
     } else if source.is_common_handle() {
         let Some(primary) = source.table_indices().into_iter().find(|index| index.read().primary) else {
-            return HashSet::new();
+            return SmallIdSet::default();
         };
         for col in primary.read().columns.iter_deref() {
             let col = col.read();
             let Some(meta) = source.table_columns.get(col.offset as usize) else {
-                return HashSet::new();
+                return SmallIdSet::default();
             };
             if col.length > 0 {
                 break;
@@ -104,21 +139,32 @@ fn discounted_handle_prefix(source: &DataSource, interesting: &HashSet<i64>) -> 
             key.push(meta.id);
         }
     }
-    key.into_iter()
-        .take_while(|id| bound.contains(id) && interesting.contains(id))
-        .collect()
+    let mut out = SmallIdSet::default();
+    for id in key {
+        if bound.contains(&id) && interesting.contains(&id) {
+            out.insert(id);
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn score_index_path(
     source: &DataSource,
+    path_idx: usize,
     path: &AccessPath,
-    interesting_ids: &HashSet<i64>,
-    discounted: &HashSet<i64>,
+    interesting_ids: &SmallIdSet,
+    discounted: &SmallIdSet,
 ) -> Option<IndexWithScore> {
     let metadata = path.index_info()?;
+    let meta_guard = metadata.read();
+    let index_id = meta_guard.id;
+    let has_cond_expr = !meta_guard.condition_expr_string.is_empty();
+    drop(meta_guard);
     let declared = path.full_idx_cols.as_ref();
     let mut score = IndexWithScore {
-        path: path.clone(),
+        path_idx,
         interesting_count: 0,
         consecutive_column_ids: Vec::new(),
         covered_column_ids: Vec::new(),
@@ -130,24 +176,22 @@ fn score_index_path(
                     && tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(source, metadata, false)
             }),
         columns: declared.map_or(0, Vec::len),
-        index_id: metadata.read().id,
+        index_id,
         single_interesting_declared_column: None,
     };
-    // Go `ds.TableInfo.Columns`, which `IndexColumn.Offset` addresses.
-    let table_columns = source.table_info.as_ref().map(|info| info.read().columns.clone());
-    // Go `ds.TableInfo.Columns[col.Offset].ID`.
-    let table_column_id = |offset: i64| {
-        table_columns
-            .as_ref()
-            .and_then(|columns| columns.get(offset as usize))
-            .map(|column| column.read().id)
-    };
-    if !metadata.read().condition_expr_string.is_empty()
-        && metadata.read().affect_column.iter_deref().any(|column| {
+    if has_cond_expr {
+        let table_columns = source.table_info.as_ref().map(|info| info.read().columns.clone());
+        let table_column_id = |offset: i64| {
+            table_columns
+                .as_ref()
+                .and_then(|columns| columns.get(offset as usize))
+                .map(|column| column.read().id)
+        };
+        if metadata.read().affect_column.iter_deref().any(|column| {
             !table_column_id(column.read().offset).is_some_and(|id| interesting_ids.contains(&id))
-        })
-    {
-        return Some(score);
+        }) {
+            return Some(score);
+        }
     }
     if let Some(declared) = declared {
         score.single_interesting_declared_column = declared
@@ -155,18 +199,9 @@ fn score_index_path(
             .flatten()
             .map(|(col, _)| col.id)
             .find(|id| interesting_ids.contains(id) && !discounted.contains(id));
-        let mut ids = declared
-            .iter()
-            .map(|col| col.as_ref().map_or(-1, |(col, _)| col.id))
-            .collect::<Vec<_>>();
-        if let Some(columns) = declared.iter().cloned().collect::<Option<Vec<_>>>() {
-            ids.extend(
-                source
-                    .handle_cols_to_append(metadata, &columns)
-                    .iter()
-                    .map(|(col, _)| col.id),
-            );
-        }
+        let mut ids = Vec::with_capacity(declared.len() + 1);
+        ids.extend(declared.iter().map(|col| col.as_ref().map_or(-1, |(col, _)| col.id)));
+        source.extend_handle_col_ids_to_append(metadata, declared, &mut ids);
         for (position, id) in ids.into_iter().enumerate() {
             if id < 0 || !interesting_ids.contains(&id) {
                 continue;
@@ -179,6 +214,7 @@ fn score_index_path(
             }
         }
     } else {
+        let table_columns = source.table_info.as_ref().map(|info| info.read().columns.clone());
         for col in metadata.read().columns.iter_deref() {
             let offset = col.read().offset;
             if table_columns
@@ -187,7 +223,11 @@ fn score_index_path(
             {
                 continue;
             }
-            let Some(id) = table_column_id(offset) else {
+            let Some(id) = table_columns
+                .as_ref()
+                .and_then(|columns| columns.get(offset as usize))
+                .map(|column| column.read().id)
+            else {
                 continue;
             };
             if interesting_ids.contains(&id) {
@@ -217,20 +257,20 @@ fn compare_scored(left: &IndexWithScore, right: &IndexWithScore, total: usize) -
 
 /// Go's two phases share the same coverage record: an equal covered set is
 /// dominated only by an equal-or-longer usable prefix with the same ordering.
-fn select_indexes(
+fn select_index_positions(
     preferred: Vec<IndexWithScore>,
     maximum: usize,
     only_zero: bool,
-) -> Vec<AccessPath> {
-    let mut result = Vec::new();
-    let mut seen = HashSet::new();
+) -> Vec<usize> {
+    let mut result = Vec::with_capacity(preferred.len().min(maximum));
+    let mut seen = SmallIdSet::default();
     let mut coverage = std::collections::HashMap::<Vec<i64>, Vec<Vec<i64>>>::new();
     for candidate in preferred {
         if candidate.droppable() {
             continue;
         }
         if only_zero {
-            result.push(candidate.path);
+            result.push(candidate.path_idx);
             continue;
         }
         if result.len() == maximum {
@@ -257,44 +297,43 @@ fn select_indexes(
         {
             continue;
         }
-        seen.extend(candidate.consecutive_column_ids.iter().copied());
+        for &id in &candidate.consecutive_column_ids {
+            seen.insert(id);
+        }
         if has_consecutive {
             coverage
                 .entry(key)
                 .or_default()
                 .push(candidate.consecutive_column_ids);
         }
-        result.push(candidate.path);
+        result.push(candidate.path_idx);
     }
     result
 }
 
-/// Go `PruneIndexesByWhereAndOrder`, including its metadata-only fallback.
-/// `prefer_index_merge_by_fix_control` is Go fix control 52869, which it
-/// reads from `ds.SCtx()`.
-#[must_use]
-pub fn prune_indexes_by_where_and_order(
+/// Computes the kept path positions without cloning any `AccessPath`.
+/// Returns `None` when the original list should be retained unchanged.
+fn select_pruned_positions(
     source: &DataSource,
     paths: &[AccessPath],
     threshold: i32,
     prefer_index_merge_by_fix_control: bool,
-) -> Vec<AccessPath> {
-    if paths.len() <= 1 || threshold < 0 {
-        return paths.to_vec();
+) -> Option<Vec<usize>> {
+    let total_path_count = paths.len();
+    if threshold < 0 || total_path_count <= 1 {
+        return None;
     }
 
-    let total_path_count = paths.len();
     let only_prune_zero_score = threshold == 0 || threshold as usize > total_path_count;
-    let interesting_ids = source
-        .interesting_columns
-        .iter()
-        .map(|column| column.id)
-        .collect::<HashSet<_>>();
+    let mut interesting_ids = SmallIdSet::default();
+    for column in &source.interesting_columns {
+        interesting_ids.insert(column.id);
+    }
     let discounted = discounted_handle_prefix(source, &interesting_ids);
-    let mut table_paths = Vec::new();
+    let mut table_paths = Vec::with_capacity(1);
     let mut multi_value_paths = Vec::new();
     let mut index_merge_paths = Vec::new();
-    let mut preferred = Vec::new();
+    let mut preferred = Vec::with_capacity(total_path_count);
     let prefer_merge =
         !source.index_merge_hints.is_empty() || prefer_index_merge_by_fix_control;
     let has_specified_indexes = source
@@ -302,18 +341,19 @@ pub fn prune_indexes_by_where_and_order(
         .iter()
         .any(|hint| !hint.index_names.is_empty());
 
-    for path in paths {
+    for (path_idx, path) in paths.iter().enumerate() {
         match path.index_info() {
-            None => table_paths.push(path.clone()),
+            None => table_paths.push(path_idx),
             Some(metadata) => {
                 if metadata.read().mv_index {
-                    multi_value_paths.push(path.clone());
+                    multi_value_paths.push(path_idx);
                     continue;
                 }
                 if path.forced {
-                    return paths.to_vec();
+                    return None;
                 }
-                let Some(scored) = score_index_path(source, path, &interesting_ids, &discounted)
+                let Some(scored) =
+                    score_index_path(source, path_idx, path, &interesting_ids, &discounted)
                 else {
                     continue;
                 };
@@ -326,7 +366,7 @@ pub fn prune_indexes_by_where_and_order(
                             tidb_mysql::equal_fold(metadata.read().name.lowercase(), name)
                         })
                 {
-                    index_merge_paths.push(path.clone());
+                    index_merge_paths.push(path_idx);
                     continue;
                 }
                 if prefer_merge
@@ -343,8 +383,9 @@ pub fn prune_indexes_by_where_and_order(
         }
     }
 
-    preferred.retain(|candidate| candidate.score(interesting_ids.len()) > 0);
-    preferred.sort_by(|left, right| compare_scored(left, right, interesting_ids.len()));
+    let interesting_len = interesting_ids.len();
+    preferred.retain(|candidate| candidate.score(interesting_len) > 0);
+    preferred.sort_by(|left, right| compare_scored(left, right, interesting_len));
     let has_preferred = !preferred.is_empty();
 
     let mut result = table_paths;
@@ -352,16 +393,44 @@ pub fn prune_indexes_by_where_and_order(
     let non_regular_path_count = result.len();
     result.extend(index_merge_paths);
     let maximum = (threshold.max(0) as usize).max(DEFAULT_MAX_INDEXES);
-    result.extend(select_indexes(preferred, maximum, only_prune_zero_score));
-
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/planner/core/rule/InjectCheckForIndexPrune", &mut result);
+    result.extend(select_index_positions(preferred, maximum, only_prune_zero_score));
 
     // Go's two safety checks retain the original list when pruning would
     // leave nothing, or only table/MV paths because no regular index scored.
     if result.is_empty()
         || (result.len() == non_regular_path_count && !has_preferred && discounted.is_empty())
     {
+        return None;
+    }
+    Some(result)
+}
+
+/// Go `pruneIndexesByWhereAndOrder` (`rule_prune_indexes.go`).
+pub fn prune_indexes_by_where_and_order(
+    source: &DataSource,
+    paths: &[AccessPath],
+    threshold: i32,
+    prefer_index_merge_by_fix_control: bool,
+) -> Vec<AccessPath> {
+    let Some(positions) =
+        select_pruned_positions(source, paths, threshold, prefer_index_merge_by_fix_control)
+    else {
+        if tidb_failpoint::has_active_failpoints() {
+            let mut result = paths.to_vec();
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/planner/core/rule/InjectCheckForIndexPrune",
+                &mut result,
+            );
+            return result;
+        }
         return paths.to_vec();
+    };
+    let mut result: Vec<AccessPath> = positions.into_iter().map(|idx| paths[idx].clone()).collect();
+    if tidb_failpoint::has_active_failpoints() {
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/planner/core/rule/InjectCheckForIndexPrune",
+            &mut result,
+        );
     }
     result
 }
@@ -389,7 +458,11 @@ pub fn prune_data_source_with_options(
             continue;
         };
         let single =
-            tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(source, &index, prefix_single_scan);
+            tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
+                source,
+                &index,
+                prefix_single_scan,
+            );
         source.all_possible_access_paths[position].is_single_scan = Some(single);
     }
     let effective_threshold = if threshold == 0 {
@@ -397,16 +470,37 @@ pub fn prune_data_source_with_options(
     } else {
         threshold
     };
-    let pruned =
-        prune_indexes_by_where_and_order(
+    let pruned = if tidb_failpoint::has_active_failpoints() {
+        let pruned = prune_indexes_by_where_and_order(
             source,
             &source.all_possible_access_paths,
             effective_threshold,
             prefer_index_merge_by_fix_control,
         );
-    if pruned.len() >= source.all_possible_access_paths.len() {
-        return None;
-    }
+        if pruned.len() >= source.all_possible_access_paths.len() {
+            return None;
+        }
+        pruned
+    } else {
+        let positions = select_pruned_positions(
+            source,
+            &source.all_possible_access_paths,
+            effective_threshold,
+            prefer_index_merge_by_fix_control,
+        )?;
+        if positions.len() >= source.all_possible_access_paths.len() {
+            return None;
+        }
+        let mut owned: Vec<Option<AccessPath>> =
+            std::mem::take(&mut source.all_possible_access_paths)
+                .into_iter()
+                .map(Some)
+                .collect();
+        positions
+            .into_iter()
+            .filter_map(|idx| owned.get_mut(idx).and_then(Option::take))
+            .collect()
+    };
 
     let kept = pruned
         .iter()
@@ -650,11 +744,12 @@ mod tests {
                 )),
             ],
         ).unwrap()];
-        let interesting = HashSet::from([1, 3]);
+        let interesting = SmallIdSet(vec![1, 3]);
         let discounted = discounted_handle_prefix(&source, &interesting);
-        assert_eq!(discounted, HashSet::from([3]));
+        assert_eq!(discounted.0, vec![3]);
         let a = score_index_path(
             &source,
+            0,
             source.path_by_index_id(source.table_indices()[0].read().id).unwrap(),
             &interesting,
             &discounted,
@@ -669,6 +764,7 @@ mod tests {
         assert!(!a.droppable());
         let b = score_index_path(
             &source,
+            1,
             source.path_by_index_id(source.table_indices()[1].read().id).unwrap(),
             &interesting,
             &discounted,
@@ -684,6 +780,7 @@ mod tests {
             .unwrap()[0] = None;
         let missing = score_index_path(
             &source,
+            0,
             source.path_by_index_id(source.table_indices()[0].read().id).unwrap(),
             &interesting,
             &discounted,
@@ -702,6 +799,7 @@ mod tests {
         assert_eq!(
             score_index_path(
                 &source,
+                0,
                 source.path_by_index_id(source.table_indices()[0].read().id).unwrap(),
                 &interesting,
                 &discounted

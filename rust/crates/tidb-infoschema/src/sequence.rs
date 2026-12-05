@@ -42,6 +42,38 @@ impl SequenceSnapshot {
             pins: Default::default(),
         }
     }
+
+    /// Returns whether this snapshot has no session-local temporary tables and
+    /// is safe to cache across statements.
+    #[must_use]
+    pub fn is_cacheable(&self) -> bool {
+        self.local_temporary.is_empty()
+    }
+
+    /// Returns whether this snapshot still reflects `catalog` and `current_db`
+    /// (with no local temporary tables), so a session can reuse the `Arc`
+    /// across statements without cloning schema handles every time.
+    #[must_use]
+    pub fn matches(&self, catalog: &SessionExtendedInfoSchema, current_db: &str) -> bool {
+        if !self.local_temporary.is_empty() || !catalog.local_temporary.is_empty() {
+            return false;
+        }
+        if !Arc::ptr_eq(&self.databases, &catalog.schema.databases) {
+            return false;
+        }
+        if !self.current_db.eq_ignore_ascii_case(current_db) {
+            return false;
+        }
+        match (&self.v2, catalog.v2()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(&a.data, &b.data)
+                    && a.schema_meta_version == b.schema_meta_version
+                    && a.ts == b.ts
+            }
+            _ => false,
+        }
+    }
 }
 
 impl tidb_util::misc::SequenceSchema for SequenceSnapshot {

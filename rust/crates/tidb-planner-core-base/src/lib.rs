@@ -186,7 +186,7 @@ impl ColumnIdAllocator {
 /// share exactly one base struct, and a schema-less operator simply leaves
 /// them `None`/empty — which is also what Go's `baseimpl.Plan.OutputNames()`
 /// returns.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct BasePlan {
     /// Go `id`.
     id: i32,
@@ -203,11 +203,29 @@ pub struct BasePlan {
     /// plan tree (join reorder, predicate push-down, the task memo) does not
     /// copy every column of every operator.
     schema: Option<Arc<Schema>>,
+    /// Cached derived result field types for executor construction, invalidated
+    /// whenever `schema` changes.
+    ret_field_types: std::sync::OnceLock<Arc<[tidb_datatype::FieldType]>>,
     /// Go `types.NameSlice`, shared like the slice header Go copies;
     /// `None` is the empty slice.
     output_names: Option<Arc<Vec<FieldName>>>,
     /// Go `NoncacheableReason`.
     noncacheable_reason: String,
+}
+
+impl Clone for BasePlan {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            tp: self.tp.clone(),
+            query_block_offset: self.query_block_offset,
+            stats: self.stats.clone(),
+            schema: self.schema.clone(),
+            ret_field_types: std::sync::OnceLock::new(),
+            output_names: self.output_names.clone(),
+            noncacheable_reason: self.noncacheable_reason.clone(),
+        }
+    }
 }
 
 /// Go `PlanSize = unsafe.Sizeof(Plan{})` (`baseimpl/plan.go:131`): 72 bytes on
@@ -317,13 +335,52 @@ impl BasePlan {
         self.schema.as_ref()
     }
 
+    /// Returns the shared schema handle and cached derived result field types,
+    /// avoiding per-execution deep cloning of `Schema` and `FieldType`s when
+    /// constructing executors for cached physical plans.
+    #[must_use]
+    pub fn schema_and_ret_field_types(
+        &self,
+    ) -> Option<(Arc<Schema>, Arc<[tidb_datatype::FieldType]>)> {
+        let schema = self.schema.as_ref()?;
+        let types = self.ret_field_types.get_or_init(|| {
+            schema
+                .columns
+                .iter()
+                .map(|c| {
+                    c.ret_type
+                        .clone()
+                        .expect("executor schema column must have a result type")
+                })
+                .collect::<Vec<_>>()
+                .into()
+        });
+        Some((Arc::clone(schema), Arc::clone(types)))
+    }
+
+    /// Mutable access to the operator's own schema, mutating in place when
+    /// uniquely owned and cloning on write only when shared.
+    pub fn schema_mut(&mut self) -> Option<&mut Schema> {
+        self.ret_field_types = std::sync::OnceLock::new();
+        self.schema.as_mut().map(Arc::make_mut)
+    }
+
+    /// Temporarily takes the operator's shared schema handle for disjoint
+    /// in-place mutation without cloning.
+    pub fn take_schema_shared(&mut self) -> Option<Arc<Schema>> {
+        self.ret_field_types = std::sync::OnceLock::new();
+        self.schema.take()
+    }
+
     /// Sets the operator's own schema.
     pub fn set_schema(&mut self, schema: Option<Schema>) {
+        self.ret_field_types = std::sync::OnceLock::new();
         self.schema = schema.map(Arc::new);
     }
 
     /// Sets the operator's schema to one already shared with another plan.
     pub fn set_schema_shared(&mut self, schema: Option<Arc<Schema>>) {
+        self.ret_field_types = std::sync::OnceLock::new();
         self.schema = schema;
     }
 

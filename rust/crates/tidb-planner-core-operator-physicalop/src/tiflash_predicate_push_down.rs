@@ -44,7 +44,7 @@ struct ExpressionGroup {
 fn compare_expression_groups(x: &ExpressionGroup, y: &ExpressionGroup) -> std::cmp::Ordering {
     x.exprs.len().cmp(&y.exprs.len()).then_with(|| {
         for (x, y) in x.exprs.iter().zip(&y.exprs) {
-            let diff = y.clone().hash_code().cmp(x.clone().hash_code());
+            let diff = y.hash_code_bytes().cmp(&x.hash_code_bytes());
             if diff.is_ne() {
                 return diff;
             }

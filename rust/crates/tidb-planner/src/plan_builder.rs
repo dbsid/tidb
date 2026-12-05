@@ -744,7 +744,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub subquery_constants: Vec<Expression>,
     /// Go `allNames [][]*types.FieldName`: the output names as they stood
     /// BEFORE each projection, which `evalDefaultExpr` searches.
-    pub all_names: Vec<Vec<FieldName>>,
+    pub all_names: Vec<std::sync::Arc<Vec<FieldName>>>,
     /// Go `projNameIndex`: the input names of the projection
     /// `buildProjection` is building, indexed so resolving many select
     /// fields (`SELECT *` on a wide table) does not scan every input name
@@ -959,6 +959,22 @@ pub fn snapshot_schema_and_names(plan: &LogicalPlan) -> (Schema, Vec<FieldName>)
         plan.schema().cloned().unwrap_or_default(),
         plan.output_names().to_vec(),
     )
+}
+
+fn snapshot_schema_shared(plan: &LogicalPlan) -> std::sync::Arc<Schema> {
+    static EMPTY_SCHEMA: std::sync::LazyLock<std::sync::Arc<Schema>> =
+        std::sync::LazyLock::new(|| std::sync::Arc::new(Schema::default()));
+    plan.schema_shared()
+        .map(std::sync::Arc::clone)
+        .unwrap_or_else(|| std::sync::Arc::clone(&EMPTY_SCHEMA))
+}
+
+fn snapshot_names_shared(plan: &LogicalPlan) -> std::sync::Arc<Vec<FieldName>> {
+    static EMPTY_NAMES: std::sync::LazyLock<std::sync::Arc<Vec<FieldName>>> =
+        std::sync::LazyLock::new(|| std::sync::Arc::new(Vec::new()));
+    plan.output_names_shared()
+        .map(std::sync::Arc::clone)
+        .unwrap_or_else(|| std::sync::Arc::clone(&EMPTY_NAMES))
 }
 
 /// The table qualifiers under which `update`'s SET expressions read
@@ -2175,8 +2191,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         if self.qb_hint_handler.is_some() {
             return false;
         }
-        let mut query = query.clone();
-        let mut handler = tidb_hint::QBHintHandler::build_query(&mut query);
+        let mut handler = tidb_hint::QBHintHandler::build_query_ref(query);
         for warning in handler.take_warnings() {
             self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
             tidb_context::WarningLevel::Warning,
@@ -4473,7 +4488,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             hide_rewrite_columns(&mut plan, len_before);
             // Rule 3: both snapshots are taken before `plan` moves anywhere.
             let mut lowered_markers;
-            let (schema, _) = snapshot_schema_and_names(&plan);
+            let schema = snapshot_schema_shared(&plan);
             let markers = if lowered_scalar {
                 lowered_markers = markers.clone();
                 lowered_markers.insert(MarkerKind::Column, schema.columns.clone());
@@ -5062,7 +5077,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (_, initial_names) = snapshot_schema_and_names(&plan);
         // Go `b.allNames = append(b.allNames, p.OutputNames())` (`:1782`),
         // which `evalDefaultExpr` later searches.
-        self.all_names.push(initial_names);
+        self.all_names.push(std::sync::Arc::new(initial_names));
 
         // Go `buildProjection` creates `proj := LogicalProjection{...}.Init(...)`
         // BEFORE it rewrites the select fields, so the projection's plan id
@@ -5094,13 +5109,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let (mut next_plan, _) = self.lower_scalar_subqueries(plan, &mut scratch)?;
                 hide_rewrite_columns(&mut next_plan, plan_len);
                 plan = next_plan;
-                let (schema, _) = snapshot_schema_and_names(&plan);
+                let schema = snapshot_schema_shared(&plan);
                 let mut current_markers = markers.clone();
                 current_markers.insert(MarkerKind::Column, schema.columns.clone());
                 self.rewrite_scalar_with_plan(&scratch, &plan, &current_markers)?
             };
             let built = self.replace_grouping_func(built);
-            let (_, names) = snapshot_schema_and_names(&plan);
+            let names = snapshot_names_shared(&plan);
             let resolved_index = match &built {
                 Expression::Column(column) => usize::try_from(column.index).ok(),
                 _ => None,
@@ -5225,7 +5240,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<LogicalPlan, PlanError> {
         self.opt_flag |= flags::ELIMINATE_PROJECTION;
         self.cur_clause = ClauseCode::FieldList;
-        let (schema, names) = snapshot_schema_and_names(&plan);
+        let schema = snapshot_schema_shared(&plan);
+        let names = snapshot_names_shared(&plan);
 
         let mut exprs = Vec::with_capacity(fields.len());
         let mut projection_columns = Vec::with_capacity(fields.len());
@@ -5373,7 +5389,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         } else {
             ClauseCode::OrderBy
         };
-        let (schema, _) = snapshot_schema_and_names(&plan);
+        let schema = snapshot_schema_shared(&plan);
 
         let mut by_items = Vec::with_capacity(items.len());
         for item in items {
@@ -5413,8 +5429,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     plan = next;
                     if lowered {
                         let mut lowered_markers = markers.clone();
-                        let (grown, _) = snapshot_schema_and_names(&plan);
-                        lowered_markers.insert(MarkerKind::Column, grown.columns);
+                        let grown = snapshot_schema_shared(&plan);
+                        lowered_markers.insert(MarkerKind::Column, grown.columns.clone());
                         self.rewrite_scalar_with_plan(&scratch, &plan, &lowered_markers)?
                     } else {
                         self.rewrite_scalar_with_plan(&scratch, &plan, markers)?
@@ -6086,7 +6102,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `None` arm is its `buildTableDual`.
         let mut plan = self.build_table_refs(select.from.as_ref())?;
         self.check_lock_clause_mview_targets(select)?;
-        let (_, source_names) = snapshot_schema_and_names(&plan);
+        let source_names = snapshot_names_shared(&plan);
 
         // `:4348` `unfoldWildStar`, then `:4360` `resolveGbyExprs` — GROUP BY
         // is resolved against the SOURCE scope and the written select list,
@@ -6142,7 +6158,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             having.as_mut(),
             &mut order_items,
             &source_names,
-            &snapshot_schema_and_names(&plan).0,
+            &snapshot_schema_shared(&plan),
         )?;
         let correlated_agg_fields = correlated_agg_from..fields.len();
         // 6a's ORDER BY half, which appends its own hidden fields past the

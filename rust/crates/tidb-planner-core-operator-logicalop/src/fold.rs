@@ -191,13 +191,77 @@ enum Task<D> {
 /// `Down` must be `Default` only so that a [`Descend::Children`] vector that
 /// is shorter than the child list can be padded rather than panicking; a
 /// correct rule never triggers that path.
+/// Maximum tree depth handled by the stack-allocated recursive fast path
+/// before seamlessly switching to the heap-backed iterative stack. Keeps normal
+/// OLTP/analytical trees free of `work`/`done`/`split_off` heap traffic while
+/// preserving stack safety for arbitrarily deep (50k+) trees.
+const FOLD_RECURSION_LIMIT: usize = 64;
+
 pub fn fold_owned<R>(rewrite: &mut R, root: LogicalPlan, down: R::Down) -> (LogicalPlan, R::Up)
 where
     R: OwnedRewrite,
     R::Down: Default,
 {
-    let mut work: Vec<Task<R::Down>> = vec![Task::Enter(root, down)];
-    let mut done: Vec<(LogicalPlan, R::Up)> = Vec::new();
+    fold_owned_bounded(rewrite, root, down, 0)
+}
+
+fn fold_owned_bounded<R>(
+    rewrite: &mut R,
+    mut node: LogicalPlan,
+    mut down: R::Down,
+    depth: usize,
+) -> (LogicalPlan, R::Up)
+where
+    R: OwnedRewrite,
+    R::Down: Default,
+{
+    if depth >= FOLD_RECURSION_LIMIT {
+        return fold_owned_iterative(rewrite, node, down);
+    }
+    loop {
+        match rewrite.descend(&mut node, down) {
+            Descend::Stop(up) => return (node, up),
+            Descend::Reenter(next_down) => {
+                down = next_down;
+            }
+            Descend::Children(mut downs) => {
+                let child_count = node.children().len();
+                if child_count == 0 {
+                    return rewrite.ascend(node, Vec::new());
+                }
+                if child_count == 1 {
+                    let child_down = downs.into_iter().next().unwrap_or_default();
+                    let mut children = node.base_mut().take_children();
+                    let child = children.pop().expect("child_count == 1");
+                    let (new_child, up) = fold_owned_bounded(rewrite, child, child_down, depth + 1);
+                    children.push(new_child);
+                    node.set_children(children);
+                    return rewrite.ascend(node, vec![up]);
+                }
+                let children = node.base_mut().take_children();
+                downs.resize_with(child_count, R::Down::default);
+                let mut rebuilt = Vec::with_capacity(child_count);
+                let mut ups = Vec::with_capacity(child_count);
+                for (child, child_down) in children.into_iter().zip(downs) {
+                    let (new_child, up) = fold_owned_bounded(rewrite, child, child_down, depth + 1);
+                    rebuilt.push(new_child);
+                    ups.push(up);
+                }
+                node.set_children(rebuilt);
+                return rewrite.ascend(node, ups);
+            }
+        }
+    }
+}
+
+fn fold_owned_iterative<R>(rewrite: &mut R, root: LogicalPlan, down: R::Down) -> (LogicalPlan, R::Up)
+where
+    R: OwnedRewrite,
+    R::Down: Default,
+{
+    let mut work: Vec<Task<R::Down>> = Vec::with_capacity(8);
+    work.push(Task::Enter(root, down));
+    let mut done: Vec<(LogicalPlan, R::Up)> = Vec::with_capacity(4);
 
     while let Some(task) = work.pop() {
         match task {
@@ -206,9 +270,6 @@ where
                     Descend::Stop(up) => done.push((node, up)),
                     Descend::Reenter(down) => work.push(Task::Enter(node, down)),
                     Descend::Children(mut downs) => {
-                        // Park the parent WITHOUT its children; the children
-                        // are pushed as their own work items. This is the step
-                        // a read-only visitor never has to take.
                         let children = node.base_mut().take_children();
                         let child_count = children.len();
                         downs.resize_with(child_count, R::Down::default);
@@ -220,10 +281,10 @@ where
                 }
             }
             Task::Exit(mut node, child_count) => {
-                let finished = done.split_off(done.len() - child_count);
+                let start = done.len() - child_count;
                 let mut children = Vec::with_capacity(child_count);
                 let mut ups = Vec::with_capacity(child_count);
-                for (child, up) in finished {
+                for (child, up) in done.drain(start..) {
                     children.push(child);
                     ups.push(up);
                 }
@@ -236,4 +297,73 @@ where
 
     done.pop()
         .unwrap_or_else(|| unreachable!("fold_owned always finishes with exactly one result"))
+}
+
+#[cfg(test)]
+mod bounded_fold_tests {
+    use super::*;
+    use crate::{BaseLogicalPlan, LogicalLimit, LogicalTableDual};
+
+    struct DepthCounter {
+        visited: usize,
+    }
+
+    impl OwnedRewrite for DepthCounter {
+        type Down = usize;
+        type Up = usize;
+
+        fn descend(
+            &mut self,
+            node: &mut LogicalPlan,
+            depth: usize,
+        ) -> Descend<Self::Down, Self::Up> {
+            self.visited += 1;
+            let n = node.children().len();
+            if n == 0 {
+                Descend::Stop(depth)
+            } else {
+                Descend::Children(vec![depth + 1; n])
+            }
+        }
+
+        fn ascend(
+            &mut self,
+            node: LogicalPlan,
+            child_ups: Vec<Self::Up>,
+        ) -> (LogicalPlan, Self::Up) {
+            (node, child_ups.into_iter().sum())
+        }
+    }
+
+    fn make_chain(depth: usize) -> LogicalPlan {
+        let mut cur = LogicalPlan::TableDual(LogicalTableDual::default());
+        for _ in 0..depth {
+            let mut lim = LogicalLimit {
+                base: BaseLogicalPlan::default(),
+                offset: 0,
+                count: 1,
+                prefer_limit_to_cop: false,
+                ..LogicalLimit::default()
+            };
+            lim.base.set_children(vec![cur]);
+            cur = LogicalPlan::Limit(lim);
+        }
+        cur
+    }
+
+    #[test]
+    fn fold_owned_bounded_matches_iterative_across_depth_boundary() {
+        for depth in [0usize, 1, 5, 63, 64, 65, 130] {
+            let mut bounded_rw = DepthCounter { visited: 0 };
+            let (_, bounded_up) = fold_owned(&mut bounded_rw, make_chain(depth), 0);
+
+            let mut iter_rw = DepthCounter { visited: 0 };
+            let (_, iter_up) = fold_owned_iterative(&mut iter_rw, make_chain(depth), 0);
+
+            assert_eq!(bounded_rw.visited, depth + 1);
+            assert_eq!(bounded_rw.visited, iter_rw.visited);
+            assert_eq!(bounded_up, depth);
+            assert_eq!(bounded_up, iter_up);
+        }
+    }
 }

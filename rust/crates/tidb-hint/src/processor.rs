@@ -172,6 +172,40 @@ pub fn bind_hint(statement: &mut Stmt, hints: &HintsSet) {
 }
 
 /// Go `ExtractTableHintsFromStmtNode`.
+/// Fast zero-allocation check for whether `statement` carries any table hints.
+#[must_use]
+pub fn has_table_hints_in_stmt_node(statement: &Stmt) -> bool {
+    match statement {
+        Stmt::Query(query) => query_has_hints(query),
+        Stmt::Dml(dml) => match dml.as_ref() {
+            DmlStmt::Update(update) => !update.hints.is_empty(),
+            DmlStmt::Delete(delete) => !delete.hints.is_empty(),
+            DmlStmt::Insert(insert) => {
+                !insert.hints.is_empty()
+                    || insert
+                        .source
+                        .as_deref()
+                        .is_some_and(query_has_hints)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn query_has_hints(query: &QueryStmt) -> bool {
+    match query {
+        QueryStmt::Select(select) => !select.hints.is_empty(),
+        QueryStmt::SetOpr(set_operation) => set_operation.terms.iter().any(|term| match &term.body {
+            SetOprTermBody::Select(select) => !select.hints.is_empty(),
+            SetOprTermBody::Nested(nested) => nested.terms.iter().any(|t| match &t.body {
+                SetOprTermBody::Select(s) => !s.hints.is_empty(),
+                SetOprTermBody::Nested(n) => !extract_set_operation_hints(n).is_empty(),
+            }),
+        }),
+    }
+}
+
 pub fn extract_table_hints_from_stmt_node(statement: &Stmt) -> (Vec<Hint>, Vec<HintWarning>) {
     let mut warnings = Vec::new();
     let hints = match statement {

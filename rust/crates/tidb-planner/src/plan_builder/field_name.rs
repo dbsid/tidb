@@ -208,7 +208,7 @@ fn inner_field_expr(expr: &tidb_ast::Expr) -> &tidb_ast::Expr {
 /// Whether `expr` is one of Go's `driver.ValueExpr` literals, which
 /// `buildProjectionFieldNameFromExpressions` names by a rule of their own
 /// rather than by the field's source text.
-fn is_value_literal(expr: &tidb_ast::Expr) -> bool {
+pub(super) fn is_value_literal(expr: &tidb_ast::Expr) -> bool {
     matches!(
         expr,
         tidb_ast::Expr::Null

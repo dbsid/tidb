@@ -316,44 +316,69 @@ mod tests {
     }
 }
 
+static NEXT_CACHED_PLAN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Go `PlanCacheValue.Plan` beside the `PlanCacheStmt.PreparedAst` it was
 /// planned from, for any cached statement (a query, an UPDATE or a DELETE). A
 /// hit recursively rebuilds every parameter-dependent range in place
 /// (`RebuildPlan4CachedPlan`); nothing is re-planned.
 #[derive(Debug)]
 pub struct CachedPlan {
+    plan_id: u64,
     statement: tidb_ast::Stmt,
-    physical: PhysicalPlan,
+    param_count: usize,
+    statement_bound: bool,
+    physical: std::sync::Arc<PhysicalPlan>,
     generation: u64,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, shared by every
     /// execution of this entry.
     digest: std::sync::Arc<std::sync::OnceLock<(String, String)>>,
+    explain_meta: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>>,
+    output_names: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<[tidb_datatype::FieldNameMetadata]>>>,
 }
 
 impl CachedPlan {
     /// An entry `generateNewPlan` just planned, not yet rebuilt.
     #[must_use]
     pub fn new(statement: tidb_ast::Stmt, physical: PhysicalPlan) -> Self {
+        let plan_id = NEXT_CACHED_PLAN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let param_count = parsed_parameter_count(&statement);
         Self {
+            plan_id,
             statement,
-            physical,
+            param_count,
+            statement_bound: true,
+            physical: std::sync::Arc::new(physical),
             generation: 0,
             digest: std::sync::Arc::default(),
+            explain_meta: std::sync::Arc::default(),
+            output_names: std::sync::Arc::default(),
         }
+    }
+
+    /// Unique identity of this cached physical plan entry.
+    #[must_use]
+    pub const fn plan_id(&self) -> u64 {
+        self.plan_id
     }
 
     /// The cached plan itself.
     pub fn physical_mut(&mut self) -> &mut PhysicalPlan {
-        &mut self.physical
+        unique_plan(&mut self.physical)
     }
 
     /// A copy an execution owns, sharing the entry's digest.
     pub fn clone_for_execution(&self) -> Self {
         Self {
+            plan_id: self.plan_id,
             statement: self.statement.clone(),
-            physical: self.physical.deep_clone(),
+            param_count: self.param_count,
+            statement_bound: self.statement_bound,
+            physical: std::sync::Arc::new(self.physical.deep_clone()),
             generation: self.generation,
             digest: std::sync::Arc::clone(&self.digest),
+            explain_meta: std::sync::Arc::clone(&self.explain_meta),
+            output_names: std::sync::Arc::clone(&self.output_names),
         }
     }
 
@@ -373,22 +398,26 @@ impl CachedPlan {
         values: &[tidb_datatype::Datum],
         ctx: Option<&StmtContext>,
     ) -> Result<u64, crate::plan_cache_rebuild::CachedPlanBindFailure> {
-        bind_prepared_statement_in_place(&mut self.statement, values)
-            .map_err(|_| crate::plan_cache_rebuild::CachedPlanBindFailure::unbound())?;
+        if values.len() != self.param_count {
+            return Err(crate::plan_cache_rebuild::CachedPlanBindFailure::unbound());
+        }
+        self.statement_bound = false;
         // Rebuild through the current execute parameters, never the datum
         // cached when the marker-bearing expression was first planned.
         let needs_statement = std::sync::atomic::AtomicBool::new(false);
-        let statement = crate::plan_cache_rebuild::deferred_rebuild_context(ctx, values);
+        let statement: std::sync::OnceLock<Option<StmtContext>> = std::sync::OnceLock::new();
         let parameters = crate::plan_cache_rebuild::CachedPlanRebuildContext::new(values);
         let evaluator = |expression: &tidb_expr::expression::Expression| {
+            let stmt_ctx = statement
+                .get_or_init(|| crate::plan_cache_rebuild::deferred_rebuild_context(ctx, values));
             crate::plan_cache_rebuild::rebuild_evaluate(
                 expression,
-                statement.as_ref(),
+                stmt_ctx.as_ref(),
                 &parameters,
                 &needs_statement,
             )
         };
-        let rebuilt = self.physical.rebuild_plan_for_cache_in_place(
+        let rebuilt = unique_plan(&mut self.physical).rebuild_plan_for_cache_in_place(
             &crate::plan_cache_rebuild::CachedPlanRebuildContext::new(values)
                 .with_deferred_evaluator(&evaluator),
         );
@@ -405,12 +434,45 @@ impl CachedPlan {
         std::sync::Arc::clone(&self.digest)
     }
 
-    /// The statement and plan of `generation`, when it is still current.
+    /// Cached explain metadata (`plan_hints`, `table_ids`, `index_names`, `stats_info`), once computed.
+    pub fn explain_meta(
+        &self,
+    ) -> std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
+        std::sync::Arc::clone(&self.explain_meta)
+    }
+
+    /// Cached result output names, once computed for this cached plan.
+    pub fn output_names(
+        &self,
+    ) -> std::sync::Arc<std::sync::OnceLock<std::sync::Arc<[tidb_datatype::FieldNameMetadata]>>> {
+        std::sync::Arc::clone(&self.output_names)
+    }
+
+    /// The statement (without forcing AST parameter rebinding) and plan of
+    /// `generation`, when it is still current. Safe for fast paths that read
+    /// only the AST structure and execute `physical` directly.
     pub fn execution_mut(
         &mut self,
         generation: u64,
-    ) -> Option<(&tidb_ast::Stmt, &mut PhysicalPlan)> {
+    ) -> Option<(&tidb_ast::Stmt, &mut std::sync::Arc<PhysicalPlan>)> {
         (self.generation == generation).then_some((&self.statement, &mut self.physical))
+    }
+
+    /// Like [`Self::execution_mut`], lazily binding `values` into the cached
+    /// AST first if not already bound for this execution.
+    pub fn execution_mut_bound(
+        &mut self,
+        generation: u64,
+        values: &[tidb_datatype::Datum],
+    ) -> Option<(&tidb_ast::Stmt, &mut std::sync::Arc<PhysicalPlan>)> {
+        if self.generation != generation {
+            return None;
+        }
+        if !self.statement_bound {
+            bind_prepared_statement_in_place(&mut self.statement, values).ok()?;
+            self.statement_bound = true;
+        }
+        Some((&self.statement, &mut self.physical))
     }
 }
 
@@ -431,12 +493,10 @@ pub fn cached_query_plan(
         return Ok(None);
     };
     Ok(Some((
-        CachedPlan {
-            statement: tidb_ast::Stmt::Query(tidb_ast::NodeBox::new(query.clone())),
+        CachedPlan::new(
+            tidb_ast::Stmt::Query(tidb_ast::NodeBox::new(query.clone())),
             physical,
-            generation: 0,
-            digest: std::sync::Arc::default(),
-        },
+        ),
         cacheable,
     )))
 }
@@ -733,6 +793,7 @@ impl PlanCacheInvalidation {
 #[derive(Default)]
 pub struct SessionPlanCache {
     state: Mutex<Option<CacheState>>,
+    has_instance: std::sync::atomic::AtomicBool,
     instance: Mutex<Option<Arc<InstancePlanCache<PhysicalPlanCacheKey, CachedPlanValue>>>>,
     instance_schema_version: Mutex<Option<u64>>,
 }
@@ -755,6 +816,8 @@ impl SessionPlanCache {
             .instance
             .lock()
             .expect("instance cache selection poisoned") = enabled.then(|| owner.instance.clone());
+        self.has_instance
+            .store(enabled, std::sync::atomic::Ordering::Release);
     }
     /// Persisted InfoSchema version for cluster catalogs rebuilt separately
     /// per session. Embedded catalogs retain their native metadata identity.
@@ -777,10 +840,7 @@ impl SessionPlanCache {
     }
     /// Metrics label for the selected physical cache owner.
     pub fn uses_instance(&self) -> bool {
-        self.instance
-            .lock()
-            .expect("instance cache selection poisoned")
-            .is_some()
+        self.has_instance.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Apply session capacity and memory monitoring and the domain's flush
@@ -876,26 +936,44 @@ impl SessionPlanCache {
         key: &PhysicalPlanCacheKey,
         parameter_types: &Arc<[PreparedParameterType]>,
     ) -> Option<CachedPhysicalPlan> {
-        if let Some(instance) = self
-            .instance
-            .lock()
-            .expect("instance cache selection poisoned")
-            .clone()
-        {
-            let value = instance.get(&self.instance_key(key), parameter_types)?;
-            let begin = std::time::Instant::now();
-            let plan = Arc::new(Mutex::new(
-                value
-                    .plan
-                    .lock()
-                    .expect("cached plan poisoned")
-                    .clone_for_execution(),
-            ));
-            tidb_planner_core_metrics::get_plan_cache_clone_duration()
-                .observe(begin.elapsed().as_secs_f64());
-            return Some(plan);
+        self.get_by_slice(key, parameter_types.as_ref())
+    }
+
+    /// Allocation-free `lookupPlanCache` taking a parameter-type slice directly.
+    pub fn get_by_slice(
+        &self,
+        key: &PhysicalPlanCacheKey,
+        parameter_types: &[PreparedParameterType],
+    ) -> Option<CachedPhysicalPlan> {
+        if self.has_instance.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(instance) = self
+                .instance
+                .lock()
+                .expect("instance cache selection poisoned")
+                .clone()
+            {
+                let arc_types: Arc<[PreparedParameterType]> = Arc::from(parameter_types);
+                let value = instance.get(&self.instance_key(key), &arc_types)?;
+                let begin = std::time::Instant::now();
+                let plan = Arc::new(Mutex::new(
+                    value
+                        .plan
+                        .lock()
+                        .expect("cached plan poisoned")
+                        .clone_for_execution(),
+                ));
+                tidb_planner_core_metrics::get_plan_cache_clone_duration()
+                    .observe(begin.elapsed().as_secs_f64());
+                return Some(plan);
+            }
         }
-        self.mutate(|plans| plans.get(key, parameter_types).map(|entry| entry.plan))
+        self.mutate(|plans| {
+            plans
+                .get_matching(key, |cached| {
+                    prepared_parameter_types_compatible(cached, parameter_types)
+                })
+                .map(|entry| entry.plan)
+        })
     }
 
     /// Go `LRUPlanCache.Delete`.
@@ -914,13 +992,14 @@ impl SessionPlanCache {
             + (std::mem::size_of::<CachedPlanValue>()
                 + parameter_types.len() * std::mem::size_of::<PreparedParameterType>())
                 as i64;
-        if let Some(instance) = self
-            .instance
-            .lock()
-            .expect("instance cache selection poisoned")
-            .clone()
-        {
-            instance.put(
+        if self.has_instance.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(instance) = self
+                .instance
+                .lock()
+                .expect("instance cache selection poisoned")
+                .clone()
+            {
+                instance.put(
                 self.instance_key(&key),
                 CachedPlanValue {
                     parameter_types,
@@ -932,7 +1011,8 @@ impl SessionPlanCache {
                     memory,
                 },
             );
-            return;
+                return;
+            }
         }
         self.mutate(|plans| {
             plans.put(
@@ -993,6 +1073,22 @@ pub fn dirty_statement_tables(
 
 /// Go `PlanCacheStmt.RelateVersion` of the statement's tables in `catalog`:
 /// table id to `TableInfo.Revision`, sorted by id.
+fn relate_versions_inline(
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    keys: &[tidb_infoschema::CatalogTableKey],
+) -> crate::plan_cache_utils::PlanCacheInlineList<(i64, u64), 4> {
+    let mut versions = crate::plan_cache_utils::PlanCacheInlineList::<(i64, u64), 4>::new();
+    for key in keys {
+        if let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.get_by_key(key) {
+            let info = table.meta();
+            let info = info.read();
+            versions.push((info.id, info.revision));
+        }
+    }
+    versions.sort_and_dedup();
+    versions
+}
+
 pub fn relate_versions(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     keys: &[tidb_infoschema::CatalogTableKey],
@@ -1044,7 +1140,7 @@ pub struct PlanCacheStmt {
     /// Go `PlanCacheStmt.PreparedAst`.
     pub statement: Stmt,
     /// The statement half of the entry's key (Go `StmtText` under `StmtDB`).
-    pub cache_key: String,
+    pub cache_key: Arc<str>,
     /// The `LIMIT` values of the last execution, which `DEALLOCATE` deletes
     /// the entry under.
     pub last_limit_values: std::sync::Mutex<Vec<u64>>,
@@ -1052,6 +1148,19 @@ pub struct PlanCacheStmt {
     pub table_names: Vec<(String, String)>,
     /// Whether the statement calls a sequence builtin.
     pub contains_sequence_functions: bool,
+    /// Schema-versioned cache of `(table_id, revision, partition_ids)` resolved
+    /// from `table_keys` so repeated executions under the same `schema_version`
+    /// skip `catalog.get_by_key` and `table.meta().read()`.
+    pub(crate) cached_table_meta: std::sync::Mutex<Option<CachedPlanTableMeta>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedPlanTableMeta {
+    schema_version: u64,
+    has_temp_table: bool,
+    relate_version: crate::plan_cache_utils::PlanCacheInlineList<(i64, u64), 4>,
+    table_ids: crate::plan_cache_utils::PlanCacheInlineList<i64, 4>,
+    partition_ids: Vec<(i64, Vec<i64>)>,
 }
 
 /// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
@@ -1062,6 +1171,8 @@ pub struct PlanFromCache {
     pub parameters: std::sync::Arc<[Datum]>,
     /// The plan, shared with the cache when it was admitted.
     pub cached_plan: std::sync::Arc<std::sync::Mutex<CachedPlan>>,
+    /// Unique identity of `cached_plan`, captured without a second lock.
+    pub plan_id: u64,
     /// The rebuild generation the execution may run.
     pub generation: u64,
     /// Go `SessionVars.FoundInPlanCache`.
@@ -1075,7 +1186,7 @@ pub struct PlanFromCache {
 impl PlanCacheStmt {
     /// Retains Go's original or parameterized SQL identity.
     pub fn set_sql(&mut self, sql: &str) {
-        self.cache_key = statement_key(&self.current_database, sql);
+        self.cache_key = Arc::from(statement_key(&self.current_database, sql));
     }
 
     /// The statistics version hash an entry of this statement is keyed by.
@@ -1094,20 +1205,23 @@ impl PlanCacheStmt {
         &self,
         cache: &SessionPlanCache,
         catalog: &SessionExtendedInfoSchema,
-        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+        environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
     ) {
         cache.delete(&PhysicalPlanCacheKey {
             statement: self.cache_key.clone(),
             schema_version: catalog.schema_version(),
             stats_version_hash: self.stats_version_hash(catalog, environment),
-            environment: environment.clone(),
-            limit_values: self
-                .last_limit_values
-                .lock()
-                .expect("prepared limits poisoned")
-                .clone(),
-            dirty_tables: Vec::new(),
-            relate_version: relate_versions(catalog, &self.table_keys),
+            environment: std::sync::Arc::clone(environment),
+            limit_values: if self.limit_parameter_orders.is_empty() {
+                Vec::new()
+            } else {
+                self.last_limit_values
+                    .lock()
+                    .expect("prepared limits poisoned")
+                    .clone()
+            },
+            dirty_tables: crate::plan_cache_utils::PlanCacheInlineList::new(),
+            relate_version: relate_versions_inline(catalog, &self.table_keys),
         });
     }
 
@@ -1129,7 +1243,7 @@ impl PlanCacheStmt {
         catalog: &SessionExtendedInfoSchema,
         ctx: Option<&StmtContext>,
         dirty_ids: &[i64],
-        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+        environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
         statement: &Stmt,
         generate_new_plan: impl FnOnce(
             Stmt,
@@ -1137,37 +1251,158 @@ impl PlanCacheStmt {
         ) -> Result<Option<(CachedPlan, bool)>, DriverError>,
     ) -> Result<Option<PlanFromCache>, DriverError> {
         use std::sync::{Arc, Mutex};
-        if !tables_cacheable(catalog, &self.table_keys) {
-            return Ok(None);
-        }
-        let parameter_types: Arc<[PreparedParameterType]> =
-            values.iter().map(PreparedParameterType::of).collect();
-        let limit_values = self
-            .limit_parameter_orders
-            .iter()
-            .map(|order| match values.get(*order) {
-                Some(Datum::Int(value)) if (0..=10_000).contains(value) => Some(*value as u64),
-                Some(Datum::UInt(value)) if *value <= 10_000 => Some(*value),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(limit_values) = limit_values else {
-            return Ok(None);
-        };
-        let Ok(mut last_limit_values) = self.last_limit_values.lock() else {
-            return Ok(None);
-        };
-        last_limit_values.clone_from(&limit_values);
-        drop(last_limit_values);
         let schema_version = catalog.schema_version();
+        let mut relate_version = crate::plan_cache_utils::PlanCacheInlineList::<(i64, u64), 4>::new();
+        let mut dirty_tables = crate::plan_cache_utils::PlanCacheInlineList::<i64, 4>::new();
+        let inline_stats_hash =
+            environment.hashes_fresh_statistics() && self.stats_table_keys == self.table_keys;
+        let mut inline_stats_version_hash = 0u64;
+        let can_use_meta_cache = !catalog.has_local_temporary_tables();
+        let mut used_meta_cache = false;
+        if can_use_meta_cache {
+            if let Ok(guard) = self.cached_table_meta.lock() {
+                if let Some(cached) = guard.as_ref().filter(|c| c.schema_version == schema_version) {
+                    if cached.has_temp_table {
+                        return Ok(None);
+                    }
+                    relate_version = cached.relate_version.clone();
+                    if !dirty_ids.is_empty() {
+                        for &id in cached.table_ids.as_slice() {
+                            let is_dirty = if let Some((_, pids)) =
+                                cached.partition_ids.iter().find(|(tid, _)| *tid == id)
+                            {
+                                pids.iter().any(|pid| dirty_ids.contains(pid))
+                            } else {
+                                dirty_ids.contains(&id)
+                            };
+                            if is_dirty {
+                                dirty_tables.push(id);
+                            }
+                        }
+                        dirty_tables.sort_and_dedup();
+                    }
+                    if inline_stats_hash {
+                        for &id in cached.table_ids.as_slice() {
+                            inline_stats_version_hash = inline_stats_version_hash
+                                .wrapping_add(environment.table_stats_version(catalog, id));
+                        }
+                    }
+                    used_meta_cache = true;
+                }
+            }
+        }
+        if !used_meta_cache {
+            let mut cached_table_ids = crate::plan_cache_utils::PlanCacheInlineList::<i64, 4>::new();
+            let mut cached_partition_ids: Vec<(i64, Vec<i64>)> = Vec::new();
+            let mut has_temp_table = false;
+            for key in &self.table_keys {
+                if let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.get_by_key(key) {
+                    if table.temp_table_type() != tidb_model::TempTableType::NONE {
+                        has_temp_table = true;
+                        break;
+                    }
+                    let table_id = {
+                        let info = table.meta();
+                        let info = info.read();
+                        let id = info.id;
+                        relate_version.push((id, info.revision));
+                        cached_table_ids.push(id);
+                        if let Some(pi) = info.get_partition_info() {
+                            let pids: Vec<i64> = pi
+                                .read()
+                                .definitions
+                                .map_visible(|definition| definition.id);
+                            if !dirty_ids.is_empty() && pids.iter().any(|pid| dirty_ids.contains(pid)) {
+                                dirty_tables.push(id);
+                            }
+                            if can_use_meta_cache {
+                                cached_partition_ids.push((id, pids));
+                            }
+                        } else if !dirty_ids.is_empty() && dirty_ids.contains(&id) {
+                            dirty_tables.push(id);
+                        }
+                        id
+                    };
+                    if inline_stats_hash {
+                        inline_stats_version_hash = inline_stats_version_hash
+                            .wrapping_add(environment.table_stats_version(catalog, table_id));
+                    }
+                }
+            }
+            if has_temp_table {
+                if can_use_meta_cache {
+                    if let Ok(mut guard) = self.cached_table_meta.lock() {
+                        *guard = Some(CachedPlanTableMeta {
+                            schema_version,
+                            has_temp_table: true,
+                            relate_version: crate::plan_cache_utils::PlanCacheInlineList::new(),
+                            table_ids: crate::plan_cache_utils::PlanCacheInlineList::new(),
+                            partition_ids: Vec::new(),
+                        });
+                    }
+                }
+                return Ok(None);
+            }
+            relate_version.sort_and_dedup();
+            dirty_tables.sort_and_dedup();
+            if can_use_meta_cache {
+                if let Ok(mut guard) = self.cached_table_meta.lock() {
+                    *guard = Some(CachedPlanTableMeta {
+                        schema_version,
+                        has_temp_table: false,
+                        relate_version: relate_version.clone(),
+                        table_ids: cached_table_ids,
+                        partition_ids: cached_partition_ids,
+                    });
+                }
+            }
+        }
+        let mut param_stack: [PreparedParameterType; 8] =
+            std::array::from_fn(|_| PreparedParameterType::of(&Datum::Null));
+        let mut param_heap: Vec<PreparedParameterType> = Vec::new();
+        let param_slice: &[PreparedParameterType] = if values.len() <= param_stack.len() {
+            for (dst, val) in param_stack.iter_mut().zip(values.iter()) {
+                *dst = PreparedParameterType::of(val);
+            }
+            &param_stack[..values.len()]
+        } else {
+            param_heap = values.iter().map(PreparedParameterType::of).collect();
+            &param_heap
+        };
+        let limit_values = if self.limit_parameter_orders.is_empty() {
+            Vec::new()
+        } else {
+            let Some(limit_values) = self
+                .limit_parameter_orders
+                .iter()
+                .map(|order| match values.get(*order) {
+                    Some(Datum::Int(value)) if (0..=10_000).contains(value) => Some(*value as u64),
+                    Some(Datum::UInt(value)) if *value <= 10_000 => Some(*value),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            let Ok(mut last_limit_values) = self.last_limit_values.lock() else {
+                return Ok(None);
+            };
+            last_limit_values.clone_from(&limit_values);
+            limit_values
+        };
+        let stats_version_hash = if inline_stats_hash {
+            inline_stats_version_hash
+        } else {
+            self.stats_version_hash(catalog, environment)
+        };
         let cache_key = PhysicalPlanCacheKey {
-            statement: self.cache_key.clone(),
+            statement: Arc::clone(&self.cache_key),
             schema_version,
-            stats_version_hash: self.stats_version_hash(catalog, environment),
-            environment: environment.clone(),
+            stats_version_hash,
+            environment: Arc::clone(environment),
             limit_values,
-            dirty_tables: dirty_statement_tables(catalog, &self.table_keys, dirty_ids),
-            relate_version: relate_versions(catalog, &self.table_keys),
+            dirty_tables,
+            relate_version,
         };
         // Go: with the schema unchanged, `revalidateSQLCalcFoundRows`
         // re-applies `tidb_enable_noop_functions`; a statement that falls
@@ -1180,7 +1415,7 @@ impl PlanCacheStmt {
         let refusal = environment.refusal(self.stmt_info);
         let admitted = refusal.is_none() && !ctx.is_some_and(StmtContext::ignore_calc_found_rows);
         let cached = admitted
-            .then(|| cache.get(&cache_key, &parameter_types))
+            .then(|| cache.get_by_slice(&cache_key, param_slice))
             .flatten();
         // Go `GetPlanFromPlanCache` refuses with `SetSkipPlanCache`, which
         // warns why.
@@ -1197,14 +1432,11 @@ impl PlanCacheStmt {
                 let Ok(mut guard) = plan.lock() else {
                     return Ok(None);
                 };
-                // An INSERT's expressions are the statement's, not the entry's.
-                if let PhysicalPlan::Dml(root) = guard.physical_mut() {
-                    root.insert_expressions = None;
-                }
+                let plan_id = guard.plan_id();
                 let generation = guard.bind(values, ctx);
                 drop(guard);
                 match generation {
-                    Ok(generation) => Some((plan, generation)),
+                    Ok(generation) => Some((plan, plan_id, generation)),
                     // Every hit rebuilds each range from its access
                     // conditions, so a partially rebuilt entry is safe to
                     // keep, as Go keeps it.
@@ -1216,8 +1448,8 @@ impl PlanCacheStmt {
             }
             None => None,
         };
-        let (cached_plan, generation, cache_hit) = match rebound {
-            Some((plan, generation)) => (plan, generation, true),
+        let (cached_plan, plan_id, generation, cache_hit) = match rebound {
+            Some((plan, plan_id, generation)) => (plan, plan_id, generation, true),
             None => {
                 let Some(ctx) = ctx else {
                     return Ok(None);
@@ -1241,16 +1473,19 @@ impl PlanCacheStmt {
                 } else {
                     0
                 };
+                let plan_id = plan.plan_id();
                 let plan = Arc::new(Mutex::new(plan));
                 if cacheable {
+                    let parameter_types: Arc<[PreparedParameterType]> = Arc::from(param_slice);
                     cache.put(cache_key, parameter_types, Arc::clone(&plan));
                 }
-                (plan, generation, false)
+                (plan, plan_id, generation, false)
             }
         };
         Ok(Some(PlanFromCache {
             parameters,
             cached_plan,
+            plan_id,
             generation,
             cache_hit,
             schema_version,
@@ -1361,6 +1596,7 @@ pub fn cached_dml_physical_plan(
 pub struct PlanCacheExecution {
     parameters: Arc<[Datum]>,
     plan: Arc<PlanCacheStmt>,
+    plan_id: u64,
     schema_version: u64,
     cache_hit: bool,
     cached_plan: Arc<std::sync::Mutex<CachedPlan>>,
@@ -1441,7 +1677,7 @@ impl PlanCacheStmt {
         current_database: &str,
         ctx: &StmtContext,
         dirty_ids: &[i64],
-        environment: &PreparedPlanCacheEnvironment,
+        environment: &std::sync::Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
     ) -> Result<Option<PlanCacheExecution>, DriverError> {
         self.bind_inner(
@@ -1470,7 +1706,7 @@ impl PlanCacheStmt {
         catalog: &SessionExtendedInfoSchema,
         current_database: &str,
         dirty_ids: &[i64],
-        environment: &PreparedPlanCacheEnvironment,
+        environment: &std::sync::Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
     ) -> Option<PlanCacheExecution> {
         self.bind_inner(
@@ -1498,7 +1734,7 @@ impl PlanCacheStmt {
         current_database: &str,
         ctx: Option<&StmtContext>,
         dirty_ids: &[i64],
-        environment: &PreparedPlanCacheEnvironment,
+        environment: &std::sync::Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
     ) -> Result<Option<PlanCacheExecution>, DriverError> {
         let query = matches!(self.statement, Stmt::Query(_));
@@ -1557,6 +1793,7 @@ impl PlanCacheStmt {
         Ok(Some(PlanCacheExecution {
             parameters: found.parameters,
             plan: Arc::clone(self),
+            plan_id: found.plan_id,
             schema_version: found.schema_version,
             cache_hit: found.cache_hit,
             cached_plan: found.cached_plan,
@@ -1604,6 +1841,12 @@ impl PlanCacheExecution {
         self.schema_version
     }
 
+    /// Unique identity of the retained cached plan entry backing this execution.
+    #[must_use]
+    pub const fn plan_id(&self) -> u64 {
+        self.plan_id
+    }
+
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest` of the cached plan.
     #[must_use]
     pub fn plan_digest_cell(&self) -> Arc<std::sync::OnceLock<(String, String)>> {
@@ -1613,12 +1856,51 @@ impl PlanCacheExecution {
             .digest()
     }
 
+    /// Cached explain metadata cell shared by every execution of this cached plan.
+    #[must_use]
+    pub fn plan_explain_meta_cell(
+        &self,
+    ) -> Arc<std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>> {
+        self.cached_plan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .explain_meta()
+    }
+
+    /// Cached output-names cell shared by every execution of this cached plan.
+    #[must_use]
+    pub fn plan_output_names_cell(
+        &self,
+    ) -> Arc<std::sync::OnceLock<Arc<[tidb_datatype::FieldNameMetadata]>>> {
+        self.cached_plan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .output_names()
+    }
+
     /// Runs a callback while the cache-owned root is pinned to the
     /// generation rebuilt for this execution. The callback is the ordinary
     /// session statement funnel; this type does not own another executor.
     pub fn with_plan<R>(
         &self,
-        callback: impl FnOnce(&Stmt, &mut tidb_planner_core_operator_physicalop::PhysicalPlan) -> R,
+        callback: impl FnOnce(
+            &Stmt,
+            &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+        ) -> R,
+    ) -> Option<R> {
+        let mut cached = self.cached_plan.lock().ok()?;
+        let (statement, physical) = cached.execution_mut_bound(self.generation, &self.parameters)?;
+        Some(callback(statement, physical))
+    }
+
+    /// Like [`Self::with_plan`], skipping AST parameter rebinding for fast
+    /// paths that only inspect AST structure and execute the rebound physical plan.
+    pub fn with_plan_unbound<R>(
+        &self,
+        callback: impl FnOnce(
+            &Stmt,
+            &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+        ) -> R,
     ) -> Option<R> {
         let mut cached = self.cached_plan.lock().ok()?;
         let (statement, physical) = cached.execution_mut(self.generation)?;
@@ -1687,4 +1969,13 @@ pub struct GenerateNewPlanError {
     pub error: DriverError,
     /// The warnings it left before failing.
     pub warnings: Vec<tidb_context::SqlWarn>,
+}
+
+/// Returns mutable access to a shared physical plan, cloning only if another
+/// holder (such as an earlier statement's process info) still retains it.
+pub fn unique_plan(plan: &mut std::sync::Arc<PhysicalPlan>) -> &mut PhysicalPlan {
+    if std::sync::Arc::get_mut(plan).is_none() {
+        *plan = std::sync::Arc::new(plan.deep_clone());
+    }
+    std::sync::Arc::get_mut(plan).expect("plan was just made unique")
 }

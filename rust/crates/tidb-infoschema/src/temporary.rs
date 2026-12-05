@@ -19,6 +19,12 @@
 use crate::*;
 
 impl SessionExtendedInfoSchema {
+    /// Returns true if any session-local temporary table is currently attached.
+    #[must_use]
+    pub fn has_local_temporary_tables(&self) -> bool {
+        !self.local_temporary.is_empty()
+    }
+
     /// Attaches a session's LOCAL temporary tables for the duration of one
     /// statement -- Go `temptable.AttachLocalTemporaryTableInfoSchema`, which
     /// wraps the infoschema in a `SessionExtendedInfoSchema` whose

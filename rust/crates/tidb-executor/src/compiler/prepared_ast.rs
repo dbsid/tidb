@@ -197,7 +197,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
         &self,
         binding_sql: Option<&str>,
     ) -> Option<crate::PreparedPlanCacheEnvironment> {
-        tidb_planner::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
+        tidb_planner::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql).map(|env| (*env).clone())
     }
 
     /// Go `GeneratePlanCacheStmtWithAST`'s refusal note for a protocol-level

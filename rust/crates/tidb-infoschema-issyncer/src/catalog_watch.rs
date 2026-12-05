@@ -312,6 +312,13 @@ impl InfoCache {
         self.capacity.load(Ordering::Relaxed)
     }
 
+    /// Lock-free schema metadata version of the currently published `InfoSchema`
+    /// without cloning V2 per-session handles.
+    #[must_use]
+    pub fn latest_schema_meta_version(&self) -> i64 {
+        self.published.load().schema_meta_version()
+    }
+
     /// Go `InfoCache.GetLatest`: the `InfoSchema` in force now.
     #[must_use]
     pub fn get_latest(&self) -> Arc<SessionExtendedInfoSchema> {

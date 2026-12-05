@@ -1690,21 +1690,29 @@ pub fn find_best_task(
     prop: &PhysicalProperty,
     ctx: &mut DispatchContext<'_>,
 ) -> Result<Task, PlanError> {
+    find_best_task_with_prop_key(plan, prop, ctx, prop_key)
+}
+
+fn find_best_task_with_prop_key(
+    plan: &LogicalPlan,
+    prop: &PhysicalProperty,
+    ctx: &mut DispatchContext<'_>,
+    make_prop_key: impl FnOnce(&PhysicalProperty) -> Vec<u8>,
+) -> Result<Task, PlanError> {
     // Operators with their own findBestTask override are routed first, as
-    // Go's function-pointer wiring does. They are born in root tasks and
-    // are never memoized poorly: the general tail below still stores them.
-    let key = (std::ptr::from_ref(plan).addr(), prop_key(prop));
-    let memoized = !has_own_unmemoized_find_best_task(plan);
-    if memoized {
-        if let Some(cached) = ctx.task_map.get(&key) {
-            return Ok(cached.copy());
-        }
+    // Go's function-pointer wiring does, skipping property-key serialization
+    // and task-map lookup/insertion altogether.
+    if has_own_unmemoized_find_best_task(plan) {
+        let best = find_best_task_uncached(plan, prop, ctx, None)?;
+        return Ok(finish_best_task(best, prop, ctx));
+    }
+    let key = (std::ptr::from_ref(plan).addr(), make_prop_key(prop));
+    if let Some(cached) = ctx.task_map.get(&key) {
+        return Ok(cached.copy());
     }
     let best = find_best_task_uncached(plan, prop, ctx, None)?;
     let best = finish_best_task(best, prop, ctx);
-    if memoized {
-        ctx.task_map.insert(key, best.copy());
-    }
+    ctx.task_map.insert(key, best.copy());
     Ok(best)
 }
 
@@ -8407,6 +8415,52 @@ mod tests {
             format!("{:?}", first.plan().map(super::PhysicalPlan::tp)),
             format!("{:?}", second.plan().map(super::PhysicalPlan::tp)),
         );
+    }
+
+    #[test]
+    fn the_task_map_skips_prop_key_for_unmemoized_operators() {
+        let allocator = PlanIdAllocator::new();
+        let coster = CountCoster;
+        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let prop = PhysicalProperty::default();
+
+        // Unmemoized operators (Go `findBestTask4Logical*` overrides) must not
+        // serialize a physical-property key or populate `task_map`.
+        let dual_plan = dual(&allocator, 1.0);
+        let task = super::find_best_task_with_prop_key(&dual_plan, &prop, &mut ctx, |_| {
+            panic!("unmemoized TableDual must not serialize PhysicalProperty key")
+        })
+        .expect("TableDual plans without prop_key");
+        assert!(matches!(task.plan(), Some(PhysicalPlan::TableDual(_))));
+        assert!(ctx.task_map.is_empty());
+
+        let mem_table = LogicalPlan::MemTable(LogicalMemTable::new(
+            BaseLogicalPlan::new(&allocator, LogicalMemTable::TYPE, 0),
+            "information_schema",
+            tidb_model::GoShared::new(tidb_model::TableInfo::default()),
+        ));
+        let mem_task = super::find_best_task_with_prop_key(&mem_table, &prop, &mut ctx, |_| {
+            panic!("unmemoized MemTable must not serialize PhysicalProperty key")
+        })
+        .expect("MemTable plans without prop_key");
+        assert!(matches!(mem_task.plan(), Some(PhysicalPlan::MemTable(_))));
+        assert!(ctx.task_map.is_empty());
+
+        // Memoized operators still compute the key and store the finished task.
+        let selection = {
+            let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
+            base.base.set_stats(Some(StatsInfo::new(10.0, [])));
+            base.set_children(vec![dual(&allocator, 1.0)]);
+            LogicalPlan::Selection(LogicalSelection::new(base, Vec::new()))
+        };
+        let mut key_calls = 0usize;
+        let _ = super::find_best_task_with_prop_key(&selection, &prop, &mut ctx, |p| {
+            key_calls += 1;
+            super::prop_key(p)
+        })
+        .expect("Selection plans with prop_key");
+        assert_eq!(key_calls, 1);
+        assert_eq!(ctx.task_map.len(), 1);
     }
 
     #[test]

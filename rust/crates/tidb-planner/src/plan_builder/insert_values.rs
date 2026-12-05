@@ -340,6 +340,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         schema: &Schema,
         names: &[FieldName],
     ) -> Result<Expression, PlanError> {
+        // Go getInsertColExpr builds constants and parameter markers directly.
+        // Their types still depend on the session, but they reference no columns.
+        if super::field_name::is_value_literal(value)
+            || matches!(value, Expr::Value(_) | Expr::ParamMarker { .. })
+        {
+            return self.rewrite_scalar(value, schema, names, &BTreeMap::new());
+        }
         let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
         let (dual_schema, dual_names) = if matches!(value, Expr::Subquery(_)) {
             (Schema::default(), Vec::new())

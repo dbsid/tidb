@@ -551,11 +551,114 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
         predicates: Vec<Expression>,
     ) -> Descend<Self::Down, Self::Up> {
         let child_count = node.children().len();
-        let schemas = child_schemas(node);
-        let all_join_leaf = all_join_leaf_schemas(node);
-        let own_schema = effective_schema(node);
-        let names = node.base().base.output_names().to_vec();
         let query_block_offset = node.base().base.query_block_offset();
+        // Lazily compute join-only schemas only when descending into Join/Apply.
+        if matches!(node, LogicalPlan::Join(_) | LogicalPlan::Apply(_)) {
+            let schemas = child_schemas(node);
+            let all_join_leaf = all_join_leaf_schemas(node);
+            let own_schema = effective_schema(node);
+            match node {
+                LogicalPlan::Join(op) => {
+                    let opts = SubstituteOptions::new(self.ctx.builder);
+                    let left_schema = schemas.first().unwrap_or(&own_schema);
+                    let right_schema = schemas.get(1).unwrap_or(&own_schema);
+                    let split = op.predicate_push_down_local(
+                        predicates,
+                        left_schema,
+                        right_schema,
+                        &all_join_leaf,
+                        &opts,
+                        |conds, propagate_constant, valid| {
+                            super::plan_context::apply_predicate_simplification_for_join(
+                                self.ctx,
+                                conds,
+                                left_schema,
+                                right_schema,
+                                propagate_constant,
+                                valid,
+                            )
+                        },
+                        |join_conditions,
+                         filter_conditions,
+                         outer_schema,
+                         inner_schema,
+                         null_sensitive,
+                         valid| {
+                            super::join::propagate_constant_for_outer_join(
+                                self.ctx,
+                                join_conditions,
+                                filter_conditions,
+                                outer_schema,
+                                inner_schema,
+                                null_sensitive,
+                                valid,
+                            )
+                        },
+                        |conditions| super::join::propagate_constant(self.ctx, conditions),
+                    );
+                    if let Some(conds) = &split.dual_conditions {
+                        if let Some(dual) =
+                            conds_to_table_dual(self.ctx, conds, Some(&own_schema), query_block_offset)
+                        {
+                            *node = dual;
+                            return Descend::Stop(Vec::new());
+                        }
+                    }
+                    self.stash.push(PendingPredicates::AddSelection(split.ret));
+                    return Descend::Children(vec![split.left_cond, split.right_cond]);
+                }
+                LogicalPlan::Apply(op) => {
+                    let opts = SubstituteOptions::new(self.ctx.builder);
+                    let left_schema = schemas.first().unwrap_or(&own_schema);
+                    let right_schema = schemas.get(1).unwrap_or(&own_schema);
+                    let split = op.join.predicate_push_down_local(
+                        predicates,
+                        left_schema,
+                        right_schema,
+                        &all_join_leaf,
+                        &opts,
+                        |conds, propagate_constant, valid| {
+                            super::plan_context::apply_predicate_simplification_for_join(
+                                self.ctx,
+                                conds,
+                                left_schema,
+                                right_schema,
+                                propagate_constant,
+                                valid,
+                            )
+                        },
+                        |join_conditions,
+                         filter_conditions,
+                         outer_schema,
+                         inner_schema,
+                         null_sensitive,
+                         valid| {
+                            super::join::propagate_constant_for_outer_join(
+                                self.ctx,
+                                join_conditions,
+                                filter_conditions,
+                                outer_schema,
+                                inner_schema,
+                                null_sensitive,
+                                valid,
+                            )
+                        },
+                        |conditions| super::join::propagate_constant(self.ctx, conditions),
+                    );
+                    if let Some(conds) = &split.dual_conditions {
+                        if let Some(dual) =
+                            conds_to_table_dual(self.ctx, conds, Some(&own_schema), query_block_offset)
+                        {
+                            *node = dual;
+                            return Descend::Stop(Vec::new());
+                        }
+                    }
+                    self.stash.push(PendingPredicates::AddSelection(split.ret));
+                    return Descend::Children(vec![split.left_cond, split.right_cond]);
+                }
+                _ => unreachable!(),
+            }
+        }
         match node {
             // Go `LogicalSelection.PredicatePushDown` (`logical_selection.go:96`).
             LogicalPlan::Selection(op) => {
@@ -581,119 +684,21 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                     return Descend::Children(vec![Vec::new()]);
                 }
                 let opts = SubstituteOptions::new(self.ctx.builder);
+                let empty_schema = Schema::default();
+                let own_schema = op.base.base.schema().unwrap_or(&empty_schema);
                 let (can_push, cannot_push) =
-                    op.break_down_predicates(&predicates, &own_schema, &opts);
+                    op.break_down_predicates(&predicates, own_schema, &opts);
                 self.stash.push(PendingPredicates::AttachBelow(cannot_push));
                 Descend::Children(vec![can_push])
             }
-            // Go `LogicalJoin.PredicatePushDown` (`logical_join.go:171`).
-            LogicalPlan::Join(op) => {
-                let opts = SubstituteOptions::new(self.ctx.builder);
-                let left_schema = schemas.first().unwrap_or(&own_schema);
-                let right_schema = schemas.get(1).unwrap_or(&own_schema);
-                let split = op.predicate_push_down_local(
-                    predicates,
-                    left_schema,
-                    right_schema,
-                    &all_join_leaf,
-                    &opts,
-                    |conds, propagate_constant, valid| {
-                        super::plan_context::apply_predicate_simplification_for_join(
-                            self.ctx,
-                            conds,
-                            left_schema,
-                            right_schema,
-                            propagate_constant,
-                            valid,
-                        )
-                    },
-                    |join_conditions,
-                     filter_conditions,
-                     outer_schema,
-                     inner_schema,
-                     null_sensitive,
-                     valid| {
-                        super::join::propagate_constant_for_outer_join(
-                            self.ctx,
-                            join_conditions,
-                            filter_conditions,
-                            outer_schema,
-                            inner_schema,
-                            null_sensitive,
-                            valid,
-                        )
-                    },
-                    |conditions| super::join::propagate_constant(self.ctx, conditions),
-                );
-                if let Some(conds) = &split.dual_conditions {
-                    if let Some(dual) =
-                        conds_to_table_dual(self.ctx, conds, Some(&own_schema), query_block_offset)
-                    {
-                        *node = dual;
-                        return Descend::Stop(Vec::new());
-                    }
-                }
-                self.stash.push(PendingPredicates::AddSelection(split.ret));
-                Descend::Children(vec![split.left_cond, split.right_cond])
-            }
-            // Go method promotion: `LogicalApply` embeds `LogicalJoin`, so
-            // `LogicalJoin.PredicatePushDown` wins over the embedded
-            // `BaseLogicalPlan` method even though logical_apply.go does not
-            // spell out another override.
-            LogicalPlan::Apply(op) => {
-                let opts = SubstituteOptions::new(self.ctx.builder);
-                let left_schema = schemas.first().unwrap_or(&own_schema);
-                let right_schema = schemas.get(1).unwrap_or(&own_schema);
-                let split = op.join.predicate_push_down_local(
-                    predicates,
-                    left_schema,
-                    right_schema,
-                    &all_join_leaf,
-                    &opts,
-                    |conds, propagate_constant, valid| {
-                        super::plan_context::apply_predicate_simplification_for_join(
-                            self.ctx,
-                            conds,
-                            left_schema,
-                            right_schema,
-                            propagate_constant,
-                            valid,
-                        )
-                    },
-                    |join_conditions,
-                     filter_conditions,
-                     outer_schema,
-                     inner_schema,
-                     null_sensitive,
-                     valid| {
-                        super::join::propagate_constant_for_outer_join(
-                            self.ctx,
-                            join_conditions,
-                            filter_conditions,
-                            outer_schema,
-                            inner_schema,
-                            null_sensitive,
-                            valid,
-                        )
-                    },
-                    |conditions| super::join::propagate_constant(self.ctx, conditions),
-                );
-                if let Some(conds) = &split.dual_conditions {
-                    if let Some(dual) =
-                        conds_to_table_dual(self.ctx, conds, Some(&own_schema), query_block_offset)
-                    {
-                        *node = dual;
-                        return Descend::Stop(Vec::new());
-                    }
-                }
-                self.stash.push(PendingPredicates::AddSelection(split.ret));
-                Descend::Children(vec![split.left_cond, split.right_cond])
-            }
+            LogicalPlan::Join(_) | LogicalPlan::Apply(_) => unreachable!(),
             // Go `LogicalAggregation.PredicatePushDown`
             // (`logical_aggregation.go:113`).
             LogicalPlan::Aggregation(op) => {
                 let opts = SubstituteOptions::new(self.ctx.builder);
-                let (to_push, ret) = op.split_cond_for_aggregation(&own_schema, &predicates, &opts);
+                let empty_schema = Schema::default();
+                let own_schema = op.base.base.schema().unwrap_or(&empty_schema);
+                let (to_push, ret) = op.split_cond_for_aggregation(own_schema, &predicates, &opts);
                 self.stash.push(PendingPredicates::AddSelection(ret));
                 Descend::Children(vec![to_push])
             }
@@ -781,10 +786,12 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                     predicates,
                     self.ctx.estimator_options.regard_null_as_point,
                 );
+                let empty_schema = Schema::default();
+                let own_schema = op.base.base.schema().unwrap_or(&empty_schema);
                 if let Some(dual) = conds_to_table_dual(
                     self.ctx,
                     &predicates,
-                    Some(&own_schema),
+                    Some(own_schema),
                     query_block_offset,
                 ) {
                     *node = dual;
@@ -802,14 +809,20 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 Descend::Stop(LogicalTableDual::predicate_push_down(predicates))
             }
             // Go `LogicalMemTable.PredicatePushDown` (`logical_mem_table.go:62`).
-            LogicalPlan::MemTable(op) => Descend::Stop(op.predicate_push_down(
-                self.ctx.eval_context,
-                &own_schema,
-                &names,
-                predicates,
-            )),
+            LogicalPlan::MemTable(op) => {
+                let own_schema = op.base.base.schema().cloned().unwrap_or_default();
+                let names = op.base.base.output_names().to_vec();
+                Descend::Stop(op.predicate_push_down(
+                    self.ctx.eval_context,
+                    &own_schema,
+                    &names,
+                    predicates,
+                ))
+            }
             // Go `LogicalShow.PredicatePushDown` (`logical_show.go:118`).
             LogicalPlan::Show(op) => {
+                let own_schema = op.base.base.schema().cloned().unwrap_or_default();
+                let names = op.base.base.output_names().to_vec();
                 Descend::Stop(op.predicate_push_down(&own_schema, &names, predicates))
             }
             // Go `LogicalCTE.PredicatePushDown` (`logical_cte.go:96`). The
@@ -948,7 +961,6 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
             PendingPredicates::Selection(cannot_push) => {
                 let mut ret: Vec<Expression> = child_ups.into_iter().flatten().collect();
                 ret.extend(cannot_push);
-                let own_schema = effective_schema(&node);
                 if ret.is_empty() {
                     // Go: `p.Conditions = p.Conditions[:0]; return nil, child`.
                     let mut children = node.base_mut().take_children();
@@ -960,10 +972,12 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                     return (child, Vec::new());
                 }
                 let simplified = apply_predicate_simplification(self.ctx, ret, true, None);
+                let empty_schema = Schema::default();
+                let own_schema = node.schema().unwrap_or(&empty_schema);
                 if let Some(dual) = conds_to_table_dual(
                     self.ctx,
                     &simplified,
-                    Some(&own_schema),
+                    Some(own_schema),
                     query_block_offset,
                 ) {
                     node.dismantle();
@@ -1044,34 +1058,46 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
         let child_count = node.children().len();
         let child_is_table_dual =
             matches!(node.children().first(), Some(LogicalPlan::TableDual(_)));
-        let schemas = child_schemas(node);
-        let mut own_schema = effective_schema(node);
         let empty = Schema::default();
         // Go `LogicalApply.PruneColumns` (`logical_apply.go:112`) drops a
         // scalar subquery's left outer apply whose inner columns nothing
         // uses, and prunes the outer child in its place with the parent's
         // columns; the inner child is never pruned.
-        let eliminate_apply = matches!(
-            &*node,
-            LogicalPlan::Apply(op) if op.can_eliminate_apply(
-                self.ctx.allow_eliminate_apply,
-                op.prune_columns_local(
+        if matches!(&*node, LogicalPlan::Apply(_)) {
+            let schemas = child_schemas(node);
+            let eliminate_apply = matches!(
+                &*node,
+                LogicalPlan::Apply(op) if op.can_eliminate_apply(
+                    self.ctx.allow_eliminate_apply,
+                    op.prune_columns_local(
+                        &parent_used_cols,
+                        schemas.first().unwrap_or(&empty),
+                        schemas.get(1).unwrap_or(&empty),
+                    )
+                    .1
+                    .is_empty(),
+                )
+            );
+            if eliminate_apply {
+                let mut children = node.base_mut().take_children();
+                let outer = children.remove(0);
+                std::mem::replace(node, outer).dismantle();
+                for inner in children {
+                    inner.dismantle();
+                }
+                return Descend::Reenter(parent_used_cols);
+            }
+            if let LogicalPlan::Apply(op) = node {
+                let (mut left, right) = op.prune_columns_local(
                     &parent_used_cols,
                     schemas.first().unwrap_or(&empty),
                     schemas.get(1).unwrap_or(&empty),
-                )
-                .1
-                .is_empty(),
-            )
-        );
-        if eliminate_apply {
-            let mut children = node.base_mut().take_children();
-            let outer = children.remove(0);
-            std::mem::replace(node, outer).dismantle();
-            for inner in children {
-                inner.dismantle();
+                );
+                let _outer_count = op.widen_outer_used_cols(&mut left);
+                self.stash
+                    .push(PendingColumns::MergeSchema(parent_used_cols));
+                return Descend::Children(vec![left, right]);
             }
-            return Descend::Reenter(parent_used_cols);
         }
         match node {
             // Go `LogicalSelection.PruneColumns` (`logical_selection.go:127`).
@@ -1081,35 +1107,62 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             }
             // Go `LogicalProjection.PruneColumns` (`logical_projection.go:105`).
             LogicalPlan::Projection(op) => {
-                // Go's `LogicalTableDual` escape: an all-pruned projection
-                // over a dual is KEPT and reset to a single zero column,
-                // because the dual owns no output columns of its own. Go
-                // returns `p, nil` there, so the dual is not pruned either.
-                if !op.exprs.is_empty()
-                    && child_is_table_dual
-                    && op.all_outputs_pruned(&parent_used_cols, &own_schema)
-                {
-                    let zero = Expression::Constant(Constant::new_zero());
-                    let ret_type = zero.static_type().cloned().unwrap_or_else(|| {
-                        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny)
+                if let Some(mut schema_arc) = op.base.base.take_schema_shared() {
+                    let own_schema = std::sync::Arc::make_mut(&mut schema_arc);
+                    if !op.exprs.is_empty()
+                        && child_is_table_dual
+                        && op.all_outputs_pruned(&parent_used_cols, own_schema)
+                    {
+                        let zero = Expression::Constant(Constant::new_zero());
+                        let ret_type = zero.static_type().cloned().unwrap_or_else(|| {
+                            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny)
+                        });
+                        op.exprs.truncate(1);
+                        op.exprs[0] = zero;
+                        let column = Column::new(self.ctx.column_allocator.alloc(), ret_type);
+                        own_schema.columns.truncate(1);
+                        own_schema.columns[0] = column;
+                        op.base.base.set_schema_shared(Some(schema_arc));
+                        return Descend::Stop(());
+                    }
+                    let (child_used, emptied) =
+                        op.prune_columns_local(&parent_used_cols, own_schema);
+                    op.base.base.set_schema_shared(Some(schema_arc));
+                    self.stash.push(if emptied {
+                        PendingColumns::ProjectionEmptied
+                    } else {
+                        PendingColumns::Nothing
                     });
-                    op.exprs.truncate(1);
-                    op.exprs[0] = zero;
-                    let column = Column::new(self.ctx.column_allocator.alloc(), ret_type);
-                    own_schema.columns.truncate(1);
-                    own_schema.columns[0] = column;
-                    set_own_schema(node, own_schema);
-                    return Descend::Stop(());
-                }
-                let (child_used, emptied) =
-                    op.prune_columns_local(&parent_used_cols, &mut own_schema);
-                set_own_schema(node, own_schema);
-                self.stash.push(if emptied {
-                    PendingColumns::ProjectionEmptied
+                    Descend::Children(vec![child_used])
                 } else {
-                    PendingColumns::Nothing
-                });
-                Descend::Children(vec![child_used])
+                    let mut own_schema = effective_schema(node);
+                    let LogicalPlan::Projection(op) = node else { unreachable!() };
+                    if !op.exprs.is_empty()
+                        && child_is_table_dual
+                        && op.all_outputs_pruned(&parent_used_cols, &own_schema)
+                    {
+                        let zero = Expression::Constant(Constant::new_zero());
+                        let ret_type = zero.static_type().cloned().unwrap_or_else(|| {
+                            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny)
+                        });
+                        op.exprs.truncate(1);
+                        op.exprs[0] = zero;
+                        let column = Column::new(self.ctx.column_allocator.alloc(), ret_type);
+                        own_schema.columns.truncate(1);
+                        own_schema.columns[0] = column;
+                        set_own_schema(node, own_schema);
+                        return Descend::Stop(());
+                    }
+                    let (child_used, emptied) =
+                        op.prune_columns_local(&parent_used_cols, &mut own_schema);
+                    set_own_schema(node, own_schema);
+                    self.stash.push(if emptied {
+                        PendingColumns::ProjectionEmptied
+                    } else {
+                        PendingColumns::Nothing
+                    });
+                    Descend::Children(vec![child_used])
+                }
             }
             // Go `LogicalJoin.PruneColumns` (`logical_join.go:339`).
             LogicalPlan::Join(op) => {
@@ -1128,29 +1181,32 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                     .push(PendingColumns::MergeSchema(parent_used_cols));
                 Descend::Children(vec![left, right])
             }
-            // Go `LogicalApply.PruneColumns` (`logical_apply.go:118`).
-            LogicalPlan::Apply(op) => {
-                let (mut left, right) = op.prune_columns_local(
-                    &parent_used_cols,
-                    schemas.first().unwrap_or(&empty),
-                    schemas.get(1).unwrap_or(&empty),
-                );
-                let _outer_count = op.widen_outer_used_cols(&mut left);
-                self.stash
-                    .push(PendingColumns::MergeSchema(parent_used_cols));
-                Descend::Children(vec![left, right])
-            }
+            // Go `LogicalApply.PruneColumns` handled above before match.
+            LogicalPlan::Apply(_) => unreachable!(),
             // Go `LogicalAggregation.PruneColumns` (`logical_aggregation.go:113`).
             LogicalPlan::Aggregation(op) => {
-                let child_used = op.prune_columns_local(&parent_used_cols, &mut own_schema);
-                // The local helper marks its repair output; Go allocates it
-                // from the statement's plan-column sequence at this point.
-                for column in &mut own_schema.columns {
-                    if column.unique_id == i64::MIN {
-                        column.unique_id = self.ctx.column_allocator.alloc();
+                let child_used = if let Some(mut schema_arc) = op.base.base.take_schema_shared() {
+                    let own_schema = std::sync::Arc::make_mut(&mut schema_arc);
+                    let child_used = op.prune_columns_local(&parent_used_cols, own_schema);
+                    for column in &mut own_schema.columns {
+                        if column.unique_id == i64::MIN {
+                            column.unique_id = self.ctx.column_allocator.alloc();
+                        }
                     }
-                }
-                set_own_schema(node, own_schema);
+                    op.base.base.set_schema_shared(Some(schema_arc));
+                    child_used
+                } else {
+                    let mut own_schema = effective_schema(node);
+                    let LogicalPlan::Aggregation(op) = node else { unreachable!() };
+                    let child_used = op.prune_columns_local(&parent_used_cols, &mut own_schema);
+                    for column in &mut own_schema.columns {
+                        if column.unique_id == i64::MIN {
+                            column.unique_id = self.ctx.column_allocator.alloc();
+                        }
+                    }
+                    set_own_schema(node, own_schema);
+                    child_used
+                };
                 self.stash.push(PendingColumns::Nothing);
                 Descend::Children(vec![child_used])
             }
@@ -1175,8 +1231,9 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             }
             // Go `LogicalWindow.PruneColumns` (`logical_window.go:352`).
             LogicalPlan::Window(op) => {
-                let window_columns = op.get_window_result_columns(&own_schema).to_vec();
-                let child_used = op.prune_columns_local(&parent_used_cols, &own_schema);
+                let own_schema = op.base.base.schema().unwrap_or(&empty);
+                let window_columns = op.get_window_result_columns(own_schema).to_vec();
+                let child_used = op.prune_columns_local(&parent_used_cols, own_schema);
                 self.stash
                     .push(PendingColumns::RebuildWithOwnColumns(window_columns));
                 Descend::Children(vec![child_used])
@@ -1184,13 +1241,20 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             // Go `LogicalExpand.PruneColumns` (`logical_expand.go:95`).
             LogicalPlan::Expand(op) => {
                 let widened = op.prune_columns_local(&parent_used_cols);
-                LogicalExpand::prune_schema(&mut own_schema, &widened);
-                set_own_schema(node, own_schema);
+                if let Some(own_schema) = op.base.base.schema_mut() {
+                    LogicalExpand::prune_schema(own_schema, &widened);
+                } else {
+                    let mut own_schema = effective_schema(node);
+                    LogicalExpand::prune_schema(&mut own_schema, &widened);
+                    set_own_schema(node, own_schema);
+                }
                 self.stash.push(PendingColumns::Nothing);
                 Descend::Children(vec![widened])
             }
             // Go `LogicalUnionScan.PruneColumns` (`logical_union_scan.go:88`).
-            LogicalPlan::UnionScan(op) => {
+            LogicalPlan::UnionScan(_) => {
+                let own_schema = effective_schema(node);
+                let LogicalPlan::UnionScan(op) = node else { unreachable!() };
                 let child_used = op.prune_columns_local(&parent_used_cols, &own_schema);
                 self.stash
                     .push(PendingColumns::RebuildFromChild(parent_used_cols));
@@ -1203,17 +1267,33 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             }
             // Go `LogicalUnionAll.PruneColumns` (`logical_union_all.go:59`).
             LogicalPlan::UnionAll(_) | LogicalPlan::PartitionUnionAll(_) => {
-                let pruning =
-                    LogicalUnionAll::prune_columns_local(&parent_used_cols, &mut own_schema);
-                set_own_schema(node, own_schema);
+                let pruning = if let Some(own_schema) = node.base_mut().base.schema_mut() {
+                    LogicalUnionAll::prune_columns_local(&parent_used_cols, own_schema)
+                } else {
+                    let mut own_schema = effective_schema(node);
+                    let pruning =
+                        LogicalUnionAll::prune_columns_local(&parent_used_cols, &mut own_schema);
+                    set_own_schema(node, own_schema);
+                    pruning
+                };
                 self.stash
                     .push(PendingColumns::RepairUnionChildren(pruning.has_been_used));
                 Descend::Children(vec![pruning.child_used_cols; child_count])
             }
             // Go `LogicalMemTable.PruneColumns` (`logical_mem_table.go:80`).
             LogicalPlan::MemTable(op) => {
-                let pruned = op.prune_columns(&mut own_schema, &parent_used_cols);
-                set_own_schema(node, own_schema);
+                let pruned = if let Some(mut schema_arc) = op.base.base.take_schema_shared() {
+                    let own_schema = std::sync::Arc::make_mut(&mut schema_arc);
+                    let pruned = op.prune_columns(own_schema, &parent_used_cols);
+                    op.base.base.set_schema_shared(Some(schema_arc));
+                    pruned
+                } else {
+                    let mut own_schema = effective_schema(node);
+                    let LogicalPlan::MemTable(op) = node else { unreachable!() };
+                    let pruned = op.prune_columns(&mut own_schema, &parent_used_cols);
+                    set_own_schema(node, own_schema);
+                    pruned
+                };
                 // Go deletes the output name with each pruned column, which
                 // keeps the names aligned for the extractor's `findColumn`.
                 if !pruned.is_empty() {
@@ -1229,8 +1309,13 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             }
             // Go `LogicalTableDual.PruneColumns` (`logical_table_dual.go:80`).
             LogicalPlan::TableDual(_) => {
-                LogicalTableDual::prune_columns(&mut own_schema, &parent_used_cols);
-                set_own_schema(node, own_schema);
+                if let Some(own_schema) = node.base_mut().base.schema_mut() {
+                    LogicalTableDual::prune_columns(own_schema, &parent_used_cols);
+                } else {
+                    let mut own_schema = effective_schema(node);
+                    LogicalTableDual::prune_columns(&mut own_schema, &parent_used_cols);
+                    set_own_schema(node, own_schema);
+                }
                 Descend::Stop(())
             }
             // Go `DataSource.PruneColumns` (`logical_datasource.go:200`).
@@ -1240,8 +1325,16 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             // the local half reports the emptied case and the repair is the
             // catalogue-owning batch's.
             LogicalPlan::DataSource(op) => {
-                op.prune_columns_local(&parent_used_cols, &mut own_schema);
-                set_own_schema(node, own_schema);
+                if let Some(mut schema_arc) = op.base.base.take_schema_shared() {
+                    let own_schema = std::sync::Arc::make_mut(&mut schema_arc);
+                    op.prune_columns_local(&parent_used_cols, own_schema);
+                    op.base.base.set_schema_shared(Some(schema_arc));
+                } else {
+                    let mut own_schema = effective_schema(node);
+                    let LogicalPlan::DataSource(op) = node else { unreachable!() };
+                    op.prune_columns_local(&parent_used_cols, &mut own_schema);
+                    set_own_schema(node, own_schema);
+                }
                 Descend::Stop(())
             }
             // Go `LogicalCTE.PruneColumns` (`logical_cte.go:132`), whose whole
@@ -1251,6 +1344,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             // only the last child is pruned.
             LogicalPlan::Sequence(_) => {
                 self.stash.push(PendingColumns::Nothing);
+                let schemas = child_schemas(node);
                 let mut downs: Vec<Vec<Column>> = schemas
                     .iter()
                     .map(|schema| schema.columns.clone())
@@ -1292,7 +1386,6 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
         let Some(pending) = self.stash.pop() else {
             return (node, ());
         };
-        let schemas = child_schemas(&node);
         match pending {
             PendingColumns::Nothing => (node, ()),
             PendingColumns::ProjectionEmptied => {
@@ -1307,6 +1400,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 (child, ())
             }
             PendingColumns::MergeSchema(parent_used_cols) => {
+                let schemas = child_schemas(&node);
                 // Go `p.MergeSchema()` (`BuildLogicalJoinSchema`) then, for a
                 // join only, `p.InlineProjection(parentUsedCols)`. A
                 // left-outer-semi join re-appends its marker column before
@@ -1363,10 +1457,11 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             PendingColumns::RebuildFromChild(parent_used_cols) => {
                 // Go `LogicalLimit.PruneColumns` indexes `p.Children()[0]`
                 // (`logical_limit.go:87`); a childless node panics there.
-                let child_schema = schemas
-                    .first()
-                    .cloned()
-                    .expect("column pruning requires the child schema");
+                let child_schema = effective_schema(
+                    node.children()
+                        .first()
+                        .expect("column pruning requires the child schema"),
+                );
                 if let LogicalPlan::Limit(op) = &mut node {
                     op.prune_columns_local(&parent_used_cols, &child_schema);
                 } else if matches!(node, LogicalPlan::UnionScan(_)) {
@@ -1383,10 +1478,11 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             }
             PendingColumns::RebuildWithOwnColumns(snapshot) => {
                 // Same Go `Children()[0]` boundary as `RebuildFromChild`.
-                let child_schema = schemas
-                    .first()
-                    .cloned()
-                    .expect("column pruning requires the child schema");
+                let child_schema = effective_schema(
+                    node.children()
+                        .first()
+                        .expect("column pruning requires the child schema"),
+                );
                 let rebuilt = match &mut node {
                     LogicalPlan::TopN(op) => {
                         Some(op.rebuild_schema_after_pruning(&snapshot, &child_schema))
@@ -2155,19 +2251,21 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
         if self.failure.is_failed() {
             return (node, dead());
         }
-        let child_stats: Vec<StatsInfo> = child_ups
-            .iter()
-            .map(|(stats, _, _)| stats.clone())
-            .collect();
-        let reloads: Vec<bool> = if self.memo {
+        let n_children = child_ups.len();
+        let mut child_stats = Vec::with_capacity(n_children);
+        let mut reloads = if self.memo {
             Vec::new()
         } else {
-            child_ups.iter().map(|(_, reload, _)| *reload).collect()
+            Vec::with_capacity(n_children)
         };
-        let child_schemas: Vec<Schema> = child_ups
-            .iter()
-            .map(|(_, _, schema)| schema.clone())
-            .collect();
+        let mut child_schemas = Vec::with_capacity(n_children);
+        for (stats, reload, schema) in child_ups {
+            child_stats.push(stats);
+            if !self.memo {
+                reloads.push(reload);
+            }
+            child_schemas.push(schema);
+        }
         // Go `p.self.Schema()`, memoised: own schema, else the single
         // child's, carried up by the fold rather than recomputed by a
         // recursive walk.

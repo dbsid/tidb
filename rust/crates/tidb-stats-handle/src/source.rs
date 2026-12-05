@@ -65,4 +65,19 @@ impl StatisticsView {
         self.source
             .get_physical_table_stats(physical_id, schema)
     }
+
+    /// Fast-path lookup that checks the loaded statistics cache before
+    /// constructing `PseudoStatsTable` via `schema`.
+    pub fn table_or_load(
+        &self,
+        physical_id: i64,
+        schema: impl FnOnce() -> Option<Arc<PseudoStatsTable>>,
+    ) -> Option<Arc<tidb_stats::Table>> {
+        if let Some(table) = self.source.table(physical_id) {
+            return Some(table);
+        }
+        let schema = schema()?;
+        self.source
+            .get_physical_table_stats(physical_id, schema.as_ref())
+    }
 }

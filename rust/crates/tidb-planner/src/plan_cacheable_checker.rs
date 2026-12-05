@@ -670,8 +670,8 @@ pub fn get_param_sql_from_ast(
     if select.lock.is_some() && !enable_for_dml {
         return Err(Refusal::fast("not a SELECT statement"));
     }
+    walk.fast_check(select)?;
     let mut parameterized = (**select).clone();
-    walk.fast_check(&parameterized)?;
     walk.select(&mut parameterized)?;
 
     let mut key = String::with_capacity(64);
@@ -1240,14 +1240,26 @@ pub fn prepared_statement_cacheable<S: crate::plan_cache_utils::PlanCacheSession
         CacheableContext {
             catalog,
             current_database: session.get_session_vars().current_db.as_str(),
-            enable_param_limit: session.get_session_vars().system_bool(
-                tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
-                tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
-            ),
-            enable_subquery: session.get_session_vars().system_bool(
-                tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
-                tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
-            ),
+            enable_param_limit: {
+                static IDX: tidb_variable::StaticSysVarIndex =
+                    tidb_variable::StaticSysVarIndex::new(
+                        tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
+                    );
+                session.get_session_vars().system_bool_at(
+                    IDX.get(),
+                    tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
+                )
+            },
+            enable_subquery: {
+                static IDX: tidb_variable::StaticSysVarIndex =
+                    tidb_variable::StaticSysVarIndex::new(
+                        tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
+                    );
+                session.get_session_vars().system_bool_at(
+                    IDX.get(),
+                    tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
+                )
+            },
             dynamic_partition_prune: session
                 .get_session_vars()
                 .partition_prune_mode().eq_ignore_ascii_case("dynamic"),
@@ -1271,5 +1283,38 @@ pub fn prepared_statement_cacheable<S: crate::plan_cache_utils::PlanCacheSession
         Ok(())
     } else {
         verdict
+    }
+}
+
+#[cfg(test)]
+mod fast_check_order_tests {
+    use super::*;
+
+    #[test]
+    fn fast_check_refusals_reject_before_parameterization_clone() {
+        let catalog = SessionExtendedInfoSchema::mock();
+        let cases = [
+            ("SELECT 1", true),
+            ("SELECT a FROM t GROUP BY a HAVING COUNT(*) > 1", true),
+            ("SELECT a FROM t WINDOW w AS (ORDER BY a)", true),
+            ("WITH c AS (SELECT 1) SELECT * FROM c", true),
+            ("SELECT a FROM t LIMIT 5", false),
+            ("SELECT * FROM t1, t2, t3", true),
+        ];
+        for (sql, enable_param_limit) in cases {
+            let stmt = tidb_parser::parse(sql).unwrap();
+            let Err(err) = get_param_sql_from_ast(
+                &stmt,
+                &catalog,
+                "test",
+                enable_param_limit,
+                false,
+                Collation::from_name("utf8mb4_bin").unwrap(),
+                MAX_NUM_PARAM,
+            ) else {
+                panic!("expected fast refusal for {sql}");
+            };
+            assert!(!err.reason.is_empty(), "{sql}");
+        }
     }
 }

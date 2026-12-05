@@ -66,7 +66,67 @@ pub fn check_can_convert_in_point_get(column: &FieldType, value: &Datum) -> bool
 /// reuse the rule outside planning (a cached plan's parameters, join probe
 /// keys).
 #[must_use]
+#[inline]
+fn fast_int_point_get_value(column: &FieldType, value: &Datum) -> Option<Option<Datum>> {
+    let unsigned = column.is_unsigned();
+    match (column.code(), unsigned, value) {
+        (FieldTypeCode::LongLong, false, Datum::Int(v)) => Some(Some(Datum::Int(*v))),
+        (FieldTypeCode::Long, false, Datum::Int(v)) => Some(
+            (i32::MIN as i64..=i32::MAX as i64)
+                .contains(v)
+                .then_some(Datum::Int(*v)),
+        ),
+        (FieldTypeCode::Int24, false, Datum::Int(v)) => Some(
+            (-8_388_608..=8_388_607)
+                .contains(v)
+                .then_some(Datum::Int(*v)),
+        ),
+        (FieldTypeCode::Short, false, Datum::Int(v)) => Some(
+            (i16::MIN as i64..=i16::MAX as i64)
+                .contains(v)
+                .then_some(Datum::Int(*v)),
+        ),
+        (FieldTypeCode::Tiny, false, Datum::Int(v)) => Some(
+            (i8::MIN as i64..=i8::MAX as i64)
+                .contains(v)
+                .then_some(Datum::Int(*v)),
+        ),
+        (FieldTypeCode::LongLong, true, Datum::UInt(v)) => Some(Some(Datum::UInt(*v))),
+        (FieldTypeCode::Long, true, Datum::UInt(v)) => {
+            Some((*v <= u32::MAX as u64).then_some(Datum::UInt(*v)))
+        }
+        (FieldTypeCode::Int24, true, Datum::UInt(v)) => {
+            Some((*v <= 16_777_215).then_some(Datum::UInt(*v)))
+        }
+        (FieldTypeCode::Short, true, Datum::UInt(v)) => {
+            Some((*v <= u16::MAX as u64).then_some(Datum::UInt(*v)))
+        }
+        (FieldTypeCode::Tiny, true, Datum::UInt(v)) => {
+            Some((*v <= u8::MAX as u64).then_some(Datum::UInt(*v)))
+        }
+        (FieldTypeCode::LongLong, true, Datum::Int(v)) => {
+            Some((*v >= 0).then(|| Datum::UInt(*v as u64)))
+        }
+        (FieldTypeCode::Long, true, Datum::Int(v)) => {
+            Some((*v >= 0 && (*v as u64) <= u32::MAX as u64).then(|| Datum::UInt(*v as u64)))
+        }
+        (FieldTypeCode::Int24, true, Datum::Int(v)) => {
+            Some((*v >= 0 && *v <= 16_777_215).then(|| Datum::UInt(*v as u64)))
+        }
+        (FieldTypeCode::Short, true, Datum::Int(v)) => {
+            Some((*v >= 0 && *v <= u16::MAX as i64).then(|| Datum::UInt(*v as u64)))
+        }
+        (FieldTypeCode::Tiny, true, Datum::Int(v)) => {
+            Some((*v >= 0 && *v <= u8::MAX as i64).then(|| Datum::UInt(*v as u64)))
+        }
+        _ => None,
+    }
+}
+
 pub fn point_get_value(column: &FieldType, value: &Datum) -> Option<Datum> {
+    if let Some(fast) = fast_int_point_get_value(column, value) {
+        return fast;
+    }
     if value.is_null() {
         return None;
     }
@@ -269,5 +329,97 @@ impl tidb_context::ConversionWarningAppender for StatementWarnings<'_> {
             warning.message.clone(),
             warning.identity,
         ));
+    }
+}
+
+#[cfg(test)]
+mod fast_int_point_get_value_tests {
+    use super::*;
+    use tidb_datatype::FieldTypeFlags;
+
+    fn slow_point_get_value(column: &FieldType, value: &Datum) -> Option<Datum> {
+        if value.is_null() || !check_can_convert_in_point_get(column, value) {
+            return None;
+        }
+        let value = &*in_column_collation(column, value);
+        let converted = value
+            .convert_to_in_context(
+                column,
+                &tidb_datatype::ConversionContext::strict(),
+                &tidb_datatype::SessionTimeZone::utc(),
+            )
+            .ok()?
+            .value;
+        match converted.compare(value, column.collation()) {
+            Ok(std::cmp::Ordering::Equal) => Some(converted),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn fast_int_point_get_value_matches_slow_path_on_all_boundaries() {
+        let codes = [
+            FieldTypeCode::Tiny,
+            FieldTypeCode::Short,
+            FieldTypeCode::Int24,
+            FieldTypeCode::Long,
+            FieldTypeCode::LongLong,
+        ];
+        let datums = [
+            Datum::Int(i64::MIN),
+            Datum::Int(i32::MIN as i64 - 1),
+            Datum::Int(i32::MIN as i64),
+            Datum::Int(-8_388_609),
+            Datum::Int(-8_388_608),
+            Datum::Int(-32_769),
+            Datum::Int(-32_768),
+            Datum::Int(-129),
+            Datum::Int(-128),
+            Datum::Int(-1),
+            Datum::Int(0),
+            Datum::Int(1),
+            Datum::Int(127),
+            Datum::Int(128),
+            Datum::Int(255),
+            Datum::Int(256),
+            Datum::Int(32_767),
+            Datum::Int(32_768),
+            Datum::Int(65_535),
+            Datum::Int(65_536),
+            Datum::Int(8_388_607),
+            Datum::Int(8_388_608),
+            Datum::Int(16_777_215),
+            Datum::Int(16_777_216),
+            Datum::Int(i32::MAX as i64),
+            Datum::Int(i32::MAX as i64 + 1),
+            Datum::Int(u32::MAX as i64),
+            Datum::Int(u32::MAX as i64 + 1),
+            Datum::Int(i64::MAX),
+            Datum::UInt(0),
+            Datum::UInt(127),
+            Datum::UInt(255),
+            Datum::UInt(256),
+            Datum::UInt(u16::MAX as u64),
+            Datum::UInt(16_777_215),
+            Datum::UInt(u32::MAX as u64),
+            Datum::UInt(u32::MAX as u64 + 1),
+            Datum::UInt(i64::MAX as u64),
+            Datum::UInt(u64::MAX),
+        ];
+        for code in codes {
+            for unsigned in [false, true] {
+                let mut ft = FieldType::new(code);
+                if unsigned {
+                    ft.add_flags(FieldTypeFlags::UNSIGNED);
+                }
+                for d in &datums {
+                    assert_eq!(
+                        point_get_value(&ft, d),
+                        slow_point_get_value(&ft, d),
+                        "mismatch for {code:?} unsigned={unsigned} datum={d:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -348,36 +348,54 @@ impl ResolveIndicesItself for PhysicalMergeJoin {
     }
 }
 
+const RESOLVE_INDICES_RECURSION_LIMIT: usize = 64;
+
+fn resolve_indices_bounded(plan: &mut PhysicalPlan, depth: usize) -> Result<(), PlanError> {
+    if depth >= RESOLVE_INDICES_RECURSION_LIMIT {
+        return resolve_indices_iterative(plan);
+    }
+    for child in plan.base_mut().children_mut() {
+        resolve_indices_bounded(child, depth + 1)?;
+    }
+    plan.resolve_indices_itself()
+}
+
+fn resolve_indices_iterative(plan: &mut PhysicalPlan) -> Result<(), PlanError> {
+    enum Step {
+        Enter(PhysicalPlan),
+        Exit(PhysicalPlan, usize),
+    }
+    let root = std::mem::replace(plan, PhysicalPlan::TableDual(Default::default()));
+    let mut work = vec![Step::Enter(root)];
+    let mut resolved = Vec::new();
+    let mut result = Ok(());
+    while let Some(step) = work.pop() {
+        match step {
+            Step::Enter(mut node) => {
+                let children = node.base_mut().take_children();
+                work.push(Step::Exit(node, children.len()));
+                work.extend(children.into_iter().rev().map(Step::Enter));
+            }
+            Step::Exit(mut node, child_count) => {
+                let start = resolved.len() - child_count;
+                let children: Vec<PhysicalPlan> = resolved.drain(start..).collect();
+                node.set_children(children);
+                // Reassemble every node after an error without binding later siblings.
+                if result.is_ok() {
+                    result = node.resolve_indices_itself();
+                }
+                resolved.push(node);
+            }
+        }
+    }
+    *plan = resolved.pop().expect("resolved root");
+    result
+}
+
 impl ResolveIndices for PhysicalPlan {
     /// Go resolves children first, then binds expressions against their final schemas.
     fn resolve_indices(&mut self) -> Result<(), PlanError> {
-        enum Step {
-            Enter(PhysicalPlan),
-            Exit(PhysicalPlan, usize),
-        }
-        let root = std::mem::replace(self, PhysicalPlan::TableDual(Default::default()));
-        let mut work = vec![Step::Enter(root)];
-        let mut resolved = Vec::new();
-        let mut result = Ok(());
-        while let Some(step) = work.pop() {
-            match step {
-                Step::Enter(mut node) => {
-                    let children = node.base_mut().take_children();
-                    work.push(Step::Exit(node, children.len()));
-                    work.extend(children.into_iter().rev().map(Step::Enter));
-                }
-                Step::Exit(mut node, child_count) => {
-                    node.set_children(resolved.split_off(resolved.len() - child_count));
-                    // Reassemble every node after an error without binding later siblings.
-                    if result.is_ok() {
-                        result = node.resolve_indices_itself();
-                    }
-                    resolved.push(node);
-                }
-            }
-        }
-        *self = resolved.pop().expect("resolved root");
-        result
+        resolve_indices_bounded(self, 0)
     }
 }
 

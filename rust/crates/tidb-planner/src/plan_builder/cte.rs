@@ -1134,7 +1134,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             for (column, prev) in result_schema.columns.iter().zip(&prev_schema.columns) {
                 borrowed
                     .column_map
-                    .insert(column.clone().hash_code().to_vec(), prev.clone());
+                    .insert(column.hash_code_bytes(), prev.clone());
             }
         }
         lp.base.base.set_schema(Some(result_schema));

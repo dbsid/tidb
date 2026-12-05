@@ -45,6 +45,18 @@ use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_sessionctx::StmtContext;
 
+static IDX_PLAN_CACHE_STRATEGY: tidb_variable::StaticSysVarIndex =
+    tidb_variable::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY);
+static IDX_COLLATION_CONNECTION: tidb_variable::StaticSysVarIndex =
+    tidb_variable::StaticSysVarIndex::new("collation_connection");
+static IDX_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT: tidb_variable::StaticSysVarIndex =
+    tidb_variable::StaticSysVarIndex::new("tidb_enable_plan_cache_for_param_limit");
+static IDX_ENABLE_NON_PREPARED_PLAN_CACHE: tidb_variable::StaticSysVarIndex =
+    tidb_variable::StaticSysVarIndex::new("tidb_enable_non_prepared_plan_cache");
+static IDX_ENABLE_NON_PREPARED_PLAN_CACHE_FOR_DML: tidb_variable::StaticSysVarIndex =
+    tidb_variable::StaticSysVarIndex::new("tidb_enable_non_prepared_plan_cache_for_dml");
+
+
 /// The statement's rounds as Go's `optimize` runs them.
 pub trait LogicalPlanRounds {
     /// One build of the statement's plan under `ctx` with Go `adjustFlag`
@@ -1320,7 +1332,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         // `String` for every statement that consults the plan cache.
         let hint_only = self
             .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
+            .system_value_at(IDX_PLAN_CACHE_STRATEGY.get())
             .is_ok_and(|strategy| {
                 strategy.eq_ignore_ascii_case(
                     tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
@@ -1348,7 +1360,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         );
         let hint_only = self
             .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
+            .system_value_at(IDX_PLAN_CACHE_STRATEGY.get())
             .is_ok_and(|strategy| {
                 strategy.eq_ignore_ascii_case(
                     tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
@@ -1490,12 +1502,13 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         // classification rides on `Refusal::counted`.
         let enable_param_limit = self
             .get_session_vars()
-            .system_bool("tidb_enable_plan_cache_for_param_limit", true);
+            .system_bool_at(IDX_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT.get(), true);
         let string_collation = self
             .get_session_vars()
-            .get_system("collation_connection")
+            .system_value_at(IDX_COLLATION_CONNECTION.get())
             .ok()
-            .and_then(|name| Collation::from_name(&name))
+            .as_deref()
+            .and_then(Collation::from_name)
             .unwrap_or(Collation::Utf8Mb4Bin);
         let configured_max = self
             .get_session_vars()
@@ -1532,7 +1545,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// Go's DML switch: `EnableNonPreparedPlanCacheForDML`, true by default.
     fn non_prepared_plan_cache_for_dml_enabled(&self) -> bool {
         self.get_session_vars()
-            .system_bool("tidb_enable_non_prepared_plan_cache_for_dml", true)
+            .system_bool_at(IDX_ENABLE_NON_PREPARED_PLAN_CACHE_FOR_DML.get(), true)
     }
 
     /// Parameterizes one non-prepared UPDATE/INSERT/DELETE statement.
@@ -1544,12 +1557,13 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         }
         let enable_param_limit = self
             .get_session_vars()
-            .system_bool("tidb_enable_plan_cache_for_param_limit", true);
+            .system_bool_at(IDX_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT.get(), true);
         let string_collation = self
             .get_session_vars()
-            .get_system("collation_connection")
+            .system_value_at(IDX_COLLATION_CONNECTION.get())
             .ok()
-            .and_then(|name| Collation::from_name(&name))
+            .as_deref()
+            .and_then(Collation::from_name)
             .unwrap_or(Collation::Utf8Mb4Bin);
         let configured_max = self
             .get_session_vars()
@@ -1660,7 +1674,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         plan: &std::sync::Arc<PlanCacheStmt>,
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
-        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+        environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
         lookup_start: std::time::Instant,
     ) -> Option<crate::plan_cache::PlanCacheExecution> {
         self.configure_session_plan_cache();
@@ -1805,7 +1819,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         plan: &std::sync::Arc<PlanCacheStmt>,
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
-        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+        environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
         lookup_start: std::time::Instant,
         always_warn: bool,
     ) -> Option<crate::plan_cache::PlanCacheExecution> {
@@ -1870,7 +1884,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// Go `EnableNonPreparedPlanCache`.
     fn non_prepared_plan_cache_enabled(&self) -> bool {
         self.get_session_vars()
-            .system_bool("tidb_enable_non_prepared_plan_cache", false)
+            .system_bool_at(IDX_ENABLE_NON_PREPARED_PLAN_CACHE.get(), false)
     }
 
     /// Go `getPlanFromNonPreparedPlanCache`'s strategy gate: `hint_only`
@@ -1878,7 +1892,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     fn non_prepared_hint_only_refuses(&self, statement: &Stmt) -> bool {
         let hint_only = self
             .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
+            .system_value_at(IDX_PLAN_CACHE_STRATEGY.get())
             .is_ok_and(|strategy| {
                 strategy.eq_ignore_ascii_case(
                     tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
@@ -1903,7 +1917,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         }
         let hint_only = self
             .get_session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
+            .system_value_at(IDX_PLAN_CACHE_STRATEGY.get())
             .is_ok_and(|strategy| {
                 strategy.eq_ignore_ascii_case(
                     tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,

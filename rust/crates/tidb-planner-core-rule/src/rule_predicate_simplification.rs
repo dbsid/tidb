@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use tidb_datatype::{compatible_collate, Datum, EvalType, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
-use tidb_expr::expr_util::normal_form::{split_cnf_items, split_dnf_items};
+use tidb_expr::expr_util::normal_form::{into_cnf_items, into_dnf_items, split_cnf_items, split_dnf_items};
 use tidb_expr::expr_util::predicates::{
     is_mutable_effects_expr, maybe_over_optimized_4_plan_cache,
 };
@@ -297,27 +297,25 @@ fn remove_redundant_or(ctx: &RuleContext<'_>, expression: Expression) -> Express
     }
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
-    for item in split_dnf_items(&expression) {
+    for mut item in into_dnf_items(expression) {
         let (_, item_type) = predicate_type(ctx, &item);
         if item_type == PredicateType::And {
             // Go appends conjunctions directly after recursive OR cleanup.
-            items.push(
-                compose_cnf_condition(
-                    split_cnf_items(&item)
-                        .into_iter()
-                        .map(|condition| remove_redundant_or(ctx, condition))
-                        .collect(),
-                )
-                .unwrap_or(item),
-            );
+            let rebuilt: Vec<Expression> = into_cnf_items(item)
+                .into_iter()
+                .map(|condition| remove_redundant_or(ctx, condition))
+                .collect();
+            if let Some(composed) = compose_cnf_condition(rebuilt) {
+                items.push(composed);
+            }
             continue;
         }
-        let key = item.clone().hash_code().to_vec();
+        let key = item.hash_code().to_vec();
         if seen.insert(key) || is_mutable_effects_expr(&item) {
             items.push(item);
         }
     }
-    compose_dnf_condition(items).unwrap_or(expression)
+    compose_dnf_condition(items).expect("non-empty OR predicate produces a DNF expression")
 }
 
 fn is_unsatisfiable_expression(ctx: &RuleContext<'_>, expression: &Expression) -> bool {

@@ -202,6 +202,7 @@ pub enum CopyIntent {
 pub struct HistColl {
     columns: Arc<RwLock<HashMap<i64, SharedColumn>>>,
     indices: Arc<RwLock<HashMap<i64, SharedIndex>>>,
+    max_last_update_version: Arc<std::sync::atomic::AtomicU64>,
     pub physical_id: i64,
     pub realtime_count: i64,
     pub modify_count: i64,
@@ -232,6 +233,7 @@ impl HistColl {
         Self {
             columns: Arc::new(RwLock::new(HashMap::with_capacity(column_capacity))),
             indices: Arc::new(RwLock::new(HashMap::with_capacity(index_capacity))),
+            max_last_update_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             physical_id,
             realtime_count,
             modify_count,
@@ -265,11 +267,44 @@ impl HistColl {
     }
 
     pub fn set_column(&self, id: i64, column: Column) {
-        write(&self.columns).insert(id, Arc::new(RwLock::new(column)));
+        let ver = column.histogram.last_update_version;
+        let prev = write(&self.columns).insert(id, Arc::new(RwLock::new(column)));
+        if prev.is_some_and(|old| read(&old).histogram.last_update_version > ver) {
+            self.recompute_max_last_update_version();
+        } else {
+            self.max_last_update_version
+                .fetch_max(ver, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn set_index(&self, id: i64, index: Index) {
-        write(&self.indices).insert(id, Arc::new(RwLock::new(index)));
+        let ver = index.histogram.last_update_version;
+        let prev = write(&self.indices).insert(id, Arc::new(RwLock::new(index)));
+        if prev.is_some_and(|old| read(&old).histogram.last_update_version > ver) {
+            self.recompute_max_last_update_version();
+        } else {
+            self.max_last_update_version
+                .fetch_max(ver, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn recompute_max_last_update_version(&self) {
+        let mut version = 0_u64;
+        for column in read(&self.columns).values() {
+            version = version.max(read(column).histogram.last_update_version);
+        }
+        for index in read(&self.indices).values() {
+            version = version.max(read(index).histogram.last_update_version);
+        }
+        self.max_last_update_version
+            .store(version, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Cached maximum `last_update_version` across all columns and indices.
+    #[must_use]
+    pub fn latest_update_version(&self) -> u64 {
+        self.max_last_update_version
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[must_use]
@@ -426,6 +461,7 @@ impl HistColl {
         );
         result.pseudo = self.pseudo;
         result.columns = Arc::new(RwLock::new(mapped));
+        result.recompute_max_last_update_version();
         result
     }
 
@@ -519,6 +555,7 @@ impl HistColl {
         result.pseudo = self.pseudo;
         result.columns = Arc::new(RwLock::new(mapped_columns));
         result.indices = Arc::new(RwLock::new(mapped_indices));
+        result.recompute_max_last_update_version();
         result.col_unique_id_to_idx_ids = col_id_to_idx_ids;
         result.idx_to_col_unique_ids = idx_to_columns;
         result.unique_id_to_col_info_id = unique_id_to_col_info_id;
@@ -702,6 +739,13 @@ impl Table {
             hist_coll: HistColl {
                 columns,
                 indices,
+                max_last_update_version: if matches!(intent, CopyIntent::MetaOnly) {
+                    Arc::clone(&self.hist_coll.max_last_update_version)
+                } else {
+                    Arc::new(std::sync::atomic::AtomicU64::new(
+                        self.hist_coll.latest_update_version(),
+                    ))
+                },
                 physical_id: self.hist_coll.physical_id,
                 realtime_count: self.hist_coll.realtime_count,
                 modify_count: self.hist_coll.modify_count,

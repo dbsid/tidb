@@ -450,6 +450,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
         full_update_inner: None,
         update_expressions: Vec::new(),
         plan_id: 14,
+        cached_insert_layout: Default::default(),
     });
 
     let rebuilt = template

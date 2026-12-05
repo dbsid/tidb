@@ -662,6 +662,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         insert_select: None,
         insert_expressions: None,
         plan_id: plan_ids.current(),
+        cached_insert_layout: Default::default(),
     });
     hooks.prepare_plan(&mut plan, ctx)?;
     Ok((plan, scalar_subqueries))

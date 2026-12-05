@@ -62,9 +62,19 @@ use tidb_schemaver::{Context as SchemaVersionContext, Recv, Syncer as SchemaVers
 /// Go records tables while the planner resolves them, including base tables
 /// behind views. This registry only blocks jobs for concrete table IDs; an
 /// unresolved name has no table ID and must not become an all-table pin.
-#[derive(Debug, Default)]
+const SCHEMA_PIN_SHARDS: usize = 64;
+
+#[derive(Debug)]
 pub struct SchemaPinRegistry {
-    pins: Mutex<HashMap<u64, ConnPins>>,
+    shards: [Mutex<HashMap<u64, ConnPins>>; SCHEMA_PIN_SHARDS],
+}
+
+impl Default for SchemaPinRegistry {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 /// One connection's live work.
@@ -79,11 +89,19 @@ struct ConnPins {
 }
 
 impl SchemaPinRegistry {
+    #[inline]
+    fn shard(&self, connection_id: u64) -> &Mutex<HashMap<u64, ConnPins>> {
+        &self.shards[(connection_id as usize) & (SCHEMA_PIN_SHARDS - 1)]
+    }
+
     /// Registers one unit of live work at `version`; released by dropping
     /// the guard.
     pub fn hold(self: &Arc<Self>, connection_id: u64, version: i64) -> SchemaPinGuard {
         {
-            let mut pins = self.pins.lock().expect("schema pin registry poisoned");
+            let mut pins = self
+                .shard(connection_id)
+                .lock()
+                .expect("schema pin registry poisoned");
             let entry = pins.entry(connection_id).or_default();
             if entry.count == 0 {
                 entry.version = version;
@@ -106,7 +124,10 @@ impl SchemaPinRegistry {
     /// connection's live statement or transaction first bound the table at.
     #[must_use]
     pub fn table_use(&self, connection_id: u64, table_id: i64) -> Option<i64> {
-        let pins = self.pins.lock().expect("schema pin registry poisoned");
+        let pins = self
+            .shard(connection_id)
+            .lock()
+            .expect("schema pin registry poisoned");
         pins.get(&connection_id)
             .and_then(|entry| entry.tables.get(&table_id).copied())
     }
@@ -114,7 +135,10 @@ impl SchemaPinRegistry {
     /// Go `preprocess.go:2270`'s store: the table was bound at `version`;
     /// first use wins, exactly as Go only stores on a `Load` miss.
     pub fn record_table_use(&self, connection_id: u64, table_id: i64, version: i64) {
-        let mut pins = self.pins.lock().expect("schema pin registry poisoned");
+        let mut pins = self
+            .shard(connection_id)
+            .lock()
+            .expect("schema pin registry poisoned");
         if let Some(entry) = pins.get_mut(&connection_id) {
             entry.tables.entry(table_id).or_insert(version);
         }
@@ -125,20 +149,25 @@ impl SchemaPinRegistry {
     /// at a version below the job's.
     #[must_use]
     pub fn blocks(&self, job_version: i64, job_table_ids: &[i64]) -> bool {
-        let pins = self.pins.lock().expect("schema pin registry poisoned");
-        pins.values().any(|entry| {
-            entry.count > 0
-                && job_table_ids.iter().any(|table| {
-                    entry
-                        .tables
-                        .get(table)
-                        .is_some_and(|&used| used < job_version)
-                })
+        self.shards.iter().any(|shard| {
+            let pins = shard.lock().expect("schema pin registry poisoned");
+            pins.values().any(|entry| {
+                entry.count > 0
+                    && job_table_ids.iter().any(|table| {
+                        entry
+                            .tables
+                            .get(table)
+                            .is_some_and(|&used| used < job_version)
+                    })
+            })
         })
     }
 
     fn release(&self, connection_id: u64) {
-        let mut pins = self.pins.lock().expect("schema pin registry poisoned");
+        let mut pins = self
+            .shard(connection_id)
+            .lock()
+            .expect("schema pin registry poisoned");
         if let Some(entry) = pins.get_mut(&connection_id) {
             entry.count = entry.count.saturating_sub(1);
             if entry.count == 0 {

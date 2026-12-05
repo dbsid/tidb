@@ -1557,6 +1557,37 @@ fn write_visits_follow_the_targets_the_builder_resolved() {
 }
 
 #[test]
+fn insert_literal_values_build_constants_without_allocating_logical_plans() {
+    let harness = Harness::new();
+    let mut builder = harness.builder();
+    let sql = "INSERT INTO t VALUES (1, 'parcel', NULL), (2, 'lane', TRUE)";
+    let Stmt::Dml(dml) = tidb_parser::parse(sql).unwrap() else {
+        panic!("expected DML")
+    };
+    let tidb_ast::DmlStmt::Insert(insert) = dml.into_inner() else {
+        panic!("expected INSERT")
+    };
+    let target = builder.resolve_insert_target(&insert).unwrap();
+    let before = harness.plan_ids.current();
+    let values = builder
+        .build_values_list_of_insert(&insert, &target)
+        .unwrap();
+
+    assert_eq!(values.lists.len(), 2);
+    for row in values.lists {
+        assert_eq!(row.len(), 3);
+        assert!(row
+            .iter()
+            .all(|value| matches!(value, Some(Expression::Constant(_)))));
+    }
+    assert_eq!(
+        harness.plan_ids.current(),
+        before,
+        "literal INSERT values need no logical plan"
+    );
+}
+
+#[test]
 fn insert_values_are_expressions_over_the_target() {
     // Go `buildInsert`: `getAffectCols` names the columns written and
     // `buildValuesListOfInsert` rewrites each value over `mockTablePlan`; a

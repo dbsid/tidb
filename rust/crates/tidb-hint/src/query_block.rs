@@ -100,6 +100,109 @@ impl QBHintHandler {
         handler
     }
 
+    /// Read-only equivalent of [`Self::build_query`] when the caller does not
+    /// keep the mutated AST's `query_block_offset` annotations. Fast-paths
+    /// hint-free `SELECT` statements without CTEs, derived tables, windows, or
+    /// expression subqueries so no `QueryStmt` clone is performed.
+    pub fn build_query_ref(query: &QueryStmt) -> Self {
+        if let QueryStmt::Select(select) = query {
+            if let Some(handler) = Self::try_build_simple_select_ref(select) {
+                return handler;
+            }
+        }
+        let mut cloned = query.clone();
+        Self::build_query(&mut cloned)
+    }
+
+    fn try_build_simple_select_ref(select: &tidb_ast::SelectStmt) -> Option<Self> {
+        if !select.hints.is_empty()
+            || select.with.is_some()
+            || !select.windows.is_empty()
+            || !select.values.is_empty()
+        {
+            return None;
+        }
+        let expr_has_subquery = |expr: &tidb_ast::Expr| {
+            (expr.flags() & tidb_ast::FLAG_HAS_SUBQUERY) != 0
+        };
+        if select.where_clause.as_ref().is_some_and(expr_has_subquery)
+            || select.having.as_ref().is_some_and(expr_has_subquery)
+            || select.fields.iter().any(|field| match field {
+                tidb_ast::SelectField::Wildcard(_) => false,
+                tidb_ast::SelectField::Expr { expr, .. } => expr_has_subquery(expr),
+            })
+            || select
+                .group_by
+                .iter()
+                .any(|item| expr_has_subquery(&item.expr))
+            || select
+                .order_by
+                .iter()
+                .any(|item| expr_has_subquery(&item.expr))
+            || select.limit.as_ref().is_some_and(|limit| {
+                expr_has_subquery(&limit.count)
+                    || limit.offset.as_ref().is_some_and(expr_has_subquery)
+            })
+        {
+            return None;
+        }
+        let mut handler = Self::new();
+        handler.select_stmt_offset = 1;
+        handler.left_hints.insert(1, tidb_ast::HintList::default());
+        handler.offset_stack.push(1);
+        if let Some(from) = &select.from {
+            if !handler.try_record_simple_join_ref(from, &expr_has_subquery) {
+                return None;
+            }
+        }
+        handler.offset_stack.pop();
+        Some(handler)
+    }
+
+    fn try_record_simple_join_ref(
+        &mut self,
+        join: &tidb_ast::Join,
+        expr_has_subquery: &impl Fn(&tidb_ast::Expr) -> bool,
+    ) -> bool {
+        if join.on.as_ref().is_some_and(expr_has_subquery) {
+            return false;
+        }
+        if !self.try_record_simple_join_node_ref(&join.left, expr_has_subquery) {
+            return false;
+        }
+        if let Some(right) = &join.right {
+            if !self.try_record_simple_join_node_ref(right, expr_has_subquery) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn try_record_simple_join_node_ref(
+        &mut self,
+        node: &tidb_ast::JoinNode,
+        expr_has_subquery: &impl Fn(&tidb_ast::Expr) -> bool,
+    ) -> bool {
+        match node {
+            tidb_ast::JoinNode::Table(table) => {
+                let (db_name, name) = match table.name.as_slice() {
+                    [db, name] => (Some(db.as_str()), name.as_str()),
+                    [.., name] => (None, name.as_str()),
+                    [] => return true,
+                };
+                match table.alias.as_deref().filter(|alias| !alias.is_empty()) {
+                    Some(alias) => self.record_block_table(db_name, alias),
+                    None => self.record_block_table(db_name, name),
+                }
+                true
+            }
+            tidb_ast::JoinNode::Join(inner) => {
+                self.try_record_simple_join_ref(inner, expr_has_subquery)
+            }
+            tidb_ast::JoinNode::Derived { .. } => false,
+        }
+    }
+
     /// Builds handler metadata for the SELECT-shaped source an UPDATE or
     /// DELETE plans, which carries the statement's hints: Go's `Enter` arm
     /// for those statements (`checkQueryBlockHints(node.TableHints, 0)`), so
@@ -596,6 +699,46 @@ fn collect_leading_tables<'a>(
         match element {
             tidb_ast::LeadingElement::Table(table) => tables.push(table),
             tidb_ast::LeadingElement::Group(group) => collect_leading_tables(group, tables),
+        }
+    }
+}
+
+#[cfg(test)]
+mod build_query_ref_tests {
+    use super::*;
+
+    #[test]
+    fn build_query_ref_matches_build_query_for_simple_join_and_complex() {
+        let cases = [
+            "SELECT c FROM sbtest.sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c",
+            "SELECT a.id FROM sbtest.sbtest1 a JOIN sbtest2 b ON a.id = b.id WHERE a.k > 5",
+            "SELECT /*+ USE_INDEX(sbtest1, k_1) */ c FROM sbtest1 WHERE k = 1",
+            "SELECT c FROM sbtest1 WHERE id IN (SELECT id FROM sbtest2)",
+        ];
+        for sql in cases {
+            let stmt = tidb_parser::parse(sql).expect("parse sql");
+            let tidb_ast::Stmt::Query(query) = stmt else {
+                panic!("expected query for {sql}");
+            };
+            let from_ref = QBHintHandler::build_query_ref(query.as_ref());
+            let mut cloned = query.as_ref().clone();
+            let from_mut = QBHintHandler::build_query(&mut cloned);
+
+            assert_eq!(
+                from_ref.max_select_stmt_offset(),
+                from_mut.max_select_stmt_offset(),
+                "offset mismatch for {sql}"
+            );
+            assert_eq!(
+                from_ref.resolve_hint_db_name(1, "sbtest1", "other"),
+                from_mut.resolve_hint_db_name(1, "sbtest1", "other"),
+                "db1 mismatch for {sql}"
+            );
+            assert_eq!(
+                from_ref.resolve_hint_db_name(1, "a", "other"),
+                from_mut.resolve_hint_db_name(1, "a", "other"),
+                "alias mismatch for {sql}"
+            );
         }
     }
 }
