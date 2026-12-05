@@ -1634,6 +1634,7 @@ fn build_hash_agg_from_child_exec(
     let plan_id = i64::from(plan.id());
     let memory = ctx.statement_memory();
     let runtime_stats = ctx.executor_runtime_stats_source().filter(|_| register_runtime_stats).cloned();
+    let in_explain_analyze = ctx.in_explain_analyze_stmt();
     let ctx = ctx.clone();
     Ok(Some(Box::new(move |child| {
         let mut executor = tidb_executor_aggregate::agg_hash_executor::HashAggExec::new(
@@ -1653,7 +1654,8 @@ fn build_hash_agg_from_child_exec(
                 track_aggregate_memory_usage,
                 enable_parallel_hashagg_spill,
             },
-        );
+        )
+        .with_in_explain_analyze(in_explain_analyze);
         executor.set_runtime_stats(runtime_stats, plan_id);
         executor
     })))
