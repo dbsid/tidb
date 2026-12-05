@@ -231,17 +231,19 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                         let collator = key_type.runtime_collator();
                         let has_nulls = col_read.null_count() > 0;
                         let borrowed_data = col_read.borrow_var_data();
+                        let sel = input.sel();
                         for row in 0..num_rows {
+                            let phys = sel.map_or(row, |s| s[row]);
                             let (key, cap) = (&mut group_key.keys[row], &mut group_key.key_caps[row]);
-                            if has_nulls && col_read.is_null(row) {
+                            if has_nulls && col_read.is_null(phys) {
                                 go_append(key, cap, &[NIL_FLAG]);
                                 continue;
                             }
                             let cell_guard;
                             let cell_bytes: &[u8] = if let Some(data) = borrowed_data {
-                                col_read.slice_var_cell(data, row)
+                                col_read.slice_var_cell(data, phys)
                             } else {
-                                cell_guard = col_read.get_bytes(row);
+                                cell_guard = col_read.get_bytes(phys);
                                 &cell_guard
                             };
                             let sort_key = collator.immutable_key(cell_bytes);
@@ -272,16 +274,18 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                         let col_read = input.column(col_idx);
                         let has_nulls = col_read.null_count() > 0;
                         let is_unsigned = field_type.is_unsigned();
+                        let sel = input.sel();
                         for row in 0..num_rows {
+                            let phys = sel.map_or(row, |s| s[row]);
                             let (key, cap) = (&mut group_key.keys[row], &mut group_key.key_caps[row]);
-                            if has_nulls && col_read.is_null(row) {
+                            if has_nulls && col_read.is_null(phys) {
                                 go_append(key, cap, &[NIL_FLAG]);
                                 continue;
                             }
                             let int_val = if is_unsigned {
-                                col_read.get_uint64(row) as i64
+                                col_read.get_uint64(phys) as i64
                             } else {
-                                col_read.get_int64(row)
+                                col_read.get_int64(phys)
                             };
                             let mut varint_buf = [0u8; 10];
                             let varint_len = encode_varint_stack(&mut varint_buf, int_val);
@@ -342,6 +346,50 @@ impl WaitGroup {
         let mut count = self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while *count > 0 {
             count = self.done.wait(count).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+#[cfg(test)]
+mod sel_fast_path_tests {
+    use super::*;
+    use tidb_datatype::{FieldType, FieldTypeCode};
+    use tidb_expr::column::Column;
+    use tidb_exprctx::NoColumns;
+
+    #[test]
+    fn get_group_key_honors_virtual_sel_vector() {
+        let int_ft = FieldType::new(FieldTypeCode::LongLong);
+        let str_ft = FieldType::new(FieldTypeCode::Varchar);
+        let mut chk = Chunk::new(&[int_ft.clone(), str_ft.clone()], 4, 4);
+        chk.append_int64(0, 10);
+        chk.append_bytes(1, b"alpha");
+        chk.append_null(0);
+        chk.append_null(1);
+        chk.append_int64(0, 30);
+        chk.append_bytes(1, b"gamma");
+        // Logical rows: [row2=(30,"gamma"), row0=(10,"alpha"), row1=(NULL,NULL)]
+        chk.set_sel(Some(vec![2, 0, 1]));
+
+        let mut c0 = Column::new(1, int_ft.clone());
+        c0.index = 0;
+        let mut c1 = Column::new(2, str_ft.clone());
+        c1.index = 1;
+        let items = vec![Expression::Column(c0), Expression::Column(c1)];
+        let mut fast_keys = GroupKeys::new();
+        get_group_key(&NoColumns, &chk, &mut fast_keys, &items).unwrap();
+
+        // Compare byte-for-byte against generic append_hash_group_key_in_timezone via chk.get_row()
+        let tz = NoColumns.time_zone();
+        let int_kt = crate::group_key::group_key_type(&int_ft);
+        let str_kt = crate::group_key::group_key_type(&str_ft);
+        for logical in 0..chk.num_rows() {
+            let mut expected = Vec::new();
+            let v0 = items[0].eval(&NoColumns, chk.get_row(logical)).unwrap();
+            let v1 = items[1].eval(&NoColumns, chk.get_row(logical)).unwrap();
+            tidb_codec::append_hash_group_key_in_timezone(&tz, &v0, &int_kt, &mut expected).unwrap();
+            tidb_codec::append_hash_group_key_in_timezone(&tz, &v1, &str_kt, &mut expected).unwrap();
+            assert_eq!(fast_keys.key(logical), expected.as_slice(), "mismatch at logical row {logical}");
         }
     }
 }
