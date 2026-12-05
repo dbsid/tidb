@@ -300,7 +300,7 @@ func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 	if rc := C.tikv_embed_start(argv, C.int32_t(len(cArgs))); rc != codeOK {
 		return nil, errors.Errorf("start embedded TiKV: code %d", int(rc))
 	}
-	switch rc := C.tikv_embed_wait_ready(C.uint64_t(readyTimeout.Milliseconds())); rc {
+	switch rc := C.tikv_embed_wait_ready(C.uint64_t(clampNonNegativeDuration(readyTimeout).Milliseconds())); rc {
 	case codeOK:
 	case codeTimeout:
 		return nil, errors.Errorf("embedded TiKV is not ready after %s", readyTimeout)
@@ -320,7 +320,9 @@ func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 
 // SetSyncWait sets how long a local call holds its thread waiting for TiKV
 // before it continues through the completion callback.
-func (s *Store) SetSyncWait(d time.Duration) { s.syncWait.Store(d.Microseconds()) }
+func (s *Store) SetSyncWait(d time.Duration) {
+	s.syncWait.Store(clampNonNegativeDuration(d).Microseconds())
+}
 
 // SetMaxInFlight caps in-flight local calls; requests above the cap use
 // gRPC. n <= 0 removes the cap.
@@ -1148,7 +1150,8 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 		out    *C.uint8_t
 		outLen C.size_t
 	)
-	rc := C.tikv_embed_submit(reqPtr, C.size_t(len(req)), C.uint64_t(token), C.uint64_t(s.syncWait.Load()), &out, &outLen)
+	waitUS := max(s.syncWait.Load(), 0)
+	rc := C.tikv_embed_submit(reqPtr, C.size_t(len(req)), C.uint64_t(token), C.uint64_t(waitUS), &out, &outLen)
 	switch rc {
 	case codePending:
 	case codeOK, codeError:
@@ -1227,7 +1230,7 @@ func (s *Store) HealthFeedback() (*kvrpcpb.HealthFeedback, time.Duration, error)
 // Stop shuts TiKV down. Requests sent afterwards fall back to gRPC.
 func (s *Store) Stop(graceful bool, timeout time.Duration) error {
 	s.stopped.Store(true)
-	if rc := C.tikv_embed_stop(C.bool(graceful), C.uint64_t(timeout.Milliseconds())); rc != codeOK {
+	if rc := C.tikv_embed_stop(C.bool(graceful), C.uint64_t(clampNonNegativeDuration(timeout).Milliseconds())); rc != codeOK {
 		return errors.Errorf("stop embedded TiKV: code %d", int(rc))
 	}
 	return nil

@@ -431,3 +431,10 @@ func packCopRanges(ranges []*coprocessor.KeyRange, scratch []byte) ([]byte, bool
 	}
 	return out, true
 }
+
+func clampNonNegativeDuration(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	return d
+}

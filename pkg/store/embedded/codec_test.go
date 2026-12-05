@@ -183,3 +183,10 @@ func TestDecodePessLockBatchValidation(t *testing.T) {
 	// Trailing garbage must fail.
 	require.Error(t, decodePessLockBatch(append(buf, 0x01), 2, kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeForceLock, &fastPessLockBatchRespBundle{}))
 }
+
+func TestClampNonNegativeDuration(t *testing.T) {
+	require.Equal(t, time.Duration(0), clampNonNegativeDuration(-time.Millisecond))
+	require.Equal(t, time.Duration(0), clampNonNegativeDuration(-time.Hour))
+	require.Equal(t, time.Duration(0), clampNonNegativeDuration(0))
+	require.Equal(t, 250*time.Millisecond, clampNonNegativeDuration(250*time.Millisecond))
+}
