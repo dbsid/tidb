@@ -20,6 +20,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/statistics/handle/usage/collector"
+	"github.com/pingcap/tidb/pkg/util/intest"
 )
 
 // GlobalIndexID is the key type for indexUsageMap.
@@ -234,7 +235,7 @@ func (s *SessionIndexUsageCollector) Report() {
 		return
 	}
 	s.pendingReports++
-	if s.pendingReports < sessionIndexUsageReportBatch && !s.lastReportTime.IsZero() && time.Since(s.lastReportTime) < sessionIndexUsageReportInterval {
+	if !intest.InTest && s.pendingReports < sessionIndexUsageReportBatch && !s.lastReportTime.IsZero() && time.Since(s.lastReportTime) < sessionIndexUsageReportInterval {
 		return
 	}
 	if s.collector.SendDelta(s.indexUsage) {

@@ -591,9 +591,19 @@ func (txn *LazyTxn) reset() {
 	txn.changeToInvalid()
 }
 
+const maxRetainedLockKeysCap = 4096
+
 func (txn *LazyTxn) cleanup() {
 	txn.cleanupStmtBuf()
 	txn.initStmtBuf()
+	if cap(txn.lockKeysBuf) > 0 {
+		clear(txn.lockKeysBuf[:cap(txn.lockKeysBuf)])
+		if cap(txn.lockKeysBuf) > maxRetainedLockKeysCap {
+			txn.lockKeysBuf = nil
+		} else {
+			txn.lockKeysBuf = txn.lockKeysBuf[:0]
+		}
+	}
 }
 
 func (txn *LazyTxn) collectKeyNeedToLock(k kv.Key, flags kv.KeyFlags, v []byte) {
@@ -609,13 +619,12 @@ func (txn *LazyTxn) KeysNeedToLock() ([]kv.Key, error) {
 		return nil, nil
 	}
 	hint := txn.countHint()
-	const maxRetainedLockKeysCap = 4096
 	if cap(txn.lockKeysBuf) > maxRetainedLockKeysCap && hint <= maxRetainedLockKeysCap {
 		txn.lockKeysBuf = make([]kv.Key, 0, hint)
 	} else if cap(txn.lockKeysBuf) < hint {
 		txn.lockKeysBuf = make([]kv.Key, 0, hint)
 	} else {
-		clear(txn.lockKeysBuf)
+		clear(txn.lockKeysBuf[:cap(txn.lockKeysBuf)])
 		txn.lockKeysBuf = txn.lockKeysBuf[:0]
 	}
 	if txn.lockKeysCollector == nil {

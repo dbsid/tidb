@@ -359,8 +359,9 @@ func (s *StmtSummary) Add(info *stmtsummary.StmtExecInfo) {
 	}
 	k.Init(info.SchemaName, info.Digest, info.PrevSQLDigest, info.PlanDigest, info.ResourceGroupName, userForKey)
 
-	// Fast path: when the LRU window is below capacity, eviction cannot occur, so
-	// an existing record can be looked up with a shared RLock without mutating LRU order.
+	// Fast path: when the LRU window is below capacity, look up existing records
+	// under shared RLock. Every 64th hit falls through to Lock+Get to refresh
+	// LRU recency so hot digests stay near the head of the LRU before eviction.
 	s.windowLock.RLock()
 	if s.closed.Load() {
 		s.windowLock.RUnlock()
@@ -370,12 +371,14 @@ func (s *StmtSummary) Add(info *stmtsummary.StmtExecInfo) {
 	if s.optGroupByUser.Load() == groupByUser && s.window.lru.Size() < s.window.lru.Capacity() {
 		if v, exist := s.window.lru.Peek(k); exist {
 			record := v.(*lockedStmtRecord)
-			s.windowLock.RUnlock()
-			record.Lock()
-			record.Add(info)
-			record.Unlock()
-			stmtsummary.StmtDigestKeyPool.Put(k)
-			return
+			if (record.peekHits.Add(1) & 63) != 0 {
+				s.windowLock.RUnlock()
+				record.Lock()
+				record.Add(info)
+				record.Unlock()
+				stmtsummary.StmtDigestKeyPool.Put(k)
+				return
+			}
 		}
 	}
 	s.windowLock.RUnlock()
@@ -764,6 +767,7 @@ func newEvictedAggregateRecord() *StmtRecord {
 type lockedStmtRecord struct {
 	sync.Mutex
 	*StmtRecord
+	peekHits atomic.Uint64
 }
 
 type mockStmtStorage struct {

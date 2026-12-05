@@ -184,6 +184,9 @@ func (h *sessionBindingHandle) DecodeSessionStates(_ context.Context, sctx sessi
 		return err
 	}
 
+	defer func() {
+		h.bindingCount.Store(int32(len(h.bindings)))
+	}()
 	for _, record := range records {
 		// Restore hints and ID because hints are hard to encode.
 		if err = prepareHints(sctx, record); err != nil {
@@ -191,7 +194,6 @@ func (h *sessionBindingHandle) DecodeSessionStates(_ context.Context, sctx sessi
 		}
 		h.bindings[parser.DigestNormalized(record.OriginalSQL).String()] = record
 	}
-	h.bindingCount.Store(int32(len(h.bindings)))
 	return nil
 }
 

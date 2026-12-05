@@ -183,16 +183,21 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 	numParams := stmt.NumParams()
 	var args []param.BinaryParam
 	if numParams > 0 {
+		const maxReusableBinaryArgsCap = 64
 		sessVars := cc.ctx.GetSessionVars()
-		canReuseArgs := !useCursor && !sessVars.TxnCtx.CouldRetry && (sessVars.TxnCtx.IsPessimistic || sessVars.DisableTxnAutoRetry)
+		canReuseArgs := numParams <= maxReusableBinaryArgsCap && !useCursor && !sessVars.TxnCtx.CouldRetry && (sessVars.TxnCtx.IsPessimistic || sessVars.DisableTxnAutoRetry)
 		if canReuseArgs {
-			if cap(cc.binaryArgsBuf) < numParams {
+			if cap(cc.binaryArgsBuf) < numParams || cap(cc.binaryArgsBuf) > maxReusableBinaryArgsCap {
 				cc.binaryArgsBuf = make([]param.BinaryParam, numParams)
 			} else {
+				clear(cc.binaryArgsBuf[:cap(cc.binaryArgsBuf)])
 				cc.binaryArgsBuf = cc.binaryArgsBuf[:numParams]
-				clear(cc.binaryArgsBuf)
 			}
 			args = cc.binaryArgsBuf
+			defer func() {
+				clear(cc.binaryArgsBuf[:cap(cc.binaryArgsBuf)])
+				cc.binaryArgsBuf = cc.binaryArgsBuf[:0]
+			}()
 		} else {
 			args = make([]param.BinaryParam, numParams)
 		}

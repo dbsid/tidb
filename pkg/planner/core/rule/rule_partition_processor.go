@@ -161,10 +161,14 @@ func generateHashPartitionExpr(ctx base.PlanContext, pi *model.PartitionInfo, co
 	// Fast path for single-column HASH(col) expressions to avoid allocating a full SQL parser on every prune.
 	if len(columns) == len(names) {
 		if ident, ok := extractSimpleHashColIdent(pi.Expr); ok {
+			identLower := strings.ToLower(ident)
 			matchIdx := -1
 			ambiguous := false
 			for i, name := range names {
-				if name != nil && strings.EqualFold(name.ColName.O, ident) {
+				if name == nil || name.NotExplicitUsable {
+					continue
+				}
+				if name.ColName.L == identLower {
 					if matchIdx >= 0 {
 						ambiguous = true
 						break
@@ -172,7 +176,7 @@ func generateHashPartitionExpr(ctx base.PlanContext, pi *model.PartitionInfo, co
 					matchIdx = i
 				}
 			}
-			if matchIdx >= 0 && !ambiguous {
+			if matchIdx >= 0 && !ambiguous && !columns[matchIdx].IsHidden {
 				col := columns[matchIdx].Clone()
 				col.HashCode()
 				return col, nil

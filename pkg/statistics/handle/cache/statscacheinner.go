@@ -28,9 +28,9 @@ import (
 )
 
 // newStatsCache creates a statsCache backed by an LFU cache sized by tidb_stats_cache_mem_quota.
-func newStatsCache() (*statsCache, error) {
+func newStatsCache(epoch *atomic.Uint64) (*statsCache, error) {
 	capacity := vardef.StatsCacheMemQuota.Load()
-	stats, err := lfu.NewLFU(capacity)
+	stats, err := lfu.NewLFUWithEpoch(capacity, epoch)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +159,7 @@ func (sc *statsCache) WaitForAsyncUpdates() {
 	sc.c.WaitForAsyncUpdates()
 }
 
-// EvictEpoch returns the monotonic eviction/capacity epoch of the underlying LFU cache.
-func (sc *statsCache) EvictEpoch() uint64 {
-	return sc.c.EvictEpoch()
+// SetEpoch attaches a shared monotonic epoch counter to the underlying LFU cache.
+func (sc *statsCache) SetEpoch(epoch *atomic.Uint64) {
+	sc.c.SetEpoch(epoch)
 }

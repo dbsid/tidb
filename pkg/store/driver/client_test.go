@@ -16,6 +16,7 @@ package driver
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -107,4 +108,61 @@ func TestInjectTracingClient(t *testing.T) {
 		require.Same(t, expectedErr, err)
 		require.Nil(t, resp)
 	}
+}
+
+type noopTiKVClient struct {
+	tikv.Client
+}
+
+func (*noopTiKVClient) SendRequest(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+	if req.Context.SourceStmt != nil {
+		// Read fields concurrently to catch any data race with attachTraceSourceStmt.
+		_ = req.Context.SourceStmt.ConnectionId
+		_ = req.Context.SourceStmt.SessionAlias
+	}
+	return &tikvrpc.Response{}, nil
+}
+
+func TestInjectTracingClientConcurrentRetries(t *testing.T) {
+	traceInfo := &tracing.TraceInfo{
+		ConnectionID: 77,
+		SessionAlias: "conn77",
+	}
+	ctx := tracing.ContextWithTraceInfo(context.Background(), traceInfo)
+	cached := traceInfo.CachedSourceStmt
+	require.NotNil(t, cached)
+
+	inject := injectTraceClient{Client: &noopTiKVClient{}}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := &tikvrpc.Request{}
+			for range 100 {
+				// Reusing the same req across retries re-enters attachTraceSourceStmt
+				// while req.Context.SourceStmt == cached.
+				_, err := inject.SendRequest(ctx, "addr1", req, time.Second)
+				require.NoError(t, err)
+				require.Same(t, cached, req.Context.SourceStmt)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Different traceInfo on a request already pointing at cached must copy-on-write
+	// rather than mutating cached in place.
+	otherCtx := tracing.ContextWithTraceInfo(context.Background(), &tracing.TraceInfo{
+		ConnectionID: 88,
+		SessionAlias: "conn88",
+	})
+	req := &tikvrpc.Request{}
+	req.Context.SourceStmt = cached
+	_, err := inject.SendRequest(otherCtx, "addr1", req, time.Second)
+	require.NoError(t, err)
+	require.NotSame(t, cached, req.Context.SourceStmt)
+	require.EqualValues(t, 88, req.Context.SourceStmt.ConnectionId)
+	require.Equal(t, "conn88", req.Context.SourceStmt.SessionAlias)
+	require.EqualValues(t, 77, cached.ConnectionId)
+	require.Equal(t, "conn77", cached.SessionAlias)
 }

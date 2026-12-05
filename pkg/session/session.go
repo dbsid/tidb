@@ -2630,7 +2630,17 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 			}
 			args, err := expression.ExecBinaryParamWithBuf(s.GetSessionVars().StmtCtx.TypeCtx(), binParam, paramBuf)
 			if err != nil {
+				if paramBuf != nil {
+					paramBuf.Clear()
+				}
 				return nil, err
+			}
+			if paramBuf != nil {
+				defer func() {
+					if recordSet == nil {
+						paramBuf.Clear()
+					}
+				}()
 			}
 			execStmt.BinaryArgs = args
 		}
@@ -3123,7 +3133,7 @@ func (s stmtLabelAlias) stmtLabelDumpTriggerCheck(config *traceevent.DumpTrigger
 // resetStmtTraceID generates a new trace ID for the current statement,
 // injects it into the session context for cross-statement correlation, and returns the previous trace ID.
 func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte) {
-	if !traceevent.IsEnabled(traceevent.AllCategories) && !traceevent.IsFlightRecorderEnabled() {
+	if !traceevent.IsEnabled(traceevent.AllCategories) && tracing.GetEnabledCategories() == 0 && !traceevent.IsFlightRecorderEnabled() {
 		se.currentCtx = ctx
 		se.sessionVars.PrevTraceID = nil
 		return ctx, nil

@@ -133,6 +133,7 @@ type stmtSummaryByDigest struct {
 	normalizedSQL string
 	tableNames    string
 	isInternal    atomic.Bool
+	peekHits      atomic.Uint64
 	bindingSQL    string
 	bindingDigest string
 }
@@ -398,25 +399,28 @@ func (ssMap *stmtSummaryByDigestMap) AddStatement(sei *StmtExecInfo) {
 	}
 	sei.cachedKey.Init(sei.SchemaName, sei.Digest, sei.PrevSQLDigest, sei.PlanDigest, sei.ResourceGroupName, userForKey)
 
-	// Fast path: read-only lookup under RLock when cache is below capacity (so LRU
-	// recency order cannot affect eviction), the interval has not rolled over, and
-	// the grouping mode has not changed. Per-digest aggregation runs outside ssMap.
+	// Fast path: read-only lookup under RLock when cache is below capacity, the
+	// interval has not rolled over, and the grouping mode has not changed. Every
+	// 64th hit falls through to Lock+Get to refresh LRU recency so hot digests
+	// stay near the head of the LRU before capacity is reached.
 	ssMap.RLock()
 	if ssMap.Enabled() &&
 		(!sei.IsInternal || ssMap.EnabledInternal()) &&
 		ssMap.optGroupByUser.Load() == groupByUser &&
 		ssMap.beginTimeForCurInterval > 0 &&
 		ssMap.beginTimeForCurInterval+intervalSeconds > now &&
-		ssMap.summaryMap.Size() < int(ssMap.optMaxStmtCount.Load()) {
+		ssMap.summaryMap.Size() < ssMap.summaryMap.Capacity() {
 		if value, exist := ssMap.summaryMap.Peek(&sei.cachedKey); exist {
 			beginTime := ssMap.beginTimeForCurInterval
 			summary := value.(*stmtSummaryByDigest)
-			if !sei.IsInternal && summary.isInternal.Load() {
-				summary.isInternal.Store(false)
+			if (summary.peekHits.Add(1) & 63) != 0 {
+				if !sei.IsInternal && summary.isInternal.Load() {
+					summary.isInternal.Store(false)
+				}
+				ssMap.RUnlock()
+				summary.add(sei, beginTime, intervalSeconds, historySize)
+				return
 			}
-			ssMap.RUnlock()
-			summary.add(sei, beginTime, intervalSeconds, historySize)
-			return
 		}
 	}
 	ssMap.RUnlock()
@@ -460,8 +464,13 @@ func (ssMap *stmtSummaryByDigestMap) AddStatement(sei *StmtExecInfo) {
 	var value kvcache.Value
 	value, exist = ssMap.summaryMap.Get(key)
 	if !exist {
-		// Lazy initialize it to release ssMap.mutex ASAP.
-		summary = new(stmtSummaryByDigest)
+		// Initialize immutable identity fields and history before publication so
+		// concurrent readers and clearHistory() never observe a nil history or
+		// race on digest.
+		summary = &stmtSummaryByDigest{
+			digest:  sei.Digest,
+			history: list.New(),
+		}
 		summary.isInternal.Store(sei.IsInternal)
 		ssMap.summaryMap.Put(key, summary)
 		metricsDirty = true
@@ -527,7 +536,7 @@ func (ssMap *stmtSummaryByDigestMap) clearHistory() {
 	for _, value := range values {
 		ssbd := value.(*stmtSummaryByDigest)
 		ssbd.Lock()
-		if ssbd.history.Len() > 0 {
+		if ssbd.initialized && ssbd.history != nil && ssbd.history.Len() > 0 {
 			newHistory := list.New()
 			newHistory.PushBack(ssbd.history.Back().Value)
 			ssbd.history = newHistory
@@ -686,12 +695,16 @@ func (ssbd *stmtSummaryByDigest) init(sei *StmtExecInfo, _ int64, _ int64, _ int
 		planDigest = sei.LazyInfo.GetPlanDigest()
 	}
 	ssbd.schemaName = sei.SchemaName
-	ssbd.digest = sei.Digest
+	if ssbd.digest == "" {
+		ssbd.digest = sei.Digest
+	}
 	ssbd.planDigest = planDigest
 	ssbd.stmtType = sei.StmtCtx.StmtType
 	ssbd.normalizedSQL = formatSQL(sei.NormalizedSQL)
 	ssbd.tableNames = tableNames.String()
-	ssbd.history = list.New()
+	if ssbd.history == nil {
+		ssbd.history = list.New()
+	}
 	ssbd.initialized = true
 	ssbd.bindingSQL, ssbd.bindingDigest = sei.LazyInfo.GetBindingSQLAndDigest()
 }

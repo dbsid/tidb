@@ -40,19 +40,30 @@ type LFU struct {
 	// including those that have been evicted from the primary cache.
 	resultKeySet *keySetShard
 	cost         atomic.Int64
-	evictEpoch   atomic.Uint64
+	epoch        atomic.Pointer[atomic.Uint64]
 	closed       atomic.Bool
 	closeOnce    sync.Once
 }
 
-// EvictEpoch returns a monotonic counter bumped whenever items are evicted,
-// rejected, exited, or capacity changes.
-func (s *LFU) EvictEpoch() uint64 {
-	return s.evictEpoch.Load()
+// SetEpoch attaches a shared monotonic epoch counter that is bumped whenever
+// items are evicted, rejected, exited, or capacity changes.
+func (s *LFU) SetEpoch(epoch *atomic.Uint64) {
+	s.epoch.Store(epoch)
+}
+
+func (s *LFU) bumpEpoch() {
+	if epoch := s.epoch.Load(); epoch != nil {
+		epoch.Add(1)
+	}
 }
 
 // NewLFU creates a new LFU cache.
 func NewLFU(totalMemCost int64) (*LFU, error) {
+	return NewLFUWithEpoch(totalMemCost, nil)
+}
+
+// NewLFUWithEpoch creates a new LFU cache wired to a shared monotonic epoch counter.
+func NewLFUWithEpoch(totalMemCost int64, epoch *atomic.Uint64) (*LFU, error) {
 	cost, err := adjustMemCost(totalMemCost)
 	if err != nil {
 		return nil, err
@@ -63,6 +74,7 @@ func NewLFU(totalMemCost int64) (*LFU, error) {
 	}
 	metrics.CapacityGauge.Set(float64(cost))
 	result := &LFU{}
+	result.epoch.Store(epoch)
 	bufferItems := int64(64)
 
 	cache, err := ristretto.NewCache(
@@ -167,7 +179,7 @@ func (s *LFU) onReject(item *ristretto.Item) {
 		}
 	}()
 	s.dropMemory(item)
-	s.evictEpoch.Add(1)
+	s.bumpEpoch()
 	metrics.RejectCounter.Inc()
 }
 
@@ -178,7 +190,7 @@ func (s *LFU) onEvict(item *ristretto.Item) {
 		}
 	}()
 	s.dropMemory(item)
-	s.evictEpoch.Add(1)
+	s.bumpEpoch()
 	metrics.EvictCounter.Inc()
 }
 
@@ -230,7 +242,7 @@ func (s *LFU) onExit(val any) {
 		return
 	}
 	s.triggerEvict()
-	s.evictEpoch.Add(1)
+	s.bumpEpoch()
 	// Subtract the memory usage of the table from the total memory usage.
 	s.addCost(-val.(*statistics.Table).MemoryUsage().TotalTrackingMemUsage())
 }
@@ -249,7 +261,7 @@ func (s *LFU) SetCapacity(maxCost int64) {
 	}
 	s.cache.UpdateMaxCost(cost)
 	s.triggerEvict()
-	s.evictEpoch.Add(1)
+	s.bumpEpoch()
 	metrics.CapacityGauge.Set(float64(cost))
 	metrics.CostGauge.Set(float64(s.Cost()))
 }

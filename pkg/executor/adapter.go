@@ -638,17 +638,17 @@ func IsFastPlan(p base.Plan) bool {
 		case *physicalop.PhysicalLock:
 			p = x.Children()[0]
 		case *physicalop.Update:
-			if x.SelectPlan == nil {
+			if x.SelectPlan == nil || len(x.FKChecks) > 0 || len(x.FKCascades) > 0 {
 				return false
 			}
 			p = x.SelectPlan
 		case *physicalop.Delete:
-			if x.SelectPlan == nil {
+			if x.SelectPlan == nil || len(x.FKChecks) > 0 || len(x.FKCascades) > 0 {
 				return false
 			}
 			p = x.SelectPlan
 		case *physicalop.Insert:
-			return x.SelectPlan == nil && len(x.Lists) <= 1
+			return x.SelectPlan == nil && len(x.Lists) <= 1 && len(x.FKChecks) == 0 && len(x.FKCascades) == 0
 		case *physicalop.PointGetPlan:
 			return true
 		case *physicalop.PhysicalTableDual:
@@ -2937,8 +2937,12 @@ func checkPlanReplayerCaptureTask(sctx sessionctx.Context, stmtNode ast.StmtNode
 	if len(tasks) == 0 {
 		return
 	}
-	_, sqlDigest := sctx.GetSessionVars().StmtCtx.SQLDigest()
-	_, planDigest := sctx.GetSessionVars().StmtCtx.GetPlanDigest()
+	sc := sctx.GetSessionVars().StmtCtx
+	_, sqlDigest := sc.SQLDigest()
+	// Compute plan digest lazily when capture tasks are active so fast plans
+	// (which skip eager digest computation when TopSQL/TopRU are off) can still
+	// be captured by PLAN REPLAYER CAPTURE.
+	_, planDigest := GetPlanDigest(sc)
 	if sqlDigest == nil || planDigest == nil {
 		return
 	}
@@ -2965,8 +2969,12 @@ func checkPlanReplayerContinuesCapture(sctx sessionctx.Context, stmtNode ast.Stm
 	if handle == nil {
 		return
 	}
-	_, sqlDigest := sctx.GetSessionVars().StmtCtx.SQLDigest()
-	_, planDigest := sctx.GetSessionVars().StmtCtx.GetPlanDigest()
+	sc := sctx.GetSessionVars().StmtCtx
+	_, sqlDigest := sc.SQLDigest()
+	_, planDigest := GetPlanDigest(sc)
+	if sqlDigest == nil || planDigest == nil {
+		return
+	}
 	key := replayer.PlanReplayerTaskKey{
 		SQLDigest:  sqlDigest.String(),
 		PlanDigest: planDigest.String(),

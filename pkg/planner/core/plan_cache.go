@@ -164,6 +164,9 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		canReuseStmtTbls = false
 	}
 	allNonTemp := unmodifiedIS && !metadataLockFailed
+	// Clear before mutating stmt.tbls so any early error exit never leaves stale
+	// tables marked as coming from an unmodified InfoSchema.
+	stmt.tblsFromUnmodifiedIS = false
 	for i := range stmt.dbName {
 		var (
 			tbl table.Table
@@ -174,7 +177,6 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		} else {
 			tbl, err = is.TableByName(ctx, stmt.dbName[i], stmt.tblName[i])
 			if err != nil {
-				stmt.tblsFromUnmodifiedIS = false
 				return plannererrors.ErrSchemaChanged.GenWithStack("Schema change caused error: %s", err.Error())
 			}
 		}
@@ -189,7 +191,9 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 			allNonTemp = false
 			continue
 		}
-		if newTbl.Meta().TempTableType != model.TempTableNone {
+		if newTbl.Meta().TempTableType != model.TempTableNone || newTbl != tbl {
+			// If MDL upgraded the table relative to `is`, stmt.tbls[i] no longer
+			// reflects an unmodified InfoSchema at is.SchemaMetaVersion().
 			allNonTemp = false
 		}
 		if canReuseStmtTbls && newTbl == tbl {
@@ -211,7 +215,6 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		stmt.tbls[i] = newTbl
 		relateVersion[newTbl.Meta().ID] = newTbl.Meta().Revision
 	}
-	stmt.tblsFromUnmodifiedIS = allNonTemp && !metadataLockFailed
 	// step 4: check schema version
 	if schemaNotMatch || stmt.SchemaVersion != is.SchemaMetaVersion() {
 		// In order to avoid some correctness issues, we have to clear the
@@ -235,6 +238,7 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		stmt.ResolveCtx = nodeW.GetResolveContext()
 		stmt.SchemaVersion = is.SchemaMetaVersion()
 	}
+	stmt.tblsFromUnmodifiedIS = allNonTemp && !metadataLockFailed && isUnmodifiedSessionInfoSchema(is)
 
 	stmt.snapshotVersion = nil
 	cacheEnabled := vars.EnablePreparedPlanCache
@@ -279,7 +283,7 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 		if !ok {
 			break
 		}
-		if extended.MdlTables != nil {
+		if extended.MdlTables != nil || extended.LocalTemporaryTables != nil {
 			hasMdlOverride = true
 		}
 		is = extended.InfoSchema
@@ -436,6 +440,8 @@ func lookupPlanCache(ctx context.Context, sctx sessionctx.Context, stmt *PlanCac
 			if stmt.lastCache == lru && stmt.lastCacheEpoch == epoch && stmt.lastCacheVal != nil &&
 				stmt.lastCacheKey == cacheKey && stmt.lastCacheVal.matchesParamTypes(paramTypes) {
 				stmt.lastCacheHits++
+				// Sample PlanCacheLookupDuration & refresh LRU recency every 64 hits;
+				// PlanCacheHitCounter is still incremented on every hit in adjustCachedPlan.
 				if (stmt.lastCacheHits & 63) != 0 {
 					pcv := stmt.lastCacheVal
 					sctx.GetSessionVars().PlanCacheValue = pcv
@@ -519,6 +525,11 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 	stmtAst := stmt.PreparedAst
 	sessVars := sctx.GetSessionVars()
 	stmtCtx := sessVars.StmtCtx
+	if stmtCtx.UseCache() {
+		// Detach cacheKey from sessVars.PlanCacheKeyBuf before OptimizeAstNodeNoCache
+		// in case nested planning reuses the session buffer.
+		cacheKey = strings.Clone(cacheKey)
+	}
 
 	core_metrics.GetPlanCacheMissCounter(isNonPrepared).Inc()
 	nodeW := resolve.NewNodeWWithCtx(stmtAst.Stmt, stmt.ResolveCtx)
@@ -536,7 +547,6 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 
 	// put this plan into the plan cache.
 	if stmtCtx.UseCache() {
-		cacheKey = strings.Clone(cacheKey)
 		stmt.NormalizedPlan, stmt.PlanDigest = NormalizePlan(p)
 		cached := NewPlanCacheValue(sctx, stmt, cacheKey, binding, p, names, paramTypes, &stmtCtx.StmtHints)
 		stmtCtx.SetPlan(p)

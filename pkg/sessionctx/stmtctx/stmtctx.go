@@ -573,7 +573,7 @@ type StatementContext struct {
 	// RelatedTableIDs stores the IDs of tables used in statement.
 	RelatedTableIDs map[int64]struct{}
 
-	rgTaggerCache *[16]cachedRGTagger
+	rgTaggerCache atomic.Pointer[rgTaggerTable]
 
 	// ForShareLockEnabledByNoop indicates whether the current statement contains `for share` clause
 	// and the `for share` execution is enabled by `tidb_enable_noop_functions`, no locks should be
@@ -652,6 +652,7 @@ func (sc *StatementContext) Reset() bool {
 	mu := sc.mu
 	stmtCache := sc.stmtCache
 	staleTSO := sc.StaleTSOProvider
+	rgCache := sc.rgTaggerCache.Load()
 	*sc = StatementContext{
 		ctxID:               contextutil.GenContextID(),
 		CTEStorageMap:       sc.CTEStorageMap,
@@ -665,8 +666,8 @@ func (sc *StatementContext) Reset() bool {
 		mu:                  mu,
 		stmtCache:           stmtCache,
 		StaleTSOProvider:    staleTSO,
-		rgTaggerCache:       sc.rgTaggerCache,
 	}
+	sc.rgTaggerCache.Store(rgCache)
 	sc.cache.MemTracker.RestoreReusableChildren(memRC)
 	sc.cache.DiskTracker.RestoreReusableChildren(diskRC)
 	sc.mu = sc.mu.reset()
@@ -1006,6 +1007,8 @@ type cachedRGTagger struct {
 	builder    *kv.ResourceGroupTagBuilder
 }
 
+type rgTaggerTable [16]atomic.Pointer[cachedRGTagger]
+
 // GetResourceGroupTagger returns the implementation of kv.ResourceGroupTagBuilder related to self.
 func (sc *StatementContext) GetResourceGroupTagger() *kv.ResourceGroupTagBuilder {
 	ks := keyspace.GetKeyspaceNameBytesBySettings()
@@ -1015,12 +1018,15 @@ func (sc *StatementContext) GetResourceGroupTagger() *kv.ResourceGroupTagBuilder
 		sqlDigest = digest
 	}
 	planDigest := sc.planDigest
-	if sc.rgTaggerCache == nil {
-		sc.rgTaggerCache = new([16]cachedRGTagger)
+	tbl := sc.rgTaggerCache.Load()
+	if tbl == nil {
+		tbl = new(rgTaggerTable)
+		if !sc.rgTaggerCache.CompareAndSwap(nil, tbl) {
+			tbl = sc.rgTaggerCache.Load()
+		}
 	}
 	idx := ((uintptr(unsafe.Pointer(sqlDigest)) >> 4) ^ (uintptr(unsafe.Pointer(planDigest)) >> 5)) & 15
-	entry := &sc.rgTaggerCache[idx]
-	if entry.builder != nil && entry.sqlDigest == sqlDigest && entry.planDigest == planDigest && bytes.Equal(entry.keyspace, ks) {
+	if entry := tbl[idx].Load(); entry != nil && entry.sqlDigest == sqlDigest && entry.planDigest == planDigest && bytes.Equal(entry.keyspace, ks) {
 		return entry.builder
 	}
 	tagger := kv.NewResourceGroupTagBuilder(ks).SetPlanDigest(planDigest)
@@ -1028,12 +1034,12 @@ func (sc *StatementContext) GetResourceGroupTagger() *kv.ResourceGroupTagBuilder
 		tagger.SetSQLDigest(sqlDigest)
 	}
 	tagger.FreezeProtoTagger()
-	*entry = cachedRGTagger{
+	tbl[idx].Store(&cachedRGTagger{
 		sqlDigest:  sqlDigest,
 		planDigest: planDigest,
 		keyspace:   ks,
 		builder:    tagger,
-	}
+	})
 	return tagger
 }
 

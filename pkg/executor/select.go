@@ -1118,13 +1118,11 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 		action := vars.OOMPanicAction
 		if action == nil {
 			action = &memory.PanicOnExceed{ConnID: vars.ConnectionID, Killer: vars.MemTracker.Killer}
+			action.SetLogHook(logOnQueryExceedMemQuota)
 			vars.OOMPanicAction = action
 		} else {
-			action.Reset()
-			action.ConnID = vars.ConnectionID
-			action.Killer = vars.MemTracker.Killer
+			action.ResetWith(vars.ConnectionID, vars.MemTracker.Killer, logOnQueryExceedMemQuota)
 		}
-		action.SetLogHook(logOnQueryExceedMemQuota)
 		vars.MemTracker.SetActionOnExceed(action)
 	case vardef.OOMActionLog:
 		fallthrough
@@ -1132,12 +1130,11 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 		action := vars.OOMLogAction
 		if action == nil {
 			action = &memory.LogOnExceed{ConnID: vars.ConnectionID}
+			action.SetLogHook(logOnQueryExceedMemQuota)
 			vars.OOMLogAction = action
 		} else {
-			action.Reset()
-			action.ConnID = vars.ConnectionID
+			action.ResetWith(vars.ConnectionID, logOnQueryExceedMemQuota)
 		}
-		action.SetLogHook(logOnQueryExceedMemQuota)
 		vars.MemTracker.SetActionOnExceed(action)
 	}
 	sc.MemTracker.SessionID.Store(vars.ConnectionID)

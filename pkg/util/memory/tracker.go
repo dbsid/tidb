@@ -152,12 +152,34 @@ type ReusableChildren struct {
 	freeSlice []*Tracker
 }
 
-// TakeReusableChildren detaches the backing children map and slice cache from t.
+const maxReusableFreeSliceCap = 8
+
+// TakeReusableChildren detaches and clears the backing children map and bounded
+// slice cache from t so no stale child trackers are transferred across resets.
 func (t *Tracker) TakeReusableChildren() ReusableChildren {
 	t.mu.Lock()
+	freeSlice := t.mu.freeSlice
+	if cap(freeSlice) > maxReusableFreeSliceCap {
+		freeSlice = nil
+	} else if len(freeSlice) > 0 {
+		clear(freeSlice)
+		freeSlice = freeSlice[:0]
+	}
+	if len(t.mu.children) > 0 {
+		if freeSlice == nil {
+			for _, s := range t.mu.children {
+				if cap(s) > 0 && cap(s) <= maxReusableFreeSliceCap {
+					clear(s[:cap(s)])
+					freeSlice = s[:0]
+					break
+				}
+			}
+		}
+		clear(t.mu.children)
+	}
 	rc := ReusableChildren{
 		children:  t.mu.children,
-		freeSlice: t.mu.freeSlice,
+		freeSlice: freeSlice,
 	}
 	t.mu.children = nil
 	t.mu.freeSlice = nil
@@ -177,11 +199,14 @@ func (t *Tracker) RestoreReusableChildren(rc ReusableChildren) {
 //
 // For the common tracker, isGlobal is default as false
 func InitTracker(t *Tracker, label int, bytesLimit int64, action ActionOnExceed) {
+	if cap(t.mu.freeSlice) > maxReusableFreeSliceCap {
+		t.mu.freeSlice = nil
+	}
 	if len(t.mu.children) > 0 {
 		if t.mu.freeSlice == nil {
 			for _, s := range t.mu.children {
-				if cap(s) > 0 {
-					clear(s)
+				if cap(s) > 0 && cap(s) <= maxReusableFreeSliceCap {
+					clear(s[:cap(s)])
 					t.mu.freeSlice = s[:0]
 					break
 				}

@@ -215,7 +215,7 @@ func newPartitionedTable(tbl *TableCommon, tblInfo *model.TableInfo) (table.Part
 		partitions[p.ID] = &t
 	}
 	ret.partitions = partitions
-	if pi.DDLAction != model.ActionTruncateTablePartition && len(pi.DroppingDefinitions) == 0 {
+	if pi.DDLAction != model.ActionTruncateTablePartition && len(pi.DroppingDefinitions) == 0 && len(pi.AddingDefinitions) == 0 {
 		ret.minPartID = minPartID
 		ret.maxPartID = maxPartID
 		ret.hasActivePartRange = true

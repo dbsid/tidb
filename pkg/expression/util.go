@@ -2186,13 +2186,34 @@ type BinaryParamBuf struct {
 	items  []binaryParamItem
 }
 
+const maxReusableBinaryParamCap = 64
+
+// Clear zeroes any retained slice elements in buf so values are not pinned across idle sessions.
+func (buf *BinaryParamBuf) Clear() {
+	if buf == nil {
+		return
+	}
+	clear(buf.params[:cap(buf.params)])
+	clear(buf.items[:cap(buf.items)])
+	if cap(buf.params) > maxReusableBinaryParamCap {
+		buf.params = nil
+	} else {
+		buf.params = buf.params[:0]
+	}
+	if cap(buf.items) > maxReusableBinaryParamCap {
+		buf.items = nil
+	} else {
+		buf.items = buf.items[:0]
+	}
+}
+
 // ExecBinaryParam parse execute binary param arguments to datum slice.
 func ExecBinaryParam(typectx types.Context, binaryParams []param.BinaryParam) (params []Expression, err error) {
 	return ExecBinaryParamWithBuf(typectx, binaryParams, nil)
 }
 
 // ExecBinaryParamWithBuf parses binary protocol parameters into Expression slices,
-// reusing backing storage in buf when provided.
+// reusing backing storage in buf when provided and within maxReusableBinaryParamCap.
 func ExecBinaryParamWithBuf(typectx types.Context, binaryParams []param.BinaryParam, buf *BinaryParamBuf) (params []Expression, err error) {
 	var (
 		tmp any
@@ -2203,17 +2224,18 @@ func ExecBinaryParamWithBuf(typectx types.Context, binaryParams []param.BinaryPa
 		return nil, nil
 	}
 	var items []binaryParamItem
-	if buf != nil {
-		if cap(buf.params) < n {
+	if buf != nil && n <= maxReusableBinaryParamCap {
+		if cap(buf.params) < n || cap(buf.params) > maxReusableBinaryParamCap {
 			buf.params = make([]Expression, n)
 		} else {
+			clear(buf.params[:cap(buf.params)])
 			buf.params = buf.params[:n]
 		}
-		if cap(buf.items) < n {
+		if cap(buf.items) < n || cap(buf.items) > maxReusableBinaryParamCap {
 			buf.items = make([]binaryParamItem, n)
 		} else {
+			clear(buf.items[:cap(buf.items)])
 			buf.items = buf.items[:n]
-			clear(buf.items)
 		}
 		params = buf.params
 		items = buf.items

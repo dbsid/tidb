@@ -150,7 +150,7 @@ func (ssr *stmtSummaryReader) isAuthed(ssStats *stmtSummaryStats) bool {
 func (ssr *stmtSummaryReader) getStmtByDigestCumulativeRow(ssbd *stmtSummaryByDigest) []types.Datum {
 	ssbd.Lock()
 	defer ssbd.Unlock()
-	if !ssr.isAuthed(&ssbd.cumulative) {
+	if !ssbd.initialized || !ssr.isAuthed(&ssbd.cumulative) {
 		return nil
 	}
 

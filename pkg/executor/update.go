@@ -367,9 +367,9 @@ func (e *UpdateExec) exec(
 		tbl := e.tblID2table[content.TblID]
 		handle := e.handles[i]
 
-		oldData := row[content.Start:content.End]
-		newTableData := newData[content.Start:content.End]
-		flags := bAssignFlag[content.Start:content.End]
+		oldData := row[content.Start:content.End:content.End]
+		newTableData := newData[content.Start:content.End:content.End]
+		flags := bAssignFlag[content.Start:content.End:content.End]
 
 		// Evaluate generated columns and write to table.
 		// Evaluated values will be stored in newRow.
@@ -462,7 +462,7 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 	colsInfo := physicalop.GetUpdateColumnsInfo(e.tblID2table, e.tblColPosInfos, len(fields))
 	globalRowIdx := 0
 	chk := newDMLChildChunk(e, fields, e.Children(0).InitCap())
-	singleTableSimple := len(e.multiUpdateOnSameTable) == 0 && len(e.fkChecks) == 0 && len(e.fkCascades) == 0
+	singleTableSimple := len(e.tblID2table) == 1 && len(e.tblColPosInfos) == 1 && len(e.multiUpdateOnSameTable) == 0 && len(e.fkChecks) == 0 && len(e.fkCascades) == 0
 	hasVirtual := e.virtualAssignmentsOffset < len(e.OrderedList)
 	if hasVirtual || (!singleTableSimple && !e.allAssignmentsAreConstant) {
 		e.evalBuffer = chunk.MutRowFromTypes(fields)
@@ -471,15 +471,8 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 	if childMax := e.Children(0).MaxChunkSize(); childMax > 0 && childMax < maxChunkSize {
 		maxChunkSize = childMax
 	}
+	const maxReusableUpdateDatumBufCap = 256
 	var datumBuf []types.Datum
-	if singleTableSimple {
-		defer func() {
-			if datumBuf != nil {
-				clear(datumBuf)
-				e.Ctx().GetSessionVars().UpdateDatumBuf = datumBuf
-			}
-		}()
-	}
 	memUsageOfChk := int64(0)
 	totalNumRows := 0
 
@@ -510,6 +503,9 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 		}
 		if datumBuf != nil {
 			clear(datumBuf)
+			if singleTableSimple && cap(datumBuf) <= maxReusableUpdateDatumBufCap {
+				e.Ctx().GetSessionVars().UpdateDatumBuf = datumBuf
+			}
 		}
 	}()
 	for {
@@ -555,7 +551,7 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 			chunkRow := chk.GetRow(rowIdx)
 			var datumRow, newRow []types.Datum
 			if singleTableSimple {
-				datumRow = chunkRow.GetDatumRowWithBuffer(fields, datumBuf[:len(fields)])
+				datumRow = chunkRow.GetDatumRowWithBuffer(fields, datumBuf[:len(fields):len(fields)])
 			} else {
 				datumRow = chunkRow.GetDatumRow(fields)
 			}
@@ -565,7 +561,7 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 			}
 			// compose non-generated columns
 			if singleTableSimple {
-				newRowBuf := datumBuf[len(fields):]
+				newRowBuf := datumBuf[len(fields) : 2*len(fields) : 2*len(fields)]
 				if e.allAssignmentsAreConstant {
 					newRow, err = e.fastComposeNewRowWithBuf(globalRowIdx, datumRow, newRowBuf, colsInfo)
 				} else {
@@ -748,7 +744,28 @@ func (e *UpdateExec) Close() error {
 		}
 		defer e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), e.stats)
 	}
-	return exec.Close(e.Children(0))
+	err := exec.Close(e.Children(0))
+	// Release heavy executor references so embedded inline stats registered in
+	// RuntimeStatsColl do not pin tables, maps, or buffers across idle sessions.
+	e.OrderedList = nil
+	e.assignmentsPerTable = nil
+	e.updatedRowKeys = nil
+	e.tblID2table = nil
+	e.mergedRowData = nil
+	e.multiUpdateOnSameTable = nil
+	e.tblColPosInfos = nil
+	e.assignFlag = nil
+	e.evalBuffer = chunk.MutRow{}
+	e.bAssignFlag = nil
+	e.handles = nil
+	e.rowKeys = nil
+	e.tableUpdatable = nil
+	e.changed = nil
+	e.matches = nil
+	e.fkChecks = nil
+	e.fkCascades = nil
+	e.writeRows = nil
+	return err
 }
 
 // Open implements the Executor Open interface.

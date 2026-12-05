@@ -49,6 +49,7 @@ go_test(
         "//pkg/errctx",
         "//pkg/kv",
         "//pkg/meta/model",
+        "//pkg/parser",
         "//pkg/parser/ast",
         "//pkg/sessionctx/variable",
         "//pkg/testkit",

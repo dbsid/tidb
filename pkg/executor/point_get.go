@@ -138,6 +138,7 @@ type PointGetExecutor struct {
 	lock             bool
 	lockWaitTime     int64
 	rowDecoder       *rowcodec.ChunkDecoder
+	rowDecoderMeta   *rowcodec.ChunkDecoderMeta
 	pooledRowDecoder bool
 
 	columns []*model.ColumnInfo
@@ -251,6 +252,7 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 			p.CachedMeta.RowDecoderMeta.Store(meta)
 		}
 	}
+	e.rowDecoderMeta = meta
 	if e.rowDecoder == nil {
 		e.rowDecoder = pointGetDecoderPool.Get().(*rowcodec.ChunkDecoder)
 		e.pooledRowDecoder = true
@@ -310,6 +312,18 @@ func (e *PointGetExecutor) buildVirtualColumnInfo() {
 	}
 }
 
+func (e *PointGetExecutor) ensureRowDecoder() {
+	if e.rowDecoder != nil {
+		return
+	}
+	if e.rowDecoderMeta == nil {
+		e.rowDecoderMeta = NewRowDecoderMeta(e.Schema(), e.tblInfo)
+	}
+	e.rowDecoder = pointGetDecoderPool.Get().(*rowcodec.ChunkDecoder)
+	e.pooledRowDecoder = true
+	rowcodec.InitChunkDecoderWithArg(e.rowDecoder, e.rowDecoderMeta, e, pointGetDefVal, e.Ctx().GetSessionVars().Location())
+}
+
 // Open implements the Executor interface.
 func (e *PointGetExecutor) Open(context.Context) error {
 	var err error
@@ -320,6 +334,7 @@ func (e *PointGetExecutor) Open(context.Context) error {
 	if err := e.verifyTxnScope(); err != nil {
 		return err
 	}
+	e.ensureRowDecoder()
 	setOptionForTopSQL(e.Ctx().GetSessionVars().StmtCtx, e.snapshot)
 	return nil
 }
@@ -497,6 +512,7 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 
 	sctx := e.BaseExecutor.Ctx()
 	schema := e.Schema()
+	e.ensureRowDecoder()
 	err = DecodeRowValToChunk(sctx, schema, e.tblInfo, e.handle, val, req, e.rowDecoder)
 	if err != nil {
 		return err

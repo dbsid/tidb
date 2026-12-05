@@ -47,15 +47,15 @@ func (cr CallbackRecorder) RecordSpan(sp basictracer.RawSpan) {
 
 // TraceInfo is the information for trace.
 type TraceInfo struct {
+	// CachedSourceStmt is a pre-populated read-only SourceStmt initialized in
+	// ContextWithTraceInfo to avoid per-RPC SourceStmt allocations.
+	CachedSourceStmt *kvrpcpb.SourceStmt `json:"-"`
 	// SessionAlias is the alias of session
 	SessionAlias string `json:"session_alias"`
 	// TraceID is the trace id for every SQL statement
 	TraceID []byte `json:"trace_id"`
 	// ConnectionID is the id of the connection
 	ConnectionID uint64 `json:"connection_id"`
-	// CachedSourceStmt is a pre-populated read-only SourceStmt initialized in
-	// ContextWithTraceInfo to avoid per-RPC SourceStmt allocations.
-	CachedSourceStmt *kvrpcpb.SourceStmt `json:"-"`
 }
 
 // NewRecordedTrace returns a Span which records directly via the specified
@@ -416,11 +416,19 @@ func ContextWithTraceInfo(ctx context.Context, info *TraceInfo) context.Context 
 	if info == nil {
 		return ctx
 	}
-	if info.CachedSourceStmt == nil || info.CachedSourceStmt.ConnectionId != info.ConnectionID || info.CachedSourceStmt.SessionAlias != info.SessionAlias {
+	if info.CachedSourceStmt == nil {
 		info.CachedSourceStmt = &kvrpcpb.SourceStmt{
 			ConnectionId: info.ConnectionID,
 			SessionAlias: info.SessionAlias,
 		}
+	} else if info.CachedSourceStmt.ConnectionId != info.ConnectionID || info.CachedSourceStmt.SessionAlias != info.SessionAlias {
+		// Copy into a new TraceInfo instead of mutating a potentially shared one.
+		cp := *info
+		cp.CachedSourceStmt = &kvrpcpb.SourceStmt{
+			ConnectionId: info.ConnectionID,
+			SessionAlias: info.SessionAlias,
+		}
+		info = &cp
 	}
 	return context.WithValue(ctx, sqlTracingCtxKey, info)
 }

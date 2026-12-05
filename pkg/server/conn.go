@@ -1389,9 +1389,13 @@ type connCmdDurMetricKey struct {
 }
 
 type connQueryMetricKey struct {
-	vec     *prometheus.HistogramVec
-	sqlType string
-	dbName  string
+	queryRPCVec          *prometheus.HistogramVec
+	queryProcessedKeyVec *prometheus.HistogramVec
+	iaCacheHitVec        *prometheus.CounterVec
+	iaSegCountVec        *prometheus.CounterVec
+	iaSegSizeVec         *prometheus.CounterVec
+	sqlType              string
+	dbName               string
 }
 
 type connQueryMetrics struct {
@@ -1400,7 +1404,6 @@ type connQueryMetrics struct {
 	iaCacheHit        prometheus.Counter
 	iaSegCount        prometheus.Counter
 	iaSegSize         prometheus.Counter
-	iaSegWait         prometheus.Observer
 }
 
 func newConnQueryMetrics(sqlType, dbName string) *connQueryMetrics {
@@ -1410,30 +1413,42 @@ func newConnQueryMetrics(sqlType, dbName string) *connQueryMetrics {
 		iaCacheHit:        metrics.IACacheHitCount.WithLabelValues(sqlType, dbName),
 		iaSegCount:        metrics.IARemoteReadSegmentCount.WithLabelValues(sqlType, dbName),
 		iaSegSize:         metrics.IARemoteReadSegmentSize.WithLabelValues(sqlType, dbName),
-		iaSegWait:         metrics.IARemoteReadSegmentWaitDuration.WithLabelValues(sqlType, dbName),
+	}
+}
+
+func defaultSQLTypeSlot(sqlType string) int {
+	switch sqlType {
+	case "Select":
+		return 0
+	case "Update":
+		return 1
+	case "Insert":
+		return 2
+	case "Delete":
+		return 3
+	case "Commit":
+		return 4
+	case "Begin":
+		return 5
+	case "Execute":
+		return 6
+	default:
+		return -1
 	}
 }
 
 type connCmdDurDefSnapshot struct {
-	vec     *prometheus.HistogramVec
-	sel     prometheus.Observer
-	upd     prometheus.Observer
-	ins     prometheus.Observer
-	del     prometheus.Observer
-	com     prometheus.Observer
-	beg     prometheus.Observer
-	execute prometheus.Observer
+	vec   *prometheus.HistogramVec
+	slots [7]atomic.Pointer[prometheus.Observer]
 }
 
 type connQueryDefSnapshot struct {
-	vec     *prometheus.HistogramVec
-	sel     *connQueryMetrics
-	upd     *connQueryMetrics
-	ins     *connQueryMetrics
-	del     *connQueryMetrics
-	com     *connQueryMetrics
-	beg     *connQueryMetrics
-	execute *connQueryMetrics
+	queryRPCVec          *prometheus.HistogramVec
+	queryProcessedKeyVec *prometheus.HistogramVec
+	iaCacheHitVec        *prometheus.CounterVec
+	iaSegCountVec        *prometheus.CounterVec
+	iaSegSizeVec         *prometheus.CounterVec
+	slots                [7]atomic.Pointer[connQueryMetrics]
 }
 
 var (
@@ -1450,34 +1465,26 @@ func getConnCmdDurDefSnap() *connCmdDurDefSnapshot {
 	if s := connCmdDurDefSnap.Load(); s != nil && s.vec == vec {
 		return s
 	}
-	s := &connCmdDurDefSnapshot{
-		vec:     vec,
-		sel:     vec.WithLabelValues("Select", "", "default"),
-		upd:     vec.WithLabelValues("Update", "", "default"),
-		ins:     vec.WithLabelValues("Insert", "", "default"),
-		del:     vec.WithLabelValues("Delete", "", "default"),
-		com:     vec.WithLabelValues("Commit", "", "default"),
-		beg:     vec.WithLabelValues("Begin", "", "default"),
-		execute: vec.WithLabelValues("Execute", "", "default"),
-	}
+	s := &connCmdDurDefSnapshot{vec: vec}
 	connCmdDurDefSnap.Store(s)
 	return s
 }
 
 func getConnQueryDefSnap() *connQueryDefSnapshot {
-	vec := metrics.QueryRPCHistogram
-	if s := connQueryDefSnap.Load(); s != nil && s.vec == vec {
+	if s := connQueryDefSnap.Load(); s != nil &&
+		s.queryRPCVec == metrics.QueryRPCHistogram &&
+		s.queryProcessedKeyVec == metrics.QueryProcessedKeyHistogram &&
+		s.iaCacheHitVec == metrics.IACacheHitCount &&
+		s.iaSegCountVec == metrics.IARemoteReadSegmentCount &&
+		s.iaSegSizeVec == metrics.IARemoteReadSegmentSize {
 		return s
 	}
 	s := &connQueryDefSnapshot{
-		vec:     vec,
-		sel:     newConnQueryMetrics("Select", ""),
-		upd:     newConnQueryMetrics("Update", ""),
-		ins:     newConnQueryMetrics("Insert", ""),
-		del:     newConnQueryMetrics("Delete", ""),
-		com:     newConnQueryMetrics("Commit", ""),
-		beg:     newConnQueryMetrics("Begin", ""),
-		execute: newConnQueryMetrics("Execute", ""),
+		queryRPCVec:          metrics.QueryRPCHistogram,
+		queryProcessedKeyVec: metrics.QueryProcessedKeyHistogram,
+		iaCacheHitVec:        metrics.IACacheHitCount,
+		iaSegCountVec:        metrics.IARemoteReadSegmentCount,
+		iaSegSizeVec:         metrics.IARemoteReadSegmentSize,
 	}
 	connQueryDefSnap.Store(s)
 	return s
@@ -1485,22 +1492,14 @@ func getConnQueryDefSnap() *connQueryDefSnapshot {
 
 func getConnCmdDurationObserver(sqlType, dbName, rg string) prometheus.Observer {
 	if dbName == "" && rg == "default" {
-		s := getConnCmdDurDefSnap()
-		switch sqlType {
-		case "Select":
-			return s.sel
-		case "Update":
-			return s.upd
-		case "Insert":
-			return s.ins
-		case "Delete":
-			return s.del
-		case "Commit":
-			return s.com
-		case "Begin":
-			return s.beg
-		case "Execute":
-			return s.execute
+		if slot := defaultSQLTypeSlot(sqlType); slot >= 0 {
+			s := getConnCmdDurDefSnap()
+			if obs := s.slots[slot].Load(); obs != nil {
+				return *obs
+			}
+			o := s.vec.WithLabelValues(sqlType, "", "default")
+			s.slots[slot].Store(&o)
+			return o
 		}
 	}
 	vec := metrics.CommandDurationHistogram
@@ -1519,26 +1518,25 @@ func getConnCmdDurationObserver(sqlType, dbName, rg string) prometheus.Observer 
 
 func getConnQueryMetrics(sqlType, dbName string) *connQueryMetrics {
 	if dbName == "" {
-		s := getConnQueryDefSnap()
-		switch sqlType {
-		case "Select":
-			return s.sel
-		case "Update":
-			return s.upd
-		case "Insert":
-			return s.ins
-		case "Delete":
-			return s.del
-		case "Commit":
-			return s.com
-		case "Begin":
-			return s.beg
-		case "Execute":
-			return s.execute
+		if slot := defaultSQLTypeSlot(sqlType); slot >= 0 {
+			s := getConnQueryDefSnap()
+			if m := s.slots[slot].Load(); m != nil {
+				return m
+			}
+			m := newConnQueryMetrics(sqlType, "")
+			s.slots[slot].Store(m)
+			return m
 		}
 	}
-	vec := metrics.QueryRPCHistogram
-	k := connQueryMetricKey{vec: vec, sqlType: sqlType, dbName: dbName}
+	k := connQueryMetricKey{
+		queryRPCVec:          metrics.QueryRPCHistogram,
+		queryProcessedKeyVec: metrics.QueryProcessedKeyHistogram,
+		iaCacheHitVec:        metrics.IACacheHitCount,
+		iaSegCountVec:        metrics.IARemoteReadSegmentCount,
+		iaSegSizeVec:         metrics.IARemoteReadSegmentSize,
+		sqlType:              sqlType,
+		dbName:               dbName,
+	}
 	if v, ok := connQueryCache.Load(k); ok {
 		return v.(*connQueryMetrics)
 	}
@@ -1611,7 +1609,7 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 			qm.iaSegCount.Add(float64(iaStats.Count))
 			qm.iaSegSize.Add(float64(iaStats.Bytes))
 			if iaStats.WaitTime > 0 {
-				qm.iaSegWait.Observe(iaStats.WaitTime.Seconds())
+				metrics.IARemoteReadSegmentWaitDuration.WithLabelValues(sqlType, dbName).Observe(iaStats.WaitTime.Seconds())
 			}
 		}
 	}
