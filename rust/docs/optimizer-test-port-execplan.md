@@ -19,7 +19,7 @@ Concretely, a contributor or CI pipeline running from `rust/` will be able to:
 
 - [x] (2026-12-05 10:35Z) Completed full baseline audit comparing `ngaut/tidb` (`hparser-integration` @ `5f7a6979`) against Go branch base (`b94006d3abf`) and Go upstream `pingcap/tidb` (`master` @ `86e528b330bf`): cataloged 210 `*_test.go` files, 1,098 real `Test*` functions (+ 49 `TestMain`), 284 `Benchmark*` functions, 46 `*_in.json`/`*_out.json` pairs (252 suites, 3,144 cases), 39 legacy `*_xut.json` files, 15 stats/fixture JSONs, 51 `tests/integrationtest/t/planner/**` topics, and 24 production failpoints.
 - [x] (2026-12-05 11:30Z) M0: Synced the 13 Go master `pkg/planner/**/testdata/*` delta fixtures under `rust/testport/go_master_planner_testdata/` with `MANIFEST.json`, and added automated audit script `rust/scripts/go-planner-test-audit.py`, `go-planner-test-audit.dispositions.json`, and `go-planner-test-audit.baseline` ratchet (initial baseline: 831 unported tests / 267 matched including crate-internal `tests_*.rs` and `*_tests.rs` suites; 37 unloaded golden `*_out.json` files, 229 uncovered suites, 2,824 uncovered cases; 13 unenrolled planner integration topics; 284 unported benchmarks).
-- [ ] M1: Build shared optimizer test infrastructure (`tidb_session::testkit::testdata::TestData`, `TestKit::run_test_under_cascades[_with_domain]`, `TestKit::load_table_stats_from_json` + DDL/stats flush helpers, `tidb_planner::stringer::{to_string, fd_to_string}`, `tidb_planner::test_support::{build_logical_plan_for_test, logical_optimize_for_test}`, and missing non-masking planner failpoints).
+- [x] (2026-12-05 12:33Z) M1: Built shared optimizer test infrastructure — new workspace crate `tidb-testdata` (`TestData::{load_suite, load_planner_suite}`, `resolve_planner_fixture`, `strip_json_comments`, `on_record`, `convert_rows_to_strings`, `cascades_mode_enabled`), `tidb_planner::stringer` (`to_string_logical`, `to_string_physical`, `fd_to_string`) and `tidb_planner::test_support` (`LogicalTestRunner`, `build_logical_plan_for_test`, `logical_optimize_for_test`), `tidb_session::testkit` helpers (`run_test_under_cascades[_with_tiflash]`, `load_table_stats_from_{json,zip}`, `handle_next_ddl_event_with_txn`, `flush_stats_delta_and_update`, `set_stats_lease_for_test`, `must_query_plan_tree`), refactored 3 existing ad-hoc JSON loaders onto `tidb-testdata`, and wired all 6 missing non-masking planner failpoints (`go-failpoint-audit` baseline tightened 119 -> 114).
 - [ ] M2: Complete pure IR, operator, rule, property, `funcdep`, `fixcontrol`, `joinorder`, and utility unit suites (28 Go files; 107 real tests: 45 matched, 62 remaining; 2 golden JSONs / 15 cases).
 - [ ] M3: Complete cardinality, statistics loading, cost model v2, and CBO suites (14 Go files; 107 real tests: 41 matched, 66 remaining; 5 golden JSONs / 367 cases).
 - [ ] M4: Complete `pkg/planner/core` root unit/integration tests, `issuetest`, and `core/tests/*` suites (45 Go files; 266 real tests: 57 matched, 209 remaining; 2 golden JSONs / 423 cases including `plan_suite_unexported_{in,out}.json`).
@@ -58,6 +58,11 @@ Concretely, a contributor or CI pipeline running from `rust/` will be able to:
 - Observation: `pkg/planner/core/casetest/planstats/plan_stats_test.go` enables failpoint paths `github.com/pingcap/tidb/pkg/planner/core/assertSyncWaitFailed` and `github.com/pingcap/executor/assertSyncStatsFailed`, whereas Go's production inject site lives at `pkg/planner/core/rule/rule_collect_plan_stats.go:348` (already ported at `rust/crates/tidb-planner-core-rule/src/rule_collect_plan_stats.rs:134`).
   Evidence: Verified by grepping `failpoint.Inject` across `pingcap/tidb/pkg/planner` and `failpoint.Enable` in `plan_stats_test.go`.
 
+- Observation: `github.com/pingcap/tidb/pkg/statistics/mockQueryBytesMaxUint64` is already ported in `rust/crates/tidb-stats/src/cmsketch.rs:408`, and `tidb-topsql::mock_high_cpu_load` already exists in leaf crate `tidb-topsql`. Of the 6 newly wired non-masking planner failpoints, 5 exist in the repo's Go snapshot (dropping `go-failpoint-audit` missing count from 119 to 114) and `afterCheckSchemaReadOnlyWithoutMDL` is Go-master-only.
+  Evidence: `python3 -I rust/scripts/go-failpoint-audit.py --check` (`114 missing of 858, none above baseline`).
+- Observation: `go-port-census.py` ratchets `StmtContextData` fields (`6.stmt_context_fields = 301`), so passing the original SQL text into `optimize.rs` for `checkOptimizeCountOne` without regressing the census is cleanly handled via a scoped thread-local `CurrentOriginalSqlGuard` entered by `Session::run`.
+  Evidence: `python3 -I rust/scripts/go-port-census.py --check` (`6.stmt_context_fields: 301`, zero regressions).
+
 ## Decision Log
 
 - Decision: Target Go TiDB `master` (`pingcap/tidb` @ `86e528b330bf`, 2026-12-05) as the authoritative test inventory, rather than stopping at `ngaut/tidb`'s July 2026 merge-base (`b94006d3abf`).
@@ -87,6 +92,13 @@ Concretely, a contributor or CI pipeline running from `rust/` will be able to:
 - Decision: Never approximate or weaken a golden expectation to force a Rust test green. When a ported Go test exposes a real optimizer bug or divergence against Go master, fix the owning Rust planner/expression/session code first, cite the Go source/commit in the fix, and verify the ported test fails before the fix and passes after it.
   Rationale: Required by `AGENTS.md` Non-negotiable #1, #2, #5 and `rust/README.md` ("Unsupported behavior fails before mutation; it is never approximated with a locally convenient rule to make a golden pass").
   Date/Author: 2026-12-05 / Antigravity review
+
+- Decision: Expose the shared `TestData` JSON harness as a dedicated lightweight workspace crate `rust/crates/tidb-testdata` rather than inside `tidb-session::testkit`.
+  Rationale: Both `tidb-planner` (for `plan_suite_unexported`, `coretestsdk` unit tests) and `tidb-session` (for SQL integration suites) plus `tidb-planner-cardinality` and `tidb-fixcontrol` need `TestData` without creating a circular dependency on `tidb-session`.
+  Date/Author: 2026-12-05 / Antigravity
+- Decision: Add `tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }` to `tidb-planner`'s `[dev-dependencies]` and extract `stats.zip` entries in memory via `unzip -p`.
+  Rationale: Unifies Cargo's feature graph between `tidb-planner` and `tidb-session` tests (preventing double compilation of workspace crates) and avoids temp-file races when multiple nextest processes read `stats.zip`.
+  Date/Author: 2026-12-05 / Antigravity
 
 ## Outcomes & Retrospective
 

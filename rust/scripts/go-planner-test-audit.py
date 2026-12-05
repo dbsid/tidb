@@ -269,7 +269,7 @@ def audit_golden_jsons(go_root, rust_texts):
     covered_cases = 0
     unloaded = []
 
-    loader_tokens = ("include_str!", "read_to_string", "File::open", "load_suite", "from_strs")
+    loader_tokens = ("include_str!", "read_to_string", "File::open", "load_suite", "from_strs", "load_planner_suite")
     for out_json in sorted((go_root / "pkg" / "planner").rglob("*_out.json")):
         total_files += 1
         rel = str(out_json.relative_to(go_root))
