@@ -101,8 +101,8 @@ type globalStatsMerger struct {
 	tableInfo           map[int64]*model.TableInfo
 	// key is partition id and histID
 	skipPartition map[partitionItemID]struct{}
-	// histMeta caches per-(partition, histID) metadata fetched in prepare().
-	histMeta map[[2]int64]storage.PartitionHistMeta
+	// hasCMSketch records which (partition, histID) pairs have a non-NULL cm_sketch.
+	hasCMSketch map[[2]int64]struct{}
 	// sketchNotNull saves NotNullRows of each partition's sketch, for the histIDs that
 	// have a sampled sketch. A partition needs it if its TopN and histogram are empty,
 	// but those load after the sketch is gone.
@@ -190,7 +190,7 @@ func (a *globalStatsMerger) prepare(sctx sessionctx.Context, isIndex bool) (err 
 	a.globalStats.Count = totalCount
 	a.globalStats.ModifyCount = totalModifyCount
 
-	hasAnyHist, histMeta, err := storage.PartitionHistMetaBatch(
+	presence, err := storage.PartitionHistPresenceBatch(
 		util.StatsCtx,
 		sctx,
 		a.partitionIDs,
@@ -199,10 +199,10 @@ func (a *globalStatsMerger) prepare(sctx sessionctx.Context, isIndex bool) (err 
 	if err != nil {
 		return err
 	}
-	a.histMeta = histMeta
+	a.hasCMSketch = presence.HasCMSketch
 
 	for _, partitionID := range a.partitionIDs {
-		if _, ok := hasAnyHist[partitionID]; !ok {
+		if _, ok := presence.HasAny[partitionID]; !ok {
 			// no idx so idx = 0
 			if err := a.dealWithSkipPartition(partitionID, isIndex, 0, types.ErrPartitionStatsMissing); err != nil {
 				return err
@@ -210,7 +210,7 @@ func (a *globalStatsMerger) prepare(sctx sessionctx.Context, isIndex bool) (err 
 			continue
 		}
 		for idx, hist := range a.histIDs {
-			if _, ok := histMeta[[2]int64{partitionID, hist}]; !ok {
+			if _, ok := presence.Existing[[2]int64{partitionID, hist}]; !ok {
 				if err := a.dealWithSkipPartition(partitionID, isIndex, idx, types.ErrPartitionColumnStatsMissing); err != nil {
 					return err
 				}
@@ -383,6 +383,8 @@ func (a *globalStatsMerger) MergePartitionStats2GlobalStats(
 	)
 }
 
+var errCPUWorkerExited = stderrors.New("cpuWorker exited")
+
 func (a *globalStatsMerger) loadFmsketch(sctx sessionctx.Context, isIndex bool) error {
 	statslogutil.StatsLogger().Info("global stats load: fmsketch",
 		zap.String("table", a.globalTableInfo.Name.L),
@@ -418,23 +420,29 @@ func (a *globalStatsMerger) loadFmsketch(sctx sessionctx.Context, isIndex bool) 
 			return nil
 		default:
 		}
-		// load fmsketch from tikv in batch
-		fmByPart, err := storage.FMSketchBatchFromStorage(sctx, activePartIDs, int64(toSQLIndex(isIndex)), histID)
+		// Stream fmsketch from TiKV in bounded chunks to cap peak memory.
+		err := storage.FMSketchBatchFromStorage(sctx, activePartIDs, int64(toSQLIndex(isIndex)), histID,
+			func(chunkPartIDs []int64, fmByPart map[int64]*statistics.FMSketch) error {
+				for _, partitionID := range chunkPartIDs {
+					fmsketch := fmByPart[partitionID]
+					notNull[partitionID] = fmsketch.NotNullRows()
+					sampled = sampled || fmsketch.Sampled()
+					select {
+					case a.fmsketch <- mergeItem[*statistics.FMSketch]{
+						fmsketch, i,
+					}:
+					case <-a.cpuWorkerExitChan:
+						statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
+						return errCPUWorkerExited
+					}
+				}
+				return nil
+			})
+		if stderrors.Is(err, errCPUWorkerExited) {
+			return nil
+		}
 		if err != nil {
 			return err
-		}
-		for _, partitionID := range activePartIDs {
-			fmsketch := fmByPart[partitionID]
-			notNull[partitionID] = fmsketch.NotNullRows()
-			sampled = sampled || fmsketch.Sampled()
-			select {
-			case a.fmsketch <- mergeItem[*statistics.FMSketch]{
-				fmsketch, i,
-			}:
-			case <-a.cpuWorkerExitChan:
-				statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
-				return nil
-			}
 		}
 		if sampled {
 			for partitionID, rows := range notNull {
@@ -454,23 +462,38 @@ func (a *globalStatsMerger) loadCMsketch(sctx sessionctx.Context, isIndex bool) 
 		zap.Int("histIDs", a.globalStats.Num),
 		zap.Int("partitions", len(a.partitionIDs)),
 		zap.String("reads", "mysql.stats_histograms"))
-	if a.globalStats.Num == 0 || len(a.partitionIDs) == 0 {
+	if a.globalStats.Num == 0 || len(a.partitionIDs) == 0 || len(a.hasCMSketch) == 0 {
 		return nil
 	}
-	hasActive := false
+	// Collect only active partitions and requested histIDs that actually have a
+	// non-NULL cm_sketch so analyze v2 does zero queries and analyze v1 never
+	// fetches unrequested or skipped columns/indexes.
+	histIdxByID := make(map[int64]int, a.globalStats.Num)
+	activeHistSet := make(map[int64]struct{})
+	activePartSet := make(map[int64]struct{})
+	activeHistIDs := make([]int64, 0, a.globalStats.Num)
+	activePartIDs := make([]int64, 0, len(a.partitionIDs))
 	for i := range a.globalStats.Num {
 		histID := a.histIDs[i]
+		histIdxByID[histID] = i
 		for _, partitionID := range a.partitionIDs {
-			if _, ok := a.skipPartition[partitionItemID{histID: histID, partitionID: partitionID}]; !ok {
-				hasActive = true
-				break
+			if _, skip := a.skipPartition[partitionItemID{histID: histID, partitionID: partitionID}]; skip {
+				continue
+			}
+			if _, hasCM := a.hasCMSketch[[2]int64{partitionID, histID}]; !hasCM {
+				continue
+			}
+			if _, seen := activeHistSet[histID]; !seen {
+				activeHistSet[histID] = struct{}{}
+				activeHistIDs = append(activeHistIDs, histID)
+			}
+			if _, seen := activePartSet[partitionID]; !seen {
+				activePartSet[partitionID] = struct{}{}
+				activePartIDs = append(activePartIDs, partitionID)
 			}
 		}
-		if hasActive {
-			break
-		}
 	}
-	if !hasActive {
+	if len(activeHistIDs) == 0 || len(activePartIDs) == 0 {
 		return nil
 	}
 	select {
@@ -479,32 +502,34 @@ func (a *globalStatsMerger) loadCMsketch(sctx sessionctx.Context, isIndex bool) 
 		return nil
 	default:
 	}
-	cmsByKey, err := storage.CMSketchBatchFromStorage(sctx, a.partitionIDs, toSQLIndex(isIndex))
-	if err != nil {
-		return err
-	}
-	for i := range a.globalStats.Num {
-		histID := a.histIDs[i]
-		for _, partitionID := range a.partitionIDs {
-			_, ok := a.skipPartition[partitionItemID{
-				histID:      histID,
-				partitionID: partitionID,
-			}]
-			if ok {
-				continue
+	err := storage.CMSketchBatchFromStorage(sctx, activePartIDs, toSQLIndex(isIndex), activeHistIDs,
+		func(chunkPartIDs []int64, cmsByKey map[[2]int64]*statistics.CMSketch) error {
+			for _, histID := range activeHistIDs {
+				idx := histIdxByID[histID]
+				for _, partitionID := range chunkPartIDs {
+					if _, skip := a.skipPartition[partitionItemID{histID: histID, partitionID: partitionID}]; skip {
+						continue
+					}
+					cmsketch := cmsByKey[[2]int64{partitionID, histID}]
+					if cmsketch == nil {
+						continue
+					}
+					select {
+					case a.cmsketch <- mergeItem[*statistics.CMSketch]{
+						cmsketch, idx,
+					}:
+					case <-a.cpuWorkerExitChan:
+						statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
+						return errCPUWorkerExited
+					}
+				}
 			}
-			cmsketch := cmsByKey[[2]int64{partitionID, histID}]
-			select {
-			case a.cmsketch <- mergeItem[*statistics.CMSketch]{
-				cmsketch, i,
-			}:
-			case <-a.cpuWorkerExitChan:
-				statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
-				return nil
-			}
-		}
+			return nil
+		})
+	if stderrors.Is(err, errCPUWorkerExited) {
+		return nil
 	}
-	return nil
+	return err
 }
 
 func (a *globalStatsMerger) loadHistogramAndTopN(sctx sessionctx.Context, tableInfo *model.TableInfo, isIndex bool) error {
@@ -546,7 +571,7 @@ func (a *globalStatsMerger) loadHistogramAndTopN(sctx sessionctx.Context, tableI
 			return nil
 		default:
 		}
-		histsByPart, err := storage.LoadHistogramsBatch(sctx, activePartIDs, sqlIsIndex, histID, tableInfo, a.histMeta)
+		histsByPart, err := storage.LoadHistogramsBatch(sctx, activePartIDs, sqlIsIndex, histID, tableInfo)
 		if err != nil {
 			return err
 		}
