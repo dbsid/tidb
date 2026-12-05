@@ -186,6 +186,18 @@ pub fn write_connection_result_set_to_sink<S: ResultSetSource, W: ResultSetSink>
     }
 }
 
+/// Converted result-column metadata retained across compatible executions of a
+/// connection-owned prepared statement (Go `PlanCacheStmt.PointGet.ColumnInfos`
+/// and `tidbResultSet.Columns`).
+#[derive(Clone, Debug)]
+pub struct CachedPreparedColumns {
+    plan_id: u64,
+    schema_version: u64,
+    current_db: String,
+    field_types: Vec<tidb_datatype::FieldType>,
+    columns: std::sync::Arc<[tidb_server_internal_column::ColumnInfo]>,
+}
+
 /// Streams one prepared signed-`BIGINT` result using MySQL binary rows and
 /// preserves the ordinary connection-owned finish/close lifecycle.
 pub fn write_connection_binary_result_set_to_sink<S: ResultSetSource, W: ResultSetSink>(
@@ -194,9 +206,25 @@ pub fn write_connection_binary_result_set_to_sink<S: ResultSetSource, W: ResultS
     options: ResultSetOptions,
     batch_size: usize,
 ) -> Result<ResultSetWriteOutcome, ResultSetWriteError> {
+    write_connection_binary_result_set_with_column_cache(source, sink, options, batch_size, None)
+}
+
+/// Streams a binary prepared result while reusing converted column metadata
+/// across compatible executions of the same prepared plan-cache entry.
+pub fn write_connection_binary_result_set_with_column_cache<
+    S: ResultSetSource,
+    W: ResultSetSink,
+>(
+    source: &mut S,
+    sink: &mut W,
+    options: ResultSetOptions,
+    batch_size: usize,
+    column_cache: Option<&mut Option<CachedPreparedColumns>>,
+) -> Result<ResultSetWriteOutcome, ResultSetWriteError> {
     let started = std::time::Instant::now();
     let mut timed = tidb_session::domain::resultset_source::PullTimedResultSetSource::new(source);
-    let result = write_binary_result_set_tracked(&mut timed, sink, options, batch_size);
+    let result =
+        write_binary_result_set_tracked(&mut timed, sink, options, batch_size, column_cache);
     let pulled = timed.pulled();
     let column_count = timed.column_count();
     source.add_write_sql_resp_duration(started.elapsed().saturating_sub(pulled));
@@ -232,11 +260,12 @@ struct BinaryTrackedError {
     finish_attempted: bool,
 }
 
-fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
-    source: &mut S,
+fn write_binary_result_set_tracked<S: ResultSetSource + ?Sized, W: ResultSetSink>(
+    source: &mut tidb_session::domain::resultset_source::PullTimedResultSetSource<'_, S>,
     sink: &mut W,
     options: ResultSetOptions,
     batch_size: usize,
+    column_cache: Option<&mut Option<CachedPreparedColumns>>,
 ) -> Result<ResultSetWriteOutcome, BinaryTrackedError> {
     let mut chunk = source.new_write_chunk();
     let mut batch = if let Some(chunk) = &mut chunk {
@@ -252,15 +281,12 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
         },
         finish_attempted: false,
     })?;
-    let columns = source
-        .fields()
-        .map(|fields| crate::column_convert::convert_column_infos(&fields))
-        .map_err(|message| binary_failure(message, sink, false))?;
+    let columns = resolve_binary_columns(source, sink, column_cache)?;
     let mut options = options;
     if let Some(status) = source.statement_status() {
         crate::resultset_writer::apply_statement_status(&status, &mut options);
     }
-    let mut stream = BinaryResultSetStream::new(columns, options)
+    let mut stream = BinaryResultSetStream::from_shared(columns, options)
         .map_err(|error| binary_failure(error.to_string(), sink, false))?;
     if chunk.is_some() {
         stream
@@ -355,6 +381,66 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
         rows_written,
         packets_written: sink.packets_written(),
     })
+}
+
+/// Go `tidbResultSet.Columns`: reuses converted `ColumnInfo` descriptors on
+/// compatible warm prepared plan-cache hits, invalidating whenever the cached
+/// plan entry, schema version, database, or resolved field types change.
+fn resolve_binary_columns<S: ResultSetSource + ?Sized, W: ResultSetSink>(
+    source: &mut tidb_session::domain::resultset_source::PullTimedResultSetSource<'_, S>,
+    sink: &W,
+    column_cache: Option<&mut Option<CachedPreparedColumns>>,
+) -> Result<std::sync::Arc<[tidb_server_internal_column::ColumnInfo]>, BinaryTrackedError> {
+    let Some(slot) = column_cache else {
+        return convert_live_columns(source, sink);
+    };
+    let Some((plan_id, schema_version)) = source.prepared_column_cache_key() else {
+        *slot = None;
+        return convert_live_columns(source, sink);
+    };
+    let hit = {
+        let current_db = source.result_current_db();
+        let live_types = source.field_types();
+        if !live_types.is_empty() {
+            slot.as_ref().and_then(|cached| {
+                (cached.plan_id == plan_id
+                    && cached.schema_version == schema_version
+                    && cached.current_db == current_db
+                    && cached.field_types.as_slice() == live_types)
+                    .then(|| std::sync::Arc::clone(&cached.columns))
+            })
+        } else {
+            None
+        }
+    };
+    if let Some(reused) = hit {
+        source.note_column_count(reused.len());
+        return Ok(reused);
+    }
+    let converted = convert_live_columns(source, sink)?;
+    let live_types = source.field_types();
+    if !live_types.is_empty() && converted.len() == live_types.len() {
+        *slot = Some(CachedPreparedColumns {
+            plan_id,
+            schema_version,
+            current_db: source.result_current_db().to_owned(),
+            field_types: live_types.to_vec(),
+            columns: std::sync::Arc::clone(&converted),
+        });
+    } else {
+        *slot = None;
+    }
+    Ok(converted)
+}
+
+fn convert_live_columns<S: ResultSetSource + ?Sized, W: ResultSetSink>(
+    source: &mut tidb_session::domain::resultset_source::PullTimedResultSetSource<'_, S>,
+    sink: &W,
+) -> Result<std::sync::Arc<[tidb_server_internal_column::ColumnInfo]>, BinaryTrackedError> {
+    source
+        .fields()
+        .map(|fields| std::sync::Arc::from(crate::column_convert::convert_column_infos(&fields)))
+        .map_err(|message| binary_failure(message, sink, false))
 }
 
 fn binary_failure<W: ResultSetSink>(

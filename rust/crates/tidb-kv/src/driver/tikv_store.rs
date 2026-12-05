@@ -434,6 +434,22 @@ impl<PdC: PdClient> TikvStore<PdC> {
         )
     }
 
+    /// Drive an eligible point-Get or DAG read on the SQL connection's thread
+    /// when called from its service loop, preserving the statement's tracing
+    /// span and falling back to [`Self::block_on`] on other threads.
+    pub fn block_on_connection_read<F>(&self, operation: F) -> F::Output
+    where
+        F: std::future::Future + Send,
+        F::Output: Send,
+    {
+        let span = tidb_tracing::current_span();
+        let operation = crate::rpc::trace::with_span_ctx(span, operation);
+        match tikv_client::connection_thread::try_block_on(self.runtime.handle(), operation) {
+            Ok(output) => output,
+            Err(operation) => block_on_runtime(&self.runtime, operation),
+        }
+    }
+
     /// client-go `KVStore.CheckVisibility`.
     pub fn check_visibility(&self, start_ts: u64) -> Result<(), tikv_client::Error> {
         self.store.check_visibility(start_ts)

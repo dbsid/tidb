@@ -139,7 +139,7 @@ impl TableCommon {
     /// already maps to in the transaction, through the temporary index's
     /// history for a temporary key.
     pub(crate) fn fetch_duplicated_handle(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         key: &[u8],
     ) -> Result<Option<TableHandle>, KvTableError> {
@@ -220,7 +220,7 @@ impl TableCommon {
     /// state), and a temporary key carries a history element.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_nonpublic_index_entries(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         index: &NonPublicIndex,
         row: &[Datum],
@@ -356,7 +356,7 @@ impl TableCommon {
     /// runs, #52914) and the temporary index records a delete element; no
     /// assertion, because a non-public entry need not exist.
     pub(crate) fn remove_nonpublic_index_entries(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         index: &NonPublicIndex,
         row: &[Datum],
@@ -429,7 +429,7 @@ impl TableCommon {
     /// every writable one files the new.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rebuild_update_record_indices(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         indexes: &[NonPublicIndex],
         old_row: &[Datum],

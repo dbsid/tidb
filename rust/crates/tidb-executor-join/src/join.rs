@@ -424,6 +424,9 @@ struct MergeSide {
     group_len: usize,
     /// Go MergeJoinTable.filtersSelected, evaluated once per outer input chunk.
     selected: Vec<bool>,
+    /// Result of an initial concurrent first-chunk prefetch, consumed once on
+    /// the first group fetch in exact inner-then-outer order.
+    prefetched: Option<Result<(), ExecError>>,
 }
 
 impl MergeSide {
@@ -447,6 +450,7 @@ impl MergeSide {
             group_end: 0,
             group_len: 0,
             selected: Vec::new(),
+            prefetched: None,
         }
     }
 }
@@ -860,10 +864,16 @@ fn build_outer_task<C: Columns>(
     if !outer_filter.is_empty() {
         outer.outer_match = (0..outer.rows.num_chunks())
             .map(|chk_idx| {
-                let chunk = outer.rows.get_chunk(chk_idx);
+                let chunk = outer.rows.get_chunk_mut(chk_idx);
                 let selected = Vec::with_capacity(chunk.num_rows());
-                tidb_expr::evaluator::vectorized_filter(ctx, vectorized, outer_filter, chunk, selected)
-                    .map_err(ExecError::Eval)
+                tidb_expr::evaluator::vectorized_filter_in_place(
+                    ctx,
+                    vectorized,
+                    outer_filter,
+                    chunk,
+                    selected,
+                )
+                .map_err(ExecError::Eval)
             })
             .collect::<Result<_, _>>()?;
     }
@@ -2295,7 +2305,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             if side.done {
                 return Ok(());
             }
-            let result = child.next(&mut side.chunk);
+            let result = match side.prefetched.take() {
+                Some(prefetched) => prefetched,
+                None => child.next(&mut side.chunk),
+            };
             let current_bytes = side.chunk.memory_usage();
             tracker.consume(current_bytes - side.chunk_bytes)?;
             side.chunk_bytes = current_bytes;
@@ -2342,7 +2355,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                     group.retain_child(side, tracker)?;
                     memory.check().map_err(ExecError::from)?;
                 }
-                let result = child.next(&mut side.chunk);
+                let result = match side.prefetched.take() {
+                    Some(prefetched) => prefetched,
+                    None => child.next(&mut side.chunk),
+                };
                 let current_bytes = side.chunk.memory_usage();
                 tracker.consume(current_bytes - side.chunk_bytes)?;
                 side.chunk_bytes = current_bytes;
@@ -2611,9 +2627,75 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                     .fallback_old_and_set_new_action(Arc::clone(&action));
                 self.registered_action = Some(action);
             }
-            let left = MergeSide::new(self.left_exec().new_chunk(), &left_keys, &left_types);
-            let right = MergeSide::new(self.right_exec().new_chunk(), &right_keys, &right_types);
+            let mut left = MergeSide::new(self.left_exec().new_chunk(), &left_keys, &left_types);
+            let mut right = MergeSide::new(self.right_exec().new_chunk(), &right_keys, &right_types);
             let input_bytes = left.chunk_bytes + right.chunk_bytes;
+            self.tracker.consume(input_bytes)?;
+            self.memory.check().map_err(ExecError::from)?;
+            // Overlap the first chunk read of both children (e.g. MergeJoin over
+            // two PointGets), while preserving inner-then-outer error and memory
+            // accounting order via `MergeSide::prefetched`.
+            if let Some(right_child) = self.right.take() {
+                struct PrefetchGuard {
+                    payload: Option<(Box<dyn Executor>, Chunk)>,
+                    tx: std::sync::mpsc::SyncSender<(
+                        Box<dyn Executor>,
+                        Chunk,
+                        Option<std::thread::Result<Result<(), ExecError>>>,
+                    )>,
+                }
+                impl Drop for PrefetchGuard {
+                    fn drop(&mut self) {
+                        if let Some((child, chunk)) = self.payload.take() {
+                            let _ = self.tx.send((child, chunk, None));
+                        }
+                    }
+                }
+                let right_chunk = std::mem::replace(&mut right.chunk, Chunk::new_empty_chunk(&[]));
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let mut guard = PrefetchGuard {
+                    payload: Some((right_child, right_chunk)),
+                    tx,
+                };
+                let spawned = tidb_goruntime::goroutine::go(
+                    tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+                        if let Some((mut child, mut chunk)) = guard.payload.take() {
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || child.next(&mut chunk),
+                            ));
+                            let _ = guard.tx.send((child, chunk, Some(res)));
+                        }
+                    }),
+                );
+                let left_outcome = if spawned.is_ok() {
+                    Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.left
+                            .as_deref_mut()
+                            .ok_or_else(|| ExecError::internal("merge join has no left child"))
+                            .and_then(|left_child| left_child.next(&mut left.chunk))
+                    })))
+                } else {
+                    None
+                };
+                let (right_child, right_chunk, right_outcome) = rx
+                    .recv()
+                    .expect("merge join prefetch guard always returns right child");
+                self.right = Some(right_child);
+                right.chunk = right_chunk;
+                if let Some(left_outcome) = left_outcome {
+                    match (left_outcome, right_outcome) {
+                        (Ok(left_res), Some(Ok(right_res))) => {
+                            left.prefetched = Some(left_res);
+                            right.prefetched = Some(right_res);
+                        }
+                        (Err(payload), _) => std::panic::resume_unwind(payload),
+                        (_, Some(Err(payload))) => std::panic::resume_unwind(payload),
+                        (Ok(left_res), None) => {
+                            left.prefetched = Some(left_res);
+                        }
+                    }
+                }
+            }
             self.merge_state = Some(MergeState {
                 left,
                 right,
@@ -2621,8 +2703,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 inner_group: Some(inner_group),
                 pending: None,
             });
-            self.tracker.consume(input_bytes)?;
-            self.memory.check().map_err(ExecError::from)?;
         }
         let tracker = Arc::clone(&self.tracker);
         let memory = self.memory.clone();

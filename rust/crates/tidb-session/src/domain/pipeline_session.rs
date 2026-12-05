@@ -111,21 +111,31 @@ pub fn result_set_fields(
     if output_names.len() != columns.len() {
         return select_fields(columns);
     }
-    let schema = columns
-        .iter()
-        .map(|(_, field_type)| result_field_type(field_type))
-        .collect::<Vec<_>>();
-    col_names_to_result_fields(&schema, output_names, current_db)
-        .iter()
-        .zip(columns)
-        .map(|(field, (name, _))| {
+    let mut fields = Vec::with_capacity(columns.len());
+    for ((display_name, field_type), name) in columns.iter().zip(output_names) {
+        let schema = if name.database.lower.is_empty() && !name.table.lower.is_empty() {
+            current_db.to_owned()
+        } else {
+            name.database.original.clone()
+        };
+        let (org_name, empty_org_name) = if name.original_column.lower.is_empty() {
+            (name.column.original.clone(), true)
+        } else {
+            (name.original_column.original.clone(), false)
+        };
+        fields.push(ResultFieldMetadata {
+            schema,
+            table: name.table.original.clone(),
+            org_table: name.original_table.original.clone(),
             // The display name is the one the executor resolved for the
             // result, which the integration results pin.
-            let mut field = field.as_result_field();
-            name.clone_into(&mut field.name);
-            field
-        })
-        .collect()
+            name: display_name.clone(),
+            org_name,
+            empty_org_name,
+            field_type: result_field_type(field_type),
+        });
+    }
+    fields
 }
 
 fn result_field_type(field_type: &FieldType) -> ResultFieldTypeMetadata {
@@ -219,6 +229,14 @@ impl ResultSetSource for PreparedRecordSet<'_> {
             self.state.columns(),
             self.state.output_names(),
         ))
+    }
+
+    fn prepared_column_cache_key(&self) -> Option<(u64, u64)> {
+        self.state.prepared_column_cache_key()
+    }
+
+    fn result_current_db(&self) -> &str {
+        self.state.output_names().1
     }
 
     fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {

@@ -186,8 +186,8 @@ impl RowCount {
 /// remain deferred.
 #[derive(Clone)]
 pub struct ExecutorMeta {
-    schema: Schema,
-    ret_field_types: Vec<FieldType>,
+    schema: Arc<Schema>,
+    ret_field_types: Arc<[FieldType]>,
     id: i64,
     init_cap: usize,
     max_chunk_size: usize,
@@ -219,7 +219,7 @@ impl ExecutorMeta {
     /// unconditionally, so a nil there is already a bug at this point.
     #[must_use]
     pub fn new(schema: Schema, id: i64, init_cap: usize, max_chunk_size: usize) -> Self {
-        let ret_field_types = schema
+        let ret_field_types: Arc<[FieldType]> = schema
             .columns
             .iter()
             .map(|c| {
@@ -227,7 +227,28 @@ impl ExecutorMeta {
                     .clone()
                     .expect("executor schema column must have a result type")
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
+        ExecutorMeta {
+            schema: Arc::new(schema),
+            ret_field_types,
+            id,
+            init_cap,
+            max_chunk_size,
+            alloc_pool: None,
+        }
+    }
+
+    /// Constructs `ExecutorMeta` from pre-shared schema and field-type handles
+    /// without deep-cloning `Schema` or `FieldType`s.
+    #[must_use]
+    pub fn new_shared(
+        schema: Arc<Schema>,
+        ret_field_types: Arc<[FieldType]>,
+        id: i64,
+        init_cap: usize,
+        max_chunk_size: usize,
+    ) -> Self {
         ExecutorMeta {
             schema,
             ret_field_types,
@@ -236,6 +257,18 @@ impl ExecutorMeta {
             max_chunk_size,
             alloc_pool: None,
         }
+    }
+
+    /// Returns the shared schema handle.
+    #[must_use]
+    pub fn schema_shared(&self) -> &Arc<Schema> {
+        &self.schema
+    }
+
+    /// Returns the shared result field types handle.
+    #[must_use]
+    pub fn ret_field_types_shared(&self) -> &Arc<[FieldType]> {
+        &self.ret_field_types
     }
 
     /// Go `newExecutorChunkAllocator`'s `AllocPool: vars.GetChunkAllocator()`.

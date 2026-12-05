@@ -40,6 +40,7 @@ impl Session {
     ) {
         self.plan_cache_rebuild.clear();
         self.plan_cache_invalidation = owner;
+        self.plan_cache_config_stamp.set(None);
     }
 
     /// Install the hosting cluster's persisted InfoSchema version on the
@@ -64,12 +65,16 @@ impl Session {
         dml: Option<&tidb_executor::PlanCacheStmt>,
     ) {
         if !self.vars.enable_prepared_plan_cache()
-            || self.session_bool("tidb_ignore_prepared_cache_close_stmt", false)
+            || self.vars.system_bool_at({
+                static IDX: tidb_variable::StaticSysVarIndex =
+                    tidb_variable::StaticSysVarIndex::new("tidb_ignore_prepared_cache_close_stmt");
+                IDX.get()
+            }, false)
         {
             return;
         }
         self.configure_session_plan_cache();
-        let Some(environment) = self.prepared_plan_cache_environment_for_binding(None).map(std::sync::Arc::new) else {
+        let Some(environment) = self.prepared_plan_cache_environment_for_binding(None) else {
             return;
         };
         let Ok(catalog) = self.lock_catalog() else {
@@ -84,22 +89,28 @@ impl Session {
     }
 
     pub(crate) fn configure_session_plan_cache(&self) {
-        if !self.vars.enable_prepared_plan_cache()
-            && !self.session_bool("tidb_enable_non_prepared_plan_cache", false)
-        {
+        let enabled = self.vars.enable_instance_plan_cache();
+        let epoch = self.plan_cache_invalidation.epoch();
+        let stamp = (self.vars.generation(), epoch, enabled);
+        if self.plan_cache_config_stamp.get() == Some(stamp) {
             return;
         }
-        let enabled = self
-            .vars
-            .get_global("tidb_enable_instance_plan_cache")
-            .is_ok_and(|value| value == "ON" || value == "1");
+        if !self.vars.enable_prepared_plan_cache()
+            && !self.vars.system_bool_at({
+                static IDX: tidb_variable::StaticSysVarIndex =
+                    tidb_variable::StaticSysVarIndex::new("tidb_enable_non_prepared_plan_cache");
+                IDX.get()
+            }, false)
+        {
+            self.plan_cache_config_stamp.set(Some(stamp));
+            return;
+        }
         self.plan_cache_rebuild
             .select_instance(&self.plan_cache_invalidation, enabled);
-        let epoch = self.plan_cache_invalidation.epoch();
-        let monitor = self.session_bool("tidb_enable_prepared_plan_cache_memory_monitor", true);
-        let guard = self
-            .vars
-            .system_value("tidb_prepared_plan_cache_memory_guard_ratio")
+        static IDX_MONITOR: tidb_variable::StaticSysVarIndex =
+            tidb_variable::StaticSysVarIndex::new("tidb_enable_prepared_plan_cache_memory_monitor");
+        let monitor = self.vars.system_bool_at(IDX_MONITOR.get(), true);
+        let guard = sys_var_value!(self.vars, "tidb_prepared_plan_cache_memory_guard_ratio")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_PREP_PLAN_CACHE_MEMORY_GUARD_RATIO);
@@ -109,6 +120,7 @@ impl Session {
             epoch,
             guard,
         );
+        self.plan_cache_config_stamp.set(Some(stamp));
     }
 
     pub(crate) fn flush_session_plan_cache(
@@ -142,8 +154,7 @@ impl Session {
         // field plus warning 1287 and has no readers — the Rust funnel reads
         // nothing it wouldn't. The `unwrap_or(100)` is the defensive default
         // matching `DefTiDBSessionPlanCacheSize`.
-        self.vars
-            .system_value("tidb_session_plan_cache_size")
+        sys_var_value!(self.vars, "tidb_session_plan_cache_size")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(100)

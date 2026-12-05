@@ -95,16 +95,15 @@ pub fn client_span_handler(root: Span) -> ClientSpanHandler {
 /// by value -- this scope, the blocking wrapper, the runtime's `block_on` --
 /// would otherwise hold another copy on the calling thread's stack.
 pub fn with_span_ctx<F: Future>(span: Option<Span>, future: F) -> impl Future<Output = F::Output> {
-    let future = Box::pin(future);
     match span {
         Some(span) => {
             // The client places the tree under each `rpcClient.SendRequest`
             // span itself; the handler only turns details on.
             let details: tikv_client::trace::ExecutionDetailsTraceHandler = Arc::new(|_, _| {});
-            futures::future::Either::Right(tikv_client::trace::with_client_spans(
+            futures::future::Either::Right(Box::pin(tikv_client::trace::with_client_spans(
                 client_span_handler(span),
                 tikv_client::trace::with_trace_exec_details(details, future),
-            ))
+            )))
         }
         None => futures::future::Either::Left(future),
     }
@@ -129,8 +128,11 @@ pub fn build_in_ctx<'a, T: 'a>(
     context: Option<tikv_client::trace::TraceContext>,
     build: impl FnOnce() -> T + 'a,
 ) -> T {
-    if span.is_none() && context.is_none() {
-        return build();
+    if span.is_none() {
+        return match context {
+            Some(context) => tikv_client::trace::with_trace_context_sync(context, build),
+            None => build(),
+        };
     }
     let mut future: std::pin::Pin<Box<dyn Future<Output = T> + 'a>> =
         Box::pin(async move { build() });

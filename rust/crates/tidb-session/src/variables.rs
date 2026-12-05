@@ -220,6 +220,12 @@ impl Session {
     /// connection's `SET RESOURCE GROUP` selection is used.
     #[must_use]
     pub fn statement_resource_group<'a>(&'a self, stmt: &Stmt) -> Cow<'a, str> {
+        let Some(hints) = statement_hints(stmt) else {
+            return Cow::Borrowed(&self.vars.resource_group);
+        };
+        if hints.is_empty() {
+            return Cow::Borrowed(&self.vars.resource_group);
+        }
         let stmt_hints = parse_statement_hints_without_catalog(stmt, &self.vars.current_db);
         if stmt_hints.has_resource_group && self.resource_group_hint_rejection().is_none() {
             // Go `ExecuteStmt`: a hinted group that does not exist falls back
@@ -1003,8 +1009,12 @@ pub(crate) fn parse_statement_hints_without_catalog(
     stmt: &Stmt,
     current_database: &str,
 ) -> tidb_hint::StmtHints {
-    let empty = tidb_ast::HintList::default();
-    let hints = statement_hints(stmt).unwrap_or(&empty);
+    let Some(hints) = statement_hints(stmt) else {
+        return tidb_hint::StmtHints::default();
+    };
+    if hints.is_empty() {
+        return tidb_hint::StmtHints::default();
+    }
     let mut set_var_checker = set_var_hint_checker;
     let mut hypo_index_checker = |_database: &str, _table: &str, _column: &str| {
         Err("hypothetical-index metadata is unavailable in this hint consumer".to_owned())

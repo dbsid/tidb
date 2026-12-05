@@ -71,23 +71,42 @@ pub(crate) fn observe_statement_tables_in<'a>(
     phases: &std::sync::Mutex<StatementPhases>,
     names: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
-    let mut tables = Vec::new();
+    let mut guard = phases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.tables.clear();
     for (db, table) in names {
         if db.is_empty() && table.is_empty() {
             continue;
         }
-        let entry = tidb_stmtsummary::statement_summary::TableEntry {
-            db: db.to_owned(),
-            table: table.to_owned(),
-        };
-        if !tables.contains(&entry) {
-            tables.push(entry);
+        if !guard
+            .tables
+            .iter()
+            .any(|existing| existing.db == db && existing.table == table)
+        {
+            guard.tables.push(tidb_stmtsummary::statement_summary::TableEntry {
+                db: db.to_owned(),
+                table: table.to_owned(),
+            });
         }
     }
-    phases
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .tables = tables;
+}
+
+pub(crate) struct CachedTopProfilingEntry {
+    plan_ptr: usize,
+    sql_digest: [u8; 32],
+    restricted: bool,
+    registered: Arc<std::sync::atomic::AtomicBool>,
+    callback: Arc<dyn Fn() + Send + Sync>,
+}
+
+pub(crate) struct CachedKvTaggerEntry {
+    pub(crate) plan_ptr: usize,
+    pub(crate) sql_digest: Option<[u8; 32]>,
+    pub(crate) keyspace_name: Option<&'static [u8]>,
+    pub(crate) resource_group_tagger: tidb_kv::StatementResourceGroupTagger,
+    pub(crate) tikv_resource_group_tagger: tikv_client::TransactionResourceGroupTagger,
+    pub(crate) pessimistic_lock_resource_group_tagger: tidb_kv::PessimisticLockResourceGroupTagger,
 }
 
 impl Session {
@@ -238,10 +257,7 @@ impl Session {
     pub(crate) fn statement_cop_response_sink(
         &self,
     ) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
-        let collect = self
-            .vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_COLLECT_EXECUTION_INFO)
-            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("ON"));
+        let collect = self.vars.enable_collect_execution_info();
         if !collect {
             return None;
         }
@@ -264,13 +280,14 @@ impl Session {
         let restricted_sql = self.vars.restricted_sql;
         let statement_started = observation.started;
         let ru_details = Arc::clone(&observation.ru_details);
-        let user = self.top_ru_user();
+        let user = if tidb_topsql_state::top_ru_enabled() {
+            self.top_ru_user()
+        } else {
+            String::new()
+        };
         // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`: the
         // process row's `State` is the status the build left.
-        let process = self
-            .process
-            .as_ref()
-            .map(|guard| (guard.registry().clone(), guard.id()));
+        let process = self.cached_statement_state_updater.clone();
         let autocommit = self.is_autocommit();
         let in_trans_after_build = self.server_status_in_trans_after_build();
         Some(Arc::new(move |phase| {
@@ -302,11 +319,11 @@ impl Session {
                     // a physical plan-ready notification. Do not fabricate a
                     // compile duration from work that has already executed.
                     phases.compile_finished = true;
-                    if let Some((registry, id)) = &process {
-                        registry.statement_state(
-                            *id,
-                            &crate::txn::server_status_2_str(in_trans_after_build(), autocommit),
-                        );
+                    if let Some(update_state) = &process {
+                        update_state(crate::txn::server_status_2_str_static(
+                            in_trans_after_build(),
+                            autocommit,
+                        ));
                     }
                 }
             }
@@ -314,6 +331,57 @@ impl Session {
             let Some(plan) = plan.upgrade() else {
                 return;
             };
+            let top_profiling = tidb_topsql_state::top_profiling_enabled();
+            if !top_profiling {
+                use tidb_topsql_stmtstats::StatementObserver as _;
+                let mut stack_buf = [0u8; 32];
+                let stack_len;
+                let heap_fallback;
+                {
+                    let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if plan.is_fast_plan {
+                        return;
+                    }
+                    if let Some(slice) =
+                        tidb_executor::exec_stmt_observation::decode_hex_digest_stack(
+                            &plan.plan_digest,
+                            &mut stack_buf,
+                        )
+                    {
+                        stack_len = slice.len();
+                        heap_fallback = None;
+                    } else {
+                        stack_len = 0;
+                        heap_fallback = Some(plan.plan_digest.clone());
+                    }
+                }
+                if let Some(hex) = heap_fallback {
+                    let plan = tidb_executor::exec_stmt_observation::TopProfilingPlan {
+                        is_fast_plan: false,
+                        normalized_plan: String::new(),
+                        plan_digest: hex,
+                    };
+                    tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
+                        &stats,
+                        &kv_exec_counter,
+                        &normalized,
+                        &digest,
+                        restricted_sql,
+                        phases.sql_registered,
+                        &plan,
+                        &ru_details,
+                        &user,
+                    );
+                } else {
+                    let info = tidb_topsql_stmtstats::ExecBeginInfo::default();
+                    stats.on_execution_begin(
+                        digest.as_bytes(),
+                        &stack_buf[..stack_len],
+                        Some(&info),
+                    );
+                }
+                return;
+            }
             let plan = {
                 let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 tidb_executor::exec_stmt_observation::TopProfilingPlan {
@@ -354,6 +422,17 @@ impl Session {
             return None;
         }
         let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
+        if !original_sql.contains("/*+") {
+            let group_name = &self.vars.resource_group;
+            if manager.get_active_watch_count(group_name) == 0
+                && !manager
+                    .resource_group_ctl
+                    .has_runaway_settings(group_name)
+                    .unwrap_or(false)
+            {
+                return None;
+            }
+        }
         let original_sql = original_sql.to_owned();
         let sql_digest = digest.as_str().to_owned();
         let start_time = chrono::Local::now();
@@ -401,7 +480,21 @@ impl Session {
         // Go `executeStmtImpl`: `sessVars.RUV2Metrics` is the statement ctx's,
         // its bypass decided (`shouldBypass`: no internal source type here),
         // and the parses counted since the last statement move into it.
-        let ruv2_metrics = Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new());
+        // Release any previous statement's observation first so uniquely-owned
+        // per-statement Arc containers can be recycled without heap allocation.
+        self.statement_observation = None;
+        self.current_kv_exec_interceptor = tidb_kv::RpcInterceptorOption::default();
+        let ruv2_metrics = if let Some(reusable) = Arc::get_mut(&mut self.reusable_ruv2_metrics[0]) {
+            reusable.reset();
+            Arc::clone(&self.reusable_ruv2_metrics[0])
+        } else if let Some(reusable) = Arc::get_mut(&mut self.reusable_ruv2_metrics[1]) {
+            reusable.reset();
+            Arc::clone(&self.reusable_ruv2_metrics[1])
+        } else {
+            let fresh = Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new());
+            self.reusable_ruv2_metrics[0] = Arc::clone(&fresh);
+            fresh
+        };
         ruv2_metrics.set_bypass(false);
         let pending_parses = std::mem::take(&mut self.ruv2_pending_session_parser_total);
         if pending_parses > 0 {
@@ -427,42 +520,129 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // Go `ExecStmt.Exec`'s `rm.DeriveChecker(...)` inputs, bound now; the
         // statement's group and plan digest complete them once it is planned.
-        self.statement_runaway = Arc::new(tidb_sessionctx::StatementRunaway::new(
-            digest.as_str().to_owned(),
-            self.runaway_deriver(&text, &digest),
-        ));
+        let deriver = self.runaway_deriver(&text, &digest);
+        self.statement_runaway = if deriver.is_none() {
+            if let Ok(digest_arr) = <[u8; 32]>::try_from(digest.as_bytes()) {
+                let mut cache = self.cached_runaway_no_rule.borrow_mut();
+                if let Some(existing) = cache.get(&digest_arr) {
+                    Arc::clone(existing)
+                } else {
+                    let created = Arc::new(tidb_sessionctx::StatementRunaway::new(
+                        digest.as_str().to_owned(),
+                        None,
+                    ));
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
+                    cache.insert(digest_arr, Arc::clone(&created));
+                    created
+                }
+            } else {
+                Arc::new(tidb_sessionctx::StatementRunaway::new(
+                    digest.as_str().to_owned(),
+                    None,
+                ))
+            }
+        } else {
+            Arc::new(tidb_sessionctx::StatementRunaway::new(
+                digest.as_str().to_owned(),
+                deriver,
+            ))
+        };
+        let started = std::time::Instant::now();
+        let since_anchor = started.saturating_duration_since(self.clock_anchor.0);
+        let start_time = if since_anchor >= std::time::Duration::from_secs(1) {
+            let utc = chrono::Utc::now();
+            self.clock_anchor = (started, utc);
+            utc
+        } else {
+            self.clock_anchor.1
+                + chrono::Duration::from_std(since_anchor).unwrap_or_default()
+        };
+        let phases = if Arc::strong_count(&self.reusable_statement_phases) == 1 {
+            {
+                let mut guard = self
+                    .reusable_statement_phases
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = StatementPhases {
+                    parse,
+                    parse_before_start: parse,
+                    ..StatementPhases::default()
+                };
+            }
+            Arc::clone(&self.reusable_statement_phases)
+        } else {
+            let fresh = Arc::new(Mutex::new(StatementPhases {
+                parse,
+                parse_before_start: parse,
+                ..StatementPhases::default()
+            }));
+            self.reusable_statement_phases = Arc::clone(&fresh);
+            fresh
+        };
+        let (mut reused_sql, mut _reused_text, mut _reused_norm, mut reused_label) =
+            std::mem::take(&mut self.reusable_obs_strings);
+        reused_sql.clear();
+        reused_sql.push_str(sql);
+        reused_label.clear();
         self.statement_observation = Some(StatementObservation {
-            sql: sql.to_owned(),
+            sql: reused_sql,
             text,
             secure_text: None,
             normalized,
             digest,
-            started: std::time::Instant::now(),
-            start_time: chrono::Utc::now(),
-            label: String::new(),
+            started,
+            start_time,
+            label: reused_label,
             prepared: false,
             plan_replayer_continues_capture_valid: false,
             routed: false,
             original_table_hints: Vec::new(),
             binding_sql: String::new(),
             binding_digest: String::new(),
-            kv_exec_counter: Default::default(),
-            cop_stats: Arc::new(
-                tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(Arc::clone(
-                    &ru_details,
-                )),
-            ),
+            binding_stmt: None,
+            binding_db: String::new(),
+            kv_exec_counter: {
+                let (counter, interceptor) = match &self.reusable_kv_exec_counter {
+                    Some((handle, interceptor))
+                        if !handle.is_initialized()
+                            && interceptor.is_unique()
+                            && handle.strong_count() == 3 =>
+                    {
+                        (handle.clone(), interceptor.clone())
+                    }
+                    _ => {
+                        let handle = tidb_topsql_stmtstats::KvExecCounterHandle::default();
+                        let interceptor =
+                            tidb_kv::RpcInterceptorOption::new(handle.rpc_interceptor());
+                        self.reusable_kv_exec_counter =
+                            Some((handle.clone(), interceptor.clone()));
+                        (handle, interceptor)
+                    }
+                };
+                self.current_kv_exec_interceptor = interceptor;
+                counter
+            },
+            cop_stats: if let Some(reusable) = Arc::get_mut(&mut self.reusable_cop_stats) {
+                reusable.reset(Arc::clone(&ru_details));
+                Arc::clone(&self.reusable_cop_stats)
+            } else {
+                let fresh = Arc::new(
+                    tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(
+                        Arc::clone(&ru_details),
+                    ),
+                );
+                self.reusable_cop_stats = Arc::clone(&fresh);
+                fresh
+            },
             ru_details,
             exec_details,
             ruv2_metrics,
             record_last_query: false,
             crucial: false,
             select_kind_select: false,
-            phases: Arc::new(Mutex::new(StatementPhases {
-                parse,
-                parse_before_start: parse,
-                ..StatementPhases::default()
-            })),
+            phases,
         });
         self.publish_statement_kv_context();
         self.attach_and_register_top_sql_info();
@@ -475,20 +655,52 @@ impl Session {
     /// statement's executors register its SQL and plan with Top SQL once,
     /// when Top profiling is on as they run (so a statement that began
     /// before Top SQL was enabled still names its text).
+    pub(crate) fn statement_kv_exec_interceptor(&self) -> tidb_kv::RpcInterceptorOption {
+        if self.statement_observation.is_some() && self.current_kv_exec_interceptor.is_some()
+        {
+            self.current_kv_exec_interceptor.clone()
+        } else {
+            tidb_kv::RpcInterceptorOption::new(self.statement_kv_exec_counter().rpc_interceptor())
+        }
+    }
+
     pub(crate) fn statement_top_profiling_registration(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         let observation = self.statement_observation.as_ref()?;
+        let restricted = self.vars.restricted_sql;
+        let plan_ptr = Arc::as_ptr(&self.process_plan_info) as usize;
+        let digest_arr: Option<[u8; 32]> = if observation.normalized.is_empty() {
+            None
+        } else {
+            observation.digest.as_bytes().try_into().ok()
+        };
+        if !tidb_topsql_state::top_profiling_enabled() {
+            if let Some(sql_digest) = digest_arr {
+                let cache = self.cached_top_profiling.borrow();
+                if let Some(entry) = cache.get(&sql_digest).filter(|entry| {
+                    entry.plan_ptr == plan_ptr
+                        && entry.restricted == restricted
+                        && !entry.registered.load(std::sync::atomic::Ordering::Relaxed)
+                }) {
+                    return Some(Arc::clone(&entry.callback));
+                }
+            }
+        }
         let normalized = observation.normalized.clone();
         let digest = observation.digest.clone();
-        let restricted = self.vars.restricted_sql;
         let plan = Arc::downgrade(&self.process_plan_info);
         let registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        Some(Arc::new(move || {
+        let registered_flag = Arc::clone(&registered);
+        let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if !tidb_topsql_state::top_profiling_enabled()
-                || registered.swap(true, std::sync::atomic::Ordering::SeqCst)
+                || registered_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 return;
             }
-            tidb_topsql::register_sql(&normalized, (!normalized.is_empty()).then_some(&digest), restricted);
+            tidb_topsql::register_sql(
+                &normalized,
+                (!normalized.is_empty()).then_some(&digest),
+                restricted,
+            );
             let Some(plan) = plan.upgrade() else {
                 return;
             };
@@ -502,7 +714,26 @@ impl Session {
                     Some(&tidb_parser::Digest::new(decode_hex_digest(&plan_digest))),
                 );
             }
-        }))
+        });
+        if !tidb_topsql_state::top_profiling_enabled() {
+            if let Some(sql_digest) = digest_arr {
+                let mut cache = self.cached_top_profiling.borrow_mut();
+                if cache.len() >= 512 {
+                    cache.clear();
+                }
+                cache.insert(
+                    sql_digest,
+                    CachedTopProfilingEntry {
+                        plan_ptr,
+                        sql_digest,
+                        restricted,
+                        registered,
+                        callback: Arc::clone(&callback),
+                    },
+                );
+            }
+        }
+        Some(callback)
     }
 
     fn attach_and_register_top_sql_info(&self) {
@@ -554,22 +785,108 @@ impl Session {
     ) {
         // Go `StatementContext.SQLDigest`: a statement with no normalized text tags
         // no SQL digest.
-        let sql_digest = (!normalized.is_empty()).then(|| digest.as_bytes().to_vec());
-        let keyspace_name = tidb_keyspace::get_keyspace_name_bytes_by_settings();
-        // Go `StatementContext.GetPlanDigest`: empty until the plan is published.
-        // Held weakly: the session owns its plan cell, and the tagger lives in
-        // the KV context its transactions and plan contexts share.
-        let plan = plan.as_ref().map(Arc::downgrade);
-        let plan_digest = move || {
-            plan.as_ref().and_then(std::sync::Weak::upgrade).map_or_else(Vec::new, |plan| {
-                let plan = plan
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                decode_hex_digest(&plan.plan_digest)
-            })
+        let sql_digest_arr: Option<[u8; 32]> = if normalized.is_empty() {
+            None
+        } else {
+            digest.as_bytes().try_into().ok()
         };
-        let lock_plan_digest = plan_digest.clone();
-        let lock_sql_digest = sql_digest.clone();
+        let keyspace_name = tidb_keyspace::get_keyspace_name_bytes_by_settings();
+        let plan_ptr = plan.as_ref().map_or(0usize, |p| Arc::as_ptr(p) as usize);
+
+        let (resource_group_tagger, tikv_resource_group_tagger, pessimistic_lock_resource_group_tagger) = {
+            let mut cache = self.cached_kv_taggers.borrow_mut();
+            let can_cache = sql_digest_arr.is_some() || normalized.is_empty();
+            if let Some(entry) = can_cache
+                .then(|| cache.get(&sql_digest_arr))
+                .flatten()
+                .filter(|entry| {
+                    entry.plan_ptr == plan_ptr && entry.keyspace_name == keyspace_name
+                })
+            {
+                (
+                    Arc::clone(&entry.resource_group_tagger),
+                    Arc::clone(&entry.tikv_resource_group_tagger),
+                    Arc::clone(&entry.pessimistic_lock_resource_group_tagger),
+                )
+            } else {
+                // Go `StmtCtx.GetPlanDigest`: empty until the plan is published.
+                // Held weakly: the session owns its plan cell, and the tagger lives in
+                // the KV context its transactions and plan contexts share.
+                let plan_weak = plan.as_ref().map(Arc::downgrade);
+                let plan_digest = move || -> Arc<[u8]> {
+                    static EMPTY: std::sync::LazyLock<Arc<[u8]>> =
+                        std::sync::LazyLock::new(|| Arc::from([]));
+                    plan_weak
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .map_or_else(
+                            || Arc::clone(&EMPTY),
+                            |plan| {
+                                let mut plan = plan
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                plan.plan_digest_bytes()
+                            },
+                        )
+                };
+                let lock_plan_digest = plan_digest.clone();
+                let sql_digest_fallback: Option<Arc<[u8]>> = if !normalized.is_empty() && sql_digest_arr.is_none() {
+                    Some(Arc::from(digest.as_bytes()))
+                } else {
+                    None
+                };
+                let lock_sql_digest_fallback = sql_digest_fallback.clone();
+                let rg_tagger: tidb_kv::StatementResourceGroupTagger = Arc::new(move || {
+                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
+                    tagger.set_plan_digest(&plan_digest());
+                    if let Some(sql_digest) = &sql_digest_arr {
+                        tagger.set_sql_digest(sql_digest);
+                    } else if let Some(sql_digest) = &sql_digest_fallback {
+                        tagger.set_sql_digest(sql_digest);
+                    }
+                    tagger
+                });
+                let rg_for_tikv = Arc::clone(&rg_tagger);
+                let tikv_tagger: tikv_client::TransactionResourceGroupTagger = Arc::new(
+                    move |request: &mut dyn tikv_client::tikv::Request| {
+                        rg_for_tikv().build(Some(&mut tidb_kv::ClientRequest(request)));
+                    },
+                );
+                let lock_tagger: tidb_kv::PessimisticLockResourceGroupTagger =
+                    Arc::new(move |key: &[u8]| {
+                        let sql_slice: &[u8] = if let Some(arr) = &sql_digest_arr {
+                            arr.as_slice()
+                        } else if let Some(fb) = &lock_sql_digest_fallback {
+                            fb.as_ref()
+                        } else {
+                            return Vec::new();
+                        };
+                        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
+                        tagger
+                            .set_plan_digest(&lock_plan_digest())
+                            .set_sql_digest(sql_slice);
+                        tagger.encode_tag_with_key(key)
+                    });
+                if can_cache {
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        sql_digest_arr,
+                        CachedKvTaggerEntry {
+                            plan_ptr,
+                            sql_digest: sql_digest_arr,
+                            keyspace_name,
+                            resource_group_tagger: Arc::clone(&rg_tagger),
+                            tikv_resource_group_tagger: Arc::clone(&tikv_tagger),
+                            pessimistic_lock_resource_group_tagger: Arc::clone(&lock_tagger),
+                        },
+                    );
+                }
+                (rg_tagger, tikv_tagger, lock_tagger)
+            }
+        };
+
         self.statement_kv_context
             .publish(tidb_kv::StatementKvContext {
                 caller_context: Some(tikv_client::trace::current_trace_context()),
@@ -581,24 +898,11 @@ impl Session {
                 ru_details: Some(Arc::clone(ru_details)),
                 exec_details: Some(Arc::clone(exec_details)),
                 txn_start_ts: None,
-                resource_group_tagger: Some(Arc::new(move || {
-                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
-                    tagger.set_plan_digest(&plan_digest());
-                    if let Some(sql_digest) = &sql_digest {
-                        tagger.set_sql_digest(sql_digest);
-                    }
-                    tagger
-                })),
-                pessimistic_lock_resource_group_tagger: Some(Arc::new(move |key: &[u8]| {
-                    let Some(sql_digest) = &lock_sql_digest else {
-                        return Vec::new();
-                    };
-                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
-                    tagger
-                        .set_plan_digest(&lock_plan_digest())
-                        .set_sql_digest(sql_digest);
-                    tagger.encode_tag_with_key(key)
-                })),
+                resource_group_tagger: Some(resource_group_tagger),
+                tikv_resource_group_tagger: Some(tikv_resource_group_tagger),
+                pessimistic_lock_resource_group_tagger: Some(
+                    pessimistic_lock_resource_group_tagger,
+                ),
                 commit_details: Some(Arc::clone(&self.statement_commit_details)),
                 // Go `setRequestSource` sets the open transaction's type for
                 // a user session only; an internal one's reaches its own
@@ -626,9 +930,8 @@ impl Session {
             return;
         }
         stmt.label().clone_into(&mut self.vars.request_source_type);
-        let mut context = self.statement_kv_context.get();
-        context.request_source_type = Some(self.vars.request_source_type.clone());
-        self.statement_kv_context.publish(context);
+        self.statement_kv_context
+            .set_request_source_type(Some(self.vars.request_source_type.clone()));
     }
 
     /// Go `execdetails.ContextWithInitializedExecDetails` at the server's
@@ -642,12 +945,54 @@ impl Session {
         if self.routed_statement_observation_depth != 0 {
             return;
         }
-        let ru_details = Arc::new(tikv_client::RuDetails::new());
+        let (normalized, digest) = normalize_statement_digest(&self.statement_text(sql));
+        self.install_initialized_exec_details(sql, normalized, digest);
+    }
+
+    /// Prepared-statement variant reusing the PREPARE-time `(normalized, digest)`.
+    pub fn context_with_initialized_exec_details_prepared(
+        &mut self,
+        sql: &str,
+        normalized: &str,
+        digest: &tidb_parser::Digest,
+    ) {
+        if self.routed_statement_observation_depth != 0 {
+            return;
+        }
+        self.install_initialized_exec_details(sql, normalized.to_owned(), digest.clone());
+    }
+
+    fn install_initialized_exec_details(
+        &mut self,
+        sql: &str,
+        normalized: String,
+        digest: tidb_parser::Digest,
+    ) {
+        // Release previous statement's references before attempting Arc::get_mut recycling.
+        self.pending_statement_exec_details = None;
+        self.statement_observation = None;
+        self.statement_kv_context.clear_details();
+        let ru_details = if let Some(reusable) = Arc::get_mut(&mut self.reusable_ru_details) {
+            *reusable = tikv_client::RuDetails::new();
+            Arc::clone(&self.reusable_ru_details)
+        } else {
+            let fresh = Arc::new(tikv_client::RuDetails::new());
+            self.reusable_ru_details = Arc::clone(&fresh);
+            fresh
+        };
         // Go testkit's `MustQueryWithContext(ctx, ...)` runs `ExecuteStmt`
         // on the test's ctx, past no server door: that ctx's
         // `util.ExecDetailsKey` value is the statement's.
-        let exec_details = self.ctx_exec_details.take().unwrap_or_default();
-        let (normalized, digest) = normalize_statement_digest(&self.statement_text(sql));
+        let exec_details = if let Some(test_details) = self.ctx_exec_details.take() {
+            test_details
+        } else if let Some(reusable) = Arc::get_mut(&mut self.reusable_exec_details) {
+            *reusable = tikv_client::util::ExecDetails::default();
+            Arc::clone(&self.reusable_exec_details)
+        } else {
+            let fresh: Arc<tikv_client::util::ExecDetails> = Arc::default();
+            self.reusable_exec_details = Arc::clone(&fresh);
+            fresh
+        };
         self.publish_kv_context(&ru_details, &exec_details, &normalized, &digest, None);
         self.pending_statement_exec_details = Some(PendingStatementExecDetails {
             sql: sql.to_owned(),
@@ -714,7 +1059,7 @@ impl Session {
             observation.label.clear();
             observation.prepared = true;
             if let Some(guard) = &self.process {
-                guard.registry().retarget_statement_digest(guard.id(), observation.digest.as_str());
+                guard.retarget_statement_digest(observation.digest.as_str());
             }
         }
         self.publish_statement_kv_context();
@@ -722,7 +1067,13 @@ impl Session {
     }
 
     pub(crate) fn observe_statement_node(&mut self, stmt: &Stmt, prepared: bool) {
-        self.set_request_source(stmt);
+        self.observe_statement_node_inner(stmt, prepared, true);
+    }
+
+    fn observe_statement_node_inner(&mut self, stmt: &Stmt, prepared: bool, update_request_source: bool) {
+        if update_request_source {
+            self.set_request_source(stmt);
+        }
         if self.routed_statement_observation_depth != 0
             && self
                 .statement_observation
@@ -731,7 +1082,14 @@ impl Session {
         {
             return;
         }
-        let user = self.top_ru_user();
+        let user = if tidb_topsql_state::top_ru_enabled()
+            && stmt.label() != "Execute"
+            && !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_))
+        {
+            self.top_ru_user()
+        } else {
+            String::new()
+        };
         if let Some(observation) = &mut self.statement_observation {
             if observation.label.is_empty()
                 && stmt.label() != "Execute"
@@ -765,18 +1123,20 @@ impl Session {
                 );
                 phases.execution_started = true;
             }
-            observation.label = stmt.label().to_owned();
+            observation.label.clear();
+            observation.label.push_str(stmt.label());
             if tidb_stmtsummary::v2::stmtsummary::enabled() {
                 // Go reads these off the statement node when it records the
                 // summary, after the node has been consumed.
-                if !tidb_hint::extract_table_hints_from_stmt_node(stmt).0.is_empty() {
+                if tidb_hint::has_table_hints_in_stmt_node(stmt) {
                     let mut handled = stmt.clone();
                     let _ = tidb_hint::QBHintHandler::build(&mut handled);
                     observation.original_table_hints =
                         tidb_hint::extract_table_hints_from_stmt_node(&handled).0;
                 }
-                (observation.binding_sql, observation.binding_digest) =
-                    tidb_bindinfo::binding::normalize_stmt_for_binding(stmt, &self.vars.current_db);
+                // Go computes binding SQL/digest lazily on stmtsummary bucket
+                // creation (`LazyStatement::binding_sql_and_digest`).
+                observation.binding_db = self.vars.current_db.clone();
             }
             observation.prepared |= prepared;
             observation.plan_replayer_continues_capture_valid = observation.prepared
@@ -800,7 +1160,7 @@ impl Session {
             // statement's secure text once its node is known.
             observation.secure_text = statement_secure_text(stmt, &observation.text);
             if let (Some(text), Some(process)) = (&observation.secure_text, &self.process) {
-                process.registry().redact_statement_info(process.id(), text);
+                process.redact_statement_info(text);
             }
         }
     }
@@ -861,12 +1221,11 @@ impl Session {
                 let digest = self
                     .statement_observation
                     .as_ref()
-                    .map(|o| o.digest.to_string());
-                guard.registry().statement_started_with_digest(
-                    guard.id(),
+                    .map(|o| o.digest.as_str());
+                guard.record_statement_started_with_digest(
                     &self.statement_text(sql),
-                    digest.as_deref(),
-                    &self.server_status_2_str(),
+                    digest,
+                    self.server_status_2_str_static(),
                 );
             }
         }
@@ -881,6 +1240,242 @@ impl Session {
         self.begin_routed_statement_observation(sql, stmt);
         if let Some(observation) = &mut self.statement_observation {
             observation.prepared = true;
+        }
+    }
+
+    /// Prepared-statement variant reusing the PREPARE-time `(normalized, digest)` and AST handle.
+    pub fn begin_prepared_routed_statement_observation_with_digest(
+        &mut self,
+        sql: &str,
+        stmt: &Stmt,
+        stmt_arc: Option<Arc<Stmt>>,
+        normalized: &str,
+        digest: &tidb_parser::Digest,
+    ) {
+        if self.routed_statement_observation_depth != 0 {
+            self.begin_prepared_routed_statement_observation(sql, stmt);
+            if let Some(observation) = &mut self.statement_observation {
+                observation.binding_stmt = stmt_arc;
+            }
+            return;
+        }
+        // Single-pass routed prepared observation: avoids intermediate
+        // PendingStatementExecDetails allocations, 3 redundant
+        // statement_kv_context publishes, and fresh sql/text/normalized Strings.
+        self.pending_statement_exec_details = None;
+        self.statement_observation = None;
+        self.current_kv_exec_interceptor = tidb_kv::RpcInterceptorOption::default();
+        self.statement_kv_context.clear_details();
+        let ru_details = if let Some(reusable) = Arc::get_mut(&mut self.reusable_ru_details) {
+            *reusable = tikv_client::RuDetails::new();
+            Arc::clone(&self.reusable_ru_details)
+        } else {
+            let fresh = Arc::new(tikv_client::RuDetails::new());
+            self.reusable_ru_details = Arc::clone(&fresh);
+            fresh
+        };
+        let exec_details = if let Some(test_details) = self.ctx_exec_details.take() {
+            test_details
+        } else if let Some(reusable) = Arc::get_mut(&mut self.reusable_exec_details) {
+            *reusable = tikv_client::util::ExecDetails::default();
+            Arc::clone(&self.reusable_exec_details)
+        } else {
+            let fresh: Arc<tikv_client::util::ExecDetails> = Arc::default();
+            self.reusable_exec_details = Arc::clone(&fresh);
+            fresh
+        };
+        let parse = self
+            .pending_observation_parse
+            .take()
+            .filter(|(parsed_sql, _)| parsed_sql == sql)
+            .map_or(Duration::ZERO, |(_, duration)| duration);
+        self.statement_txn_start_ts = 0;
+        let ruv2_metrics = if let Some(reusable) = Arc::get_mut(&mut self.reusable_ruv2_metrics[0]) {
+            reusable.reset();
+            Arc::clone(&self.reusable_ruv2_metrics[0])
+        } else if let Some(reusable) = Arc::get_mut(&mut self.reusable_ruv2_metrics[1]) {
+            reusable.reset();
+            Arc::clone(&self.reusable_ruv2_metrics[1])
+        } else {
+            let fresh = Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new());
+            self.reusable_ruv2_metrics[0] = Arc::clone(&fresh);
+            fresh
+        };
+        ruv2_metrics.set_bypass(false);
+        let pending_parses = std::mem::take(&mut self.ruv2_pending_session_parser_total);
+        if pending_parses > 0 {
+            ruv2_metrics.add_session_parser_total(pending_parses);
+        }
+        self.phase_durations.reset_context_of_stmt();
+        self.sql_cpu_usages.reset_cpu_times();
+        self.session_memory.session_tracker().reset_max_consumed();
+        self.session_memory
+            .session_disk_tracker()
+            .reset_max_consumed();
+        self.statement_ended_txn_start_ts = None;
+        self.statement_began_txn = false;
+        self.statement_committed_txn = false;
+        *self
+            .statement_commit_details
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let (mut reused_sql, mut reused_text, mut reused_norm, mut reused_label) =
+            std::mem::take(&mut self.reusable_obs_strings);
+        reused_sql.clear();
+        reused_sql.push_str(sql);
+        reused_text.clear();
+        reused_text.push_str(&self.statement_text(sql));
+        reused_norm.clear();
+        reused_norm.push_str(normalized);
+        reused_label.clear();
+        let deriver = self.runaway_deriver(&reused_text, digest);
+        self.statement_runaway = if deriver.is_none() {
+            if let Ok(digest_arr) = <[u8; 32]>::try_from(digest.as_bytes()) {
+                let mut cache = self.cached_runaway_no_rule.borrow_mut();
+                if let Some(existing) = cache.get(&digest_arr) {
+                    Arc::clone(existing)
+                } else {
+                    let created = Arc::new(tidb_sessionctx::StatementRunaway::new(
+                        digest.as_str().to_owned(),
+                        None,
+                    ));
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
+                    cache.insert(digest_arr, Arc::clone(&created));
+                    created
+                }
+            } else {
+                Arc::new(tidb_sessionctx::StatementRunaway::new(
+                    digest.as_str().to_owned(),
+                    None,
+                ))
+            }
+        } else {
+            Arc::new(tidb_sessionctx::StatementRunaway::new(
+                digest.as_str().to_owned(),
+                deriver,
+            ))
+        };
+        let started = std::time::Instant::now();
+        let since_anchor = started.saturating_duration_since(self.clock_anchor.0);
+        let start_time = if since_anchor >= std::time::Duration::from_secs(1) {
+            let utc = chrono::Utc::now();
+            self.clock_anchor = (started, utc);
+            utc
+        } else {
+            self.clock_anchor.1
+                + chrono::Duration::from_std(since_anchor).unwrap_or_default()
+        };
+        let phases = if Arc::strong_count(&self.reusable_statement_phases) == 1 {
+            {
+                let mut guard = self
+                    .reusable_statement_phases
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = StatementPhases {
+                    parse,
+                    parse_before_start: parse,
+                    ..StatementPhases::default()
+                };
+            }
+            Arc::clone(&self.reusable_statement_phases)
+        } else {
+            let fresh = Arc::new(Mutex::new(StatementPhases {
+                parse,
+                parse_before_start: parse,
+                ..StatementPhases::default()
+            }));
+            self.reusable_statement_phases = Arc::clone(&fresh);
+            fresh
+        };
+        let (kv_exec_counter, interceptor) = match &self.reusable_kv_exec_counter {
+            Some((handle, interceptor))
+                if !handle.is_initialized()
+                    && interceptor.is_unique()
+                    && handle.strong_count() == 3 =>
+            {
+                (handle.clone(), interceptor.clone())
+            }
+            _ => {
+                let handle = tidb_topsql_stmtstats::KvExecCounterHandle::default();
+                let interceptor =
+                    tidb_kv::RpcInterceptorOption::new(handle.rpc_interceptor());
+                self.reusable_kv_exec_counter =
+                    Some((handle.clone(), interceptor.clone()));
+                (handle, interceptor)
+            }
+        };
+        self.current_kv_exec_interceptor = interceptor;
+        let cop_stats = if let Some(reusable) = Arc::get_mut(&mut self.reusable_cop_stats) {
+            reusable.reset(Arc::clone(&ru_details));
+            Arc::clone(&self.reusable_cop_stats)
+        } else {
+            let fresh = Arc::new(
+                tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(
+                    Arc::clone(&ru_details),
+                ),
+            );
+            self.reusable_cop_stats = Arc::clone(&fresh);
+            fresh
+        };
+        if !self.vars.restricted_sql {
+            stmt.label().clone_into(&mut self.vars.request_source_type);
+        }
+        self.statement_observation = Some(StatementObservation {
+            sql: reused_sql,
+            text: reused_text,
+            secure_text: None,
+            normalized: reused_norm,
+            digest: digest.clone(),
+            started,
+            start_time,
+            label: reused_label,
+            prepared: true,
+            plan_replayer_continues_capture_valid: false,
+            routed: false,
+            original_table_hints: Vec::new(),
+            binding_sql: String::new(),
+            binding_digest: String::new(),
+            binding_stmt: stmt_arc,
+            binding_db: String::new(),
+            kv_exec_counter,
+            cop_stats,
+            ru_details,
+            exec_details,
+            ruv2_metrics,
+            record_last_query: false,
+            crucial: false,
+            select_kind_select: false,
+            phases,
+        });
+        self.publish_statement_kv_context();
+        self.attach_and_register_top_sql_info();
+        self.observe_statement_node_inner(stmt, true, false);
+        self.begin_process_plan_info();
+        self.routed_statement_kind = Some(crate::classify::statement_kind_of(stmt));
+        if let Some(guard) = &self.process {
+            let (text, digest_str) = self
+                .statement_observation
+                .as_ref()
+                .map_or((sql, None), |o| (o.text.as_str(), Some(o.digest.as_str())));
+            guard.record_statement_started_with_digest(
+                text,
+                digest_str,
+                self.server_status_2_str_static(),
+            );
+        }
+        if let Some(observation) = &mut self.statement_observation {
+            observation.routed = !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_));
+        }
+        self.routed_statement_observation_depth = 1;
+    }
+
+    /// Attach a retained prepared AST handle to the active statement observation
+    /// so lazy statement-summary binding normalization avoids re-parsing.
+    pub fn set_observation_binding_stmt(&mut self, stmt_arc: Option<Arc<Stmt>>) {
+        if let Some(observation) = &mut self.statement_observation {
+            observation.binding_stmt = stmt_arc;
         }
     }
 
@@ -952,7 +1547,16 @@ impl Session {
                 Some(&commit_details),
             );
         }
-        tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(self, &observation.cop_stats.exec_details());
+        if observation.cop_stats.has_commit_details() {
+            observation.cop_stats.with_exec_details(|detail| {
+                if let Some(detail) = detail {
+                    tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(
+                        self,
+                        detail,
+                    );
+                }
+            });
+        }
         // Go observes compiled statements, not a parser failure without an AST.
         if observation.label.is_empty() {
             return;
@@ -989,6 +1593,29 @@ impl Session {
         // Go `runStmt`'s `logStmt`, which only a compiled statement reaches.
         if compiled {
             self.log_stmt(&observation);
+        }
+        if let Ok(mut cell) = self.process_plan_info.lock() {
+            cell.stmt_plan = None;
+            cell.plan_source = None;
+            cell.statement_memory = None;
+        }
+        drop(phases);
+        let StatementObservation { mut sql, mut text, mut normalized, mut label, .. } = observation;
+        if sql.capacity() <= 4096 {
+            sql.clear();
+            self.reusable_obs_strings.0 = sql;
+        }
+        if text.capacity() <= 4096 {
+            text.clear();
+            self.reusable_obs_strings.1 = text;
+        }
+        if normalized.capacity() <= 4096 {
+            normalized.clear();
+            self.reusable_obs_strings.2 = normalized;
+        }
+        if label.capacity() <= 256 {
+            label.clear();
+            self.reusable_obs_strings.3 = label;
         }
     }
 }
@@ -1045,8 +1672,8 @@ impl Session {
     /// when empty.
     #[must_use]
     pub fn get_readable_txn_mode(&self) -> String {
-        match self.vars.get_system("tidb_txn_mode") {
-            Ok(mode) if !mode.is_empty() => mode,
+        match sys_var_value!(self.vars, "tidb_txn_mode") {
+            Ok(mode) if !mode.is_empty() => mode.into_owned(),
             _ => "OPTIMISTIC".to_owned(),
         }
     }
@@ -1101,9 +1728,19 @@ impl Session {
     /// as `CRUCIAL OPERATION`; any other goes to the general log
     /// (`logGeneralQuery`) while `tidb_general_log` is on.
     fn log_stmt(&self, observation: &StatementObservation) {
+        if !observation.crucial {
+            if !tidb_vardef::PROCESS_GENERAL_LOG.load(std::sync::atomic::Ordering::Relaxed)
+                || self.vars.restricted_sql
+            {
+                return;
+            }
+            let schema_version = self.cluster_schema_version_now();
+            self.log_general_query(observation, schema_version);
+            return;
+        }
         let user = self.vars.current_user.clone().unwrap_or_default();
         let schema_version = self.cluster_schema_version_now();
-        if observation.crucial {
+        {
             let mut fields = vec![
                 tidb_log::Field::new("conn", tidb_log::Value::U64(self.connection_id())),
                 tidb_log::Field::new("schemaVersion", tidb_log::Value::I64(schema_version)),
@@ -1126,14 +1763,13 @@ impl Session {
             }
             fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(user)));
             tidb_logutil::bg_logger().info("CRUCIAL OPERATION", &fields);
-            return;
         }
-        self.log_general_query(observation, schema_version);
     }
 
     /// Go `logGeneralQuery`: one `GENERAL_LOG` entry per user statement.
     fn log_general_query(&self, observation: &StatementObservation, schema_version: i64) {
-        if !self.instance_switch_on(tidb_vardef::tidb_vars::TIDB_GENERAL_LOG) || self.vars.restricted_sql
+        if !tidb_vardef::PROCESS_GENERAL_LOG.load(std::sync::atomic::Ordering::Relaxed)
+            || self.vars.restricted_sql
         {
             return;
         }
@@ -1146,9 +1782,7 @@ impl Session {
             ));
         }
         let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
-        let txn_mode = self
-            .vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_TXN_MODE)
+        let txn_mode = sys_var_value!(self.vars, tidb_vardef::tidb_vars::TIDB_TXN_MODE)
             .unwrap_or_default()
             .to_ascii_uppercase();
         let fields = [
@@ -1371,8 +2005,8 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         &self.phase_durations
     }
 
-    fn observed_resource_group(&self) -> String {
-        self.active_resource_group.clone()
+    fn observed_resource_group(&self) -> &str {
+        &self.active_resource_group
     }
 
     fn wait_lock_lease_time(&self) -> std::time::Duration {
@@ -1436,14 +2070,16 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         self.prepared_params.as_deref()
     }
 
-    fn previous_summary_statement(&mut self) -> &mut Option<(String, String)> {
+    fn prepared_params_arc(&self) -> Option<Arc<[Datum]>> {
+        self.prepared_params.clone()
+    }
+
+    fn previous_summary_statement(&mut self) -> &mut Option<tidb_executor::exec_stmt_observation::PreviousSummaryStatement> {
         &mut self.previous_summary_statement
     }
 
-    fn summary_user(&self) -> String {
-        self.current_identity()
-            .map_or("", |(user, _)| user)
-            .to_owned()
+    fn summary_user(&self) -> &str {
+        self.current_identity().map_or("", |(user, _)| user)
     }
 
     fn process_plan_info_cell(&self) -> Arc<std::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {

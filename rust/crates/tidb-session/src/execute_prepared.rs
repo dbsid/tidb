@@ -122,7 +122,6 @@ impl Session {
         self.retarget_prepared_statement_observation(&prepared.original_sql);
         let (effective_statement, binding_sql) =
             self.prepared_statement_with_binding(&prepared.statement);
-        let mut effective_statement = effective_statement.into_owned();
         // EXECUTE and its bound body share one result lifecycle. Keep the
         // binding match while the body applies its own hints and metadata.
         let binding_matched = binding_sql.is_some();
@@ -137,7 +136,20 @@ impl Session {
         // Go `GetPlanFromPlanCache` step 3, before the cache lookups below:
         // a table changed since the transaction began is swapped in, so the
         // lookup's `RelateVersion` reads it.
-        self.update_prepared_tables_for_plan_cache(&effective_statement)?;
+        let cached_plan_tables = (!binding_matched)
+            .then(|| {
+                prepared
+                    .select_plan
+                    .as_ref()
+                    .or(prepared.dml_plan.as_ref())
+                    .filter(|plan| plan.current_database == self.current_database())
+                    .map(|plan| plan.table_names.as_slice())
+            })
+            .flatten();
+        self.update_prepared_tables_for_plan_cache_with_names(
+            effective_statement.as_ref(),
+            cached_plan_tables,
+        )?;
         self.pending_plan_cache_refusal = prepared
             .cacheable
             .is_ok()
@@ -202,7 +214,7 @@ impl Session {
                 return result.map(PendingExecution::Complete);
             }
         }
-        let bound = tidb_executor::bind_statement(effective_statement, &values)?;
+        let bound = tidb_executor::bind_statement(effective_statement.into_owned(), &values)?;
         // Go builds the prepared statement's own plan and runs it as this
         // statement's body, so the inner statement goes through the same
         // dispatch every other statement does -- including DDL's implicit

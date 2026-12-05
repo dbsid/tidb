@@ -32,7 +32,11 @@ impl tidb_telemetry::Session for Session {
 
     fn cost_model_version(&self) -> i64 {
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION)
+            .system_value_at({
+                static IDX: tidb_variable::StaticSysVarIndex =
+                    tidb_variable::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION);
+                IDX.get()
+            })
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0)
@@ -40,7 +44,11 @@ impl tidb_telemetry::Session for Session {
 
     fn enable_paging(&self) -> bool {
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_PAGING)
+            .system_value_at({
+                static IDX: tidb_variable::StaticSysVarIndex =
+                    tidb_variable::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE_PAGING);
+                IDX.get()
+            })
             .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
     }
 
@@ -113,7 +121,11 @@ impl Session {
     /// Go `SessionVars.StoreBatchSize`.
     fn store_batch_size(&self) -> i64 {
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE)
+            .system_value_at({
+                static IDX: tidb_variable::StaticSysVarIndex =
+                    tidb_variable::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE);
+                IDX.get()
+            })
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0)
@@ -129,13 +141,18 @@ impl Session {
     ) {
         let (used, effective) = fair_locking_of(observation);
         if used {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["stmt-used"])
-                .inc();
+            static STMT_FAIR_LOCK: std::sync::LazyLock<(tidb_metrics::Counter, tidb_metrics::Counter)> =
+                std::sync::LazyLock::new(|| {
+                    (
+                        tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
+                            .with_label_values(&["stmt-used"]),
+                        tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
+                            .with_label_values(&["stmt-effective"]),
+                    )
+                });
+            STMT_FAIR_LOCK.0.inc();
             if effective {
-                tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                    .with_label_values(&["stmt-effective"])
-                    .inc();
+                STMT_FAIR_LOCK.1.inc();
             }
         }
         if succeeded && used && self.in_transaction() {
@@ -156,15 +173,22 @@ impl Session {
             used |= statement_used;
             effective |= statement_used && statement_effective;
         }
-        if used {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["txn-used"])
-                .inc();
-        }
-        if effective {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["txn-effective"])
-                .inc();
+        if used || effective {
+            static TXN_FAIR_LOCK: std::sync::LazyLock<(tidb_metrics::Counter, tidb_metrics::Counter)> =
+                std::sync::LazyLock::new(|| {
+                    (
+                        tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
+                            .with_label_values(&["txn-used"]),
+                        tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
+                            .with_label_values(&["txn-effective"]),
+                    )
+                });
+            if used {
+                TXN_FAIR_LOCK.0.inc();
+            }
+            if effective {
+                TXN_FAIR_LOCK.1.inc();
+            }
         }
     }
 
@@ -264,14 +288,21 @@ impl StatementTelemetry {
         if self.internal {
             return;
         }
-        let ti = self.info.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let cte = &m::TELEMETRY_SQL_CTE_CNT;
+        static CTE_COUNTERS: std::sync::LazyLock<(tidb_metrics::Counter, tidb_metrics::Counter, tidb_metrics::Counter)> =
+            std::sync::LazyLock::new(|| {
+                (
+                    m::TELEMETRY_SQL_CTE_CNT.with_label_values(&["recurCTE"]),
+                    m::TELEMETRY_SQL_CTE_CNT.with_label_values(&["nonRecurCTE"]),
+                    m::TELEMETRY_SQL_CTE_CNT.with_label_values(&["notCTE"]),
+                )
+            });
+        let ti = self.info.lock().unwrap_or_else(PoisonError::into_inner);
         if ti.use_recursive {
-            cte.with_label_values(&["recurCTE"]).inc();
+            CTE_COUNTERS.0.inc();
         } else if ti.use_non_recursive {
-            cte.with_label_values(&["nonRecurCTE"]).inc();
+            CTE_COUNTERS.1.inc();
         } else {
-            cte.with_label_values(&["notCTE"]).inc();
+            CTE_COUNTERS.2.inc();
         }
         if ti.use_index_merge {
             m::TELEMETRY_INDEX_MERGE_USAGE.inc();
@@ -354,7 +385,7 @@ impl StatementTelemetry {
 
     /// Go `ExecuteStmt`'s count of a statement that ran without error.
     pub(crate) fn count_executed_statement(&self) {
-        if self.internal || !tidb_config::config_tree::config::get_global_config().enable_telemetry {
+        if self.internal || !tidb_config::config_tree::config::with_global_config(|cfg| cfg.enable_telemetry) {
             return;
         }
         tidb_telemetry::CURRENT_EXECUTE_COUNT.fetch_add(1, Ordering::Relaxed);

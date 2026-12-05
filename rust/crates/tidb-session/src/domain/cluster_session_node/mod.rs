@@ -846,9 +846,12 @@ impl<'s> ClusterServerSession<'s> {
         if read_only && self.node.txn.explicit().is_none() && !self.session.in_transaction() {
             let vars = self.session.vars();
             if vars.snapshot_ts() != 0
-                || vars
-                    .get_system("tidb_read_staleness")
-                    .is_ok_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
+                || {
+                    static STALENESS_IDX: tidb_variable::sysvar::StaticSysVarIndex =
+                        tidb_variable::sysvar::StaticSysVarIndex::new("tidb_read_staleness");
+                    vars.system_value_at(STALENESS_IDX.get())
+                        .is_ok_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
+                }
             {
                 return Ok(());
             }
@@ -1172,9 +1175,10 @@ impl<'s> ClusterServerSession<'s> {
                 let _commit_txn = CommitTxnRegions::begin(self.node.txn.explicit().is_some());
                 // Go `finishStmt`: a COMMIT's commit failure is annotated
                 // with the statement before it.
-                let previous = self.session.vars().prev_stmt_text.as_deref().unwrap_or_default().to_owned();
-                self.commit_explicit()
-                    .map_err(|error| error.annotate(&format!("previous statement: {previous}")))?;
+                if let Err(error) = self.commit_explicit() {
+                    let previous = self.session.vars().prev_stmt_text.as_deref().unwrap_or("");
+                    return Err(error.annotate(&format!("previous statement: {previous}")));
+                }
             }
             Some(TransactionControl::Rollback) => {
                 // Go `executeRollback` rolled the transaction back in the
@@ -2120,11 +2124,8 @@ impl<'s> ClusterServerSession<'s> {
         self.session.restore_statement_variables();
         self.session.reset_plan_cache_tracker();
         // Go `PrepareTxnCtx`'s `decideTxnMode`, before the statement plans.
-        match statement.prepared_ast() {
-            Some(prepared) => {
-                let stmt = prepared.statement().clone();
-                self.session.decide_autocommit_statement_txn_mode(&stmt);
-            }
+        match statement.template() {
+            Some(stmt) => self.session.decide_autocommit_statement_txn_mode(stmt),
             None => self.session.set_autocommit_pessimistic_statement(false),
         }
         // Go `ExecutePreparedStmt` runs `ExecuteStmt`: `Compile`'s fresh
@@ -2188,9 +2189,9 @@ impl<'s> ClusterServerSession<'s> {
         // Bind and classify against the catalog and transaction that this
         // execution will use, not the state preceding the statement refresh.
         let params = crate::domain::pipeline_session::prepared_parameters(values);
-        let sql = statement.sql().to_owned();
-        let prepared_ast = statement.prepared_ast().cloned();
-        let snapshot_ts_evaluator = prepared_ast.as_ref().and_then(crate::PreparedAst::snapshot_ts_evaluator);
+        let sql = statement.sql();
+        let prepared_ast = statement.prepared_ast();
+        let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
         self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
         let retained = statement.template();
         let (effective_template, binding_sql) = retained.map_or((None, None), |template| {
@@ -2206,37 +2207,39 @@ impl<'s> ClusterServerSession<'s> {
         let mut stmt_node_count =
             effective.and_then(|template| self.session.stmt_node_count(template));
         let compiles = self.session.successful_compiles();
+        let resource_group = match effective {
+            Some(template) => self.session.statement_resource_group(template).into_owned(),
+            None => self
+                .session
+                .statement_resource_group_sql(sql)
+                .map_err(map_error)?,
+        };
         // Plan-cache validation must see the current schema before the read
-        // policy is declared. Rebuilding only inside the statement lifecycle
-        // would let a stale row-handle plan choose MaxTS and then fall back to
-        // a newly rebuilt, potentially multi-read plan.
-        self.rebuild_catalog_if_stale();
+        // policy is declared; `prepare_statement_context` refreshes if stale.
+        self.prepare_statement_context(
+            &resource_group,
+            effective.is_some_and(|stmt| matches!(stmt, Stmt::Query(_))),
+        )?;
         let schema_version = self
             .session
             .lock_catalog()
             .map_err(map_error)?
             .schema_version();
-        let resource_group = match effective {
-            Some(template) => self.session.statement_resource_group(template).into_owned(),
-            None => self
-                .session
-                .statement_resource_group_sql(statement.sql())
-                .map_err(map_error)?,
-        };
-        self.prepare_statement_context(
-            &resource_group,
-            effective.is_some_and(|stmt| matches!(stmt, Stmt::Query(_))),
-        )?;
         // Go `ExecuteStmt`: `PrepareTxnCtx`, then `ResetContextOfStmt` once,
         // before `Compile`'s plan-cache lookup.
         let is_write = match effective {
             Some(template) => self.session.statement_kind_parsed(template) == StmtKind::Write,
-            None => self.session.statement_kind(&sql).map_err(map_error)? == StmtKind::Write,
+            None => self.session.statement_kind(sql).map_err(map_error)? == StmtKind::Write,
         };
+        let stmt_arc = prepared_ast.map(crate::PreparedAst::statement_arc);
         if let Some(template) = effective {
             if matches!(template, Stmt::Query(_)) {
                 // Go `executePlanCacheStmt`'s `ContextWithInitializedExecDetails`.
-                self.session.context_with_initialized_exec_details(&sql);
+                self.session.context_with_initialized_exec_details_prepared(
+                    sql,
+                    statement.normalized(),
+                    statement.digest_obj(),
+                );
                 self.session.on_stmt_start(template);
                 self.lifecycle().on_provider_stmt_start(template)?;
             } else if is_write {
@@ -2244,7 +2247,13 @@ impl<'s> ClusterServerSession<'s> {
                 // storage attempt. Retain one observation until commit/retry
                 // has completed.
                 self.session
-                    .begin_prepared_routed_statement_observation(&sql, template);
+                    .begin_prepared_routed_statement_observation_with_digest(
+                        sql,
+                        template,
+                        stmt_arc.clone(),
+                        statement.normalized(),
+                        statement.digest_obj(),
+                    );
                 // Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry`, before
                 // `Compile`'s plan-cache lookup (whose miss warms the
                 // statement's provider up).
@@ -2252,12 +2261,40 @@ impl<'s> ClusterServerSession<'s> {
                 self.lifecycle().on_provider_stmt_start(template)?;
             }
             self.session.set_binary_prepared_execution(true);
-            self.session.reset_context_of_prepared_stmt(&sql, template);
+            self.session.reset_context_of_prepared_stmt(sql, template);
             self.session.set_binary_prepared_execution(false);
             // Go `GetPlanFromPlanCache` step 3, before the lookups below.
-            self.session
-                .update_prepared_tables_for_plan_cache(template)
-                .map_err(map_error)?;
+            let cur_db = self.session.current_database().to_owned();
+            let cached_plan = if binding_sql.is_none() {
+                statement
+                    .select_plan()
+                    .or_else(|| statement.dml_plan())
+                    .filter(|plan| plan.current_database == cur_db)
+            } else {
+                None
+            };
+            let cached_ast_names = if cached_plan.is_none() && binding_sql.is_none() {
+                prepared_ast
+                    .as_ref()
+                    .and_then(|ast| ast.cached_table_names_for_db(&cur_db))
+            } else {
+                None
+            };
+            let names_slice: Option<&[(String, String)]> = cached_plan
+                .as_ref()
+                .map(|plan| plan.table_names.as_slice())
+                .or(cached_ast_names.as_deref());
+            if let Some(computed) = self
+                .session
+                .update_prepared_tables_for_plan_cache_with_names(template, names_slice)
+                .map_err(map_error)?
+            {
+                if binding_sql.is_none() {
+                    if let Some(ast) = prepared_ast.as_ref() {
+                        ast.cache_table_names_for_db(cur_db, computed);
+                    }
+                }
+            }
         }
         // A stale read plans afresh, as every other stale read here does
         // (`prepared_plan_cache_environment`).
@@ -2291,7 +2328,15 @@ impl<'s> ClusterServerSession<'s> {
         let dml_candidate = cache_allowed.then(|| statement.dml_plan()).flatten();
         let direct_dml = dml_candidate.is_some();
         let direct = fast_select || direct_dml;
-        let bound_template = if direct && !fast_select {
+        let bound_template = if direct {
+            if fast_select && params.len() != statement.parameter_count() {
+                generate_new_plan_error = Some(tidb_executor::compiler::GenerateNewPlanError {
+                    error: crate::DriverError::from(
+                        tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
+                    ),
+                    warnings: Vec::new(),
+                });
+            }
             None
         } else {
             // A statement whose values do not bind fails inside the
@@ -2311,10 +2356,11 @@ impl<'s> ClusterServerSession<'s> {
         let shape = if fast_select {
             // A retained physical SELECT still needs the locking statement's
             // fresh for-update snapshot and lock-value cache on every replay.
-            bound_template
-                .as_ref()
-                .map_or(StatementReadShape::Unknown, |bound| {
-                    self.session.statement_read_shape_bound(bound)
+            // `statement_read_shape_bound` inspects only lock clauses on the
+            // template AST and does not depend on bound parameter values.
+            effective
+                .map_or(StatementReadShape::Unknown, |template| {
+                    self.session.statement_read_shape_bound(template)
                 })
         } else if direct_dml {
             StatementReadShape::AutocommitWrite
@@ -2370,6 +2416,7 @@ impl<'s> ClusterServerSession<'s> {
                     };
                     if let Some(cached) = &cached_select {
                         cached_select_served = true;
+                        session.set_observation_binding_stmt(stmt_arc.clone());
                         session.open_prepared_record_set_for(
                             cached,
                             prepared_ast
@@ -2803,7 +2850,7 @@ impl<'s> ClusterServerSession<'s> {
         // No plan the previous statement compiled outlives it.
         self.session.clear_precompiled_statement();
         // A statement without a query result leaves no result field names.
-        self.session.last_result_output_names.clear();
+        self.session.last_result_output_names = Arc::from([]);
         // Go resolves and plans against the current infoschema before it
         // chooses a statement snapshot. Keep schema refresh ahead of routing,
         // access-shape classification, and the statement lifecycle.
@@ -3349,7 +3396,7 @@ fn with_exec_option_of<H, T>(
     if result.is_ok() {
         let cost = started.elapsed().as_secs_f64();
         let record_db_label =
-            tidb_config::config_tree::config::get_global_config().status.record_db_label;
+            tidb_config::config_tree::config::with_global_config(|cfg| cfg.status.record_db_label);
         let resource_group = session.active_resource_group().to_owned();
         for db in tidb_metrics::metricsutil::get_db_names(record_db_label, [], &session.vars.current_db) {
             for histogram in [

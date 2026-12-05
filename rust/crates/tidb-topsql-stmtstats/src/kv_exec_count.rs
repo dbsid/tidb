@@ -44,16 +44,31 @@ impl KvExecCounterHandle {
             .get_or_init(|| stats.create_kv_exec_counter(sql, plan));
     }
 
+    /// Whether executor admission has populated a counter on this handle.
+    #[must_use]
+    pub fn is_initialized(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// Strong reference count of the underlying cell (used for per-session reuse).
+    #[must_use]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
     /// Go `KvExecCounter.RPCInterceptor`: the client-go interceptor, bound to
     /// a transaction, snapshot or request ctx, that marks each RPC's target
     /// before the RPC is sent.
     #[must_use]
     pub fn rpc_interceptor(&self) -> tikv_client::RpcInterceptorHandle {
         let counter = self.clone();
-        tikv_client::new_rpc_interceptor("kv-exec-counter", move |target, _request, next| {
-            counter.mark(target);
-            next()
-        })
+        tikv_client::new_rpc_interceptor(
+            "kv-exec-counter",
+            move |target, _request, next| {
+                counter.mark(target);
+                next()
+            },
+        )
     }
 
     /// Runs the source interceptor's current-enable check before marking a target.

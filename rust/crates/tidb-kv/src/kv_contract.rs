@@ -637,6 +637,13 @@ impl QueryCopStoreLimiter {
     pub const fn capacity(&self) -> usize {
         self.limit
     }
+
+    /// Clears per-store semaphores when this limiter is uniquely owned for recycling.
+    pub fn clear_stores(&mut self) {
+        if let Ok(stores) = self.stores.get_mut() {
+            stores.clear();
+        }
+    }
 }
 
 /// Creates a query-scoped per-store limiter, or `None` for a non-positive

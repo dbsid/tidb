@@ -131,7 +131,8 @@ fn new_extraction_worker(controller: Option<Arc<AdaptiveLimitController>>, batch
     let shared = Arc::new(Shared {
         ctx,
         client: Arc::new(NoClient),
-        table_plans: Vec::new(),
+        table_plan: None,
+        table_dag: None,
         table_plan_ids: Vec::new(),
         table_info: tidb_model::TableInfo::default(),
         primary_key_index: None,

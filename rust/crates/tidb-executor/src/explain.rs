@@ -222,12 +222,35 @@ pub fn publish_physical_process_info(
     physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<(), tidb_driver_error::DriverError> {
+    // The caller keeps changing its plan, so the process info keeps a copy.
+    publish_process_info_of(ctx, catalog, || std::sync::Arc::new(physical.deep_clone()))
+}
+
+/// [`publish_physical_process_info`] for a plan its caller holds shared: the
+/// process info keeps the plan itself, as Go's `StmtCtx.SetPlan` keeps the
+/// pointer, and the caller copies it before it next changes it.
+///
+/// # Errors
+/// The quarantine error of a KILL runaway watch.
+pub fn publish_shared_physical_process_info(
+    ctx: &crate::StmtContext,
+    physical: &std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+) -> Result<(), tidb_driver_error::DriverError> {
+    publish_process_info_of(ctx, catalog, || std::sync::Arc::clone(physical))
+}
+
+fn publish_process_info_of(
+    ctx: &crate::StmtContext,
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    physical: impl FnOnce() -> std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+) -> Result<(), tidb_driver_error::DriverError> {
     let Some(execution_started) = ctx.begin_physical_process_info() else {
         return Ok(());
     };
-    let plan = process_plan_info_with_brief(
+    let plan = shared_process_plan_info_with_brief(
         ctx,
-        physical,
+        &physical(),
         catalog,
         ctx.publishes_brief_binary_plan(),
     );
@@ -246,13 +269,27 @@ pub fn process_plan_info_with_brief(
     catalog: &SessionExtendedInfoSchema,
     with_brief: bool,
 ) -> crate::ProcessPlanInfo {
-    let stored = std::sync::Arc::new(physical.deep_clone());
-    // The summary and the slow log render the encodings when they sample or
-    // write the plan (Go `LazyInfo`), after the statement ran.
-    let plan_source = {
+    shared_process_plan_info_with_brief(
+        statement_context,
+        &std::sync::Arc::new(physical.deep_clone()),
+        catalog,
+        with_brief,
+    )
+}
+
+/// [`process_plan_info_with_brief`] over a plan the process info keeps shared.
+fn shared_process_plan_info_with_brief(
+    statement_context: &crate::StmtContext,
+    shared: &std::sync::Arc<PhysicalPlan>,
+    catalog: &SessionExtendedInfoSchema,
+    with_brief: bool,
+) -> crate::ProcessPlanInfo {
+    let physical: &PhysicalPlan = shared;
+    let stored = std::sync::Arc::clone(shared);
+    let build_plan_source = || {
         let ctx = statement_context.clone().without_process_plan_info();
         let catalog = catalog.clone();
-        let plan = std::sync::Arc::clone(&stored);
+        let plan = std::sync::Arc::clone(shared);
         crate::PlanSource(std::sync::Arc::new(move || {
             Some(plan_encodings(&ctx, &plan, &catalog))
         }))
@@ -287,11 +324,6 @@ pub fn process_plan_info_with_brief(
         }),
         normalized_plan,
         plan_digest,
-        plan_hints: tidb_planner::plan_hint::gen_hints_from_physical_plan(
-            physical,
-            &CatalogHints(catalog),
-            &statement_context.block_as_names(),
-        ),
         is_fast_plan: matches!(
             fast_candidate,
             PhysicalPlan::PointGet(_) | PhysicalPlan::TableDual(_)
@@ -306,17 +338,86 @@ pub fn process_plan_info_with_brief(
             .filter(|_| with_brief)
             .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
         statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(statement_context.statement_memory()))),
-        plan_source: Some(plan_source),
+        plan_source: None,
         in_execute: statement_context.in_execute(),
         ..crate::ProcessPlanInfo::default()
     };
-    collect_executor_process_fields(
+    struct CachedProcessPlanMeta {
+        plan_hints: std::sync::Arc<Vec<tidb_ast::Hint>>,
+        table_ids: std::sync::Arc<Vec<i64>>,
+        index_names: std::sync::Arc<Vec<String>>,
+        stats_info: std::sync::Arc<std::collections::HashMap<String, u64>>,
+        plan_digest_bytes: std::sync::Arc<[u8]>,
+        plan_source: crate::PlanSource,
+    }
+    if let Some(meta_cell) = statement_context.cached_plan_meta() {
+        let block_as_names = statement_context.block_as_names();
+        if block_as_names.is_empty() {
+            let meta_any = meta_cell.get_or_init(|| {
+                let mut table_ids = Vec::new();
+                let mut index_names = Vec::new();
+                collect_executor_process_fields(physical, catalog, &mut table_ids, &mut index_names);
+                let mut stats_info = std::collections::HashMap::new();
+                collect_stats_info(physical, statement_context, catalog, &mut stats_info);
+                let plan_hints = tidb_planner::plan_hint::gen_hints_from_physical_plan(
+                    physical,
+                    &CatalogHints(catalog),
+                    &block_as_names,
+                );
+                let plan_digest_bytes = info.plan_digest_bytes();
+                let plan_source = build_plan_source();
+                std::sync::Arc::new(CachedProcessPlanMeta {
+                    plan_hints: std::sync::Arc::new(plan_hints),
+                    table_ids: std::sync::Arc::new(table_ids),
+                    index_names: std::sync::Arc::new(index_names),
+                    stats_info: std::sync::Arc::new(stats_info),
+                    plan_digest_bytes,
+                    plan_source,
+                })
+            });
+            if let Some(meta) = meta_any.downcast_ref::<CachedProcessPlanMeta>() {
+                info.plan_hints = std::sync::Arc::clone(&meta.plan_hints);
+                info.table_ids = std::sync::Arc::clone(&meta.table_ids);
+                info.index_names = std::sync::Arc::clone(&meta.index_names);
+                info.stats_info = std::sync::Arc::clone(&meta.stats_info);
+                info.plan_source = Some(if with_brief {
+                    build_plan_source()
+                } else {
+                    meta.plan_source.clone()
+                });
+                if !info.plan_digest.is_empty() {
+                    info.plan_digest_bytes_cache.0 = Some((
+                        info.plan_digest.clone(),
+                        std::sync::Arc::clone(&meta.plan_digest_bytes),
+                    ));
+                }
+                return info;
+            }
+        }
+    }
+    info.plan_source = Some(build_plan_source());
+    let plan_hints = tidb_planner::plan_hint::gen_hints_from_physical_plan(
         physical,
-        catalog,
-        &mut info.table_ids,
-        &mut info.index_names,
+        &CatalogHints(catalog),
+        &statement_context.block_as_names(),
     );
-    collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
+    let mut table_ids = Vec::new();
+    let mut index_names = Vec::new();
+    collect_executor_process_fields(physical, catalog, &mut table_ids, &mut index_names);
+    let mut stats_info = std::collections::HashMap::new();
+    collect_stats_info(physical, statement_context, catalog, &mut stats_info);
+    if !plan_hints.is_empty() {
+        info.plan_hints = std::sync::Arc::new(plan_hints);
+    }
+    if !table_ids.is_empty() {
+        info.table_ids = std::sync::Arc::new(table_ids);
+    }
+    if !index_names.is_empty() {
+        info.index_names = std::sync::Arc::new(index_names);
+    }
+    if !stats_info.is_empty() {
+        info.stats_info = std::sync::Arc::new(stats_info);
+    }
     info
 }
 

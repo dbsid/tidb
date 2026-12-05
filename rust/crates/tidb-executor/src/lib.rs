@@ -219,11 +219,13 @@ pub use driver::{
     bind_parameters, bind_prepared_statement, bind_statement, bound_parameter_values,
     build_prepared_dml_plan, parameter_count, parsed_parameter_count,
     plan_query_meta_stmt, plan_query_meta_stmt_with_subqueries, plan_query_result_columns, PlannedResultColumns,
-    run_delete_in, run_delete_on, run_delete_stmt, run_delete_stmt_with_physical, run_insert_in,
-    run_insert_on, run_insert_reporting, run_insert_stmt, run_insert_stmt_with_physical,
+    run_delete_in, run_delete_on, run_delete_stmt, run_delete_stmt_with_physical,
+    run_delete_stmt_with_shared_physical, run_insert_in, run_insert_on, run_insert_reporting,
+    run_insert_stmt, run_insert_stmt_with_physical, run_insert_stmt_with_shared_physical,
     run_query_meta_stmt_with_physical, run_select, run_select_meta_in, run_select_meta_on,
     run_select_meta_stmt, run_select_meta_stmt_with_physical, run_select_on, run_set_opr_stmt,
     run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical,
+    run_update_stmt_with_shared_physical,
     ImportSelectSource, SelectMeta,
 };
 use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry, ViewDef, DEFAULT_DATABASE};
@@ -273,6 +275,14 @@ pub trait WithStatementStore {
         ctx: &StmtContext,
         f: impl FnOnce(&mut TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
     ) -> R;
+
+    /// Read-only table variant of [`Self::with_statement_store`] avoiding
+    /// copy-on-write catalog/table clones on DML writes.
+    fn with_statement_store_ref<R>(
+        &self,
+        ctx: &StmtContext,
+        f: impl FnOnce(&TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+    ) -> R;
 }
 
 impl WithStatementStore for TableCommon {
@@ -284,6 +294,15 @@ impl WithStatementStore for TableCommon {
     ) -> R {
         with_statement_store(ctx, self, f)
     }
+
+    #[track_caller]
+    fn with_statement_store_ref<R>(
+        &self,
+        ctx: &StmtContext,
+        f: impl FnOnce(&TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+    ) -> R {
+        with_statement_store_ref(ctx, self, f)
+    }
 }
 
 /// [`statement_store`] for a write: `f` gets the table and the statement's
@@ -293,6 +312,19 @@ pub fn with_statement_store<R>(
     ctx: &StmtContext,
     table: &mut TableCommon,
     f: impl FnOnce(&mut TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+) -> R {
+    match ctx.txn_store() {
+        Some(mut store) => f(table, &mut *store),
+        None => panic!("a statement runs over its session's transaction store"),
+    }
+}
+
+/// Read-only table handle version of [`with_statement_store`].
+#[track_caller]
+pub fn with_statement_store_ref<R>(
+    ctx: &StmtContext,
+    table: &TableCommon,
+    f: impl FnOnce(&TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
 ) -> R {
     match ctx.txn_store() {
         Some(mut store) => f(table, &mut *store),

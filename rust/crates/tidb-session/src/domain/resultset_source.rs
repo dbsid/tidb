@@ -103,6 +103,17 @@ pub trait ResultSetSource {
     fn try_detach(&mut self) -> TryDetach {
         TryDetach::NotDetached
     }
+
+    /// Prepared plan-cache identity `(plan_id, schema_version)` when this
+    /// live result opened from a cached prepared plan.
+    fn prepared_column_cache_key(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Current database recorded when deriving result field metadata.
+    fn result_current_db(&self) -> &str {
+        ""
+    }
 }
 
 /// Times the pulls a result-set writer makes on `inner`, so the writer's
@@ -128,6 +139,12 @@ impl<'a, S: ResultSetSource + ?Sized> PullTimedResultSetSource<'a, S> {
     /// The number of result columns the writer read.
     pub fn column_count(&self) -> usize {
         self.column_count
+    }
+
+    /// Records the column count when the writer reuses cached column metadata
+    /// without invoking [`ResultSetSource::fields`].
+    pub fn note_column_count(&mut self, count: usize) {
+        self.column_count = count;
     }
 
     /// The time spent inside `inner`'s pulls so far.
@@ -196,5 +213,13 @@ impl<S: ResultSetSource + ?Sized> ResultSetSource for PullTimedResultSetSource<'
 
     fn add_result_chunk_cells(&mut self, cells: i64) {
         self.inner.add_result_chunk_cells(cells);
+    }
+
+    fn prepared_column_cache_key(&self) -> Option<(u64, u64)> {
+        self.inner.prepared_column_cache_key()
+    }
+
+    fn result_current_db(&self) -> &str {
+        self.inner.result_current_db()
     }
 }

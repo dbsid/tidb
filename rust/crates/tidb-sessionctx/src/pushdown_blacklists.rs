@@ -42,35 +42,78 @@ pub struct PushdownBlacklists {
     expressions: Arc<Mutex<Arc<ExprPushDownBlacklist>>>,
     rules: Arc<Mutex<Arc<HashSet<String>>>>,
     /// Go `ExprPushDownBlackListReloadTimeStamp`, as a counter rather than a
-    /// wall clock: bumped by every publish, and mixed into the prepared plan
-    /// cache's key (`plan_cache_utils.go:443`) so a reload invalidates every
-    /// cached plan.
+    /// wall clock: bumped by every expression publish, and mixed into the
+    /// prepared plan cache's key (`plan_cache_utils.go:443`) so a reload
+    /// invalidates every cached plan.
     generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Monotonic version bumped whenever either `expressions` or `rules` is
+    /// published, so `snapshot()` can serve from a thread-local cache without
+    /// acquiring the global mutexes on every statement.
+    snapshot_version: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PushdownBlacklists {
     /// The two published maps as they stand now, for one statement to plan
     /// against.
     pub fn snapshot(&self) -> (Arc<ExprPushDownBlacklist>, Arc<HashSet<String>>) {
-        (
-            Arc::clone(&self.expressions.lock().expect("blacklist mutex")),
-            Arc::clone(&self.rules.lock().expect("blacklist mutex")),
-        )
+        thread_local! {
+            static LAST_SNAPSHOT: std::cell::RefCell<(
+                usize,
+                u64,
+                Option<(Arc<ExprPushDownBlacklist>, Arc<HashSet<String>>)>,
+            )> = const { std::cell::RefCell::new((0, u64::MAX, None)) };
+        }
+        let id = Arc::as_ptr(&self.snapshot_version) as usize;
+        let version = self
+            .snapshot_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        LAST_SNAPSHOT.with(|cell| {
+            if let Ok(borrow) = cell.try_borrow() {
+                if borrow.0 == id && borrow.1 == version {
+                    if let Some((exprs, rules)) = borrow.2.as_ref() {
+                        return (Arc::clone(exprs), Arc::clone(rules));
+                    }
+                }
+            }
+            let exprs = Arc::clone(&self.expressions.lock().expect("blacklist mutex"));
+            let rules = Arc::clone(&self.rules.lock().expect("blacklist mutex"));
+            let fresh_version = self
+                .snapshot_version
+                .load(std::sync::atomic::Ordering::Acquire);
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                *borrow = (
+                    id,
+                    fresh_version,
+                    Some((Arc::clone(&exprs), Arc::clone(&rules))),
+                );
+            }
+            (exprs, rules)
+        })
     }
 
     pub fn publish_expressions(&self, loaded: ExprPushDownBlacklist) {
         *self.expressions.lock().expect("blacklist mutex") = Arc::new(loaded);
         self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.snapshot_version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// The reload counter the prepared plan cache mixes into its key.
     pub fn generation(&self) -> u64 {
-        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Monotonic version covering both expression and rule blacklist publishes.
+    pub fn snapshot_version(&self) -> u64 {
+        self.snapshot_version
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn publish_rules(&self, loaded: HashSet<String>) {
         *self.rules.lock().expect("blacklist mutex") = Arc::new(loaded);
+        self.snapshot_version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 

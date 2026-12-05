@@ -44,7 +44,7 @@ use std::sync::Arc;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
-use tidb_chunk::compare::ColumnCompareFunc;
+use tidb_chunk::compare::ColumnComparator;
 use tidb_chunk::row::Row;
 use tidb_datatype::{Datum, FieldType};
 use tidb_expr::expression::Expression;
@@ -150,14 +150,14 @@ pub fn less_row(
 /// Go's physical Sort accepts columns and constants. Constants are handled as
 /// equal keys by `compare_rows`; the common physical-column path is
 /// allocation-free just like Go's.
-pub(crate) fn compile_compare_funcs(by_items: &[ByItems]) -> Vec<Option<ColumnCompareFunc>> {
+pub(crate) fn compile_compare_funcs(by_items: &[ByItems]) -> Vec<Option<ColumnComparator>> {
     by_items
         .iter()
         .map(|item| {
             item.expr
                 .as_column()
                 .and_then(|column| column.get_static_type())
-                .and_then(tidb_chunk::compare::get_column_compare_func)
+                .and_then(tidb_chunk::compare::get_column_comparator)
         })
         .collect()
 }
@@ -165,13 +165,13 @@ pub(crate) fn compile_compare_funcs(by_items: &[ByItems]) -> Vec<Option<ColumnCo
 /// Go `lessRow`: compares two retained chunk rows without allocating keys.
 pub fn compare_rows<C: Columns>(
     by_items: &[ByItems],
-    compare_funcs: &[Option<ColumnCompareFunc>],
+    compare_funcs: &[Option<ColumnComparator>],
     ctx: &C,
     left: Row<'_>,
     right: Row<'_>,
 ) -> Result<Ordering, ExecError> {
     for (index, item) in by_items.iter().enumerate() {
-        let mut ordering = match (&item.expr, &compare_funcs[index]) {
+        let mut ordering = match (&item.expr, compare_funcs[index]) {
             (Expression::Column(column), Some(compare)) if column.index >= 0 => {
                 let column = usize::try_from(column.index).unwrap_or(usize::MAX);
                 if column < left.len() && column < right.len() {
@@ -183,7 +183,7 @@ pub fn compare_rows<C: Columns>(
                         .chunk()
                         .expect("a non-empty row has a chunk")
                         .column(column);
-                    compare(&left_column, left.idx(), &right_column, right.idx())
+                    compare.compare(&left_column, left.idx(), &right_column, right.idx())
                 } else {
                     let left = item.expr.eval(ctx, left)?;
                     let right = item.expr.eval(ctx, right)?;

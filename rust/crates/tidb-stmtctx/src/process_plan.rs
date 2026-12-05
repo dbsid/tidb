@@ -98,7 +98,7 @@ impl PartialEq for BriefPlanSource {
 
 /// The plan facts a statement publishes for its process-list row and its
 /// statement-summary entry.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProcessPlanInfo {
     /// Go `ProcessInfo.BriefBinaryPlan`.
     pub brief_binary_plan: String,
@@ -121,20 +121,23 @@ pub struct ProcessPlanInfo {
     /// Go `StatementContext.GetPlanDigest` digest: the sha256 of [`Self::normalized_plan`]
     /// in lowercase hex, empty when there is no normalized plan.
     pub plan_digest: String,
+    /// Cached decoded bytes for `plan_digest` (lazy-synced on read via `plan_digest_bytes`).
+    #[doc(hidden)]
+    pub plan_digest_bytes_cache: CachedPlanDigestBytes,
     /// Go `GenHintsFromFlatPlan` over the retained plan: the hints that
     /// reproduce it, for the statement summary's `PLAN_HINT`.
-    pub plan_hints: Vec<tidb_ast::Hint>,
+    pub plan_hints: Arc<Vec<tidb_ast::Hint>>,
     /// Go executor `IsFastPlan` (one optional projection over PointGet/TableDual).
     pub is_fast_plan: bool,
     /// Go `StmtCtx.TableIDs`.
-    pub table_ids: Vec<i64>,
+    pub table_ids: Arc<Vec<i64>>,
     /// Go `StmtCtx.IndexNames`.
-    pub index_names: Vec<String>,
+    pub index_names: Arc<Vec<String>>,
     /// Go `StmtCtx.IsDDLJobInQueue`: the statement's DDL job is queued and
     /// the session waits for it.
     pub is_ddl_job_in_queue: bool,
     /// Go `physicalop.GetStatsInfo(ProcessInfo.Plan)`.
-    pub stats_info: std::collections::HashMap<String, u64>,
+    pub stats_info: Arc<std::collections::HashMap<String, u64>>,
     /// Go `ProcessInfo.MaxExecutionTime` as `ExecStmt.Exec` publishes it:
     /// the statement's `max_execution_time` in milliseconds, zero outside a
     /// SELECT.
@@ -182,6 +185,106 @@ pub struct ProcessPlanInfo {
     /// Go `ProcessInfo.RunawayChecker`'s `CheckRuleKillAction`, set once the
     /// statement's checker is derived.
     pub runaway_rule_kill_action: Option<RunawayRuleKillAction>,
+}
+
+
+/// Cache for hex-decoded [`ProcessPlanInfo::plan_digest`] bytes; ignored by
+/// [`PartialEq`] because it is strictly derived from `plan_digest`.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct CachedPlanDigestBytes(pub Option<(String, Arc<[u8]>)>);
+
+impl PartialEq for CachedPlanDigestBytes {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Default for ProcessPlanInfo {
+    fn default() -> Self {
+        static EMPTY_HINTS: std::sync::LazyLock<Arc<Vec<tidb_ast::Hint>>> =
+            std::sync::LazyLock::new(|| Arc::new(Vec::new()));
+        static EMPTY_TABLE_IDS: std::sync::LazyLock<Arc<Vec<i64>>> =
+            std::sync::LazyLock::new(|| Arc::new(Vec::new()));
+        static EMPTY_INDEX_NAMES: std::sync::LazyLock<Arc<Vec<String>>> =
+            std::sync::LazyLock::new(|| Arc::new(Vec::new()));
+        static EMPTY_STATS_INFO: std::sync::LazyLock<Arc<std::collections::HashMap<String, u64>>> =
+            std::sync::LazyLock::new(|| Arc::new(std::collections::HashMap::new()));
+        Self {
+            brief_binary_plan: String::new(),
+            brief_plan_source: None,
+            previous_brief_binary_plan: String::new(),
+            in_execute: false,
+            previous_in_execute: false,
+            plan_retained: false,
+            normalized_plan: String::new(),
+            plan_digest: String::new(),
+            plan_digest_bytes_cache: CachedPlanDigestBytes::default(),
+            plan_hints: Arc::clone(&EMPTY_HINTS),
+            is_fast_plan: false,
+            table_ids: Arc::clone(&EMPTY_TABLE_IDS),
+            index_names: Arc::clone(&EMPTY_INDEX_NAMES),
+            is_ddl_job_in_queue: false,
+            stats_info: Arc::clone(&EMPTY_STATS_INFO),
+            max_execution_time: 0,
+            execution_started: None,
+            plan: None,
+            stmt_plan: None,
+            previous_plan: None,
+            runtime_stats_coll: None,
+            previous_runtime_stats_coll: None,
+            statement_memory: None,
+            explain_marker: false,
+            previous_explain: false,
+            used_stats: BTreeMap::new(),
+            is_sync_stats_failed: false,
+            is_tiflash: false,
+            plan_source: None,
+            runaway_rule_kill_action: None,
+        }
+    }
+}
+
+impl ProcessPlanInfo {
+    /// Returns the hex-decoded bytes of [`Self::plan_digest`], caching the
+    /// decoded buffer while [`Self::plan_digest`] is unchanged so per-RPC
+    /// resource-group tagging avoids repeated hex decoding.
+    #[must_use]
+    pub fn plan_digest_bytes(&mut self) -> Arc<[u8]> {
+        if self.plan_digest.is_empty() {
+            static EMPTY: std::sync::LazyLock<Arc<[u8]>> =
+                std::sync::LazyLock::new(|| Arc::from([]));
+            return Arc::clone(&EMPTY);
+        }
+        if let Some((cached_hex, cached_bytes)) = &self.plan_digest_bytes_cache.0 {
+            if *cached_hex == self.plan_digest {
+                return Arc::clone(cached_bytes);
+            }
+        }
+        let bytes = self.plan_digest.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.chunks_exact(2) {
+            let hi = match pair[0] {
+                b'0'..=b'9' => Some(pair[0] - b'0'),
+                b'a'..=b'f' => Some(pair[0] - b'a' + 10),
+                b'A'..=b'F' => Some(pair[0] - b'A' + 10),
+                _ => None,
+            };
+            let lo = match pair[1] {
+                b'0'..=b'9' => Some(pair[1] - b'0'),
+                b'a'..=b'f' => Some(pair[1] - b'a' + 10),
+                b'A'..=b'F' => Some(pair[1] - b'A' + 10),
+                _ => None,
+            };
+            match (hi, lo) {
+                (Some(h), Some(l)) => decoded.push((h << 4) | l),
+                _ => break,
+            }
+        }
+        let arc: Arc<[u8]> = Arc::from(decoded);
+        self.plan_digest_bytes_cache.0 = Some((self.plan_digest.clone(), Arc::clone(&arc)));
+        arc
+    }
 }
 
 /// Go `RunawayChecker.CheckRuleKillAction` as the process list calls it: the

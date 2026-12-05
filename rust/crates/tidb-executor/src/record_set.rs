@@ -68,6 +68,10 @@ pub struct PendingQuery {
     /// Go `ExecStmt.startExecute`: the moment the executor was opened; the
     /// run-duration observation at Finish/Close measures to here.
     execute_opened_at: std::time::Instant,
+    /// `(plan_id, schema_version)` when this query opened from a prepared plan
+    /// cache entry, used by the connection writer to reuse converted
+    /// `ColumnInfo` descriptors across compatible executions.
+    prepared_column_cache_key: Option<(u64, u64)>,
 }
 
 impl PendingQuery {
@@ -77,7 +81,17 @@ impl PendingQuery {
             context,
             transaction_end: QueryTransactionEnd::None,
             execute_opened_at: std::time::Instant::now(),
+            prepared_column_cache_key: None,
         }
+    }
+
+    pub fn set_prepared_column_cache_key(&mut self, key: (u64, u64)) {
+        self.prepared_column_cache_key = Some(key);
+    }
+
+    #[must_use]
+    pub const fn prepared_column_cache_key(&self) -> Option<(u64, u64)> {
+        self.prepared_column_cache_key
     }
 
     fn finish<S: RecordSetSession>(&mut self, session: &mut S) -> Result<(), DriverError> {
@@ -97,7 +111,7 @@ impl PendingQuery {
     /// finishes it. The caller publishes the statement's completion.
     fn collect<S: RecordSetSession>(self, session: &mut S) -> Result<StmtOutput, DriverError> {
         session.set_last_result_names(
-            self.record_set.output_names().to_vec(),
+            self.record_set.output_names_arc(),
             self.record_set.current_db(),
         );
         let columns = self.record_set.columns().to_vec();
@@ -162,6 +176,18 @@ impl StatementRecordSet {
     pub fn output_names(&self) -> (&[tidb_datatype::FieldNameMetadata], &str) {
         let record_set = &self.query.record_set;
         (record_set.output_names(), record_set.current_db())
+    }
+
+    pub fn output_names_arc(&self) -> (std::sync::Arc<[tidb_datatype::FieldNameMetadata]>, &str) {
+        let record_set = &self.query.record_set;
+        (record_set.output_names_arc(), record_set.current_db())
+    }
+
+    /// Prepared plan-cache identity `(plan_id, schema_version)` when this
+    /// record set opened from a cached prepared SELECT plan.
+    #[must_use]
+    pub const fn prepared_column_cache_key(&self) -> Option<(u64, u64)> {
+        self.query.prepared_column_cache_key()
     }
 
     /// Allocates the result's configured chunk shape.
@@ -337,6 +363,11 @@ impl<S: RecordSetSession> SessionRecordSet<'_, S> {
     pub fn output_names(&self) -> (&[tidb_datatype::FieldNameMetadata], &str) {
         self.state.output_names()
     }
+    /// See [`StatementRecordSet::prepared_column_cache_key`].
+    #[must_use]
+    pub const fn prepared_column_cache_key(&self) -> Option<(u64, u64)> {
+        self.state.prepared_column_cache_key()
+    }
     /// Allocates a chunk with this statement's schema and sizing.
     pub fn new_chunk(&self) -> Chunk {
         self.state.new_chunk()
@@ -384,7 +415,7 @@ pub trait RecordSetSession: crate::stmt_ctx_build::ResetContextOfStmt {
     fn drain_eval_warnings(&mut self, ctx: &StmtContext);
     /// The result's column names and current database, which the next
     /// statement's `SHOW FIELDS`-style readers report.
-    fn set_last_result_names(&mut self, names: Vec<tidb_datatype::FieldNameMetadata>, current_db: &str);
+    fn set_last_result_names(&mut self, names: std::sync::Arc<[tidb_datatype::FieldNameMetadata]>, current_db: &str);
     /// Go `ExecStmt.FinishExecuteStmt`: the statement's completion state.
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>);
     /// Go `recordSet.Next` at EOF: `StmtCtx.SetFoundRows(rows)`, and

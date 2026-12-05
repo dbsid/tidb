@@ -225,6 +225,9 @@ impl PointIndexUsageExec {
             return;
         }
         self.reported = true;
+        if self.collector.is_none() {
+            return;
+        }
         // Go `GetCmdRPCCount(CmdGet / CmdBatchGet)` of the reader's own
         // stats; without them, the RPCs the transaction's stats saw since open.
         let kv_requests = match &self.snapshot_stats {
@@ -261,7 +264,11 @@ impl PointIndexUsageExec {
 
 impl Executor for PointIndexUsageExec {
     fn open(&mut self) -> Result<(), ExecError> {
-        self.before = self.store.point_rpc_counts();
+        self.before = if self.snapshot_stats.is_none() && self.collector.is_some() {
+            self.store.point_rpc_counts()
+        } else {
+            (0, 0)
+        };
         self.rows = 0;
         self.reported = false;
         self.child.open()

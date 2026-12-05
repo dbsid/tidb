@@ -33,6 +33,7 @@ use tidb_execdetails::exec_details::{
 #[derive(Debug, Default)]
 pub struct StatementCopStats {
     exec_details: SyncExecDetails,
+    has_commit_details: std::sync::atomic::AtomicBool,
     /// Go `ctx.Value(util.RUDetailsCtxKey)` of the statement whose responses
     /// these are, which TiFlash's reported RU is merged into.
     ru_details: Option<std::sync::Arc<tikv_client::RuDetails>>,
@@ -44,19 +45,49 @@ impl StatementCopStats {
     pub fn with_ru_details(ru_details: std::sync::Arc<tikv_client::RuDetails>) -> Self {
         Self {
             exec_details: SyncExecDetails::default(),
+            has_commit_details: std::sync::atomic::AtomicBool::new(false),
             ru_details: Some(ru_details),
         }
     }
 
-    /// Go `StatementContext.GetExecDetails`.
+    /// Resets this sink in place for reuse by the next statement when uniquely owned.
+    pub fn reset(&mut self, ru_details: std::sync::Arc<tikv_client::RuDetails>) {
+        self.exec_details = SyncExecDetails::default();
+        *self.has_commit_details.get_mut() = false;
+        self.ru_details = Some(ru_details);
+    }
+
+    /// Whether any commit details have been merged into this statement.
+    #[must_use]
+    pub fn has_commit_details(&self) -> bool {
+        self.has_commit_details
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Go `StmtCtx.GetExecDetails`.
     #[must_use]
     pub fn exec_details(&self) -> ExecDetails {
         self.exec_details.exec_details()
     }
 
+    /// Borrows `ExecDetails` without cloning its backoff maps.
+    pub fn with_exec_details<R>(&self, f: impl FnOnce(Option<&ExecDetails>) -> R) -> R {
+        self.exec_details.with_exec_details(f)
+    }
+
+    /// Borrows `ExecDetails` and computes `CopTasksSummary` under one lock.
+    pub fn with_exec_details_and_cop_summary<R>(
+        &self,
+        f: impl FnOnce(Option<&ExecDetails>, Option<CopTasksSummary>) -> R,
+    ) -> R {
+        self.exec_details.with_exec_details_and_cop_summary(f)
+    }
+
     /// Go `StmtCtx.MergeExecDetails(nil, commitDetail)`, which `doCommit`
     /// runs after the commit.
     pub fn merge_commit_details(&self, commit_details: &tidb_execdetails::exec_details::CommitDetails) {
+        self.has_commit_details
+            .store(true, std::sync::atomic::Ordering::Release);
         self.exec_details.merge_exec_details(Some(commit_details));
     }
 

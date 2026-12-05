@@ -105,6 +105,31 @@ impl SelectedLockKeys {
         }
     }
 
+    /// Reuses the underlying `Arc<Mutex<SelectedLocks>>` allocation if uniquely owned,
+    /// clearing any retained locks and rebinding the statement's lock policy.
+    pub fn try_reset_and_reuse(
+        &mut self,
+        default_wait: LockWaitTime,
+        shared_lock_promotion: bool,
+        read_committed: bool,
+        lock_state: Option<LockStateObserver>,
+        lock_in_execution: bool,
+    ) -> bool {
+        if let Some(mutex) = Arc::get_mut(&mut self.state) {
+            let state = mutex.get_mut().unwrap_or_else(|p| p.into_inner());
+            state.reads.clear();
+            state.dml.clear();
+            self.default_wait = default_wait;
+            self.shared_lock_promotion = shared_lock_promotion;
+            self.read_committed = read_committed;
+            self.lock_state = lock_state;
+            self.lock_in_execution = lock_in_execution;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Declares that the statement's storage locks inside execution (Go
     /// `doLockKeys` from `SelectLockExec.Next`): the cluster node's
     /// statements, whose lock failures carry the retry the owner acts on.

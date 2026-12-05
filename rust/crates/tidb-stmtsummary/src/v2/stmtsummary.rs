@@ -1509,9 +1509,9 @@ impl StmtStorage for StmtLogStorage {
 
 /// Go's `config.GetGlobalConfig().Instance.StmtSummaryEnablePersistent`.
 fn enable_persistent() -> bool {
-    tidb_config::config_tree::config::get_global_config()
-        .instance
-        .stmt_summary_enable_persistent
+    tidb_config::config_tree::config::with_global_config(|cfg| {
+        cfg.instance.stmt_summary_enable_persistent
+    })
 }
 
 /// Go's unchecked `GlobalStmtSummary` dereference in the proxy functions.
@@ -1527,6 +1527,21 @@ pub fn add(stmt_exec_info: &StmtExecInfo) {
         require_global().add(stmt_exec_info);
     } else {
         STMT_SUMMARY_BY_DIGEST_MAP.add_statement(stmt_exec_info);
+    }
+}
+
+/// Fast-path `Add`: updates an existing v1 bucket from borrowed metrics and
+/// only constructs `StmtExecInfo` on bucket miss, window rollover, or when
+/// persistent v2 statement summary is enabled.
+pub fn add_lazy(
+    fast: &crate::statement_summary::StmtExecFastUpdate<'_>,
+    build_full: impl FnOnce() -> StmtExecInfo,
+) {
+    if enable_persistent() {
+        let info = build_full();
+        require_global().add(&info);
+    } else {
+        STMT_SUMMARY_BY_DIGEST_MAP.add_statement_lazy(fast, build_full);
     }
 }
 

@@ -121,9 +121,12 @@ impl Session {
     pub fn close_for_reset(&mut self) {
         self.node_conn().close();
         self.process.take();
+        self.cached_lock_state_observer = None;
+        self.cached_statement_state_updater = None;
     }
     /// Go `UserPrivileges.GetAuthWithoutVerification`.
     pub fn auth_without_verification(&mut self) {
+        self.forget_statement_privilege_checks();
         self.auth_plugin_verification = None;
     }
 

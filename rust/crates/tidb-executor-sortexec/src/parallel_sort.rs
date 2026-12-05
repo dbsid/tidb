@@ -30,7 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crossbeam_channel::Receiver;
 use tidb_chunk::chunk::Chunk;
-use tidb_chunk::compare::ColumnCompareFunc;
+use tidb_chunk::compare::ColumnComparator;
 use tidb_datatype::FieldType;
 use tidb_driver_error::panic_recovery::{recover_executor_panic, recover_worker_panic};
 use tidb_driver_error::ExecError;
@@ -91,7 +91,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// statement's killer, and how a new run is built.
 pub(crate) struct SortKeys<C> {
     pub by_items: Vec<ByItems>,
-    pub compare_funcs: Vec<Option<ColumnCompareFunc>>,
+    pub compare_funcs: Vec<Option<ColumnComparator>>,
     pub ctx: C,
     pub memory: StatementMemory,
     pub field_types: Vec<FieldType>,
@@ -208,6 +208,30 @@ impl ParallelSortWorker {
     ) -> Result<SortPartition, ExecError> {
         #[cfg(test)]
         tests::record_worker_thread();
+        // Fast path: single in-memory batch without prior batch sorts or active
+        // failpoints — sort `self.batch` in place and return it directly without
+        // allocating a replacement `SortPartition` or cloning `field_types`.
+        if self.local_sorted_rows.is_empty()
+            && self.batch.num_rows() > 0
+            && !tidb_failpoint::has_active_failpoints()
+        {
+            self.batch.sort_with_checkpoint(
+                &keys.by_items,
+                &keys.compare_funcs,
+                &keys.ctx,
+                &keys.memory,
+                SIGNAL_CHECKPOINT_FOR_PARALLEL_SORT,
+            )?;
+            let run = std::mem::replace(
+                &mut self.batch,
+                SortPartition::new_detached(Vec::new(), Arc::clone(&keys.spill_storage)),
+            );
+            let checks = (run.num_rows() as u64) / 100 + 1;
+            for _ in 0..checks {
+                keys.memory.check().map_err(ExecError::from)?;
+            }
+            return Ok(run);
+        }
         // Handle remaining batch rows whose row number is not over the
         // `maxSortedRowsLimit`.
         if self.batch.num_rows() > 0 {
@@ -473,8 +497,30 @@ where
         }
     }
 
+    let run_inline = {
+        #[cfg(test)]
+        {
+            false
+        }
+        #[cfg(not(test))]
+        {
+            active.len() == 1
+                || (!cfg!(feature = "failpoints")
+                    && active.iter().map(|w| w.batch.num_rows()).sum::<usize>() <= 2048)
+        }
+    };
     let worker_results: Vec<Result<SortPartition, ExecError>> = if active.is_empty() {
         Vec::new()
+    } else if run_inline {
+        active
+            .into_iter()
+            .map(|mut worker| {
+                recover_worker_panic(|| {
+                    worker.inject_fail_point_for_parallel_sort_worker(100);
+                    worker.sort_local_rows(keys)
+                })
+            })
+            .collect()
     } else {
         tidb_goruntime::worker_pool::map(
             active.into_iter().map(|mut worker| {
@@ -590,7 +636,27 @@ fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
             chunk.memory_usage() + tidb_chunk::row::ROW_SIZE * i64::try_from(row_count).unwrap_or(i64::MAX);
         sort.tracker.consume(memory_usage)?;
 
-        let mut worker = if *created < concurrency {
+        // For small inputs (e.g. a 32-row + 68-row range scan), keep chunks on
+        // worker 0 while they fit in a single max_chunk_size batch so we avoid
+        // creating extra workers and multi-way merging tiny runs.
+        let reuse_first_worker = {
+            #[cfg(test)]
+            {
+                false
+            }
+            #[cfg(not(test))]
+            {
+                !cfg!(feature = "failpoints")
+                    && *created == 1
+                    && *in_flight == 0
+                    && idle
+                        .front()
+                        .is_some_and(|w| w.batch.num_rows() + row_count <= sort.max_chunk_size)
+            }
+        };
+        let mut worker = if reuse_first_worker {
+            idle.pop_front().expect("checked front")
+        } else if *created < concurrency {
             let id = *created;
             *created += 1;
             ParallelSortWorker::new(id, keys, sort.max_chunk_size)

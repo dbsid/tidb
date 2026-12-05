@@ -874,7 +874,7 @@ impl ProbeV2 for OuterJoinProbe<'_> {
             if condition.chunk.num_rows() > 0 {
                 let selected = std::mem::take(self.base.selected_mut());
                 *self.base.selected_mut() =
-                    (condition.evaluate)(&condition.chunk, selected, Vec::new(), false)?.0;
+                    (condition.evaluate)(&mut condition.chunk, selected, Vec::new(), false)?.0;
                 for index in 0..self.base.row_index_infos().len() {
                     if self.base.selected_mut()[index] {
                         let info = self.base.row_index_infos()[index];
@@ -1145,7 +1145,7 @@ fn collect_outer_join_candidates_mode<
 pub struct JoinOtherCondition<'a> {
     chunk: Chunk,
     evaluate: Box<
-        dyn Fn(&Chunk, Vec<bool>, Vec<bool>, bool) -> Result<(Vec<bool>, Vec<bool>), ProbeError>
+        dyn Fn(&mut Chunk, Vec<bool>, Vec<bool>, bool) -> Result<(Vec<bool>, Vec<bool>), ProbeError>
             + 'a,
     >,
 }
@@ -1169,7 +1169,7 @@ impl<'a> JoinOtherCondition<'a> {
             chunk,
             evaluate: Box::new(move |chunk, selected, nulls, consider_null| {
                 if consider_null {
-                    tidb_expr::evaluator::vec_eval_bool(
+                    tidb_expr::evaluator::vec_eval_bool_in_place(
                         &context,
                         vectorized,
                         &predicates,
@@ -1178,7 +1178,7 @@ impl<'a> JoinOtherCondition<'a> {
                         nulls,
                     )
                 } else {
-                    tidb_expr::evaluator::vectorized_filter_consider_null(
+                    tidb_expr::evaluator::vectorized_filter_consider_null_in_place(
                         &context,
                         vectorized,
                         &predicates,
@@ -1289,7 +1289,7 @@ impl ProbeV2 for InnerJoinProbe<'_> {
             if condition.chunk.num_rows() > 0 {
                 let selected = std::mem::take(self.base.selected_mut());
                 *self.base.selected_mut() =
-                    (condition.evaluate)(&condition.chunk, selected, Vec::new(), false)?.0;
+                    (condition.evaluate)(&mut condition.chunk, selected, Vec::new(), false)?.0;
                 self.base.build_result_after_other_condition(
                     &self.ctx,
                     self.ctx.hash_table,

@@ -73,7 +73,7 @@ use std::cmp::Ordering;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::column::RawCells;
-use tidb_chunk::compare::ColumnCompareFunc;
+use tidb_chunk::compare::ColumnComparator;
 use tidb_chunk::ColumnRead;
 use tidb_chunk::list::ROW_PTR_SIZE;
 use tidb_chunk::row::Row;
@@ -90,7 +90,7 @@ pub type RowPtr = (usize, usize);
 /// Go compiles column indices and comparators when the executor is opened.
 struct SortColumn {
     index: usize,
-    compare: ColumnCompareFunc,
+    compare: ColumnComparator,
     desc: bool,
     integer_sign_bit: Option<u64>,
 }
@@ -99,7 +99,7 @@ enum RowOrder {
     Columns(Vec<SortColumn>),
     Expressions {
         items: Vec<ByItems>,
-        compare_funcs: Vec<Option<ColumnCompareFunc>>,
+        compare_funcs: Vec<Option<ColumnComparator>>,
     },
 }
 
@@ -158,7 +158,7 @@ impl RowOrder {
                         .chunk()
                         .expect("a non-empty row has a chunk")
                         .column(key.index);
-                    let cmp = (key.compare)(&left_column, left.idx(), &right_column, right.idx());
+                    let cmp = key.compare.compare(&left_column, left.idx(), &right_column, right.idx());
                     if cmp != Ordering::Equal {
                         return Ok(if key.desc { cmp.reverse() } else { cmp });
                     }
@@ -288,7 +288,7 @@ fn compare_bound_rows(keys: &[BoundSortColumn<'_>], left: RowPtr, right: RowPtr)
                 values[left.0][left.1].cmp(&values[right.0][right.1])
             }
             BoundSortColumn::Borrowed { key, columns } => {
-                let cmp = (key.compare)(&columns[left.0], left.1, &columns[right.0], right.1);
+                let cmp = key.compare.compare(&columns[left.0], left.1, &columns[right.0], right.1);
                 if key.desc { cmp.reverse() } else { cmp }
             }
         };
@@ -690,7 +690,7 @@ impl TopNChunkHeap {
         for i in 0..input.num_rows() {
             let row = input.get_row(i).idx();
             for (key, worst, next) in &columns {
-                let cmp = (key.compare)(worst, root.idx(), next, row);
+                let cmp = key.compare.compare(worst, root.idx(), next, row);
                 let cmp = if key.desc { cmp.reverse() } else { cmp };
                 if cmp == Ordering::Greater {
                     return Some(i);

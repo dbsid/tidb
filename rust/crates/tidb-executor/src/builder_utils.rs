@@ -64,6 +64,28 @@ pub(crate) fn set_encode_type(ctx: &crate::StmtContext, dag_req: &mut tipb::DagR
     }
 }
 
+
+/// Go `executorBuilder.corColInDistPlan`: whether a pushed-down plan's
+/// filter, projection, order or late-materialization filter reads a
+/// correlated column, so its executors are rebuilt over the outer row on
+/// every open (Go `corColInFilter`).
+pub(crate) fn cor_col_in_dist_plan(plans: &[&PhysicalPlan]) -> bool {
+    let reads_outer_row =
+        |expr: &tidb_expr::expression::Expression| !tidb_expr::simple_expr::extract_cor_columns(expr).is_empty();
+    plans.iter().any(|plan| match plan {
+        PhysicalPlan::Selection(selection) => selection.conditions.iter().any(reads_outer_row),
+        PhysicalPlan::Projection(projection) => projection.exprs.iter().any(reads_outer_row),
+        PhysicalPlan::TopN(top_n) => top_n
+            .by_items
+            .iter()
+            .any(|item| reads_outer_row(&item.expr)),
+        PhysicalPlan::TableScan(scan) => scan
+            .late_materialization_filter_condition
+            .iter()
+            .any(reads_outer_row),
+        _ => false,
+    })
+}
 /// Go `ConstructDAGReq`: each plan's `ToPB` -- one tree for `kv.TiFlash`
 /// (`ConstructTreeBasedDistExec` over `plans[0]`), a list otherwise
 /// (`ConstructListBasedDistExec`) -- under the statement's zone, flags and
@@ -95,10 +117,11 @@ pub(crate) fn construct_dag_req(
         dag_req.root_executor = Some(plans[0].to_pb(&pb_ctx, store_type)?);
     } else {
         // Go `ConstructListBasedDistExec`.
-        dag_req.executors = plans
-            .iter()
-            .map(|plan| plan.to_pb(&pb_ctx, tidb_kv::store_type::StoreType::TiKv))
-            .collect::<Result<_, _>>()?;
+        let mut executors = Vec::with_capacity(plans.len());
+        for plan in plans {
+            executors.push(plan.to_pb(&pb_ctx, tidb_kv::store_type::StoreType::TiKv)?);
+        }
+        dag_req.executors = executors;
     }
     set_encode_type(ctx, &mut dag_req);
     Ok(dag_req)

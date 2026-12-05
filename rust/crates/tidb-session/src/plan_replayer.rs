@@ -585,6 +585,11 @@ impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
 }
 
 impl tidb_executor::exec_stmt_observation::PlanReplayerCapture for Session {
+    fn has_plan_replayer_capture_tasks(&self) -> bool {
+        self.plan_replayer_handle()
+            .is_some_and(|handle| handle.collector.has_tasks())
+    }
+
     fn plan_replayer_capture_tasks(&self) -> Option<Vec<tidb_replayer::PlanReplayerTaskKey>> {
         self.plan_replayer_handle().map(|handle| handle.collector.get_tasks())
     }

@@ -31,7 +31,9 @@ use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
-use tidb_planner_core_operator_physicalop::{PhysicalIndexLookUpReader, PhysicalPlan, PushedDownLimit};
+use tidb_planner_core_operator_physicalop::{
+    flatten_list_push_down_plan, PhysicalIndexLookUpReader, PhysicalPlan, PushedDownLimit,
+};
 use tidb_kv::Handle;
 
 /// Go `size.SizeOfInterface` (a `kv.Handle`), `unsafe.Sizeof(chunk.Row{})`
@@ -68,8 +70,10 @@ enum GetHandleType {
 struct Shared {
     ctx: crate::StmtContext,
     client: Arc<dyn tidb_kv::Client>,
-    /// Go `tblPlans`.
-    table_plans: Vec<PhysicalPlan>,
+    /// Root of Go `tblPlans`, retained only when the table side has correlated columns.
+    table_plan: Option<Arc<PhysicalPlan>>,
+    /// Pre-built table DAG when the table side has no correlated columns.
+    table_dag: Option<Arc<tidb_proto::tipb::DagRequest>>,
     /// Go `getPhysicalPlanIDs(e.tblPlans)`.
     table_plan_ids: Vec<isize>,
     /// Go `e.table`'s metadata.
@@ -196,12 +200,14 @@ struct LookupTaskSender {
     results: SyncSender<TaskDone>,
     workers: Arc<LookupWorkerPool>,
     shared: Arc<Shared>,
+    statement: Arc<crate::remote_scan::PushdownStatementContext>,
     table_request: Arc<tidb_proto::tipb::DagRequest>,
 }
 
 impl LookupTaskSender {
     fn submit_table(&self, task: LookupTask) {
         let shared = Arc::clone(&self.shared);
+        let statement = Arc::clone(&self.statement);
         let request = Arc::clone(&self.table_request);
         let job = tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
             if shared.finished.load(Ordering::Acquire) {
@@ -209,7 +215,7 @@ impl LookupTaskSender {
             }
             let started = std::time::Instant::now();
             let done = task.done.clone();
-            let rows = execute_table_task(&shared, &request, task);
+            let rows = execute_table_task(&shared, &statement, &request, task);
             if let (Some(stats), Ok(rows)) = (shared.stats.as_ref(), rows.as_ref()) {
                 stats
                     .table_task_recorder()
@@ -243,8 +249,14 @@ impl LookupTaskSender {
 pub struct IndexLookUpExecutor {
     meta: ExecutorMeta,
     shared: Arc<Shared>,
-    /// Go `idxPlans`.
-    index_plans: Vec<PhysicalPlan>,
+    /// Go `dagPB`: the index request built from `idxPlans` with the reader.
+    index_dag: tidb_proto::tipb::DagRequest,
+    /// Go `idxPlans` when `corColInIdxSide`: the index plans, whose
+    /// executors are rebuilt over the outer row on every open; `None`
+    /// otherwise.
+    correlated_index_plans: Option<Vec<PhysicalPlan>>,
+    /// The width of the index plans' output (their root's schema).
+    index_output_len: usize,
     /// Go `idxPlanUnNatureOrders` (`FlattenTreePushDownPlan`).
     index_plans_un_nature_orders: std::collections::BTreeMap<usize, usize>,
     /// Go `indexLookUpPushDown`: the index request looks the rows up in
@@ -376,11 +388,14 @@ impl IndexLookUpExecutor {
         let internal = |message: &'static str| ExecError::Internal(message.into());
         // Go `v.IndexPlans`, `v.IndexPlansUnNatureOrders` and `v.TablePlans`.
         let (index_plans, index_plans_un_nature_orders) = v.index_plans();
-        let index_plans: Vec<PhysicalPlan> = index_plans.into_iter().cloned().collect();
-        let table_plans = v.table_plans();
         let Some(PhysicalPlan::IndexScan(scan)) = index_plans.first() else {
             return Err(internal("the lookup's index plans start with no index scan"));
         };
+        let table_plan = v
+            .table_plan
+            .as_deref()
+            .ok_or_else(|| internal("the lookup's table plans start with no table scan"))?;
+        let table_plans = flatten_list_push_down_plan(table_plan);
         let Some(PhysicalPlan::TableScan(ts)) = table_plans.first().copied() else {
             return Err(internal("the lookup's table plans start with no table scan"));
         };
@@ -491,12 +506,42 @@ impl IndexLookUpExecutor {
             plan.cop_avg_row_size(false, crate::builder_utils::enable_chunk_rpc(ctx))
         });
         let index_plan_ids: Vec<isize> = index_plans.iter().map(|plan| plan.id() as isize).collect();
+        // Go `buildIndexReq`: `ConstructDAGReq(b.ctx, v.IndexPlans, kv.TiKV)`
+        // once, and `corColInIdxSide` for `open` to rebuild it.
+        let pushdown_stmt = crate::remote_scan::pushdown_statement_context(ctx);
+        let index_dag = crate::builder_utils::construct_dag_req(
+            ctx,
+            &pushdown_stmt,
+            &index_plans,
+            tidb_kv::store_type::StoreType::TiKv,
+        )
+        .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+        let correlated_index_plans = crate::builder_utils::cor_col_in_dist_plan(&index_plans)
+            .then(|| index_plans.iter().map(|plan| (*plan).clone()).collect());
+        let (table_plan_opt, table_dag_opt) = if crate::builder_utils::cor_col_in_dist_plan(&table_plans) {
+            (Some(Arc::new(table_plan.clone())), None)
+        } else {
+            let mut table_dag = crate::builder_utils::construct_dag_req(
+                ctx,
+                &pushdown_stmt,
+                &table_plans,
+                tidb_kv::store_type::StoreType::TiKv,
+            )
+            .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+            table_dag.output_offsets = (0..meta.schema().columns.len() as u32).collect();
+            (None, Some(Arc::new(table_dag)))
+        };
+        let index_output_len = index_plans
+            .last()
+            .and_then(|plan| plan.schema())
+            .map_or(0, |schema| schema.len());
         let est_rows = index_plans[0].stats_count().map_or(0, |count| count as usize);
         let table_plan_ids: Vec<isize> = table_plans.iter().map(|plan| plan.id() as isize).collect();
         let shared = Shared {
             ctx: ctx.clone(),
             client,
-            table_plans: table_plans.iter().copied().cloned().collect(),
+            table_plan: table_plan_opt,
+            table_dag: table_dag_opt,
             table_plan_ids,
             index: index.clone(),
             check_index_value: None,
@@ -519,7 +564,7 @@ impl IndexLookUpExecutor {
             // Go `BuildNewBaseExecutorV2(..., e.Schema(), e.getTableRootPlanID())`.
             table_reader_meta: ExecutorMeta::new(
                 meta.schema().clone(),
-                table_plans.last().map_or(meta.id(), |plan| i64::from(plan.id())),
+                i64::from(table_plan.id()),
                 meta.init_cap(),
                 meta.max_chunk_size(),
             )
@@ -540,7 +585,7 @@ impl IndexLookUpExecutor {
                         .then(|| source.basic_runtime_stats(index_root))
                         .flatten(),
                     source: Arc::clone(source),
-                    table_root_plan_id: table_plans.last().map_or(meta.id() as i64, |plan| i64::from(plan.id())),
+                    table_root_plan_id: i64::from(table_plan.id()),
                     plan_id: meta.id() as i64,
                     index_end_recorded: false,
                 }
@@ -552,7 +597,9 @@ impl IndexLookUpExecutor {
             shared: Arc::new(shared),
             index_plans_un_nature_orders,
             index_look_up_push_down: v.index_look_up_push_down,
-            index_plans: index_plans.clone(),
+            index_dag,
+            correlated_index_plans,
+            index_output_len,
             index_plan_ids,
             index_id: index.id,
             table_ids,
@@ -791,14 +838,21 @@ impl IndexLookUpExecutor {
     fn start_workers(&mut self, init_batch_size: usize) -> Result<(), ExecError> {
         let statement = crate::remote_scan::pushdown_statement_context(&self.shared.ctx);
         let kv_ranges = std::mem::take(&mut self.kv_ranges);
-        let plans: Vec<&PhysicalPlan> = self.index_plans.iter().collect();
-        let mut dag = crate::builder_utils::construct_dag_req(
-            &self.shared.ctx,
-            &statement,
-            &plans,
-            tidb_kv::store_type::StoreType::TiKv,
-        )
-        .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+        // Go `dagPB`, its executors rebuilt over the outer row when
+        // `corColInIdxSide`.
+        let mut dag = match &self.correlated_index_plans {
+            Some(index_plans) => {
+                let plans: Vec<&PhysicalPlan> = index_plans.iter().collect();
+                crate::builder_utils::construct_dag_req(
+                    &self.shared.ctx,
+                    &statement,
+                    &plans,
+                    tidb_kv::store_type::StoreType::TiKv,
+                )
+                .map_err(|error| ExecError::Internal(error.to_string().into()))?
+            }
+            None => self.index_dag.clone(),
+        };
         let mut by_items = self.by_items.clone();
         let mut index_types = self.index_types.clone();
         // Go `tblScanIdxForRewritePartitionID`.
@@ -819,8 +873,7 @@ impl IndexLookUpExecutor {
                 executor_idx: intermediate_output_index as u32,
                 output_offsets: self.index_output_offsets.clone(),
             }];
-            let output_len = self.index_plans.last().and_then(|plan| plan.schema()).map_or(0, |schema| schema.len());
-            dag.output_offsets = (0..output_len as u32).collect();
+            dag.output_offsets = (0..self.index_output_len as u32).collect();
             if self.partition_table_mode {
                 tbl_scan_idx_for_rewrite_partition_id = Some(
                     dag.executors
@@ -859,23 +912,34 @@ impl IndexLookUpExecutor {
         self.worker_cancel = Some(worker_cancel);
         let (result_tx, result_rx) = sync_channel::<TaskDone>(LOOKUP_TABLE_TASK_CHANNEL_SIZE);
         self.result_ch = Some(result_rx);
-        // Go `tableRequest` (`buildTableReq`), rebuilt on `open` for
-        // `corColInTblSide`.
-        let table_plans: Vec<&PhysicalPlan> = self.shared.table_plans.iter().collect();
-        let mut table_request = crate::builder_utils::construct_dag_req(
-            &self.shared.ctx,
-            &statement,
-            &table_plans,
-            tidb_kv::store_type::StoreType::TiKv,
-        )
-        .map_err(|error| ExecError::Internal(error.to_string().into()))?;
-        table_request.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
+        // Go `tableRequest` (`buildTableReq`), rebuilt on `open` only when
+        // `corColInTblSide` is true.
+        let table_request = if let Some(cached) = self.shared.table_dag.as_ref() {
+            Arc::clone(cached)
+        } else {
+            let table_plan = self
+                .shared
+                .table_plan
+                .as_deref()
+                .expect("correlated table plan must exist when table_dag is absent");
+            let table_plans = flatten_list_push_down_plan(table_plan);
+            let mut table_request = crate::builder_utils::construct_dag_req(
+                &self.shared.ctx,
+                &statement,
+                &table_plans,
+                tidb_kv::store_type::StoreType::TiKv,
+            )
+            .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+            table_request.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
+            Arc::new(table_request)
+        };
         let workers = LookupWorkerPool::new(self.index_lookup_concurrency, adaptive_limit_controller.is_some());
         let sender = LookupTaskSender {
             results: result_tx,
             workers: Arc::clone(&workers),
             shared: Arc::clone(&self.shared),
-            table_request: Arc::new(table_request),
+            statement: Arc::new(statement.clone()),
+            table_request,
         };
         // Go `startIndexWorker`: the index worker's tracker, which its
         // requests charge (`SetMemTracker(tracker)`).
@@ -994,12 +1058,9 @@ impl IndexLookUpExecutor {
         if self.by_items.is_empty() {
             return false;
         }
-        if self.index_plans.is_empty() {
-            return true;
-        }
         // Correlated access can rebuild groupedRanges from GroupByColIdxs in
-        // Open.
-        !matches!(self.index_plans[0], PhysicalPlan::IndexScan(_)) || !self.group_by_col_idxs.is_empty()
+        // Open (`build` already verified the first index plan is an IndexScan).
+        !self.group_by_col_idxs.is_empty()
     }
 
     /// Go `indexPaging`.
@@ -1706,6 +1767,7 @@ fn get_handle(
 /// read keeps order.
 fn execute_table_task(
     shared: &Shared,
+    statement: &crate::remote_scan::PushdownStatementContext,
     table_request: &tidb_proto::tipb::DagRequest,
     task: LookupTask,
 ) -> Result<TaskRows, ExecError> {
@@ -1742,8 +1804,9 @@ fn execute_table_task(
         crate::table_reader::TableReaderForHandles {
             meta: shared.table_reader_meta.clone(),
             ctx: &shared.ctx,
+            statement: Some(statement),
             client: Arc::clone(&shared.client),
-            table_plan: shared.table_plans.last().ok_or_else(|| ExecError::Internal("the lookup has no table plans".into()))?,
+            table_plan: shared.table_plan.as_ref(),
             plan_ids: shared.table_plan_ids.clone(),
             dag: table_request.clone(),
             physical_table_id,
@@ -1812,7 +1875,7 @@ fn execute_table_task(
     // Go `executeTask`: a handle the table did not answer is a lookup
     // inconsistency (`consistency.Reporter.ReportLookupInconsistent`).
     let handle_cnt = handles.len();
-    if handle_cnt != order.len() && !shared.ctx.weak_consistency() && shared.table_plans.len() == 1 {
+    if handle_cnt != order.len() && !shared.ctx.weak_consistency() && shared.table_plan_ids.len() == 1 {
         let mut obtained_handles_map = tidb_kv::HandleMap::new();
         for &(chunk, row) in &order {
             let handle = get_handle(shared, chunks[chunk].get_row(row), &shared.handle_idx, GetHandleType::FromTable)?;

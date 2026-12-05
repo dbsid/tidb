@@ -128,11 +128,11 @@ impl From<ColumnError> for crate::tables::KvTableError {
         match error {
             ColumnError::ColumnCannotBeNull(column) => Self::Mysql(MysqlError::from_terror(
                 &crate::table_errors::ERR_COLUMN_CANT_NULL
-                    .gen_with_stack_by_args(&[(&column).into()]),
+                    .fast_gen_by_args(&[(&column).into()]),
             )),
             ColumnError::NoDefaultForField(field) => Self::Mysql(MysqlError::from_terror(
                 &crate::table_errors::ERR_NO_DEFAULT_VALUE
-                    .gen_with_stack_by_args(&[(&field).into()]),
+                    .fast_gen_by_args(&[(&field).into()]),
             )),
             ColumnError::Mysql(error) => Self::Mysql(error),
             ColumnError::Eval(error) => Self::Mysql(error.to_mysql_error()),
@@ -466,7 +466,7 @@ fn cast_contextual_value(
             )
         {
             raw = tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
-                .gen_with_stack_by_args(&[
+                .fast_gen_by_args(&[
                     field.compact_str(false).into(),
                     datum_error_text(source).into(),
                 ])
@@ -625,7 +625,7 @@ fn wrong_value(field_type: &FieldType, text: &str) -> tidb_terror::TerrorError {
 fn dst_transition_error(source: &Datum, column: &str, row: usize) -> MysqlError {
     MysqlError::from_terror(
         &tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE
-            .gen_with_stack_by_args(&[
+            .fast_gen_by_args(&[
                 "timestamp".into(),
                 datum_error_text(source).into(),
                 column.into(),
@@ -674,7 +674,7 @@ fn apply_zero_date(
     );
     let wrong_value_for = |value: &Datum| {
         tidb_datatype::types_errors::ERR_WRONG_VALUE
-            .gen_with_stack_by_args(&[
+            .fast_gen_by_args(&[
                 tidb_datatype::type_str(field_type.code()).into(),
                 datum_error_text(value).into(),
             ])

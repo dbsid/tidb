@@ -1151,10 +1151,10 @@ impl ProcessRegistry {
                 affected_rows: entry.affected_rows,
                 oom_alarm_variables_info: entry.oom_alarm_variables_info,
                 brief_binary_plan: plan_info.brief_binary_plan,
-                table_ids: plan_info.table_ids,
-                index_names: plan_info.index_names,
+                table_ids: Arc::unwrap_or_clone(plan_info.table_ids),
+                index_names: Arc::unwrap_or_clone(plan_info.index_names),
                 is_ddl_job_in_queue: plan_info.is_ddl_job_in_queue,
-                stats_info: plan_info.stats_info,
+                stats_info: Arc::unwrap_or_clone(plan_info.stats_info),
                 max_execution_time: if running {
                     plan_info.max_execution_time
                 } else {

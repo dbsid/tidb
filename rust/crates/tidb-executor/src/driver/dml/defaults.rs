@@ -79,17 +79,18 @@ pub(crate) fn stored_column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMet
 
 /// [`ColumnDefaultMeta`] of one stored column.
 pub(crate) fn kv_column_metadata(column: &tidb_table::column::Column) -> ColumnDefaultMeta {
+    let info = column.read();
     ColumnDefaultMeta {
         default_value: column.default_value.clone(),
-        not_null: column
-            .read().field_type
+        not_null: info
+            .field_type
             .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
-        no_default_value: column
-            .read().field_type
+        no_default_value: info
+            .field_type
             .has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE),
-        name: column.read().name.original().to_owned(),
-        field_type: column.read().field_type.clone(),
-        column_info_version: column.read().version,
+        name: info.name.original().to_owned(),
+        field_type: info.field_type.clone(),
+        column_info_version: info.version,
         generated: column.generated.is_some(),
     }
 }
@@ -123,6 +124,48 @@ impl PreparedOnUpdateNow {
             let value =
                 tidb_table::column_default::on_update_current_timestamp(&meta.name, &meta.field_type)?;
             columns.push((offset, value, meta.clone()));
+        }
+        Ok(Self { columns })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.columns.is_empty()
+    }
+
+    pub(crate) fn from_kv_table(
+        kv: &tidb_table::tables::TableCommon,
+        explicitly_assigned: impl IntoIterator<Item = usize>,
+    ) -> Result<Self, DriverError> {
+        let cols = kv.columns();
+        let has_any = cols.iter().any(|col| {
+            col.read()
+                .field_type
+                .has_flag(tidb_datatype::FieldTypeFlags::ON_UPDATE_NOW)
+        });
+        if !has_any {
+            return Ok(Self {
+                columns: Vec::new(),
+            });
+        }
+        let assigned: std::collections::BTreeSet<usize> = explicitly_assigned.into_iter().collect();
+        let mut columns = Vec::new();
+        for (offset, col) in cols.iter().enumerate() {
+            if assigned.contains(&offset) {
+                continue;
+            }
+            let info = col.read();
+            if !info
+                .field_type
+                .has_flag(tidb_datatype::FieldTypeFlags::ON_UPDATE_NOW)
+            {
+                continue;
+            }
+            let meta = kv_column_metadata(col);
+            let value = tidb_table::column_default::on_update_current_timestamp(
+                &meta.name,
+                &meta.field_type,
+            )?;
+            columns.push((offset, value, meta));
         }
         Ok(Self { columns })
     }

@@ -276,13 +276,23 @@ fn run_discovering_temporary_overlay<T>(
 /// Go `serverStatus2Str` over the two status bits this tier owns, in Go's
 /// `ascServerStatus` order.
 #[must_use]
-pub(crate) fn server_status_2_str(in_trans: bool, autocommit: bool) -> String {
+pub(crate) const fn server_status_2_str_static(in_trans: bool, autocommit: bool) -> &'static str {
     match (in_trans, autocommit) {
-        (true, true) => "in transaction; autocommit".to_owned(),
-        (true, false) => "in transaction".to_owned(),
-        (false, true) => "autocommit".to_owned(),
-        (false, false) => String::new(),
+        (true, true) => "in transaction; autocommit",
+        (true, false) => "in transaction",
+        (false, true) => "autocommit",
+        (false, false) => "",
     }
+}
+
+pub(crate) fn server_status_2_str(in_trans: bool, autocommit: bool) -> String {
+    server_status_2_str_static(in_trans, autocommit).to_owned()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TXN_MODE_STATEMENT: std::cell::Cell<*const Stmt> =
+        const { std::cell::Cell::new(std::ptr::null()) };
 }
 
 impl Session {
@@ -364,8 +374,7 @@ impl Session {
 
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
     pub fn pessimistic_constraint_check_in_place(&self) -> bool {
-        self.vars
-            .get_system("tidb_constraint_check_in_place_pessimistic")
+        sys_var_value!(self.vars, "tidb_constraint_check_in_place_pessimistic")
             .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1")
     }
 
@@ -401,9 +410,7 @@ impl Session {
             || match self.vars.txn_isolation_level_one_shot_in_use() {
                 // Go `IsIsolation` adopts a waiting `SET TRANSACTION` level.
                 Some(level) => level.eq_ignore_ascii_case("READ-COMMITTED"),
-                None => self
-                    .vars
-                    .get_system("transaction_isolation")
+                None => sys_var_value!(self.vars, "transaction_isolation")
                     .is_ok_and(|value| value.eq_ignore_ascii_case("READ-COMMITTED")),
             },
             |txn| txn.isolation.eq_ignore_ascii_case("READ-COMMITTED"),
@@ -433,17 +440,18 @@ impl Session {
     /// (`isDMLStatement`). The answer stands until the next statement, as
     /// Go's `TxnCtx` does.
     pub(crate) fn decide_autocommit_statement_txn_mode(&mut self, stmt: &Stmt) {
+        #[cfg(test)]
+        TXN_MODE_STATEMENT.with(|seen| seen.set(std::ptr::from_ref(stmt)));
         let pessimistic = !self.in_transaction()
             && self.is_autocommit()
             && !self.vars.restricted_sql
             && crate::txn_mode::decide_txn_mode(crate::txn_mode::StatementTxnModeInputs {
-                txn_mode_var: &self.vars.get_system("tidb_txn_mode").unwrap_or_default(),
+                txn_mode_var: &sys_var_value!(self.vars, "tidb_txn_mode").unwrap_or_default(),
                 retrying: false,
                 autocommit: true,
-                pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()
-                    .pessimistic_txn
-                    .pessimistic_auto_commit
-                    .load(),
+                pessimistic_auto_commit: tidb_config::config_tree::config::with_global_config(|cfg| {
+                    cfg.pessimistic_txn.pessimistic_auto_commit.load()
+                }),
                 is_dml: !self.vars.bulk_dml_enabled() && self.is_pessimistic_auto_commit_dml(stmt),
             })
             .is_pessimistic();
@@ -621,14 +629,13 @@ impl Session {
     /// Go `LazyTxn.Commit`'s `updateState(txninfo.TxnCommitting)`.
     pub(crate) fn publish_transaction_committing(&self) {
         if let Some(process) = &self.process {
-            process.registry().transaction_state(process.id(), "Committing");
+            process.transaction_state("Committing");
         }
     }
 
     /// Go `SessionVars.ForeignKeyCheckInSharedLock`.
     pub(crate) fn foreign_key_check_in_shared_lock(&self) -> bool {
-        self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_FOREIGN_KEY_CHECK_IN_SHARED_LOCK)
+        sys_var_value!(self.vars, tidb_vardef::tidb_vars::TIDB_FOREIGN_KEY_CHECK_IN_SHARED_LOCK)
             .is_ok_and(|value| value == "ON")
     }
 
@@ -666,9 +673,7 @@ impl Session {
     pub(crate) fn guarantee_linearizability(&self) -> bool {
         let begin_stmt = self.txn_ctx.as_ref().and_then(|ctx| ctx.begin_stmt);
         if begin_stmt == Some(true)
-            || !self
-                .vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_GUARANTEE_LINEARIZABILITY)
+            || !sys_var_value!(self.vars, tidb_vardef::tidb_vars::TIDB_GUARANTEE_LINEARIZABILITY)
                 .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
         {
             return false;
@@ -899,7 +904,7 @@ impl Session {
             observer.activated(ts);
         }
         if let Some(process) = &self.process {
-            process.registry().transaction_started(process.id(), ts);
+            process.transaction_started(ts);
         }
         // Go `StalenessTxnContextProvider.activateStaleTxn`:
         // `SetSystemVar(TiDBSnapshot, "")`, so `SnapshotTS` and
@@ -931,17 +936,15 @@ impl Session {
             self.set_last_txn_info_started(ts);
         }
         if let Some(process) = &self.process {
-            process.registry().transaction_finished(process.id());
+            process.transaction_finished();
         }
         self.current_tso().clear();
     }
 
     /// Go `newProviderWithRequest`: `BEGIN <mode>` wins over `@@tidb_txn_mode`.
     fn resolve_begin_txn_mode(&self, mode: tidb_ast::TransactionMode) -> SessionTxnMode {
-        let variable = self
-            .vars
-            .get_system("tidb_txn_mode")
-            .unwrap_or_else(|_| PESSIMISTIC_TXN_MODE.to_owned());
+        let variable = sys_var_value!(self.vars, "tidb_txn_mode")
+            .unwrap_or(std::borrow::Cow::Borrowed(PESSIMISTIC_TXN_MODE));
         txn_mode_for_begin(mode, &variable)
     }
 
@@ -999,9 +1002,7 @@ impl Session {
     /// when prepared): the transactional DML budget, unless
     /// `tidb_batch_commit`; it is what the process info shows the watchdog.
     pub(crate) fn publish_commit_max_execution_time(&self) {
-        let batch_commit = self
-            .vars
-            .get_system("tidb_batch_commit")
+        let batch_commit = sys_var_value!(self.vars, "tidb_batch_commit")
             .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
         let max_execution_time = if batch_commit { 0 } else { self.vars.dml_max_execution_time() };
         self.process_plan_info
@@ -1027,7 +1028,7 @@ impl Session {
             self.set_last_txn_info_started(ts);
             self.current_tso().clear();
             if let Some(process) = &self.process {
-                process.registry().transaction_finished(process.id());
+                process.transaction_finished();
             }
         }
     }
@@ -1043,9 +1044,7 @@ impl Session {
         if let Some(ctx) = self.take_txn_ctx() {
             self.clear_table_delta();
             if let Some(process) = &self.process {
-                process
-                    .registry()
-                    .transaction_state(process.id(), "RollingBack");
+                process.transaction_state("RollingBack");
             }
             // Go `setLastTxnInfoBeforeTxnEnd`: an activated transaction that
             // ends without a commit leaves the start-only record. The store
@@ -1058,7 +1057,7 @@ impl Session {
             // tables' rows among them (Go keeps those in the membuffer
             // until `commitTxnWithTemporaryData`).
             if let Some(process) = &self.process {
-                process.registry().transaction_finished(process.id());
+                process.transaction_finished();
             }
         }
     }
@@ -1289,8 +1288,13 @@ impl Session {
     /// The typed autocommit state and transaction presence are the two status
     /// bits this tier owns, in the same order as Go's `ascServerStatus`.
     #[must_use]
+    pub fn server_status_2_str_static(&self) -> &'static str {
+        server_status_2_str_static(self.server_status_in_trans(), self.is_autocommit())
+    }
+
+    #[must_use]
     pub fn server_status_2_str(&self) -> String {
-        server_status_2_str(self.server_status_in_trans(), self.is_autocommit())
+        self.server_status_2_str_static().to_owned()
     }
 
     /// Go `ServerStatusInTrans` as it will read once the statement's executor

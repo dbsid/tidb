@@ -96,12 +96,15 @@ impl Session {
     /// variables an internal session copies from it now.
     pub(crate) fn restricted_sql_issuer(&self) -> Arc<RestrictedSqlIssuer> {
         use tidb_vardef::tidb_vars::{TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS};
-        let mut state = self.restricted_sql_issuer.state();
-        state.inherited =
-            Some([TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS]
-                .map(|name| self.vars.get_system(name).unwrap_or_default()));
-        state.inspection_table_cache = Some(Arc::clone(&self.inspection_table_cache));
-        drop(state);
+        let gen = self.vars.generation();
+        if self.restricted_sql_issuer_gen.get() != gen {
+            let mut state = self.restricted_sql_issuer.state();
+            state.inherited =
+                Some([TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS]
+                    .map(|name| self.vars.get_system(name).unwrap_or_default()));
+            state.inspection_table_cache = Some(Arc::clone(&self.inspection_table_cache));
+            self.restricted_sql_issuer_gen.set(gen);
+        }
         Arc::clone(&self.restricted_sql_issuer)
     }
 

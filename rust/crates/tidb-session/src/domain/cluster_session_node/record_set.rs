@@ -240,15 +240,21 @@ impl ResultSetSource for ClusterRecordSet<'_> {
             self.state.output_names(),
         ))
     }
+    fn prepared_column_cache_key(&self) -> Option<(u64, u64)> {
+        self.state.prepared_column_cache_key()
+    }
+    fn result_current_db(&self) -> &str {
+        self.state.output_names().1
+    }
     fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
         if std::mem::replace(&mut self.finished, true) {
             return Ok(());
         }
         // The result set's field origins, as the in-process collect records
         // them for the statement that produced them.
-        let (names, current_db) = self.state.output_names();
+        let (names, current_db) = self.state.output_names_arc();
         let session = &mut *self.owner.session;
-        session.last_result_output_names = names.to_vec();
+        session.last_result_output_names = names;
         current_db.clone_into(&mut session.last_result_current_db);
         let result = self
             .state

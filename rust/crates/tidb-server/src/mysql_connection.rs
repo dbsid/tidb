@@ -42,7 +42,7 @@ use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use crate::auth_exchange::AuthSwitchRequest;
 use crate::configured_user_store::{AuthenticatedIdentity, AuthenticationFailure, ConfiguredUserStore};
 use crate::connection_resultset::{
-    write_connection_binary_result_set_to_sink, write_connection_result_set_to_sink,
+    write_connection_binary_result_set_with_column_cache, write_connection_result_set_to_sink,
 };
 use crate::connection_writers::{
     access_denied_message, account_locked_message, prepared_parameter_column,
@@ -250,6 +250,9 @@ struct ConnectionPreparedStatement {
     statement: Arc<PreparedGeneral>,
     parameter_types: Option<Vec<PreparedParameterType>>,
     metrics_label: &'static str,
+    /// Converted binary result column metadata cached across compatible warm
+    /// executions of this prepared handle (Go `PlanCacheStmt.PointGet.ColumnInfos`).
+    cached_columns: Option<crate::connection_resultset::CachedPreparedColumns>,
     /// An open read-only cursor: the materialized result a cursor-mode
     /// execute stored for later `COM_STMT_FETCH` commands, with the columns
     /// it advertises and the next unread row. Go holds the same thing on the
@@ -443,6 +446,7 @@ impl PreparedStatementRegistry {
                 statement: Arc::new(statement),
                 parameter_types: None,
                 metrics_label,
+                cached_columns: None,
                 cursor: None,
             },
         );
@@ -451,6 +455,15 @@ impl PreparedStatementRegistry {
 
     fn get(&self, statement_id: u32) -> Option<&ConnectionPreparedStatement> {
         self.statements.get(&statement_id)
+    }
+
+    fn cached_columns_mut(
+        &mut self,
+        statement_id: u32,
+    ) -> Option<&mut Option<crate::connection_resultset::CachedPreparedColumns>> {
+        self.statements
+            .get_mut(&statement_id)
+            .map(|statement| &mut statement.cached_columns)
     }
 
     fn remember_parameter_types(
@@ -3361,11 +3374,12 @@ fn run_connection_commands<S: QuerySession>(
                                     result_encoder,
                                 );
                                 let mut sink = TcpResultSetSink::new(output, 1);
-                                write_connection_binary_result_set_to_sink(
+                                write_connection_binary_result_set_with_column_cache(
                                     result.source(),
                                     &mut sink,
                                     statement_options,
                                     RESULT_BATCH_SIZE,
+                                    prepared.cached_columns_mut(statement_id),
                                 )
                             };
                             match write_result {

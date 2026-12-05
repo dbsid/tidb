@@ -64,11 +64,10 @@ impl<'a> DeleteRecords<'a> {
         {
             return Ok(false);
         }
-        match catalog.get_rows_mut_in(database, name) {
+        match catalog.get_in(database, name) {
             Some(TableEntry::Kv(kv)) => {
                 let handle = id;
-                let kv = std::sync::Arc::make_mut(kv);
-                kv.with_statement_store(ctx, |table, store| table.delete_row_with_old_context(store, handle, old, ctx))
+                kv.with_statement_store_ref(ctx, |table, store| table.delete_row_with_old_context(store, handle, old, ctx))
                     .map_err(|error| kv_read_error("row delete failed", error))?;
                 // Go `mlogTable.RemoveRecord`: the removed row's MV log row.
                 if let Some(mlog) = self.mlogs.and_then(|mlogs| mlogs.get(database, name)) {

@@ -304,7 +304,7 @@ impl<C: Columns + Clone> BaseJoiner<C> {
         output: &mut Chunk,
         outer_col_len: usize,
     ) -> Result<bool, ExecError> {
-        self.selected = tidb_expr::evaluator::vectorized_filter(
+        self.selected = tidb_expr::evaluator::vectorized_filter_in_place(
             &self.ctx,
             self.vectorized,
             &self.conditions,
@@ -390,7 +390,7 @@ impl<C: Columns + Clone> BaseJoiner<C> {
         inner_cols_len: usize,
         outer_row_status: &mut [OuterRowStatusFlag],
     ) -> Result<(), ExecError> {
-        let (selected, nulls) = tidb_expr::evaluator::vectorized_filter_consider_null(
+        let (selected, nulls) = tidb_expr::evaluator::vectorized_filter_consider_null_in_place(
             &self.ctx,
             self.vectorized,
             &self.conditions,

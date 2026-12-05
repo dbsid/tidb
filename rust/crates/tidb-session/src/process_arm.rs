@@ -74,7 +74,11 @@ impl Session {
             inspection_table_cache: std::sync::Arc::clone(&self.inspection_table_cache),
             slow_query_file: self
                 .vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE)
+                .system_value_at({
+                    static IDX: tidb_variable::StaticSysVarIndex =
+                        tidb_variable::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE);
+                    IDX.get()
+                }).map(std::borrow::Cow::into_owned)
                 .unwrap_or_default(),
             ddl_job_history_store: self.ddl_job_history_store.clone(),
             analyze_status: self.analyze_status.clone(),

@@ -318,7 +318,11 @@ impl Session {
         code == tidb_errno::errcode::ErrTiFlashServerTimeout
             && self
                 .vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_ALLOW_FALLBACK_TO_TIKV)
+                .system_value_at({
+                    static IDX: tidb_variable::StaticSysVarIndex =
+                        tidb_variable::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ALLOW_FALLBACK_TO_TIKV);
+                    IDX.get()
+                })
                 .is_ok_and(|value| {
                     value.split(',').any(|engine| engine.trim().eq_ignore_ascii_case("tiflash"))
                 })

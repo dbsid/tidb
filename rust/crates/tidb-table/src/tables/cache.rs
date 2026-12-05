@@ -32,7 +32,7 @@ impl TableCommon {
 
     /// Go `newCachedTable`: makes the table a cached table.
     pub fn new_cached_table(&mut self, cached: std::sync::Arc<CachedTable>) {
-        self.cached = Some(cached);
+        self.inner_mut().cached = Some(cached);
     }
 
     /// Go `cachedTable.AddRecord` / `UpdateRecord` (which first refuse a table
@@ -59,7 +59,7 @@ impl TableCommon {
 
     /// Drops the cache runtime of a table no lock handle can be given to.
     pub fn clear_cached_table(&mut self) {
-        self.cached = None;
+        self.inner_mut().cached = None;
     }
 
     /// Whether the table is in any non-disabled cache state. Go constructs

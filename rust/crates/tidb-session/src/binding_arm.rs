@@ -220,7 +220,11 @@ impl Session {
     /// Go `SessionVars.GetCharsetInfo`'s first half.
     pub(crate) fn binding_charset(&self) -> String {
         self.vars
-            .get_system("character_set_connection")
+            .system_value_at({
+                static IDX: tidb_variable::StaticSysVarIndex =
+                    tidb_variable::StaticSysVarIndex::new("character_set_connection");
+                IDX.get()
+            }).map(std::borrow::Cow::into_owned)
             .unwrap_or_else(|_| "utf8mb4".to_owned())
     }
 
@@ -264,7 +268,11 @@ impl Session {
     /// Go `SessionVars.GetCharsetInfo`'s second half.
     pub(crate) fn binding_collation(&self) -> String {
         self.vars
-            .get_system("collation_connection")
+            .system_value_at({
+                static IDX: tidb_variable::StaticSysVarIndex =
+                    tidb_variable::StaticSysVarIndex::new("collation_connection");
+                IDX.get()
+            }).map(std::borrow::Cow::into_owned)
             .unwrap_or_else(|_| "utf8mb4_bin".to_owned())
     }
 
@@ -361,21 +369,27 @@ impl binding::BindingMatchContext for Session {
     }
 
     fn fuzzy_binding_enabled(&self) -> bool {
-        self.session_bool("tidb_opt_enable_fuzzy_binding", false)
+        self.vars.system_bool_at({
+            static IDX: tidb_variable::StaticSysVarIndex =
+                tidb_variable::StaticSysVarIndex::new("tidb_opt_enable_fuzzy_binding");
+            IDX.get()
+        }, false)
     }
 
     fn binding_usage_enabled(&self) -> bool {
-        self.vars
-            .global_sysvars()
-            .get("tidb_enable_binding_usage")
-            .ok()
-            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("ON"))
+        static IDX: tidb_variable::StaticSysVarIndex =
+            tidb_variable::StaticSysVarIndex::new("tidb_enable_binding_usage");
+        self.vars.system_bool_at(IDX.get(), true)
     }
 }
 
 impl tidb_planner::optimize::PlannerBindingContext for Session {
     fn use_plan_baselines(&self) -> bool {
-        self.session_bool("tidb_use_plan_baselines", true)
+        self.vars.system_bool_at({
+            static IDX: tidb_variable::StaticSysVarIndex =
+                tidb_variable::StaticSysVarIndex::new("tidb_use_plan_baselines");
+            IDX.get()
+        }, true)
     }
 
     fn set_binding_match_duration(&mut self, elapsed: std::time::Duration) {

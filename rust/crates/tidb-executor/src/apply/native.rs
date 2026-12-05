@@ -202,11 +202,11 @@ impl NestedLoopApplyExec {
                 if self.inner_chunk.num_rows() == 0 {
                     return Ok(());
                 }
-                self.inner_selected = tidb_expr::evaluator::vectorized_filter(
+                self.inner_selected = tidb_expr::evaluator::vectorized_filter_in_place(
                     &self.context,
                     self.context.enable_vectorized_expression(),
                     &self.inner_filter,
-                    &self.inner_chunk,
+                    &mut self.inner_chunk,
                     std::mem::take(&mut self.inner_selected),
                 )?;
                 for row in 0..self.inner_chunk.num_rows() {
@@ -249,11 +249,11 @@ impl NestedLoopApplyExec {
                 if self.outer_chunk.num_rows() == 0 {
                     return Ok(false);
                 }
-                self.outer_selected = tidb_expr::evaluator::vectorized_filter(
+                self.outer_selected = tidb_expr::evaluator::vectorized_filter_in_place(
                     &self.context,
                     self.context.enable_vectorized_expression(),
                     &self.outer_filter,
-                    &self.outer_chunk,
+                    &mut self.outer_chunk,
                     std::mem::take(&mut self.outer_selected),
                 )?;
                 let first = self.outer_chunk.get_row(0).idx();

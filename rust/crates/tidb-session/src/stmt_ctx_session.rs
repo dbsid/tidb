@@ -29,6 +29,20 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         std::sync::Arc::clone(&self.stats_handle)
     }
 
+    fn cached_statement_chunk_allocator(&self) -> Option<std::sync::Arc<dyn tidb_chunk::alloc::Allocator>> {
+        Some(std::sync::Arc::clone(&self.wrapped_chunk_alloc))
+    }
+
+    fn cached_sequence_snapshot(
+        &self,
+    ) -> Option<&std::cell::RefCell<Option<std::sync::Arc<tidb_infoschema::SequenceSnapshot>>>> {
+        Some(&self.cached_sequence_snapshot)
+    }
+
+    fn stmt_ctx_recycle_session_uid(&self) -> u64 {
+        self.recycle_session_uid
+    }
+
     fn chunk_allocator(&self) -> Option<tidb_chunk::alloc::ChunkAllocator> {
         Some(self.chunk_alloc.clone())
     }
@@ -100,6 +114,12 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
     fn cost_env_cache_ref(&self) -> &std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>> {
         &self.cost_env_cache
+    }
+
+    fn stmt_session_identity_cache_ref(
+        &self,
+    ) -> Option<&std::cell::RefCell<Option<(u64, Arc<tidb_sessionctx::StmtSessionIdentity>)>>> {
+        Some(&self.stmt_session_identity_cache)
     }
 
     fn cost_env_cache_mut(&mut self) -> &mut std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>> {
@@ -211,13 +231,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
-        let usage = self.builtin_function_usage_cell();
-        Arc::new(move |scalar_func_sig_name| {
-            usage
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .inc(scalar_func_sig_name);
-        })
+        Arc::clone(&self.builtin_function_usage_inc)
     }
 
     fn rand_mut(&mut self) -> &mut Arc<MysqlRng> {
@@ -374,6 +388,10 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.stats_collector
     }
 
+    fn col_stats_usage_updater_fn(&self) -> Option<tidb_sessionctx::ColStatsUsageUpdater> {
+        self.col_stats_usage_updater.clone()
+    }
+
     fn stats_collector_mut(&mut self) -> &mut Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>> {
         &mut self.stats_collector
     }
@@ -425,12 +443,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn tiflash_cluster_info(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>> {
-        self.cluster_topology.as_ref().map(|topology| {
-            std::sync::Arc::new(crate::tiflash_cluster::SessionTiFlashCluster {
-                topology: std::sync::Arc::clone(topology),
-                diagnostics: self.cluster_diagnostics.clone(),
-            }) as std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>
-        })
+        self.cached_tiflash_cluster.clone()
     }
 
     fn stmt_weak_consistency(&self) -> bool {
@@ -473,6 +486,46 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::statement_kv_exec_counter(self)
     }
 
+    fn statement_kv_exec_interceptor(&self) -> tidb_kv::RpcInterceptorOption {
+        Session::statement_kv_exec_interceptor(self)
+    }
+
+    fn acquire_runtime_stats_coll(
+        &self,
+    ) -> std::sync::Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl> {
+        let mut slot = self.reusable_runtime_stats_coll.borrow_mut();
+        if let Some(existing) = slot.as_ref() {
+            if std::sync::Arc::strong_count(existing) == 1 {
+                existing.reset();
+                return std::sync::Arc::clone(existing);
+            }
+        }
+        let fresh = std::sync::Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        *slot = Some(std::sync::Arc::clone(&fresh));
+        fresh
+    }
+
+    fn acquire_stmt_index_usage_collector(
+        &self,
+        session: &std::sync::Arc<std::sync::Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>,
+    ) -> std::sync::Arc<tidb_stats_handle_usage_indexusage::StmtIndexUsageCollector> {
+        let session_ptr = std::sync::Arc::as_ptr(session) as usize;
+        let mut slot = self.reusable_stmt_index_usage.borrow_mut();
+        if let Some((cached_ptr, existing)) = slot.as_ref() {
+            if *cached_ptr == session_ptr && std::sync::Arc::strong_count(existing) == 1 {
+                existing.reset();
+                return std::sync::Arc::clone(existing);
+            }
+        }
+        let fresh = std::sync::Arc::new(
+            tidb_stats_handle_usage_indexusage::StmtIndexUsageCollector::new(std::sync::Arc::clone(
+                session,
+            )),
+        );
+        *slot = Some((session_ptr, std::sync::Arc::clone(&fresh)));
+        fresh
+    }
+
     fn statement_kv_context_cell(&self) -> tidb_kv::StatementKvContextCell {
         Session::statement_kv_context_cell(self)
     }
@@ -504,7 +557,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn view_definer_privilege_check(&self) -> Option<tidb_sessionctx::ViewDefinerPrivilegeCheck> {
-        Session::request_verification_with_user(self)
+        self.statement_privilege_checks(|checks| std::sync::Arc::clone(&checks.view_definer))
     }
 
     fn sys_warning_count(&self) -> usize {
@@ -522,8 +575,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     /// A session with no owner manager runs its node's DDL itself, as Go's
     /// mock store's one node is the owner.
     fn ddl_owner_info(&self) -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
-        let owner = self.ddl_owner_manager.clone();
-        Some(std::sync::Arc::new(move || owner.as_ref().is_none_or(|owner| owner.is_owner())))
+        Some(std::sync::Arc::clone(&self.cached_ddl_owner_info))
     }
 
     fn session_txn_future(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::SessionTxnFuture>> {
@@ -539,11 +591,11 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn session_privilege_check(&self) -> Option<tidb_sessionctx::SessionPrivilegeCheck> {
-        Session::session_privilege_check(self)
+        self.statement_privilege_checks(|checks| std::sync::Arc::clone(&checks.session))
     }
 
     fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {
-        Session::dynamic_privilege_check(self)
+        self.statement_privilege_checks(|checks| std::sync::Arc::clone(&checks.dynamic))
     }
 
     fn pessimistic_constraint_check_in_place(&self) -> bool {
@@ -555,10 +607,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn related_table_ids_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
-        let ids = std::sync::Arc::clone(&self.stmt_related_table_ids);
-        Some(std::sync::Arc::new(move |id| {
-            ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
-        }))
+        Some(std::sync::Arc::clone(&self.cached_related_table_ids_recorder))
     }
 
     fn locked_tables(&self) -> Option<tidb_sessionctx::LockedTables> {

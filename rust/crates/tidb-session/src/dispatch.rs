@@ -171,6 +171,41 @@ fn sem_stmt_view(stmt: &Stmt) -> tidb_sem_v2::StmtView {
 /// or set-operation wrapper, so those statements must populate the MDL map
 /// even under autocommit.
 pub(crate) fn query_has_lock(stmt: &Stmt) -> bool {
+    fn expr_has_subquery(expr: &tidb_ast::Expr) -> bool {
+        expr.flags() & tidb_ast::FLAG_HAS_SUBQUERY != 0
+    }
+    fn join_node_has_subquery(node: &tidb_ast::JoinNode) -> bool {
+        match node {
+            tidb_ast::JoinNode::Table(_) => false,
+            tidb_ast::JoinNode::Derived { .. } => true,
+            tidb_ast::JoinNode::Join(join) => join_has_subquery(join),
+        }
+    }
+    fn join_has_subquery(join: &tidb_ast::Join) -> bool {
+        join_node_has_subquery(&join.left)
+            || join.right.as_ref().is_some_and(join_node_has_subquery)
+            || join.on.as_ref().is_some_and(expr_has_subquery)
+    }
+    if let Stmt::Query(query) = stmt {
+        if let tidb_ast::QueryStmt::Select(select) = query.as_ref() {
+            if select.lock.is_some() {
+                return true;
+            }
+            let has_nested = select.with.is_some()
+                || select.from.as_ref().is_some_and(join_has_subquery)
+                || select.where_clause.as_ref().is_some_and(expr_has_subquery)
+                || select.having.as_ref().is_some_and(expr_has_subquery)
+                || select.fields.iter().any(|f| match f {
+                    tidb_ast::SelectField::Expr { expr, .. } => expr_has_subquery(expr),
+                    tidb_ast::SelectField::Wildcard(_) => false,
+                })
+                || select.group_by.iter().any(|g| expr_has_subquery(&g.expr))
+                || select.order_by.iter().any(|o| expr_has_subquery(&o.expr));
+            if !has_nested {
+                return false;
+            }
+        }
+    }
     struct LockFinder {
         found: bool,
     }
@@ -197,7 +232,7 @@ pub(crate) fn query_has_lock(stmt: &Stmt) -> bool {
 /// `used` records whether the schema still matched while the catalog was
 /// locked; a moved schema falls through to ordinary physical planning.
 struct RetainedSelectPlan<'a> {
-    physical: &'a mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+    physical: &'a mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     schema_version: u64,
     used: &'a mut bool,
 }
@@ -697,8 +732,7 @@ impl Session {
     /// `@@tidb_distsql_scan_concurrency`, the statement-summary history
     /// reader's worker count.
     pub(crate) fn dist_sql_scan_concurrency(&self) -> usize {
-        self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY)
+        sys_var_value!(self.vars, tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY)
             .expect("registered DistSQL scan concurrency")
             .parse::<usize>()
             .expect("validated positive scan concurrency")
@@ -926,9 +960,10 @@ impl Session {
         let started = std::time::Instant::now();
         let cache_hit = execution.cache_hit();
         let schema_version = execution.schema_version();
-        let table_names = execution.plan().table_names().to_vec();
         let parameters = execution.parameters();
         let plan_digest = execution.plan_digest_cell();
+        let plan_meta = execution.plan_explain_meta_cell();
+        let plan_output_names = execution.plan_output_names_cell();
         self.set_statement_arbitration_key(prepared.sql());
         self.active_resource_group.clone_from(&self.vars.resource_group);
         self.statement_retargets_txn_resource_group = false;
@@ -947,7 +982,7 @@ impl Session {
             check_compile = true;
         });
 
-        let opened = execution.with_plan(|statement, physical| {
+        let opened = execution.with_plan_unbound(|statement, physical| {
             self.apply_set_var_hints(statement)?;
             self.activate_statement_resource_group(statement);
             self.check_table_privilege_requests(prepared.privilege_requests())?;
@@ -955,15 +990,19 @@ impl Session {
             self.statement_kind = StatementKind::Select;
             // Go `GetPlanFromPlanCache` step 3: a table changed since the
             // transaction began makes the cached plan stale, which replans.
-            if self.in_transaction() && self.record_mdl_related_table_names(&table_names)? {
+            if self.in_transaction()
+                && self.record_mdl_related_table_names(execution.plan().table_names())?
+            {
                 return Ok(None);
             }
             let current_db = self.vars.current_db.clone();
             let stmt_ctx = self
                 .statement_context_for_stmt(statement, false)
                 .with_prepared_params(parameters.clone())
-                .with_cached_plan_digest(plan_digest);
-            self.with_catalog_retrieving(&stmt_ctx, |catalog| {
+                .with_cached_plan_digest(plan_digest)
+                .with_cached_plan_meta(plan_meta)
+                .with_cached_output_names(plan_output_names);
+            let opened = self.with_catalog_retrieving(&stmt_ctx, |catalog| {
                 if schema_version != catalog.schema_version() {
                     return Ok(None);
                 }
@@ -979,13 +1018,14 @@ impl Session {
                 };
                 open_query(
                     query,
-                    Some(std::sync::Arc::make_mut(physical)),
+                    Some(&mut *physical),
                     catalog,
                     &current_db,
                     &stmt_ctx,
                 )
-                .map(|record_set| Some((record_set, stmt_ctx.clone())))
-            })
+                .map(Some)
+            })?;
+            Ok::<_, DriverError>(opened.map(|record_set| (record_set, stmt_ctx)))
         });
         let Some(opened) = opened else {
             return Err(DriverError::unsupported(
@@ -1010,7 +1050,8 @@ impl Session {
             false,
         );
         self.vars.found_in_plan_cache = cache_hit;
-        let query = PendingQuery::new(record_set, stmt_ctx);
+        let mut query = PendingQuery::new(record_set, stmt_ctx);
+        query.set_prepared_column_cache_key((execution.plan_id(), schema_version));
         Ok(Some(PendingExecution::Query(query)))
     }
 
@@ -1021,7 +1062,7 @@ impl Session {
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
     ) -> Result<PendingExecution, DriverError> {
         let mut used = false;
-        let output = execution
+        let mut output = execution
             .with_plan(|statement, physical| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
                 for warning in execution.take_planning_warnings() {
@@ -1032,7 +1073,7 @@ impl Session {
                     statement.clone(),
                     Some(privilege_requests),
                     Some(RetainedSelectPlan {
-                        physical: std::sync::Arc::make_mut(physical),
+                        physical,
                         schema_version: execution.schema_version(),
                         used: &mut used,
                     }),
@@ -1045,6 +1086,14 @@ impl Session {
                 )
             })??;
         self.vars.found_in_plan_cache = execution.cache_hit() && used;
+        if used {
+            if let PendingExecution::Query(query) = &mut output {
+                query.set_prepared_column_cache_key((
+                    execution.plan_id(),
+                    execution.schema_version(),
+                ));
+            }
+        }
         Ok(output)
     }
 
@@ -1124,8 +1173,13 @@ impl Session {
         sql: &str,
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
     ) -> Result<StmtOutput, DriverError> {
-        // go's stats meta bumps the target table's row count on every INSERT
-        // (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
+        if let Some(output) =
+            self.execute_cached_prepared_dml_fast(execution, sql, privilege_requests)?
+        {
+            return Ok(output);
+        }
+        // Fallback through the ordinary preprocess/compile funnel (e.g. SEM v2,
+        // schema version changed mid-statement, MDL table updated, or INSERT...SELECT).
         let current_db = self.vars.current_db.clone();
         let mut stats_update: Option<(String, String, i64)> = None;
         let output = execution
@@ -1138,7 +1192,7 @@ impl Session {
                     sql,
                     statement.clone(),
                     Some(privilege_requests),
-                    std::sync::Arc::make_mut(physical),
+                    tidb_planner::plan_cache::unique_plan(physical),
                 )?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
@@ -1173,6 +1227,219 @@ impl Session {
         Ok(output)
     }
 
+    /// Executes a cache-rebuilt prepared INSERT/UPDATE/DELETE directly without
+    /// re-running AST clone, preprocess, or the compile funnel (mirroring
+    /// `open_cached_prepared_select`). Returns `Ok(None)` to fall back safely.
+    fn execute_cached_prepared_dml_fast(
+        &mut self,
+        execution: &tidb_executor::PlanCacheExecution,
+        sql: &str,
+        privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
+    ) -> Result<Option<StmtOutput>, DriverError> {
+        if tidb_sem_v2::is_enabled()
+            || self.vars.snapshot_ts() != 0
+            || self.executing_snapshot_ts_evaluator.is_some()
+        {
+            return Ok(None);
+        }
+        let started = std::time::Instant::now();
+        let cache_hit = execution.cache_hit();
+        let schema_version = execution.schema_version();
+        let parameters = execution.parameters();
+        let plan_digest = execution.plan_digest_cell();
+        let plan_meta = execution.plan_explain_meta_cell();
+        let mut stats_update: Option<(String, String, i64)> = None;
+        let outcome = execution
+            .with_plan_unbound(|statement, physical| {
+                let Stmt::Dml(dml) = statement else {
+                    return Ok(None);
+                };
+                match dml.as_ref() {
+                    tidb_ast::DmlStmt::Insert(insert)
+                        if insert.source.is_none()
+                            && matches!(
+                                physical.as_ref(),
+                                tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(d)
+                                    if d.insert_expressions.is_some()
+                            ) => {}
+                    tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_) => {}
+                    _ => return Ok(None),
+                }
+                self.set_statement_arbitration_key(sql);
+                self.active_resource_group
+                    .clone_from(&self.vars.resource_group);
+                self.publish_statement_resource_group();
+                self.begin_cached_prepared_query_boundary();
+                if self
+                    .statement_observation
+                    .as_ref()
+                    .is_some_and(|obs| obs.label.is_empty())
+                {
+                    self.observe_statement_node(statement, true);
+                }
+                self.prepared_params = Some(std::sync::Arc::clone(&parameters));
+                for warning in execution.take_planning_warnings() {
+                    self.append_sql_warning(warning);
+                }
+                self.mdl_statement_locks = false;
+                if let Ok(mut locked) = self.mdl_statement_tables.lock() {
+                    if !locked.is_empty() {
+                        locked.clear();
+                    }
+                }
+                {
+                    let mut ids = self
+                        .stmt_related_table_ids
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !ids.is_empty() {
+                        ids.clear();
+                    }
+                }
+                self.apply_set_var_hints(statement)?;
+                self.activate_statement_resource_group(statement);
+                self.check_table_privilege_requests(privilege_requests)?;
+                self.validate_statement_in_txn(statement, self.in_transaction())?;
+                self.validate_statement_read_only_in_staleness(statement)?;
+                if self.in_transaction()
+                    && self.record_mdl_related_table_names(execution.plan().table_names())?
+                {
+                    return Ok(None);
+                }
+                self.vars.statement_insert_id = 0;
+                let current_db = self.vars.current_db.clone();
+                let mut v1_catalog = false;
+                match dml.as_ref() {
+                    tidb_ast::DmlStmt::Insert(insert) => {
+                        self.statement_kind = StatementKind::Dml;
+                        let ctx = self
+                            .reset_insert_stmt_ctx(insert, statement)
+                            .with_prepared_params(parameters)
+                            .with_cached_plan_digest(plan_digest)
+                            .with_cached_plan_meta(plan_meta);
+                        let result = self.retrieving_memory_tables(&ctx, |session| {
+                            session.with_staged_catalog(|catalog| {
+                                if schema_version != catalog.schema_version() {
+                                    return Ok(None);
+                                }
+                                v1_catalog = catalog.v2().is_none();
+                                tidb_executor::run_insert_stmt_with_shared_physical(
+                                    insert,
+                                    catalog,
+                                    &current_db,
+                                    &ctx,
+                                    physical,
+                                )
+                                .map(Some)
+                            })
+                        });
+                        self.drain_eval_warnings(&ctx);
+                        self.vars.statement_insert_id = ctx
+                            .published_last_insert_id()
+                            .unwrap_or_else(|| ctx.given_insert_id());
+                        self.statement_message = ctx.message();
+                        let Some((affected, _)) = result? else {
+                            return Ok(None);
+                        };
+                        if v1_catalog && affected > 0 {
+                            let name = insert.table.last().cloned();
+                            let database = insert
+                                .table
+                                .len()
+                                .ge(&2)
+                                .then(|| insert.table[0].clone())
+                                .unwrap_or(current_db);
+                            if let Some(name) = name {
+                                stats_update = Some((database, name, affected as i64));
+                            }
+                        }
+                        Ok(Some(StmtOutput::Affected(affected)))
+                    }
+                    tidb_ast::DmlStmt::Update(update) => {
+                        self.statement_kind = StatementKind::Dml;
+                        let ctx = self
+                            .reset_update_stmt_ctx(update, statement)
+                            .with_prepared_params(parameters)
+                            .with_cached_plan_digest(plan_digest)
+                            .with_cached_plan_meta(plan_meta);
+                        let result = self.retrieving_memory_tables(&ctx, |session| {
+                            session.with_staged_catalog(|catalog| {
+                                if schema_version != catalog.schema_version() {
+                                    return Ok(None);
+                                }
+                                tidb_executor::run_update_stmt_with_shared_physical(
+                                    update,
+                                    catalog,
+                                    &current_db,
+                                    &ctx,
+                                    physical,
+                                )
+                                .map(Some)
+                            })
+                        });
+                        self.drain_eval_warnings(&ctx);
+                        self.statement_message = ctx.message();
+                        let Some(affected) = result? else {
+                            return Ok(None);
+                        };
+                        Ok(Some(StmtOutput::Affected(affected)))
+                    }
+                    tidb_ast::DmlStmt::Delete(delete) => {
+                        self.statement_kind = StatementKind::Dml;
+                        let ctx = self
+                            .reset_delete_stmt_ctx(delete, statement)
+                            .with_prepared_params(parameters)
+                            .with_cached_plan_digest(plan_digest)
+                            .with_cached_plan_meta(plan_meta);
+                        let result = self.retrieving_memory_tables(&ctx, |session| {
+                            session.with_staged_catalog(|catalog| {
+                                if schema_version != catalog.schema_version() {
+                                    return Ok(None);
+                                }
+                                tidb_executor::run_delete_stmt_with_shared_physical(
+                                    delete,
+                                    catalog,
+                                    &current_db,
+                                    &ctx,
+                                    physical,
+                                )
+                                .map(Some)
+                            })
+                        });
+                        self.drain_eval_warnings(&ctx);
+                        self.statement_message = ctx.message();
+                        let Some(affected) = result? else {
+                            return Ok(None);
+                        };
+                        Ok(Some(StmtOutput::Affected(affected)))
+                    }
+                    _ => Ok::<_, DriverError>(None),
+                }
+            })
+            .ok_or_else(|| {
+                DriverError::unsupported(
+                    "cached DML plan generation changed before executor construction",
+                )
+            })??;
+        let Some(output) = outcome else {
+            return Ok(None);
+        };
+        if let Some((database, name, delta)) = stats_update {
+            let _ = self.with_catalog_mut(|catalog| {
+                catalog.adjust_table_row_count(&database, &name, delta);
+                Ok::<_, DriverError>(())
+            });
+        }
+        tidb_metrics::session::observe_compile_duration(
+            self.observed_compile_duration()
+                .unwrap_or_else(|| started.elapsed())
+                .as_secs_f64(),
+            false,
+        );
+        self.vars.found_in_plan_cache = cache_hit;
+        Ok(Some(output))
+    }
+
     /// Records one cached point read's table on the transaction's metadata-
     /// lock map when it runs INSIDE an explicit transaction. The ordinary
     /// funnel does this from its single preprocess walk; the cached arm skips
@@ -1199,26 +1466,167 @@ impl Session {
         // Go's `IsAutoCommitTxn && StmtCtx.IsReadOnly` exemption does not
         // apply to locking reads. `SELECT ... FOR UPDATE/FOR SHARE` enters
         // the transaction's related-table map even when autocommit is on.
-        let read_only = matches!(stmt, Stmt::Query(_)) && !query_has_lock(stmt);
-        self.mdl_statement_locks = !(read_only && !self.in_transaction() && self.is_autocommit());
+        self.mdl_statement_locks = self.in_transaction()
+            || !self.is_autocommit()
+            || !matches!(stmt, Stmt::Query(_))
+            || query_has_lock(stmt);
         if self.mdl_statement_locks {
             // Go `handleTableName` binds PURGE MATERIALIZED VIEW LOG's
             // target like any table name the statement writes.
-            let mut names = names.to_vec();
-            if let Stmt::Admin(admin) = stmt {
-                if let tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) = admin.as_ref() {
-                    let (db, table) = match purge.table.as_slice() {
-                        [table] => (String::new(), table.clone()),
-                        [db, table] => (db.clone(), table.clone()),
-                        _ => (String::new(), String::new()),
+            let owned_names;
+            let effective_names: &[(String, String)] = match stmt {
+                Stmt::Admin(admin) => {
+                    if let tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) = admin.as_ref() {
+                        let (db, table) = match purge.table.as_slice() {
+                            [table] => (String::new(), table.clone()),
+                            [db, table] => (db.clone(), table.clone()),
+                            _ => (String::new(), String::new()),
+                        };
+                        let mut v = names.to_vec();
+                        v.push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));
+                        owned_names = v;
+                        &owned_names
+                    } else {
+                        names
+                    }
+                }
+                _ => names,
+            };
+            let is_write = !stmt.is_read_only(true);
+            let mut fast_hit = false;
+            if !effective_names.is_empty()
+                && self.snapshot_schema.is_none()
+                && !self.is_staleness_txn()
+                && !(self.statement_is_pessimistic() && self.is_read_committed())
+            {
+                if let Some(sink) = self.mdl_related_tables.as_ref() {
+                    let version = self.cluster_schema_version_now();
+                    let latest_ver = if tidb_vardef::is_mdl_enabled(false) {
+                        self.latest_info_schema
+                            .as_ref()
+                            .map(|holder| holder.latest_schema_meta_version())
+                            .unwrap_or(version)
+                    } else {
+                        version
                     };
-                    names.push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));
+                    if self.mdl_txn_recorded.0 == version && !self.mdl_txn_recorded.1.is_empty() {
+                        let current_db = self.vars.current_db.as_str();
+                        let cross_txn_ok = version > 0 && latest_ver == version;
+                        let mut matched_tids = [0i64; 8];
+                        let mut matched_len = 0usize;
+                        let mut all_cached = effective_names.len() <= matched_tids.len();
+                        if all_cached {
+                            for (db, table) in effective_names {
+                                let eff_db = if db.is_empty() { current_db } else { db.as_str() };
+                                if let Some((_, _, tid, has_mlog)) = self
+                                    .mdl_txn_recorded
+                                    .1
+                                    .iter()
+                                    .find(|(c_db, c_tbl, _, _)| c_db == eff_db && c_tbl == table)
+                                {
+                                    if (!is_write || !*has_mlog)
+                                        && (cross_txn_ok || sink.related_table(*tid).is_some())
+                                    {
+                                        matched_tids[matched_len] = *tid;
+                                        matched_len += 1;
+                                    } else {
+                                        all_cached = false;
+                                        break;
+                                    }
+                                } else {
+                                    all_cached = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_cached {
+                            if cross_txn_ok {
+                                let mut stmt_tables = self.mdl_statement_tables.lock().ok();
+                                for &tid in &matched_tids[..matched_len] {
+                                    if let Some(locked) = stmt_tables.as_mut() {
+                                        locked.insert(tid);
+                                    }
+                                    if sink.related_table(tid).is_none() {
+                                        sink.record_table(tid, version);
+                                        if let Some(process) = &self.process {
+                                            process.transaction_related_table(tid);
+                                        }
+                                    }
+                                }
+                            }
+                            fast_hit = true;
+                        }
+                    }
                 }
             }
-            self.record_mdl_named_tables(&names)?;
-            // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`).
-            if !stmt.is_read_only(true) {
-                self.record_mdl_implicit_mlogs(&names)?;
+            if !fast_hit {
+                self.record_mdl_named_tables(effective_names)?;
+                // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`).
+                let has_mlog = if is_write {
+                    self.record_mdl_implicit_mlogs(effective_names)?
+                } else {
+                    false
+                };
+                if !effective_names.is_empty()
+                    && self.snapshot_schema.is_none()
+                    && !self.is_staleness_txn()
+                    && !(self.statement_is_pessimistic() && self.is_read_committed())
+                {
+                    if let Some(sink) = self.mdl_related_tables.as_ref() {
+                        let version = self.cluster_schema_version_now();
+                        let latest_ver = if tidb_vardef::is_mdl_enabled(false) {
+                            self.latest_info_schema
+                                .as_ref()
+                                .map(|holder| holder.latest_schema_meta_version())
+                                .unwrap_or(version)
+                        } else {
+                            version
+                        };
+                        if self.mdl_txn_recorded.0 != version {
+                            self.mdl_txn_recorded.0 = version;
+                            self.mdl_txn_recorded.1.clear();
+                        }
+                        if self.mdl_txn_recorded.1.len() < 32 {
+                            let current_db = self.vars.current_db.as_str();
+                            if let Ok(catalog) = self.catalog.lock() {
+                                if version == 0 || (catalog.schema_meta_version() == version && latest_ver == version) {
+                                    for (db, table) in effective_names {
+                                        let eff_db = if db.is_empty() { current_db } else { db.as_str() };
+                                        if let Some(Some(tid)) = catalog.related_table_id_for_mdl(eff_db, table) {
+                                            if sink.related_table(tid).is_some() {
+                                                if let Some(existing) = self
+                                                    .mdl_txn_recorded
+                                                    .1
+                                                    .iter_mut()
+                                                    .find(|(c_db, c_tbl, _, _)| c_db == eff_db && c_tbl == table)
+                                                {
+                                                    existing.2 = tid;
+                                                    if is_write {
+                                                        existing.3 = has_mlog;
+                                                    }
+                                                } else if is_write || self.latest_info_schema.is_none() {
+                                                    self.mdl_txn_recorded.1.push((
+                                                        eff_db.to_owned(),
+                                                        table.clone(),
+                                                        tid,
+                                                        has_mlog,
+                                                    ));
+                                                } else {
+                                                    self.mdl_txn_recorded.1.push((
+                                                        eff_db.to_owned(),
+                                                        table.clone(),
+                                                        tid,
+                                                        true,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1235,13 +1643,30 @@ impl Session {
     /// up, so a table changed since the transaction began is the one the
     /// lookup's `RelateVersion` reads.
     pub fn update_prepared_tables_for_plan_cache(&mut self, template: &Stmt) -> Result<(), DriverError> {
+        self.update_prepared_tables_for_plan_cache_with_names(template, None)
+            .map(|_| ())
+    }
+
+    /// Same as [`Self::update_prepared_tables_for_plan_cache`], reusing
+    /// pre-extracted qualified table names when available so prepared
+    /// statements executed inside a transaction avoid cloning the AST and
+    /// re-running `preprocess` on every execute.
+    pub fn update_prepared_tables_for_plan_cache_with_names(
+        &mut self,
+        template: &Stmt,
+        cached_names: Option<&[(String, String)]>,
+    ) -> Result<Option<Vec<(String, String)>>, DriverError> {
         if !self.in_transaction() {
-            return Ok(());
+            return Ok(None);
         }
         // The statement's first table record: the previous statement's
         // tables are not this one's (the funnel clears them again later).
         if let Ok(mut locked) = self.mdl_statement_tables.lock() {
             locked.clear();
+        }
+        if let Some(names) = cached_names {
+            self.record_mdl_related_tables(template, names)?;
+            return Ok(None);
         }
         let mut stmt = template.clone();
         let names = tidb_planner::preprocess::preprocess(
@@ -1250,7 +1675,8 @@ impl Session {
         )
         .map_err(tidb_executor::driver::planner_error_to_driver)?
         .table_names;
-        self.record_mdl_related_tables(&stmt, &names)
+        self.record_mdl_related_tables(&stmt, &names)?;
+        Ok(Some(names))
     }
 
     /// Returns whether a table changed since the transaction began was
@@ -1262,6 +1688,64 @@ impl Session {
         }
         self.mdl_statement_locks = self.in_transaction();
         if self.mdl_statement_locks {
+            if !names.is_empty()
+                && self.snapshot_schema.is_none()
+                && !self.is_staleness_txn()
+                && !(self.statement_is_pessimistic() && self.is_read_committed())
+            {
+                if let Some(sink) = self.mdl_related_tables.as_ref() {
+                    let version = self.cluster_schema_version_now();
+                    let latest_ver = if tidb_vardef::is_mdl_enabled(false) {
+                        self.latest_info_schema
+                            .as_ref()
+                            .map(|holder| holder.latest_schema_meta_version())
+                            .unwrap_or(version)
+                    } else {
+                        version
+                    };
+                    if version > 0
+                        && latest_ver == version
+                        && self.mdl_txn_recorded.0 == version
+                        && !self.mdl_txn_recorded.1.is_empty()
+                        && names.len() <= 8
+                    {
+                        let current_db = self.vars.current_db.as_str();
+                        let mut matched_tids = [0i64; 8];
+                        let mut matched_len = 0usize;
+                        let mut all_cached = true;
+                        for (db, table) in names {
+                            let eff_db = if db.is_empty() { current_db } else { db.as_str() };
+                            if let Some((_, _, tid, _)) = self
+                                .mdl_txn_recorded
+                                .1
+                                .iter()
+                                .find(|(c_db, c_tbl, _, _)| c_db == eff_db && c_tbl == table)
+                            {
+                                matched_tids[matched_len] = *tid;
+                                matched_len += 1;
+                            } else {
+                                all_cached = false;
+                                break;
+                            }
+                        }
+                        if all_cached {
+                            let mut stmt_tables = self.mdl_statement_tables.lock().ok();
+                            for &tid in &matched_tids[..matched_len] {
+                                if let Some(locked) = stmt_tables.as_mut() {
+                                    locked.insert(tid);
+                                }
+                                if sink.related_table(tid).is_none() {
+                                    sink.record_table(tid, version);
+                                    if let Some(process) = &self.process {
+                                        process.transaction_related_table(tid);
+                                    }
+                                }
+                            }
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
             return self.record_mdl_named_tables(names);
         }
         Ok(false)
@@ -1270,43 +1754,50 @@ impl Session {
     /// The preprocessor's half: each name the statement writes, as its own
     /// stored object.
     fn record_mdl_named_tables(&mut self, names: &[(String, String)]) -> Result<bool, DriverError> {
-        let Some(sink) = self.mdl_related_tables.clone() else {
+        if names.is_empty() {
+            return Ok(false);
+        }
+        let Some(sink) = self.mdl_related_tables.as_ref() else {
             return Ok(false);
         };
         let version = self.cluster_schema_version_now();
-        let current_db = self.current_database().to_owned();
+        let current_db = self.vars.current_db.as_str();
         // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s early returns: no MDL,
         // a `tidb_snapshot` schema, a staleness transaction.
-        let latest_info_schema = self
-            .latest_info_schema
-            .clone()
-            .filter(|_| tidb_vardef::is_mdl_enabled(false))
-            .filter(|_| self.snapshot_schema.is_none() && !self.is_staleness_txn());
+        let latest_info_schema = if self.snapshot_schema.is_none()
+            && !self.is_staleness_txn()
+            && tidb_vardef::is_mdl_enabled(false)
+        {
+            self.latest_info_schema.as_deref()
+        } else {
+            None
+        };
         let pessimistic_read_consistency = self.statement_is_pessimistic() && self.is_read_committed();
-        let mut catalog = match self.lock_catalog() {
+        let mut catalog = match self.catalog.lock() {
             Ok(catalog) => catalog,
             Err(_) => {
                 sink.record_unresolved();
                 return Ok(false);
             }
         };
+        let mut stmt_tables = match self.mdl_statement_tables.lock() {
+            Ok(locked) => locked,
+            Err(_) => return Ok(false),
+        };
         let mut updated = false;
         for (db, table) in names {
-            let db = if db.is_empty() { &current_db } else { db };
+            let db = if db.is_empty() { current_db } else { db.as_str() };
             match catalog.related_table_id_for_mdl(db, table) {
                 Some(Some(table_id)) => {
-                    if !self
-                        .mdl_statement_tables
-                        .lock()
-                        .is_ok_and(|mut locked| locked.insert(table_id))
-                    {
+                    if !stmt_tables.insert(table_id) {
                         continue;
                     }
-                    let (table_id, version) = match &latest_info_schema {
-                        Some(latest) if sink.related_table(table_id).is_none() => {
+                    let already_recorded = sink.related_table(table_id).is_some();
+                    let (table_id, version) = match latest_info_schema {
+                        Some(latest) if !already_recorded => {
                             let (id, version, changed) = update_schema_if_necessary(
                                 &mut catalog,
-                                latest.as_ref(),
+                                latest,
                                 db,
                                 table,
                                 pessimistic_read_consistency,
@@ -1316,11 +1807,11 @@ impl Session {
                         }
                         _ => (table_id, version),
                     };
-                    sink.record_table(table_id, version);
-                    if let Some(process) = &self.process {
-                        process
-                            .registry()
-                            .transaction_related_table(process.id(), table_id);
+                    if !already_recorded {
+                        sink.record_table(table_id, version);
+                        if let Some(process) = &self.process {
+                            process.transaction_related_table(table_id);
+                        }
                     }
                 }
                 Some(None) => {}
@@ -1336,52 +1827,65 @@ impl Session {
     /// the schema protected by MDL until the transaction ends." A public
     /// base table's log, the transaction schema's or else the latest one's,
     /// goes through the same lock and schema update as a named table.
-    fn record_mdl_implicit_mlogs(&mut self, names: &[(String, String)]) -> Result<(), DriverError> {
-        let (Some(_), Some(latest)) = (self.mdl_related_tables.as_ref(), self.latest_info_schema.clone()) else {
-            return Ok(());
-        };
-        if !tidb_vardef::is_mdl_enabled(false) || self.snapshot_schema.is_some() || self.is_staleness_txn() {
-            return Ok(());
+    fn record_mdl_implicit_mlogs(&mut self, names: &[(String, String)]) -> Result<bool, DriverError> {
+        if names.is_empty()
+            || self.mdl_related_tables.is_none()
+            || !tidb_vardef::is_mdl_enabled(false)
+            || self.snapshot_schema.is_some()
+            || self.is_staleness_txn()
+        {
+            return Ok(false);
         }
-        let latest = latest.latest();
-        let current_db = self.current_database().to_owned();
-        let mut mlogs = Vec::new();
+        let Some(latest_holder) = self.latest_info_schema.as_ref() else {
+            return Ok(false);
+        };
+        let latest = latest_holder.latest();
+        let current_db = self.vars.current_db.as_str();
+        let mut found: Option<Vec<(&str, i64, String, i64)>> = None;
+        for (db, table) in names {
+            let db = if db.is_empty() { current_db } else { db.as_str() };
+            let Some((_, info)) = latest.table_info_by_name(db, table) else {
+                continue;
+            };
+            let info = info.read();
+            if info.state != tidb_model::SchemaState::PUBLIC {
+                continue;
+            }
+            let Some(base) = info.materialized_view_base.as_ref() else {
+                continue;
+            };
+            let mlog_id = base.read().mlog_id;
+            if mlog_id == 0 {
+                continue;
+            }
+            found
+                .get_or_insert_with(Vec::new)
+                .push((db, mlog_id, info.name.original().to_owned(), info.id));
+        }
+        let Some(found) = found else {
+            return Ok(false);
+        };
+        let mut mlogs = Vec::with_capacity(found.len());
         {
             let Ok(mut catalog) = self.lock_catalog() else {
-                return Ok(());
+                return Ok(true);
             };
-            for (db, table) in names {
-                let db = if db.is_empty() { &current_db } else { db };
-                let Some((_, info)) = latest.table_info_by_name(db, table) else {
-                    continue;
-                };
-                let (mlog_id, base_name, base_id) = {
-                    let info = info.read();
-                    if info.state != tidb_model::SchemaState::PUBLIC {
-                        continue;
-                    }
-                    let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
-                    (mlog_id, info.name.original().to_owned(), info.id)
-                };
-                if mlog_id == 0 {
-                    continue;
-                }
-                let name_of = |table: &tidb_table::tables::TableCommon| table.meta().read().name.lowercase().to_owned();
+            let name_of = |table: &tidb_table::tables::TableCommon| {
+                table.meta().read().name.lowercase().to_owned()
+            };
+            for (db, mlog_id, base_name, base_id) in found {
                 let mlog_name = match catalog.table_by_id(mlog_id) {
                     Some((_, mlog)) => name_of(mlog),
                     None => {
-                        // "The base table may have been upgraded to include a
-                        // MLog that was created after this transaction's
-                        // original InfoSchema."
                         let Some((mlog_db, mlog)) = latest.table_by_id(mlog_id) else {
                             return Err(DriverError::unsupported(format!(
                                 "cannot get materialized view log table id={mlog_id} (base={base_name} id={base_id})"
                             )));
                         };
                         let mlog_name = name_of(mlog);
-                        if let Some(entry) =
-                            latest.table_handle_by_key(&tidb_infoschema::CatalogTableKey::new(mlog_db, &mlog_name))
-                        {
+                        if let Some(entry) = latest.table_handle_by_key(
+                            &tidb_infoschema::CatalogTableKey::new(mlog_db, &mlog_name),
+                        ) {
                             catalog.update_table_info(mlog_db, &mlog_name, entry);
                         }
                         mlog_name
@@ -1390,7 +1894,7 @@ impl Session {
                 mlogs.push((db.to_owned(), mlog_name));
             }
         }
-        self.record_mdl_named_tables(&mlogs).map(drop)
+        self.record_mdl_named_tables(&mlogs).map(|_| true)
     }
 
     /// Runs a statement whose table refs carry `AS OF TIMESTAMP`, against
@@ -2543,7 +3047,7 @@ impl Session {
                                     .then(|| {
                                         tidb_executor::driver::open_query_meta_stmt_with_physical(
                                             query,
-                                            Some(std::sync::Arc::make_mut(physical)),
+                                            Some(&mut *physical),
                                             catalog,
                                             &current_db,
                                             &ctx,
@@ -2935,9 +3439,7 @@ impl Session {
     /// not a retry, inside a transaction, with `tidb_rc_read_check_ts` on.
     pub(crate) fn need_set_rc_check_ts_flag(&self, stmt: &Stmt) -> bool {
         self.vars.connection_id.is_some_and(|id| id > 0)
-            && self
-                .vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_RC_READ_CHECK_TS)
+            && sys_var_value!(self.vars, tidb_vardef::tidb_vars::TIDB_RC_READ_CHECK_TS)
                 .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
             && self.in_transaction()
             && !self.retrying
@@ -2966,9 +3468,7 @@ impl Session {
     /// `tidb_read_consistency = 'weak'`.
     fn is_weak_consistency_read(&self, stmt: &Stmt) -> bool {
         self.vars.connection_id.is_some_and(|id| id > 0)
-            && self
-                .vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_READ_CONSISTENCY)
+            && sys_var_value!(self.vars, tidb_vardef::tidb_vars::TIDB_READ_CONSISTENCY)
                 .is_ok_and(|value| value.eq_ignore_ascii_case("weak"))
             && self.is_autocommit()
             && !self.in_transaction()
@@ -3017,8 +3517,7 @@ impl Session {
 
     /// Go `SessionVars.RcWriteCheckTS`, set by `tidb_rc_write_check_ts`.
     pub(crate) fn rc_write_check_ts(&self) -> bool {
-        self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_RC_WRITE_CHECK_TS)
+        sys_var_value!(self.vars, tidb_vardef::tidb_vars::TIDB_RC_WRITE_CHECK_TS)
             .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
     }
 
@@ -3047,9 +3546,7 @@ impl Session {
 
     pub(crate) fn external_timestamp_read_enabled(&self) -> bool {
         !self.vars.restricted_sql
-            && self
-                .vars
-                .get_system("tidb_enable_external_ts_read")
+            && sys_var_value!(self.vars, "tidb_enable_external_ts_read")
                 .is_ok_and(|v| v == "ON")
     }
 
@@ -3201,8 +3698,7 @@ impl Session {
 
     /// `tidb_read_staleness`, in seconds.
     fn read_staleness_seconds(&self) -> i64 {
-        self.vars
-            .get_system("tidb_read_staleness")
+        sys_var_value!(self.vars, "tidb_read_staleness")
             .unwrap_or_default()
             .parse::<i64>()
             .unwrap_or(0)

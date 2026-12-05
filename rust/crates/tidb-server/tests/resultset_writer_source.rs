@@ -63,6 +63,7 @@ impl Source {
             .map(|column| {
                 let mut field = tidb_datatype::FieldType::new(column.field_type.code);
                 field.add_flags(u32::from(column.field_type.flags));
+                field.set_flen(column.field_type.flen.map_or(-1, i64::from));
                 field.set_decimal(column.field_type.decimal.map_or(-1, i64::from));
                 field
             })
@@ -789,4 +790,255 @@ fn metadata_partial_write_failure_reports_bytes_escaped_after_first_header_frame
             }
         }
     }
+}
+
+#[test]
+fn prepared_column_cache_reuses_converted_columns_and_invalidates_on_schema_or_type_change() {
+    struct CachedKeySource {
+        inner: Source,
+        cache_key: Option<(u64, u64)>,
+        current_db: String,
+        fields_calls: usize,
+        cells_reported: i64,
+    }
+
+    impl ResultSetSource for CachedKeySource {
+        fn new_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
+            self.inner.new_chunk()
+        }
+        fn field_types(&self) -> &[tidb_datatype::FieldType] {
+            self.inner.field_types()
+        }
+        fn next_chunk(
+            &mut self,
+            chunk: &mut tidb_chunk::chunk::Chunk,
+        ) -> Result<(), tidb_terror::MysqlError> {
+            self.inner.next_chunk(chunk)
+        }
+        fn next_batch(
+            &mut self,
+            max_rows: usize,
+        ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+            self.inner.next_batch(max_rows)
+        }
+        fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
+            self.fields_calls += 1;
+            self.inner.fields()
+        }
+        fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
+            self.inner.finish()
+        }
+        fn close(&mut self) -> Result<(), tidb_terror::MysqlError> {
+            self.inner.close()
+        }
+        fn add_result_chunk_cells(&mut self, cells: i64) {
+            self.cells_reported += cells;
+        }
+        fn prepared_column_cache_key(&self) -> Option<(u64, u64)> {
+            self.cache_key
+        }
+        fn result_current_db(&self) -> &str {
+            &self.current_db
+        }
+    }
+
+    let make_cols = |names: &[&str], flen: u32| -> Vec<ResultFieldMetadata> {
+        names
+            .iter()
+            .map(|name| {
+                let mut field = column();
+                field.name = (*name).to_owned();
+                field.field_type.flen = Some(flen);
+                field
+            })
+            .collect()
+    };
+
+    let make_src = |cols: Vec<ResultFieldMetadata>,
+                    rows: Vec<Vec<Datum>>,
+                    cache_key: Option<(u64, u64)>,
+                    db: &str| {
+        let mut inner = Source {
+            columns: Some(cols),
+            events: if rows.is_empty() {
+                [Ok(Vec::new())].into()
+            } else {
+                [Ok(rows), Ok(Vec::new())].into()
+            },
+            ..Source::default()
+        };
+        inner = inner.native();
+        CachedKeySource {
+            inner,
+            cache_key,
+            current_db: db.to_owned(),
+            fields_calls: 0,
+            cells_reported: 0,
+        }
+    };
+
+    let mut cache_slot: Option<tidb_server::connection_resultset::CachedPreparedColumns> = None;
+    let two_cols = make_cols(&["id", "测试"], 11);
+
+    let mut src1 = make_src(
+        two_cols.clone(),
+        vec![vec![Datum::Int(1), Datum::Int(42)]],
+        Some((10, 1)),
+        "ep_wire",
+    );
+    let mut sink1 = Sink::default();
+    tidb_server::connection_resultset::write_connection_binary_result_set_with_column_cache(
+        &mut src1,
+        &mut sink1,
+        ResultSetOptions::default(),
+        8,
+        Some(&mut cache_slot),
+    )
+    .unwrap();
+    assert_eq!(src1.fields_calls, 1);
+    assert_eq!(src1.cells_reported, 2);
+
+    let mut src2 = make_src(
+        two_cols.clone(),
+        vec![vec![Datum::Int(2), Datum::Int(84)]],
+        Some((10, 1)),
+        "ep_wire",
+    );
+    let mut sink2 = Sink::default();
+    tidb_server::connection_resultset::write_connection_binary_result_set_with_column_cache(
+        &mut src2,
+        &mut sink2,
+        ResultSetOptions::default(),
+        8,
+        Some(&mut cache_slot),
+    )
+    .unwrap();
+    assert_eq!(
+        src2.fields_calls, 0,
+        "warm compatible prepared execute must reuse cached ColumnInfo without calling fields()"
+    );
+    assert_eq!(src2.cells_reported, 2);
+    assert_eq!(&sink2.payloads[..4], &sink1.payloads[..4]);
+
+    let mut src3 = make_src(two_cols.clone(), Vec::new(), Some((10, 1)), "ep_wire");
+    let mut sink3 = Sink::default();
+    tidb_server::connection_resultset::write_connection_binary_result_set_with_column_cache(
+        &mut src3,
+        &mut sink3,
+        ResultSetOptions::default(),
+        8,
+        Some(&mut cache_slot),
+    )
+    .unwrap();
+    assert_eq!(src3.fields_calls, 0);
+    assert_eq!(&sink3.payloads[..4], &sink1.payloads[..4]);
+
+    let mut gbk_opts = ResultSetOptions::default();
+    gbk_opts.result_encoder =
+        tidb_format_textrow::result_encoder::ResultEncoder::new("gbk").unwrap();
+    let mut src4 = make_src(
+        two_cols.clone(),
+        vec![vec![Datum::Int(1), Datum::Int(42)]],
+        Some((10, 1)),
+        "ep_wire",
+    );
+    let mut sink4 = Sink::default();
+    tidb_server::connection_resultset::write_connection_binary_result_set_with_column_cache(
+        &mut src4,
+        &mut sink4,
+        gbk_opts,
+        8,
+        Some(&mut cache_slot),
+    )
+    .unwrap();
+    assert_eq!(src4.fields_calls, 0);
+    assert_ne!(
+        sink4.payloads[2], sink1.payloads[2],
+        "wire column definition must encode with live character_set_results (gbk vs utf8)"
+    );
+
+    let three_cols = make_cols(&["id", "v", "extra"], 11);
+    let mut src5 = make_src(
+        three_cols.clone(),
+        vec![vec![Datum::Int(1), Datum::Int(42), Datum::Int(7)]],
+        Some((11, 2)),
+        "ep_wire",
+    );
+    let mut sink5 = Sink::default();
+    tidb_server::connection_resultset::write_connection_binary_result_set_with_column_cache(
+        &mut src5,
+        &mut sink5,
+        ResultSetOptions::default(),
+        8,
+        Some(&mut cache_slot),
+    )
+    .unwrap();
+    assert_eq!(
+        src5.fields_calls, 1,
+        "DDL schema change must invalidate cached ColumnInfo"
+    );
+    assert_eq!(sink5.payloads[0], vec![3]);
+    assert_eq!(src5.cells_reported, 3);
+
+    let wide_cols = make_cols(&["id", "v", "extra"], 20);
+    let mut src6 = make_src(
+        wide_cols,
+        vec![vec![Datum::Int(1), Datum::Int(42), Datum::Int(7)]],
+        Some((11, 2)),
+        "ep_wire",
+    );
+    let mut sink6 = Sink::default();
+    tidb_server::connection_resultset::write_connection_binary_result_set_with_column_cache(
+        &mut src6,
+        &mut sink6,
+        ResultSetOptions::default(),
+        8,
+        Some(&mut cache_slot),
+    )
+    .unwrap();
+    assert_eq!(
+        src6.fields_calls, 1,
+        "FieldType change must invalidate cached ColumnInfo"
+    );
+
+    let mut src7 = make_src(
+        make_cols(&["id", "v", "extra"], 20),
+        vec![vec![Datum::Int(1), Datum::Int(42), Datum::Int(7)]],
+        Some((11, 2)),
+        "other_db",
+    );
+    let mut sink7 = Sink::default();
+    tidb_server::connection_resultset::write_connection_binary_result_set_with_column_cache(
+        &mut src7,
+        &mut sink7,
+        ResultSetOptions::default(),
+        8,
+        Some(&mut cache_slot),
+    )
+    .unwrap();
+    assert_eq!(
+        src7.fields_calls, 1,
+        "database change must invalidate cached ColumnInfo"
+    );
+
+    let mut src8 = make_src(
+        two_cols,
+        vec![vec![Datum::Int(1), Datum::Int(42)]],
+        None,
+        "other_db",
+    );
+    let mut sink8 = Sink::default();
+    tidb_server::connection_resultset::write_connection_binary_result_set_with_column_cache(
+        &mut src8,
+        &mut sink8,
+        ResultSetOptions::default(),
+        8,
+        Some(&mut cache_slot),
+    )
+    .unwrap();
+    assert_eq!(src8.fields_calls, 1);
+    assert!(
+        cache_slot.is_none(),
+        "uncached execute must clear stale cached ColumnInfo"
+    );
 }

@@ -126,7 +126,7 @@ pub struct PointGetExecutor {
     /// The statement's row-decode flags and time zone (Go `rowDecoder`'s).
     decode_context: tidb_table::tables::RowDecodeContext,
     /// Compiled output slots for the direct Row V2 path.
-    projection: Option<tidb_table::tables::PreparedPointGetRowDecoder>,
+    projection: Option<std::sync::Arc<tidb_table::tables::PreparedPointGetRowDecoder>>,
     /// Go `done`.
     done: bool,
     produced: tidb_executor_internal_exec::RowCount,
@@ -169,10 +169,31 @@ impl PointGetExecutor {
         output_columns: Vec<HandleOutputColumn>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        let projection = output_columns.iter().map(|output| match output {
-            HandleOutputColumn::Stored(offset) => Some(*offset),
-            _ => None,
-        }).collect::<Option<Vec<_>>>().and_then(|offsets| table.point_row_projection(&offsets));
+        let projection = if output_columns.len() <= 16 {
+            let mut buf = [0usize; 16];
+            let mut all_stored = true;
+            for (i, output) in output_columns.iter().enumerate() {
+                match output {
+                    HandleOutputColumn::Stored(offset) => buf[i] = *offset,
+                    _ => {
+                        all_stored = false;
+                        break;
+                    }
+                }
+            }
+            all_stored
+                .then(|| table.point_row_projection(&buf[..output_columns.len()]))
+                .flatten()
+        } else {
+            output_columns
+                .iter()
+                .map(|output| match output {
+                    HandleOutputColumn::Stored(offset) => Some(*offset),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .and_then(|offsets| table.point_row_projection(&offsets))
+        };
         Self {
             meta,
             table,
@@ -334,15 +355,12 @@ impl PointGetExecutor {
     }
 }
 
-impl Executor for PointGetExecutor {
-    fn open(&mut self) -> Result<(), ExecError> {
-        self.done = false;
-        self.produced.set(0);
-        Ok(())
-    }
-
-    /// Go `PointGetExecutor.Next`.
-    fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+impl PointGetExecutor {
+    fn next_with_lock_keys(
+        &mut self,
+        req: &mut Chunk,
+        build_lock_keys: impl FnOnce(&TableCommon, &TableHandle) -> Option<Vec<tidb_kv::Key>>,
+    ) -> Result<(), ExecError> {
         req.reset();
         if std::mem::replace(&mut self.done, true) {
             return Ok(());
@@ -373,11 +391,17 @@ impl Executor for PointGetExecutor {
         };
         // Go `getAndLock`: "Lock the key before get in RR isolation, then get
         // will get the value from the cache"; read committed locks the key
-        // only if it exists (`lockKeyIfExists`).
-        let record_keys = self.table.record_lock_keys(std::slice::from_ref(&handle), None);
-        if let (Some(lock), Some(keys)) = (self.lock.clone(), record_keys.as_ref()) {
-            lock.lock(&mut *self.store, keys, lock.read_committed)?;
-        }
+        // only if it exists (`lockKeyIfExists`). Unlocked reads skip building
+        // `record_lock_keys` so `Table::stored_record` encodes the row key once.
+        let record_keys = if let Some(lock) = self.lock.clone() {
+            let record_keys = build_lock_keys(&self.table, &handle);
+            if let Some(keys) = record_keys.as_ref() {
+                lock.lock(&mut *self.store, keys, lock.read_committed)?;
+            }
+            record_keys
+        } else {
+            None
+        };
         let value = self
             .table
             .stored_record(&mut *self.store, &handle)
@@ -410,6 +434,21 @@ impl Executor for PointGetExecutor {
         append_point_row(&self.table, &self.output_columns, None, &self.decode_context, req, &handle, &row, &value)?;
         self.produced.set(self.produced.get() + 1);
         Ok(())
+    }
+}
+
+impl Executor for PointGetExecutor {
+    fn open(&mut self) -> Result<(), ExecError> {
+        self.done = false;
+        self.produced.set(0);
+        Ok(())
+    }
+
+    /// Go `PointGetExecutor.Next`.
+    fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        self.next_with_lock_keys(req, |table, handle| {
+            table.record_lock_keys(std::slice::from_ref(handle), None)
+        })
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
@@ -445,3 +484,224 @@ impl Executor for PointGetExecutor {
 /// A point get refuses every offer by taking the fail-closed defaults: its
 /// key is fixed by the statement text and nothing is scanned.
 impl tidb_executor_internal_exec::table_access::TableAccess for PointGetExecutor {}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tidb_chunk::chunk::Chunk;
+    use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+    use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+    use tidb_expr::column::Column;
+    use tidb_expr::schema::Schema;
+    use tidb_kv::storage::{MemTableStorage, StorageError, StorageIterator, TableStorage};
+    use tidb_kv::transaction::LockWaitTime;
+    use tidb_kv::{Key, LockCtx};
+    use tidb_table::tables::{RowDecodeContext, TableCommon, TableHandle};
+
+    use super::{HandleOutputColumn, PointGetExecutor, PointLock};
+
+    #[derive(Clone, Debug)]
+    struct RecordingStorage {
+        inner: MemTableStorage,
+        events: Arc<Mutex<Vec<(&'static str, Vec<u8>, bool)>>>,
+    }
+
+    impl TableStorage for RecordingStorage {
+        fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(("get", key.as_bytes().to_vec(), false));
+            self.inner.get(key)
+        }
+
+        fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
+            self.inner.set(key, value)
+        }
+
+        fn delete(&mut self, key: Key) -> Result<(), StorageError> {
+            self.inner.delete(key)
+        }
+
+        fn iter(
+            &mut self,
+            start: Option<&Key>,
+            upper_bound: Option<&Key>,
+        ) -> Result<Box<dyn StorageIterator>, StorageError> {
+            self.inner.iter(start, upper_bound)
+        }
+
+        fn key_count(&self) -> usize {
+            self.inner.key_count()
+        }
+
+        fn clear(&mut self) {
+            self.inner.clear();
+        }
+
+        fn clone_box(&self) -> Box<dyn TableStorage> {
+            Box::new(self.clone())
+        }
+
+        fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
+            Ok(100)
+        }
+
+        fn lock_keys(&mut self, lock_ctx: &mut LockCtx, keys: &[Key]) -> Result<(), StorageError> {
+            let mut events = self.events.lock().unwrap();
+            for key in keys {
+                events.push((
+                    "lock",
+                    key.as_bytes().to_vec(),
+                    lock_ctx.lock_only_if_exists,
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn simple_pk_table_and_storage() -> (TableCommon, MemTableStorage, Schema, Vec<FieldType>) {
+        let mut id_ft = FieldType::new(FieldTypeCode::LongLong);
+        id_ft.set_flag(1 << 1); // PriKeyFlag
+        let v_ft = FieldType::new(FieldTypeCode::LongLong);
+
+        let mut table = TableCommon::new(
+            42,
+            vec![
+                tidb_table::column::Column {
+                    info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                        id: 1,
+                        offset: 0,
+                        name: tidb_ast::CiString::new("id"),
+                        field_type: id_ft,
+                        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                        state: tidb_model::SchemaState::PUBLIC,
+                        ..tidb_model::ColumnInfo::default()
+                    }),
+                    generated: None,
+                    default_value: None,
+                    origin_default: None,
+                },
+                tidb_table::column::Column {
+                    info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                        id: 2,
+                        offset: 1,
+                        name: tidb_ast::CiString::new("v"),
+                        field_type: v_ft.clone(),
+                        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                        state: tidb_model::SchemaState::PUBLIC,
+                        ..tidb_model::ColumnInfo::default()
+                    }),
+                    generated: None,
+                    default_value: None,
+                    origin_default: None,
+                },
+            ],
+        );
+        table.meta().write().pk_is_handle = true;
+        let mut storage = MemTableStorage::new();
+        let insert_ctx = crate::StmtContext::for_dml(false, false, false);
+        table
+            .add_record_with_record_id(
+                &mut storage,
+                &[Datum::Int(1), Datum::Int(42)],
+                Some(1),
+                false,
+                &insert_ctx,
+            )
+            .expect("insert key 1");
+        let mut col = Column::default();
+        col.unique_id = 2;
+        col.ret_type = Some(v_ft.clone());
+        let schema = Schema::new(vec![col]);
+        (table, storage, schema, vec![v_ft])
+    }
+
+    #[test]
+    fn unlocked_point_get_skips_record_lock_keys_and_locked_preserves_order() {
+        let decode_ctx = RowDecodeContext::for_query(&crate::StmtContext::for_query());
+
+        // 1. Unlocked present and absent PK reads must not construct record_lock_keys.
+        for (handle_id, expected_rows, expected_val) in
+            [(1_i64, 1_usize, Some(42_i64)), (99, 0, None)]
+        {
+            let (table, inner, schema, fts) = simple_pk_table_and_storage();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let store = Box::new(RecordingStorage {
+                inner,
+                events: Arc::clone(&events),
+            });
+            let meta = ExecutorMeta::new(schema, 0, 1, 1);
+            let mut exec = PointGetExecutor::new_by_handle(
+                meta,
+                table,
+                store,
+                TableHandle::Int(handle_id),
+                vec![HandleOutputColumn::Stored(1)],
+                decode_ctx.clone(),
+            );
+            exec.open().unwrap();
+            let mut req = Chunk::new(&fts, 1, 1);
+            exec.next_with_lock_keys(&mut req, |_, _| {
+                panic!("unlocked PointGetExecutor must not encode record_lock_keys")
+            })
+            .unwrap();
+            assert_eq!(req.num_rows(), expected_rows);
+            if let Some(val) = expected_val {
+                assert_eq!(req.get_row(0).get_int64(0), val);
+            }
+            let log = events.lock().unwrap();
+            assert_eq!(
+                log.len(),
+                1,
+                "expected exactly one logical Get, got {log:?}"
+            );
+            assert_eq!(log[0].0, "get");
+        }
+
+        // 2. Locked FOR UPDATE (RR and RC) encodes lock keys once and locks BEFORE Get.
+        for read_committed in [false, true] {
+            let (table, inner, schema, fts) = simple_pk_table_and_storage();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let store = Box::new(RecordingStorage {
+                inner,
+                events: Arc::clone(&events),
+            });
+            let meta = ExecutorMeta::new(schema, 0, 1, 1);
+            let lock = PointLock {
+                wait: LockWaitTime::default(),
+                read_committed,
+                lock_state: None,
+                temporary_tables: tidb_tblctx::temporary_table::TemporaryTables::default(),
+                kv_context: None,
+            };
+            let mut exec = PointGetExecutor::new_by_handle(
+                meta,
+                table,
+                store,
+                TableHandle::Int(1),
+                vec![HandleOutputColumn::Stored(1)],
+                decode_ctx.clone(),
+            )
+            .with_lock(Some(lock));
+            exec.open().unwrap();
+            let mut req = Chunk::new(&fts, 1, 1);
+            let mut lock_key_encodes = 0usize;
+            exec.next_with_lock_keys(&mut req, |table, handle| {
+                lock_key_encodes += 1;
+                table.record_lock_keys(std::slice::from_ref(handle), None)
+            })
+            .unwrap();
+            assert_eq!(lock_key_encodes, 1);
+            assert_eq!(req.num_rows(), 1);
+            assert_eq!(req.get_row(0).get_int64(0), 42);
+            let log = events.lock().unwrap();
+            assert_eq!(log.len(), 2, "expected lock then get, got {log:?}");
+            assert_eq!(log[0].0, "lock");
+            assert_eq!(log[0].2, read_committed);
+            assert_eq!(log[1].0, "get");
+            assert_eq!(log[0].1, log[1].1, "lock key must match record Get key");
+        }
+    }
+}

@@ -21,7 +21,7 @@
 use crate::RowDecodeContextExt;
 use std::sync::Arc;
 
-use tidb_distsql::remote_scan::*;
+pub(crate) use tidb_distsql::remote_scan::*;
 
 /// The coprocessor seam of one statement, taken from its context.
 #[must_use]

@@ -99,6 +99,54 @@ fn unchanged_session_reuses_the_prepared_plan_cache_environment() {
 }
 
 #[test]
+fn cached_point_update_rebinds_assignments_before_evaluating_matching_rows() {
+    use crate::tests_support::{execute_binary, prepare_binary};
+
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE cached_assignment (id INT PRIMARY KEY, c CHAR(120))")
+        .unwrap();
+    session
+        .run("INSERT INTO cached_assignment VALUES (1,'old'),(2,'old')")
+        .unwrap();
+    let prepared = prepare_binary(&mut session, "UPDATE cached_assignment SET c=? WHERE id=?");
+    let plan = prepared.dml_plan().expect("prepared point UPDATE");
+    for (id, value) in [(1, 20), (2, 30), (3, 40)] {
+        if id != 1 {
+            // A cached SET's cast reads the parameter when UPDATE has a row.
+            let environment = session.prepared_plan_cache_environment().unwrap();
+            let dirty = tidb_planner::plan_cache_utils::plan_cache_dirty_tables(&session);
+            let catalog = session.plan_cache_catalog().unwrap();
+            let hooks = session.planning_hooks(&catalog);
+            assert!(
+                plan.bind_cached_for_statement(
+                    &*hooks,
+                    session.plan_cache_rebuild(),
+                    &[Datum::Int(value), Datum::Int(id)],
+                    &catalog,
+                    plan.current_database(),
+                    &dirty,
+                    &environment,
+                    plan.statement(),
+                )
+                .is_some(),
+                "cached UPDATE assignments must rebind without a full statement context"
+            );
+        }
+        let crate::StmtOutput::Affected(changed) =
+            execute_binary(&mut session, &prepared, &[value, id])
+        else {
+            panic!("expected an UPDATE count");
+        };
+        assert_eq!(changed, u64::from(id <= 2));
+    }
+    assert_eq!(
+        row_text(session.run("SELECT c FROM cached_assignment ORDER BY id")),
+        [["20"], ["30"]]
+    );
+}
+
+#[test]
 fn cached_dml_binding_refuses_a_pinned_historical_read() {
     let mut session = Session::new();
     session

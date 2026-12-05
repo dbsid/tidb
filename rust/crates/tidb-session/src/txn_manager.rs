@@ -124,9 +124,7 @@ impl ProviderSessionVars for SessionTxnContext<'_> {
 
 impl ProviderSessionVars for ActivationVars<'_> {
     fn retry_limit(&self) -> i64 {
-        self.session
-            .vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
+        sys_var_value!(self.session.vars(), tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT)
@@ -141,8 +139,10 @@ impl ProviderSessionVars for ActivationVars<'_> {
         self.session.vars().restricted_sql
     }
     fn disable_txn_auto_retry(&self) -> bool {
-        self.session.vars().system_bool(
-            tidb_vardef::tidb_vars::TIDB_DISABLE_TXN_AUTO_RETRY,
+        static IDX: tidb_variable::StaticSysVarIndex =
+            tidb_variable::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_DISABLE_TXN_AUTO_RETRY);
+        self.session.vars().system_bool_at(
+            IDX.get(),
             tidb_vardef::defaults::DEF_TIDB_DISABLE_TXN_AUTO_RETRY,
         )
     }
@@ -465,7 +465,7 @@ impl TxnManager {
     /// `SetOptionsOnTxnActive`'s inputs for an autocommit statement's
     /// implicit transaction.
     fn implicit_statement_options(session: &Session) -> SessionTransactionOptions {
-        set_options_on_txn_active(session.vars())
+        session.cached_options_on_txn_active()
             .with_statement_kv_context(session.statement_kv_context_cell())
             .with_temporary_tables(session.temporary_table_ids())
             .with_guarantee_linearizability(session.guarantee_linearizability())
@@ -656,10 +656,8 @@ impl TxnManager {
         match session.txn_mode() {
             Some(mode) => mode.is_pessimistic(),
             None => tidb_vardef::txn_mode::txn_mode_variable(
-                &session
-                    .vars()
-                    .get_system("tidb_txn_mode")
-                    .unwrap_or_else(|_| "pessimistic".to_owned()),
+                &sys_var_value!(session.vars(), "tidb_txn_mode")
+                    .unwrap_or(std::borrow::Cow::Borrowed("pessimistic")),
             )
             .is_pessimistic(),
         }
@@ -669,7 +667,7 @@ impl TxnManager {
     /// the statement ctx the transaction's requests report through.
     #[must_use]
     pub fn statement_transaction_options(session: &Session) -> SessionTransactionOptions {
-        set_options_on_txn_active(session.vars())
+        session.cached_options_on_txn_active()
             .with_statement_kv_context(session.statement_kv_context_cell())
             .with_temporary_tables(session.temporary_table_ids())
             .with_guarantee_linearizability(session.guarantee_linearizability())
@@ -1036,9 +1034,7 @@ impl TxnManager {
         if !session.txn_temporary_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
             return Err(SqlQueryError::unknown("pipelined dml with temporary tables is not allowed"));
         }
-        let cdc_write_source = session
-            .vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_CDC_WRITE_SOURCE)
+        let cdc_write_source = sys_var_value!(session.vars(), tidb_vardef::tidb_vars::TIDB_CDC_WRITE_SOURCE)
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
@@ -1135,12 +1131,53 @@ impl TxnManager {
         // A pending transaction no statement activated has no commit to
         // observe (`doCommitWithRetry` returns for an invalid transaction).
         if start_ts.is_some() {
-            tidb_metrics::session::TRANSACTION_DURATION
-                .with_label_values(&[txn_mode, duration_label, "general"])
-                .observe(txn_opened_at.elapsed().as_secs_f64());
-            tidb_metrics::session::STATEMENT_PER_TRANSACTION
-                .with_label_values(&[txn_mode, num_label, "general"])
-                .observe(txn_statement_count);
+            struct TxnMetricHandles {
+                opt_commit_dur: tidb_metrics::Histogram,
+                opt_abort_dur: tidb_metrics::Histogram,
+                pess_commit_dur: tidb_metrics::Histogram,
+                pess_abort_dur: tidb_metrics::Histogram,
+                opt_ok_stmt: tidb_metrics::Histogram,
+                opt_err_stmt: tidb_metrics::Histogram,
+                pess_ok_stmt: tidb_metrics::Histogram,
+                pess_err_stmt: tidb_metrics::Histogram,
+            }
+            static HANDLES: std::sync::LazyLock<TxnMetricHandles> = std::sync::LazyLock::new(|| TxnMetricHandles {
+                opt_commit_dur: tidb_metrics::session::TRANSACTION_DURATION.with_label_values(&["optimistic", "commit", "general"]),
+                opt_abort_dur: tidb_metrics::session::TRANSACTION_DURATION.with_label_values(&["optimistic", "abort", "general"]),
+                pess_commit_dur: tidb_metrics::session::TRANSACTION_DURATION.with_label_values(&["pessimistic", "commit", "general"]),
+                pess_abort_dur: tidb_metrics::session::TRANSACTION_DURATION.with_label_values(&["pessimistic", "abort", "general"]),
+                opt_ok_stmt: tidb_metrics::session::STATEMENT_PER_TRANSACTION.with_label_values(&["optimistic", "ok", "general"]),
+                opt_err_stmt: tidb_metrics::session::STATEMENT_PER_TRANSACTION.with_label_values(&["optimistic", "error", "general"]),
+                pess_ok_stmt: tidb_metrics::session::STATEMENT_PER_TRANSACTION.with_label_values(&["pessimistic", "ok", "general"]),
+                pess_err_stmt: tidb_metrics::session::STATEMENT_PER_TRANSACTION.with_label_values(&["pessimistic", "error", "general"]),
+            });
+            let elapsed_secs = txn_opened_at.elapsed().as_secs_f64();
+            match (txn_mode, commit_result.is_ok()) {
+                ("optimistic", true) => {
+                    HANDLES.opt_commit_dur.observe(elapsed_secs);
+                    HANDLES.opt_ok_stmt.observe(txn_statement_count);
+                }
+                ("optimistic", false) => {
+                    HANDLES.opt_abort_dur.observe(elapsed_secs);
+                    HANDLES.opt_err_stmt.observe(txn_statement_count);
+                }
+                ("pessimistic", true) => {
+                    HANDLES.pess_commit_dur.observe(elapsed_secs);
+                    HANDLES.pess_ok_stmt.observe(txn_statement_count);
+                }
+                ("pessimistic", false) => {
+                    HANDLES.pess_abort_dur.observe(elapsed_secs);
+                    HANDLES.pess_err_stmt.observe(txn_statement_count);
+                }
+                _ => {
+                    tidb_metrics::session::TRANSACTION_DURATION
+                        .with_label_values(&[txn_mode, duration_label, "general"])
+                        .observe(elapsed_secs);
+                    tidb_metrics::session::STATEMENT_PER_TRANSACTION
+                        .with_label_values(&[txn_mode, num_label, "general"])
+                        .observe(txn_statement_count);
+                }
+            }
             // Go `recordOnTransactionExecution` / `recordAbortTxnDuration`.
             if let Some(metrics) = session.session_ruv2_metrics() {
                 metrics.add_txn_cnt(1);

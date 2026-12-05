@@ -203,11 +203,11 @@ impl ApplyWorker {
                 if self.inner_chunk.num_rows() == 0 {
                     break;
                 }
-                self.inner_selected = tidb_expr::evaluator::vectorized_filter(
+                self.inner_selected = tidb_expr::evaluator::vectorized_filter_in_place(
                     &e.context,
                     e.context.enable_vectorized_expression(),
                     &self.inner_filter,
-                    &self.inner_chunk,
+                    &mut self.inner_chunk,
                     std::mem::take(&mut self.inner_selected),
                 )?;
                 let rows = Arc::get_mut(self.inner_list.as_mut().unwrap())
@@ -436,14 +436,14 @@ impl Workers {
             if chk.num_rows() == 0 {
                 return Ok(());
             }
-            let chk = outer_list.add(chk)?;
-            selected = tidb_expr::evaluator::vectorized_filter(
+            selected = tidb_expr::evaluator::vectorized_filter_in_place(
                 &self.context,
                 self.context.enable_vectorized_expression(),
                 filter,
-                &chk,
+                &mut chk,
                 selected,
             )?;
+            let chk = outer_list.add(chk)?;
             let outgoing: Vec<_> = (0..chk.num_rows())
                 .map(|i| OuterRow {
                     chk: Arc::clone(&chk),

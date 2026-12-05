@@ -49,6 +49,9 @@ pub struct PreparedAst {
     stmt_cacheable: bool,
     /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
     snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+    /// Preprocessed `(schema, table)` names cached per default database for
+    /// MDL tracking on uncached prepared statements (e.g. prepared INSERT).
+    cached_table_names: Arc<std::sync::Mutex<Option<(String, Arc<[(String, String)]>)>>>,
 }
 
 pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironmentCache;
@@ -75,6 +78,7 @@ impl PreparedAst {
             select_plan: select_plan.map(Arc::new),
             stmt_cacheable,
             snapshot_ts_evaluator,
+            cached_table_names: Arc::default(),
         }
     }
 
@@ -82,6 +86,28 @@ impl PreparedAst {
     #[must_use]
     pub fn snapshot_ts_evaluator(&self) -> Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator> {
         self.snapshot_ts_evaluator
+    }
+
+    /// Cached preprocessed table names for `current_db`, if already derived.
+    #[must_use]
+    pub fn cached_table_names_for_db(&self, current_db: &str) -> Option<Arc<[(String, String)]>> {
+        let guard = self
+            .cached_table_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .filter(|(db, _)| db == current_db)
+            .map(|(_, names)| Arc::clone(names))
+    }
+
+    /// Records preprocessed table names for `current_db`.
+    pub fn cache_table_names_for_db(&self, current_db: String, names: Vec<(String, String)>) {
+        let mut guard = self
+            .cached_table_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((current_db, Arc::from(names)));
     }
 
     /// Go `PlanCacheStmt.StmtCacheable`.
@@ -152,6 +178,12 @@ impl PreparedAst {
         &self.statement
     }
 
+    /// Cheap `Arc` handle to the retained AST for lazy statement summary binding normalization.
+    #[must_use]
+    pub fn statement_arc(&self) -> Arc<Stmt> {
+        Arc::clone(&self.statement)
+    }
+
 
     /// The immutable DML plan compiled while the statement was prepared.
     #[must_use]
@@ -196,8 +228,8 @@ pub trait PreparedAstCompile: super::CompilerSession {
     fn prepared_plan_cache_environment_for_binding(
         &self,
         binding_sql: Option<&str>,
-    ) -> Option<crate::PreparedPlanCacheEnvironment> {
-        tidb_planner::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql).map(|env| (*env).clone())
+    ) -> Option<Arc<crate::PreparedPlanCacheEnvironment>> {
+        tidb_planner::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
     }
 
     /// Go `GeneratePlanCacheStmtWithAST`'s refusal note for a protocol-level

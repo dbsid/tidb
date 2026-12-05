@@ -143,9 +143,34 @@ impl<'a> UpdateRecords<'a> {
             .expect("the update target still exists");
         let level = generation.null_level(ctx);
         // Go `updateRecord` checks every column of the written row, the
-        // hidden ones where DDL placed them included.
-        for (value, column) in new.iter_mut().zip(super::stored_column_metadata(entry)) {
-            crate::bad_null::handle_bad_null(value, &column.field_type, &column.name, level, ctx)?;
+        // hidden ones where DDL placed them included. Fast-path Kv tables so
+        // non-null values avoid RwLock/String/FieldType clones.
+        match entry {
+            TableEntry::Kv(kv) => {
+                for (value, column) in new.iter_mut().zip(kv.columns().iter()) {
+                    if value.is_null() {
+                        let info = column.read();
+                        crate::bad_null::handle_bad_null(
+                            value,
+                            &info.field_type,
+                            info.name.original(),
+                            level,
+                            ctx,
+                        )?;
+                    }
+                }
+            }
+            _ => {
+                for (value, column) in new.iter_mut().zip(super::stored_column_metadata(entry)) {
+                    crate::bad_null::handle_bad_null(
+                        value,
+                        &column.field_type,
+                        &column.name,
+                        level,
+                        ctx,
+                    )?;
+                }
+            }
         }
         // Go `updateRecord`'s `checkRowForExchangePartition`, and
         // `partitionedTableUpdateRecord`'s constraint check for a row moving
@@ -161,18 +186,14 @@ impl<'a> UpdateRecords<'a> {
                 return ignored_write_error(kv_write_error(error), ignore, ctx);
             }
         }
-        let entry = catalog
-            .get_rows_mut_in(database, name)
-            .expect("the update target still exists");
         let result = match entry {
             TableEntry::Kv(kv) => {
                 let handle = id;
-                let kv = std::sync::Arc::make_mut(kv);
                 // The table layer currently relies on statement rollback for
                 // index-write failures. An ignored duplicate must not dirty
                 // that stage or undo earlier successful rows.
                 if ignore {
-                    match kv.with_statement_store(ctx, |table, store| table.row_conflicts(store, new, ctx)) {
+                    match kv.with_statement_store_ref(ctx, |table, store| table.row_conflicts(store, new, ctx)) {
                         Ok(conflicts) => {
                             if let Some(conflict) =
                                 conflicts.into_iter().find(|c| c.handle != *handle)
@@ -188,7 +209,7 @@ impl<'a> UpdateRecords<'a> {
                     }
                 }
                 // Every write caller retains the complete writable preimage.
-                kv.with_statement_store(ctx, |table, store| table.update_row_with_old_context(store, handle, Some(old), new, ctx))
+                kv.with_statement_store_ref(ctx, |table, store| table.update_row_with_old_context(store, handle, Some(old), new, ctx))
                     .map_err(kv_write_error)
             }
             _ => {

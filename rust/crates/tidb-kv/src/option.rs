@@ -189,6 +189,20 @@ impl RpcInterceptorOption {
         Self(Some(interceptor))
     }
 
+    /// Whether an interceptor is bound.
+    #[must_use]
+    pub fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Whether the underlying `Arc` handle has exactly one strong reference.
+    #[must_use]
+    pub fn is_unique(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|handle| std::sync::Arc::strong_count(handle) == 1)
+    }
+
     /// The bound interceptor, if any.
     #[must_use]
     pub fn handle(&self) -> Option<&tikv_client::RpcInterceptorHandle> {
@@ -319,6 +333,9 @@ pub struct StatementKvContext {
     pub txn_start_ts: Option<u64>,
     /// Go `StatementContext.GetResourceGroupTagger`.
     pub resource_group_tagger: Option<StatementResourceGroupTagger>,
+    /// Pre-adapted `tikv_client` tagger reusing `resource_group_tagger` without
+    /// per-RPC `Arc::new` closure wrapping.
+    pub tikv_resource_group_tagger: Option<tikv_client::TransactionResourceGroupTagger>,
     /// Go `lockCtx.ResourceGroupTagger`.
     pub pessimistic_lock_resource_group_tagger: Option<PessimisticLockResourceGroupTagger>,
     /// Go `ctx.Value(util.CommitDetailCtxKey)`, which `doCommit` sets and
@@ -355,6 +372,23 @@ impl std::fmt::Debug for StatementKvContext {
 }
 
 impl StatementKvContext {
+    /// Returns the pre-adapted `tikv_client` resource-group tagger if cached,
+    /// otherwise wraps `resource_group_tagger`.
+    #[must_use]
+    pub fn resolved_tikv_resource_group_tagger(
+        &self,
+    ) -> Option<tikv_client::TransactionResourceGroupTagger> {
+        if let Some(tagger) = &self.tikv_resource_group_tagger {
+            return Some(std::sync::Arc::clone(tagger));
+        }
+        self.resource_group_tagger.as_ref().map(|tagger| {
+            let tagger = std::sync::Arc::clone(tagger);
+            std::sync::Arc::new(move |request: &mut dyn tikv_client::tikv::Request| {
+                tagger().build(Some(&mut crate::ClientRequest(request)));
+            }) as tikv_client::TransactionResourceGroupTagger
+        })
+    }
+
     /// Go `context.WithValue(ctx, tikv.TxnStartKey(), startTS)`.
     #[must_use]
     pub fn with_txn_start_ts(mut self, start_ts: u64) -> Self {
@@ -413,6 +447,28 @@ impl StatementKvContextCell {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Drops only the statement's `ru_details` and `exec_details` handles so
+    /// uniquely-owned session Arcs can be recycled without cloning/memsetting
+    /// the entire `StatementKvContext`.
+    pub fn clear_details(&self) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.ru_details = None;
+        guard.exec_details = None;
+    }
+
+    /// Updates only `request_source_type` in place without cloning the full
+    /// `StatementKvContext`.
+    pub fn set_request_source_type(&self, source_type: Option<String>) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.request_source_type = source_type;
     }
 }
 

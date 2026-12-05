@@ -174,18 +174,17 @@ impl StatementLifecycle<'_> {
         // An optimistic transaction's locking reads lock nothing during
         // execution; their keys reach the owner's lock step, which flags
         // them as Go's optimistic `LockKeys` does.
-        self.session
-            .set_selected_lock_keys(self.txn.explicit().map(|transaction| {
-                tidb_sessionctx::select_lock::SelectedLockKeys::new(
-                    tidb_kv::transaction::LockWaitTime::Timeout(
-                        self.session.lock_wait_timeout(),
-                    ),
-                    self.session.vars().shared_lock_promotion(),
-                )
-                .with_read_committed(self.session.is_read_committed())
-                .with_lock_state_observer(self.session.transaction_lock_state_observer())
-                .with_lock_in_execution(transaction.is_pessimistic())
-            }));
+        if let Some(transaction) = self.txn.explicit() {
+            let is_pessimistic = transaction.is_pessimistic();
+            let timeout = tidb_kv::transaction::LockWaitTime::Timeout(
+                self.session.lock_wait_timeout(),
+            );
+            let shared_promo = self.session.vars().shared_lock_promotion();
+            let rc = self.session.is_read_committed();
+            self.session.install_selected_lock_keys(timeout, shared_promo, rc, is_pessimistic);
+        } else {
+            self.session.clear_and_recycle_selected_lock_keys();
+        }
         let delta_savepoint = self.session.table_delta_savepoint();
         let mut retried: u32 = 0;
         // Go `doCommitWithRetry` reads the failed transaction's
@@ -248,7 +247,7 @@ impl StatementLifecycle<'_> {
             self.txn.buffer().preserve_statement_presumptions(savepoint);
         }
         self.txn.buffer().release(savepoint);
-        self.session.set_selected_lock_keys(None);
+        self.session.clear_and_recycle_selected_lock_keys();
         // Go's `cleanRetryInfo` (`pkg/session/session.go:329-336`, deferred
         // from `doCommitWithRetry`): the ids belong to the statement that is
         // now over, however it ended. The next statement's rows are not these
@@ -430,10 +429,7 @@ impl StatementLifecycle<'_> {
     /// (`pkg/session/session.go:881-882`). A limit of 0 or less is Go's
     /// `commitRetryLimit > 0` gate.
     pub fn autocommit_retry_budget(&self) -> u32 {
-        let limit = self
-            .session
-            .vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
+        let limit = sys_var_value!(self.session.vars(), tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT);
@@ -447,10 +443,10 @@ impl StatementLifecycle<'_> {
         // the full limit; the scaling is kept so a large statement retries
         // less, as Go's does.
         let txn_bytes = self.txn.autocommit_txn_bytes() as u64;
-        let size_limit = tidb_config::config_tree::config::get_global_config()
-            .performance
-            .txn_total_size_limit
-            .max(1);
+        let size_limit = tidb_config::config_tree::config::with_global_config(|cfg| {
+            cfg.performance.txn_total_size_limit
+        })
+        .max(1);
         let reduction = u64::from(limit.saturating_sub(1)).saturating_mul(txn_bytes) / size_limit;
         limit
             .saturating_sub(u32::try_from(reduction).unwrap_or(u32::MAX))
@@ -757,7 +753,7 @@ impl StatementLifecycle<'_> {
             read_ts: statement.read_ts.clone(),
             autocommit: statement.autocommit,
         });
-        self.session.set_selected_lock_keys(None);
+        self.session.clear_and_recycle_selected_lock_keys();
         self.session
             .retry_auto_ids()
             .lock()
@@ -865,13 +861,12 @@ pub fn autocommit_dml_is_pessimistic(session: &Session, retrying: bool) -> bool 
     let vars = session.vars();
     crate::txn_mode::decide_txn_mode(
         crate::txn_mode::StatementTxnModeInputs {
-            txn_mode_var: &vars.get_system("tidb_txn_mode").unwrap_or_default(),
+            txn_mode_var: &sys_var_value!(vars, "tidb_txn_mode").unwrap_or_default(),
             retrying,
             autocommit: true,
-            pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()
-                .pessimistic_txn
-                .pessimistic_auto_commit
-                .load(),
+            pessimistic_auto_commit: tidb_config::config_tree::config::with_global_config(|cfg| {
+                cfg.pessimistic_txn.pessimistic_auto_commit.load()
+            }),
             is_dml: !vars.bulk_dml_enabled(),
         },
     )
@@ -985,7 +980,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         if let Some(transaction) = self.txn.explicit() {
             transaction
                 .set_statement_assertion_level(
-                    tidb_domain_core::session_transaction::set_options_on_txn_active(self.session.vars()).assertion_level,
+                    tidb_domain_core::session_transaction::assertion_level_on_txn_active(self.session.vars()),
                 )
                 .map_err(SqlQueryError::unknown)?;
         }
@@ -1079,7 +1074,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         if autocommit_write {
             // The attempt's locking reads end here; the statement's
             // `TxnCtx.IsPessimistic` stands until the next statement.
-            self.session.set_selected_lock_keys(None);
+            self.session.clear_and_recycle_selected_lock_keys();
         }
     }
 

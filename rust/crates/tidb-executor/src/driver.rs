@@ -403,7 +403,7 @@ pub fn run_select_meta_stmt(
 /// cached plans both enter `executorBuilder.build`; this is that common seam.
 pub fn run_select_meta_stmt_with_physical(
     select: &tidb_ast::SelectStmt,
-    physical: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
@@ -421,7 +421,7 @@ pub fn run_select_meta_stmt_with_physical(
 /// optionally consuming a cache-rebuilt tree selected by the planner.
 pub fn run_query_meta_stmt_with_physical(
     query: &QueryStmt,
-    physical: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
@@ -433,7 +433,7 @@ pub fn run_query_meta_stmt_with_physical(
 /// statement owner retains its snapshot until this record set finishes.
 pub fn open_query_meta_stmt_with_physical(
     query: &QueryStmt,
-    physical: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
@@ -444,7 +444,7 @@ pub fn open_query_meta_stmt_with_physical(
             physical_builder::open_query(query, physical, catalog, ctx)
         }
         None => {
-            let mut physical = compile_query_plan(query, catalog, current_db, ctx)?;
+            let mut physical = std::sync::Arc::new(compile_query_plan(query, catalog, current_db, ctx)?);
             physical_builder::open_query(query, &mut physical, catalog, ctx)
         }
     }
@@ -483,7 +483,8 @@ pub fn open_compiled_query(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<RecordSet, DriverError> {
-    physical_builder::open_query(query, physical, catalog, ctx)
+    let mut shared = std::sync::Arc::new(physical.deep_clone());
+    physical_builder::open_query(query, &mut shared, catalog, ctx)
 }
 
 /// Opens a prepared query whose sequence expressions were checked when the
@@ -491,7 +492,7 @@ pub fn open_compiled_query(
 /// and visitor walk on every cache hit.
 pub fn open_query_meta_stmt_with_physical_without_sequence_validation(
     query: &QueryStmt,
-    physical: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,

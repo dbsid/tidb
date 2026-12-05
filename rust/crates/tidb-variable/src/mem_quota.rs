@@ -215,12 +215,15 @@ struct SessionMemoryConfig {
     arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
     tmp_storage_on_oom: bool,
     oom_action: OomAction,
+    cached_cancel_action: Option<(u64, Arc<CancelOnExceed>)>,
+    recycled_trackers: Option<(Arc<Tracker>, Arc<Tracker>)>,
 }
 
 pub struct StatementLifetime {
     stmt: Arc<Tracker>,
     pub disk_stmt: Arc<Tracker>,
     finished: AtomicBool,
+    recycle_config: std::sync::Weak<Mutex<SessionMemoryConfig>>,
 }
 
 impl StatementLifetime {
@@ -237,6 +240,18 @@ impl StatementLifetime {
 impl Drop for StatementLifetime {
     fn drop(&mut self) {
         self.finish();
+        if let Some(config) = self.recycle_config.upgrade() {
+            if self.stmt.try_reset_for_recycle(LABEL_FOR_SQL_TEXT, -1)
+                && self.disk_stmt.try_reset_for_recycle(LABEL_FOR_SQL_TEXT, -1)
+            {
+                if let Ok(mut guard) = config.lock() {
+                    if guard.recycled_trackers.is_none() {
+                        guard.recycled_trackers =
+                            Some((Arc::clone(&self.stmt), Arc::clone(&self.disk_stmt)));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -263,6 +278,8 @@ impl SessionMemory {
                 arbitrator: None,
                 tmp_storage_on_oom: true,
                 oom_action,
+                cached_cancel_action: None,
+                recycled_trackers: None,
             })),
             query_cancellation: tidb_sqlkiller::QueryCancellation::default(),
         }
@@ -271,7 +288,9 @@ impl SessionMemory {
     /// Installs the OOM actions' log hook (Go `ResetContextOfStmt`'s
     /// `sessDom.ExpensiveQueryHandle().LogOnQueryExceedMemQuota`).
     pub fn set_log_hook(&self, hook: OomLogHook) {
-        self.config.lock().unwrap().log_hook = Some(hook);
+        let mut config = self.config.lock().unwrap();
+        config.log_hook = Some(hook);
+        config.cached_cancel_action = None;
     }
 
     /// The session's SQL killer (Go `SessionVars.SQLKiller`), shared by every
@@ -321,12 +340,15 @@ impl SessionMemory {
     pub fn configure(&self, quota: i64, oom_action: OomAction, tmp_storage_on_oom: bool) {
         self.session.set_bytes_limit(quota);
         let mut config = self.config.lock().unwrap();
-        config.oom_action = oom_action;
+        if config.oom_action != oom_action {
+            config.oom_action = oom_action;
+            config.cached_cancel_action = None;
+        }
         let refresh_disk = config.tmp_storage_on_oom != tmp_storage_on_oom;
-        config.tmp_storage_on_oom = tmp_storage_on_oom;
-        let storage = config.spill_storage.as_ref().map(Arc::clone);
-        drop(config);
         if refresh_disk {
+            config.tmp_storage_on_oom = tmp_storage_on_oom;
+            let storage = config.spill_storage.as_ref().map(Arc::clone);
+            drop(config);
             refresh_global_disk_attachment(
                 &self.disk_session,
                 tmp_storage_on_oom,
@@ -400,29 +422,101 @@ impl SessionMemory {
         digest_key: &str,
     ) -> StatementMemory {
         let connection_id = self.session.session_id.load(SeqCst);
-        let config = self.config.lock().unwrap().clone();
-        let killer = install_oom_action(
-            &self.session,
-            config.oom_action,
-            connection_id,
-            config.log_hook.as_ref(),
-        );
+        let (
+            oom_action,
+            log_hook,
+            arbitrator,
+            spill_storage,
+            tmp_storage_on_oom,
+            reused_cancel,
+            recycled_trackers,
+        ) = {
+            let mut config = self.config.lock().unwrap();
+            let arb = config
+                .arbitrator
+                .as_ref()
+                .filter(|a| a.work_mode() != tidb_memory::ArbitratorWorkMode::Disable)
+                .map(Arc::clone);
+            let spill = config.spill_storage.as_ref().map(Arc::clone);
+            let tmp_oom = config.tmp_storage_on_oom;
+            let recycled = config.recycled_trackers.take();
+            let reused = if matches!(config.oom_action, OomAction::Cancel) {
+                config
+                    .cached_cancel_action
+                    .as_ref()
+                    .filter(|(cid, action)| {
+                        *cid == connection_id
+                            && !action.acted.load(SeqCst)
+                            && !action.is_finished()
+                    })
+                    .map(|(_, action)| Arc::clone(action))
+            } else {
+                None
+            };
+            let hook = if reused.is_some() {
+                None
+            } else {
+                config.log_hook.clone()
+            };
+            (
+                config.oom_action,
+                hook,
+                arb,
+                spill,
+                tmp_oom,
+                reused,
+                recycled,
+            )
+        };
+        let killer = if let Some(action) = reused_cancel {
+            let killer = Arc::clone(&self.session.killer);
+            killer.reset();
+            killer.conn_id.store(connection_id, SeqCst);
+            self.session
+                .set_action_on_exceed(Some(action as Arc<dyn ActionOnExceed + Send + Sync>));
+            killer
+        } else if matches!(oom_action, OomAction::Cancel) {
+            let killer = Arc::clone(&self.session.killer);
+            killer.reset();
+            killer.conn_id.store(connection_id, SeqCst);
+            let action = Arc::new(CancelOnExceed {
+                base: BaseOomAction::default(),
+                killer: Arc::clone(&killer),
+                conn_id: connection_id,
+                log_hook,
+                acted: AtomicBool::new(false),
+            });
+            self.session.set_action_on_exceed(Some(Arc::clone(&action) as Arc<dyn ActionOnExceed + Send + Sync>));
+            self.config.lock().unwrap().cached_cancel_action = Some((connection_id, action));
+            killer
+        } else {
+            install_oom_action(
+                &self.session,
+                oom_action,
+                connection_id,
+                log_hook.as_ref(),
+            )
+        };
         if self.query_cancellation.requested() {
             killer.send_kill_signal(KillSignal::QueryInterrupted);
         }
 
-        let stmt = Tracker::new(LABEL_FOR_SQL_TEXT, -1);
+        let (stmt, disk_stmt) = recycled_trackers.unwrap_or_else(|| {
+            (
+                Tracker::new(LABEL_FOR_SQL_TEXT, -1),
+                Tracker::new(LABEL_FOR_SQL_TEXT, -1),
+            )
+        });
         stmt.session_id.store(connection_id, SeqCst);
         stmt.attach_to(&self.session);
 
-        let disk_stmt = Tracker::new(LABEL_FOR_SQL_TEXT, -1);
         disk_stmt.session_id.store(connection_id, SeqCst);
         disk_stmt.attach_to(&self.disk_session);
 
-        if let (Some(arbitrator), Some(wait_averse)) = (config.arbitrator.as_ref(), wait_averse) {
-            if arbitrator.work_mode() != tidb_memory::ArbitratorWorkMode::Disable {
+        if let (Some(arbitrator), Some(wait_averse)) = (arbitrator, wait_averse) {
+            {
                 let _ = stmt.init_mem_arbitrator(
-                    Arc::clone(arbitrator),
+                    arbitrator,
                     Arc::clone(&self.session.killer),
                     tidb_memory::ArbitrationPriority::Medium,
                     wait_averse,
@@ -437,11 +531,12 @@ impl SessionMemory {
                 stmt,
                 disk_stmt,
                 finished: AtomicBool::new(false),
+                recycle_config: Arc::downgrade(&self.config),
             }),
             session: Arc::clone(&self.session),
             disk_session: Arc::clone(&self.disk_session),
-            spill_storage: config.spill_storage,
-            tmp_storage_on_oom: config.tmp_storage_on_oom,
+            spill_storage,
+            tmp_storage_on_oom,
             killer,
             coprocessor_scope: None,
         }
@@ -864,6 +959,31 @@ mod kill_stop_tests {
         assert_eq!(
             memory.check(),
             Err(KillStop::MemoryExceedForQuery { conn_id: 9 })
+        );
+    }
+
+    #[test]
+    fn consecutive_statements_recycle_trackers_and_preserve_cancel_action() {
+        let session = SessionMemory::new(64, OomAction::Cancel, 42);
+        let (stmt1_ptr, disk1_ptr) = {
+            let mem1 = session.statement();
+            let _ = mem1.stmt_tracker().consume(16);
+            assert_eq!(mem1.stmt_tracker().bytes_consumed(), 16);
+            let p1 = Arc::as_ptr(mem1.stmt_tracker()) as usize;
+            let d1 = Arc::as_ptr(&mem1.lifetime.disk_stmt) as usize;
+            (p1, d1)
+        };
+        // Statement 2 should recycle both trackers with zeroed counters AND
+        // still enforce OOM cancellation via the reused CancelOnExceed action.
+        let mem2 = session.statement();
+        assert_eq!(Arc::as_ptr(mem2.stmt_tracker()) as usize, stmt1_ptr);
+        assert_eq!(Arc::as_ptr(&mem2.lifetime.disk_stmt) as usize, disk1_ptr);
+        assert_eq!(mem2.stmt_tracker().bytes_consumed(), 0);
+        assert_eq!(mem2.stmt_tracker().max_consumed(), 0);
+        let _ = mem2.stmt_tracker().consume(128);
+        assert_eq!(
+            mem2.check(),
+            Err(KillStop::MemoryExceedForQuery { conn_id: 42 })
         );
     }
 }

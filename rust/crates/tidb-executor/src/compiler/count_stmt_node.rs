@@ -69,38 +69,94 @@ pub fn stmt_node_count(
     if in_restricted_sql {
         return None;
     }
-    let status = &tidb_config::config_tree::config::get_global_config().status;
+    let record_db = tidb_config::config_tree::config::with_global_config(|cfg| {
+        cfg.status.record_qps_by_db || cfg.status.record_db_label
+    });
     Some(StmtNodeCount {
         type_label: stmt.label(),
         resource_group: resource_group.to_owned(),
-        db_labels: (status.record_qps_by_db || status.record_db_label)
-            .then(|| get_stmt_db_label(stmt, current_db, table_exists)),
+        db_labels: record_db.then(|| get_stmt_db_label(stmt, current_db, table_exists)),
     })
 }
 
 impl StmtNodeCount {
     /// Charges Go `CountStmtNode`'s counters.
     pub fn record(self) {
-        let record_qps_by_db = tidb_config::config_tree::config::get_global_config().status.record_qps_by_db;
         match &self.db_labels {
-            Some(db_labels) if record_qps_by_db => {
-                for db_label in db_labels {
-                    tidb_metrics::executor::DB_STATEMENT_TOTAL
-                        .with_label_values(&[db_label.as_str(), self.type_label])
-                        .inc();
+            None => {
+                thread_local! {
+                    static CACHE: std::cell::RefCell<Vec<(String, &'static str, tidb_metrics::Counter)>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
                 }
+                CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    if let Some((_, _, counter)) = cache
+                        .iter()
+                        .find(|(rg, ty, _)| *ty == self.type_label && rg.as_str() == self.resource_group.as_str())
+                    {
+                        counter.inc();
+                        return;
+                    }
+                    let counter = tidb_metrics::executor::STATEMENT_TOTAL
+                        .with_label_values(&["", &self.resource_group, self.type_label]);
+                    counter.inc();
+                    if cache.len() < 32 {
+                        cache.push((self.resource_group, self.type_label, counter));
+                    }
+                });
             }
             Some(db_labels) => {
-                for db_label in db_labels {
-                    tidb_metrics::executor::STATEMENT_TOTAL
-                        .with_label_values(&[db_label.as_str(), &self.resource_group, self.type_label])
-                        .inc();
+                let record_qps_by_db = tidb_config::config_tree::config::with_global_config(|cfg| {
+                    cfg.status.record_qps_by_db
+                });
+                if record_qps_by_db {
+                    thread_local! {
+                        static DB_STMT_CACHE: std::cell::RefCell<Vec<(String, &'static str, tidb_metrics::Counter)>> =
+                            const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    DB_STMT_CACHE.with(|cache| {
+                        let mut cache = cache.borrow_mut();
+                        for db_label in db_labels {
+                            if let Some((_, _, c)) = cache
+                                .iter()
+                                .find(|(db, ty, _)| db.as_str() == db_label.as_str() && *ty == self.type_label)
+                            {
+                                c.inc();
+                            } else {
+                                let c = tidb_metrics::executor::DB_STATEMENT_TOTAL
+                                    .with_label_values(&[db_label.as_str(), self.type_label]);
+                                c.inc();
+                                if cache.len() < 64 {
+                                    cache.push((db_label.clone(), self.type_label, c));
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    thread_local! {
+                        static STMT_TOTAL_CACHE: std::cell::RefCell<Vec<(String, String, &'static str, tidb_metrics::Counter)>> =
+                            const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    STMT_TOTAL_CACHE.with(|cache| {
+                        let mut cache = cache.borrow_mut();
+                        for db_label in db_labels {
+                            if let Some((_, _, _, c)) = cache.iter().find(|(db, rg, ty, _)| {
+                                db.as_str() == db_label.as_str()
+                                    && rg.as_str() == self.resource_group.as_str()
+                                    && *ty == self.type_label
+                            }) {
+                                c.inc();
+                            } else {
+                                let c = tidb_metrics::executor::STATEMENT_TOTAL
+                                    .with_label_values(&[db_label.as_str(), &self.resource_group, self.type_label]);
+                                c.inc();
+                                if cache.len() < 64 {
+                                    cache.push((db_label.clone(), self.resource_group.clone(), self.type_label, c));
+                                }
+                            }
+                        }
+                    });
                 }
-            }
-            None => {
-                tidb_metrics::executor::STATEMENT_TOTAL
-                    .with_label_values(&["", &self.resource_group, self.type_label])
-                    .inc();
             }
         }
     }

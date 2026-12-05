@@ -304,10 +304,11 @@ enum PreparedDefinition {
 #[derive(Clone, Debug)]
 pub struct PreparedGeneral {
     sql: String,
-    /// The statement's SQL digest, computed once at PREPARE. Go keeps
-    /// `NormalizedSQL`/`SQLDigest` on the `PlanCacheStmt` and every EXECUTE
-    /// installs them with `InitSQLDigest` (`pkg/executor/select.go:1058`)
-    /// instead of normalizing the text again.
+    /// Normalized SQL text computed once at PREPARE (Go `PlanCacheStmt.NormalizedSQL`).
+    normalized: String,
+    /// Parsed digest object computed once at PREPARE (Go `PlanCacheStmt.SQLDigest`).
+    digest_obj: tidb_parser::Digest,
+    /// Hex form of `digest_obj`, cached for string callers.
     digest: String,
     parameter_count: usize,
     result_fields: Vec<ResultFieldMetadata>,
@@ -318,9 +319,12 @@ impl PreparedGeneral {
     /// Creates one from its statement text and the metadata a PREPARE reports.
     #[must_use]
     pub fn new(sql: String, parameter_count: usize, result_fields: Vec<ResultFieldMetadata>) -> Self {
-        let digest = tidb_parser::normalize_digest(&sql).1.to_string();
+        let (normalized, digest_obj) = tidb_parser::normalize_digest(&sql);
+        let digest = digest_obj.to_string();
         Self {
             sql,
+            normalized,
+            digest_obj,
             digest,
             parameter_count,
             result_fields,
@@ -349,11 +353,13 @@ impl PreparedGeneral {
         prepared_ast: crate::PreparedAst,
         result_fields: Vec<ResultFieldMetadata>,
     ) -> Self {
+        let (normalized, digest_obj) = tidb_parser::normalize_digest(prepared_ast.sql());
+        let digest = digest_obj.to_string();
         Self {
             sql: prepared_ast.sql().to_owned(),
-            digest: tidb_parser::normalize_digest(prepared_ast.sql())
-                .1
-                .to_string(),
+            normalized,
+            digest_obj,
+            digest,
             parameter_count: prepared_ast.parameter_count(),
             result_fields,
             definition: PreparedDefinition::Planned(prepared_ast),
@@ -378,6 +384,18 @@ impl PreparedGeneral {
     #[must_use]
     pub fn digest(&self) -> &str {
         &self.digest
+    }
+
+    /// The normalized SQL of [`Self::sql`], fixed at PREPARE.
+    #[must_use]
+    pub fn normalized(&self) -> &str {
+        &self.normalized
+    }
+
+    /// The structured digest of [`Self::sql`], fixed at PREPARE.
+    #[must_use]
+    pub fn digest_obj(&self) -> &tidb_parser::Digest {
+        &self.digest_obj
     }
 
     /// Positional markers the execute packet must supply.
@@ -655,6 +673,14 @@ impl ResultSetSource for ProcessTrackedResultSet<'_> {
         }
         detached
     }
+
+    fn prepared_column_cache_key(&self) -> Option<(u64, u64)> {
+        self.inner.prepared_column_cache_key()
+    }
+
+    fn result_current_db(&self) -> &str {
+        self.inner.result_current_db()
+    }
 }
 
 /// Sized adapter for a boxed worker-local result source.
@@ -711,6 +737,14 @@ impl ResultSetSource for BoxedResultSetSource<'_> {
 
     fn try_detach(&mut self) -> crate::domain::resultset_source::TryDetach {
         self.inner.try_detach()
+    }
+
+    fn prepared_column_cache_key(&self) -> Option<(u64, u64)> {
+        self.inner.prepared_column_cache_key()
+    }
+
+    fn result_current_db(&self) -> &str {
+        self.inner.result_current_db()
     }
 }
 

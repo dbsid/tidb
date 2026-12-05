@@ -72,8 +72,13 @@ pub struct IndexReaderExecutor {
     ctx: crate::StmtContext,
     /// Go `dctx.Client`.
     client: Arc<dyn tidb_kv::Client>,
-    /// Go `plans` (`v.IndexPlans`), the index scan first.
-    index_plan: PhysicalPlan,
+    /// Go `dagPB`: the request built from the index plans with the reader.
+    dag: tidb_proto::tipb::DagRequest,
+    /// Go `plans` when `corColInFilter`: the index plans, whose executors
+    /// are rebuilt over the outer row on every open; `None` otherwise.
+    correlated_index_plan: Option<PhysicalPlan>,
+    adaptive_limit_single_read: bool,
+    row_count_bound_info: Option<(tidb_model::GoShared<tidb_model::TableInfo>, Vec<tidb_expr::column::Column>, Vec<i64>)>,
     /// Go `getPhysicalPlanIDs(e.plans)`.
     plan_ids: Vec<isize>,
     /// Go `physicalTableID`, or the pruned partitions' ids (Go
@@ -136,14 +141,7 @@ impl IndexReaderExecutor {
         {
             return false;
         }
-        // Go `e.plans[0]`: the index scan under the pushed-down operators.
-        let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
-        match plans.first().copied() {
-            Some(PhysicalPlan::IndexScan(scan)) => {
-                adaptive_limit_single_read_table(scan.table.as_ref()) && scan.group_by_col_idxs.is_empty()
-            }
-            _ => false,
-        }
+        self.adaptive_limit_single_read
     }
     /// Go `buildIndexReader` for a `kv.TiKV` reader: `buildNoRangeIndexReader`,
     /// then, for a dynamically pruned partitioned table, its partitions -- a
@@ -228,6 +226,18 @@ impl IndexReaderExecutor {
                     .map_err(|_| ExecError::Internal("an index reader output column is absent from its plans".into()))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // Go `buildNoRangeIndexReader`: `ConstructDAGReq(b.ctx, v.IndexPlans,
+        // kv.TiKV)` once, and `corColInFilter` for `open` to rebuild it.
+        let mut dag = crate::builder_utils::construct_dag_req(
+            ctx,
+            &crate::remote_scan::pushdown_statement_context(ctx),
+            &plans,
+            tidb_kv::store_type::StoreType::TiKv,
+        )
+        .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+        dag.output_offsets.clone_from(&output_offsets);
+        let correlated_index_plan =
+            crate::builder_utils::cor_col_in_dist_plan(&plans).then(|| index_plan.clone());
         let by_items = scan
             .by_items
             .iter()
@@ -252,7 +262,19 @@ impl IndexReaderExecutor {
             meta,
             ctx: ctx.clone(),
             client,
-            index_plan: index_plan.clone(),
+            adaptive_limit_single_read: adaptive_limit_single_read_table(scan.table.as_ref())
+                && scan.group_by_col_idxs.is_empty(),
+            row_count_bound_info: if tidb_distsql::scan_limit_with_minimal_concurrency(&dag).is_some()
+                || correlated_index_plan.is_some()
+            {
+                scan.table.as_ref().map(|table| {
+                    (table.clone(), scan.idx_cols.clone(), scan.idx_col_lens.clone())
+                })
+            } else {
+                None
+            },
+            dag,
+            correlated_index_plan,
             plan_ids: plans.iter().map(|plan| plan.id() as isize).collect(),
             table_ids,
             index_id: scan.index_id,
@@ -367,15 +389,12 @@ impl IndexReaderExecutor {
         if ranges.len() as u64 > limit || self.part_range_map.as_ref().is_some_and(|map| !map.is_empty()) {
             return None;
         }
-        let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
-        let Some(PhysicalPlan::IndexScan(scan)) = plans.first().copied() else {
-            return None;
-        };
-        let table = scan.table.as_ref()?.read();
+        let (table_shared, idx_cols, idx_col_lens) = self.row_count_bound_info.as_ref()?;
+        let table = table_shared.read();
         tidb_ranger::row_count_bound::row_count_upper_bound_by_unique_key(
             Some(&table),
-            &scan.idx_cols,
-            &scan.idx_col_lens,
+            idx_cols,
+            idx_col_lens,
             ranges,
         )
     }
@@ -474,17 +493,24 @@ impl Executor for IndexReaderExecutor {
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)
             .with_estimated_net_bytes(self.net_data_size);
         let (mut kv_ranges, open_ranges) = self.build_kv_ranges()?;
-        // Go `ConstructDAGReq(b.sctx, v.IndexPlans, kv.TiKV)`, rebuilt here,
-        // so a correlated filter reads the outer row as `corColInFilter` does.
-        let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
-        let mut dag = crate::builder_utils::construct_dag_req(
-            &self.ctx,
-            &statement,
-            &plans,
-            tidb_kv::store_type::StoreType::TiKv,
-        )
-        .map_err(|error| ExecError::Internal(error.to_string().into()))?;
-        dag.output_offsets.clone_from(&self.output_offsets);
+        // Go `dagPB`, its executors rebuilt over the outer row when
+        // `corColInFilter`.
+        let dag = match &self.correlated_index_plan {
+            Some(index_plan) => {
+                let plans =
+                    tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(index_plan);
+                let mut dag = crate::builder_utils::construct_dag_req(
+                    &self.ctx,
+                    &statement,
+                    &plans,
+                    tidb_kv::store_type::StoreType::TiKv,
+                )
+                .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+                dag.output_offsets.clone_from(&self.output_offsets);
+                dag
+            }
+            None => self.dag.clone(),
+        };
         let row_count_upper_bound = self.row_count_upper_bound(&dag, open_ranges.as_deref());
         // Go `buildKVReq`: `SetDAGRequestWithRowCountUpperBound` when the
         // ranges bound the rows.

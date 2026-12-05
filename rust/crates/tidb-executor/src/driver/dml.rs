@@ -122,6 +122,119 @@ pub fn run_insert_stmt_with_physical(
     run_insert_stmt_with_physical_and_visits(insert, catalog, current_db, ctx, physical_plan, None)
 }
 
+/// Runs a cached prepared INSERT over a shared `Arc<PhysicalPlan>`, publishing
+/// the shared plan into process info without `PhysicalPlan::deep_clone()` and
+/// borrowing the cached `insert_expressions` in place instead of consuming them.
+pub fn run_insert_stmt_with_shared_physical(
+    insert: &tidb_ast::InsertStmt,
+    catalog: &mut SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+    shared: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+) -> Result<(u64, Option<u64>), DriverError> {
+    let can_fast_borrow = matches!(
+        shared.as_ref(),
+        tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root)
+            if root.go_operator.eq_ignore_ascii_case("Insert")
+                && root.select_plan.is_none()
+                && root.fk_triggers.is_empty()
+                && root.insert_expressions.is_some()
+                && insert.source.is_none()
+    );
+    if !can_fast_borrow {
+        let plan = super::physical_builder::unique_plan(shared);
+        return run_insert_stmt_with_physical_and_visits(
+            insert,
+            catalog,
+            current_db,
+            ctx,
+            Some(plan),
+            None,
+        );
+    }
+    let schema_version = catalog.schema_version();
+    let allow_write_row_id = ctx.allow_write_row_id();
+    let can_cache_layout = !catalog.has_local_temporary_tables();
+    let cached_layout: Option<std::sync::Arc<InsertTargetLayout>> = if can_cache_layout {
+        if let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = shared.as_ref() {
+            root.cached_insert_layout
+                .get()
+                .and_then(|slot| slot.downcast_ref::<CachedInsertTargetLayout>())
+                .filter(|c| {
+                    c.schema_version == schema_version
+                        && c.allow_write_row_id == allow_write_row_id
+                        && c.current_db == current_db
+                })
+                .map(|c| std::sync::Arc::clone(&c.layout))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let target_layout = match cached_layout {
+        Some(layout) => layout,
+        None => {
+            let layout = std::sync::Arc::new(resolve_insert_target(insert, catalog, current_db, ctx)?);
+            if can_cache_layout {
+                if let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = shared.as_ref() {
+                    let _ = root.cached_insert_layout.get_or_init(|| {
+                        std::sync::Arc::new(CachedInsertTargetLayout {
+                            schema_version,
+                            allow_write_row_id,
+                            current_db: current_db.to_owned(),
+                            layout: std::sync::Arc::clone(&layout),
+                        })
+                    });
+                }
+            }
+            layout
+        }
+    };
+    {
+        let plan = super::physical_builder::unique_plan(shared);
+        super::physical_builder::prepare_execution_plan(plan, catalog, ctx)?;
+        crate::isolation_advise::advise_optimize_with_plan(
+            ctx,
+            plan,
+            insert.replace || !insert.on_duplicate.is_empty(),
+        );
+    }
+    crate::explain::publish_shared_physical_process_info(ctx, shared, catalog)?;
+    crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
+    let _execution = super::begin_dml_execution(if insert.replace {
+        "*executor.ReplaceExec.Next"
+    } else {
+        "*executor.InsertExec.Next"
+    });
+    let plan: &tidb_planner_core_operator_physicalop::PhysicalPlan = shared;
+    let dml = super::physical_builder::DmlExec::new_insert(plan, ctx);
+    let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = plan else {
+        unreachable!("checked above");
+    };
+    let expressions = root.insert_expressions.as_ref().expect("checked above");
+    let planned_ref = PlannedInsertRef {
+        lists: expressions.lists.as_slice(),
+        on_duplicate: expressions.on_duplicate.as_slice(),
+        actual_col_len: root.insert_select.as_ref().and_then(|o| o.actual_col_len),
+        generated: expressions.generated.as_slice(),
+    };
+    dml.next(|| {
+        run_insert_rows_inner(
+            insert,
+            Some(planned_ref),
+            Some(target_layout.as_ref()),
+            catalog,
+            current_db,
+            ctx,
+            None,
+            None,
+            None,
+            Some(&dml),
+        )
+    })
+}
+
 /// Go `InsertExec`: execute the plan and expressions of one build. EXPLAIN
 /// ANALYZE hands its completed build in; a cache hit supplies its source.
 pub(crate) fn run_insert_stmt_with_physical_and_visits(
@@ -490,12 +603,20 @@ struct InsertTargetLayout {
     target_offsets: Vec<usize>,
     generated_targets: Vec<bool>,
     column_meta: Vec<ColumnDefaultMeta>,
+    stored_meta: Vec<ColumnDefaultMeta>,
     /// Where `_tidb_rowid` sits in `column_list`, when the statement named
     /// it. Go appends the same pseudo-column at `len(tCols)` in `fillRow`
     /// and widens the row buffer by one (`initEvalBuffer`), so the value
     /// travels with the row and is taken off it as the record HANDLE rather
     /// than stored as a column.
     extra_handle_offset: Option<usize>,
+}
+
+struct CachedInsertTargetLayout {
+    schema_version: u64,
+    allow_write_row_id: bool,
+    current_db: String,
+    layout: std::sync::Arc<InsertTargetLayout>,
 }
 
 /// Go's message for writing `_tidb_rowid` without `tidb_opt_write_row_id`,
@@ -531,7 +652,7 @@ fn resolve_insert_target(
             format!("insert into sequence {} is not supported now", table_name),
         )));
     }
-    let TableEntry::Kv(_) = table else {
+    let TableEntry::Kv(kv) = table else {
         return Err(DriverError::Mysql(MysqlError::from_terror(
             &tidb_table::table_errors::ERR_UNSUPPORTED_OP.gen_with_stack_by_args(&[]),
         )));
@@ -580,6 +701,7 @@ fn resolve_insert_target(
             ));
         }
     }
+    let stored_meta = kv.columns().iter().map(kv_column_metadata).collect();
     Ok(InsertTargetLayout {
         database,
         table_name,
@@ -587,6 +709,7 @@ fn resolve_insert_target(
         target_offsets,
         generated_targets,
         column_meta,
+        stored_meta,
         extra_handle_offset,
     })
 }
@@ -747,10 +870,50 @@ pub fn check_and_insert_one_batch(
     Ok((counts, first_allocated))
 }
 
+struct PlannedInsertRef<'a> {
+    lists: &'a [Vec<Option<Expression>>],
+    on_duplicate: &'a [tidb_planner::plan_builder::insert_on_duplicate::OnDuplicateAssign],
+    actual_col_len: Option<usize>,
+    generated: &'a [Option<Expression>],
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_insert_rows(
     insert: &tidb_ast::InsertStmt,
     planned: Option<&PlannedInsert>,
+    catalog: &mut SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+    physical_source: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    fk_site: Option<FkTriggerSite<'_>>,
+    load: Option<(LoadDataRows<'_>, &mut LoadDataCounts)>,
+    dml: Option<&super::physical_builder::DmlExec>,
+) -> Result<(u64, Option<u64>), DriverError> {
+    let planned_ref = planned.map(|p| PlannedInsertRef {
+        lists: p.lists.as_slice(),
+        on_duplicate: p.on_duplicate.as_slice(),
+        actual_col_len: p.actual_col_len,
+        generated: p.generated.as_slice(),
+    });
+    run_insert_rows_inner(
+        insert,
+        planned_ref,
+        None,
+        catalog,
+        current_db,
+        ctx,
+        physical_source,
+        fk_site,
+        load,
+        dml,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_insert_rows_inner(
+    insert: &tidb_ast::InsertStmt,
+    planned: Option<PlannedInsertRef<'_>>,
+    resolved_target: Option<&InsertTargetLayout>,
     catalog: &mut SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
@@ -772,13 +935,20 @@ fn run_insert_rows(
         return Err(DriverError::unsupported("partitions are not supported yet"));
     }
 
-    let target_layout = resolve_insert_target(insert, catalog, current_db, ctx)?;
+    let owned_layout;
+    let target_layout: &InsertTargetLayout = match resolved_target {
+        Some(layout) => layout,
+        None => {
+            owned_layout = resolve_insert_target(insert, catalog, current_db, ctx)?;
+            &owned_layout
+        }
+    };
     let (planned_lists, planned_on_duplicate, actual_col_len, planned_generated) = match planned {
         Some(planned) => (
-            planned.lists.as_slice(),
-            planned.on_duplicate.as_slice(),
+            planned.lists,
+            planned.on_duplicate,
             planned.actual_col_len,
-            Some(planned.generated.as_slice()).filter(|generated| !generated.is_empty()),
+            Some(planned.generated).filter(|generated| !generated.is_empty()),
         ),
         None => (&[][..], &[][..], None, None),
     };
@@ -835,13 +1005,15 @@ fn run_insert_rows(
         target_offsets,
         generated_targets,
         column_meta,
+        stored_meta,
     } = target_layout;
+    let extra_handle_offset = *extra_handle_offset;
     // EXCHANGE PARTITION's write-only state restricts the rows, against the
     // other table (resolved before the target is borrowed for the write).
     let exchange_check =
         exchange_partition::exchange_partition_check(catalog, &database, &table_name)?;
     let TableEntry::Kv(kv) = catalog
-        .get_rows_mut_in(&database, &table_name)
+        .get_in(&database, &table_name)
         .ok_or(DriverError::unsupported("table not found in catalog"))?
     else {
         unreachable!("the INSERT target was validated before reading its source")
@@ -883,7 +1055,7 @@ fn run_insert_rows(
     let visible_offsets = kv.visible_offsets().to_vec();
     let visible_position =
         |stored: usize| visible_offsets.iter().position(|offset| *offset == stored);
-    let stored_meta: Vec<ColumnDefaultMeta> = kv.columns().iter().map(kv_column_metadata).collect();
+    let stored_meta: &[ColumnDefaultMeta] = stored_meta.as_slice();
     let mut first_allocated: Option<u64> = None;
 
     // A source query supplies already-evaluated values; a VALUES list
@@ -1099,7 +1271,7 @@ fn run_insert_rows(
             }
         }
         let TableEntry::Kv(kv) = catalog
-            .get_rows_mut_in(&database, &table_name)
+            .get_in(&database, &table_name)
             .ok_or(DriverError::unsupported("table not found in catalog"))?
         else {
             unreachable!("the INSERT target was validated before reading its source")
@@ -1383,7 +1555,6 @@ fn run_insert_rows(
         let mem_usage_of_rows = estimated(&new_rows) + estimated(&source_extras);
         mem_tracker.consume_checked(mem_usage_of_rows).map_err(DriverError::from)?;
         {
-            let kv = std::sync::Arc::make_mut(kv);
             if let Some(auto_offset) = auto_random_offset {
                 for (index, supplied) in &auto_random_rows {
                     if *supplied
@@ -1614,12 +1785,12 @@ fn run_insert_rows(
         // operators, and those write the DEPENDENT tables the statement never
         // named -- reachable only from the catalog, not from this table.
         fn target<'a>(
-            catalog: &'a mut SessionExtendedInfoSchema,
+            catalog: &'a SessionExtendedInfoSchema,
             database: &str,
             table_name: &str,
-        ) -> &'a mut tidb_table::tables::TableCommon {
-            match catalog.get_rows_mut_in(database, table_name) {
-                Some(TableEntry::Kv(kv)) => std::sync::Arc::make_mut(kv),
+        ) -> &'a tidb_table::tables::TableCommon {
+            match catalog.get_in(database, table_name) {
+                Some(TableEntry::Kv(kv)) => kv.as_ref(),
                 _ => unreachable!("INSERT through a view is refused above"),
             }
         }
@@ -1648,7 +1819,7 @@ fn run_insert_rows(
         // has additional duplicate semantics that must stay on the row path.
         let skip_primary_duplicate_check =
             if !resolves_conflicts && !lazy_dup_check && extra_handle_offset.is_none() {
-                match crate::with_statement_store(ctx, target(catalog, &database, &table_name), |table, store| {
+                match crate::with_statement_store_ref(ctx, target(catalog, &database, &table_name), |table, store| {
                         table.all_clustered_insert_keys_absent(store, &new_rows, ctx)
                     })
                     .map_err(kv_write_error)?
@@ -1731,7 +1902,7 @@ fn run_insert_rows(
                             if !table.is_temporary() {
                                 let _prefetch =
                                     tidb_tracing::start_thread_region("prefetchDataCache");
-                                crate::with_statement_store(ctx, table, |table, store| {
+                                crate::with_statement_store_ref(ctx, table, |table, store| {
                                         let values = table.prefetch_unique_indices(store, &rows, ctx)?;
                                         table.prefetch_conflicted_old_rows(store, &rows, &values, ctx)
                                     })
@@ -1752,7 +1923,7 @@ fn run_insert_rows(
                                 "InsertValues.batchCheckAndInsert",
                             ));
                             if !table.is_temporary() {
-                                crate::with_statement_store(ctx, table, |table, store| {
+                                crate::with_statement_store_ref(ctx, table, |table, store| {
                                         table.prefetch_unique_indices(store, &rows, ctx)
                                     })
                                     .map_err(kv_write_error)?;
@@ -1790,7 +1961,7 @@ fn run_insert_rows(
             let conflicts = if lazy_dup_check || !resolves_conflicts {
                 Vec::new()
             } else {
-                match target(catalog, &database, &table_name).with_statement_store(ctx, |table, store| table.row_conflicts_with_row_id(store, row,
+                match target(catalog, &database, &table_name).with_statement_store_ref(ctx, |table, store| table.row_conflicts_with_row_id(store, row,
                     written_row_id,
                     ctx,
                 )) {
@@ -1861,7 +2032,7 @@ fn run_insert_rows(
                             }
                         }
                         conflicts = target(catalog, &database, &table_name)
-                            .with_statement_store(ctx, |table, store| {
+                            .with_statement_store_ref(ctx, |table, store| {
                                 table.row_conflicts_with_row_id(store, row, written_row_id, ctx)
                             })
                             .map_err(kv_write_error)?;
@@ -1951,14 +2122,14 @@ fn run_insert_rows(
             let had_removed_conflict = mlog.is_some_and(|mlog| mlog.borrow_mut().take_removed_conflict());
             let insert_result = if skip_primary_duplicate_check {
                 target(catalog, &database, &table_name)
-                    .with_statement_store(ctx, |table, store| table.insert_row_with_row_id_checked_without_primary_duplicate_check(store, row,
+                    .with_statement_store_ref(ctx, |table, store| table.insert_row_with_row_id_checked_without_primary_duplicate_check(store, row,
                         written_row_id,
                         reserve_auto_id,
                         ctx,
                         lazy_dup_check,
                     ))
             } else {
-                target(catalog, &database, &table_name).with_statement_store(ctx, |table, store| table.insert_row_with_row_id_checked(store, row,
+                target(catalog, &database, &table_name).with_statement_store_ref(ctx, |table, store| table.insert_row_with_row_id_checked(store, row,
                     written_row_id,
                     reserve_auto_id,
                     ctx,
@@ -2388,6 +2559,9 @@ impl MLogTables {
 
     /// The MV log of the written table `database`.`name`.
     pub(crate) fn get(&self, database: &str, name: &str) -> Option<&std::cell::RefCell<tidb_table::tables::mview_log::MLogTable>> {
+        if self.0.is_empty() {
+            return None;
+        }
         let (database, name) = (tidb_hack::go_to_lower(database), tidb_hack::go_to_lower(name));
         self.0.iter().find(|(d, n, _)| *d == database && *n == name).map(|(_, _, mlog)| mlog)
     }
@@ -2550,12 +2724,12 @@ fn apply_on_duplicate(
     updates: &mut UpdateRecords<'_>,
     ctx: &crate::StmtContext,
 ) -> Result<OnDuplicateApplied, DriverError> {
-    let Some(TableEntry::Kv(table)) = catalog.get_rows_mut_in(database, target_table_name) else {
+    let Some(TableEntry::Kv(table)) = catalog.get_in(database, target_table_name) else {
         unreachable!("ODKU targets a byte-backed table")
     };
     let auto_increment_offset = table.auto_increment_column_offset();
     let mut store = crate::statement_store(ctx);
-    let Some(existing) = std::sync::Arc::make_mut(table)
+    let Some(existing) = table
         .get_row_by_handle(&mut *store, handle, &ctx.session_zone())
         .map_err(|e| kv_read_error("row read failed", e))?
     else {
@@ -2838,6 +3012,57 @@ pub fn run_update_stmt_with_physical(
     Ok(ctx.affected_rows())
 }
 
+/// Runs a cached prepared UPDATE over a shared `Arc<PhysicalPlan>` without
+/// `PhysicalPlan::deep_clone()` on the common single-table non-FK path.
+pub fn run_update_stmt_with_shared_physical(
+    update: &tidb_ast::UpdateStmt,
+    catalog: &mut SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+    shared: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+) -> Result<u64, DriverError> {
+    let can_share = matches!(update.kind, tidb_ast::UpdateKind::Single(_))
+        && matches!(
+            shared.as_ref(),
+            tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root)
+                if root.go_operator.eq_ignore_ascii_case("Update")
+                    && root.fk_triggers.is_empty()
+                    && root.select_plan.is_some()
+        );
+    if !can_share {
+        let plan = super::physical_builder::unique_plan(shared);
+        return run_update_stmt_with_physical(update, catalog, current_db, ctx, Some(plan));
+    }
+    {
+        let plan = super::physical_builder::unique_plan(shared);
+        mark_dml_point_source_lock(plan, ctx.pessimistic_transaction());
+        super::physical_builder::prepare_execution_plan(plan, catalog, ctx)?;
+        crate::isolation_advise::advise_optimize_with_plan(ctx, plan, false);
+    }
+    crate::explain::publish_shared_physical_process_info(ctx, shared, catalog)?;
+    crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
+    let _execution = super::begin_dml_execution("*executor.UpdateExec.Next");
+    let plan: &tidb_planner_core_operator_physicalop::PhysicalPlan = shared;
+    let dml = super::physical_builder::DmlExec::new_update(plan, ctx);
+    let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = plan else {
+        unreachable!("checked above");
+    };
+    let written = run_update_with_physical_ref(
+        update,
+        catalog,
+        current_db,
+        ctx,
+        root.select_plan.as_deref(),
+        Some(root.update_expressions.as_slice()),
+        root.fast_update_list,
+        root.fk_triggers.as_slice(),
+        (root.update_tables.as_slice(), root.update_assigns.as_slice()),
+        &dml,
+    )?;
+    set_update_message(ctx, written.matched);
+    Ok(ctx.affected_rows())
+}
+
 
 pub use tidb_planner::point_get_plan::{handed_point_plan, PointPlanKind, PointPlanVal};
 
@@ -2968,7 +3193,49 @@ fn run_update_with_physical(
     catalog: &mut SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-    mut physical_source: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    physical_source: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    planned_update_expressions: Option<&[Option<Expression>]>,
+    fast_update_list: bool,
+    fk_triggers: &[FkTriggerNode],
+    multi_layout: (
+        &[tidb_planner_core_operator_physicalop::UpdateTablePos],
+        &[tidb_planner_core_operator_physicalop::UpdateAssign],
+    ),
+    dml: &super::physical_builder::DmlExec,
+) -> Result<UpdateWritten, DriverError> {
+    if matches!(update.kind, tidb_ast::UpdateKind::Multi { .. }) {
+        return super::multi_dml::run_multi_update(
+            update,
+            catalog,
+            ctx,
+            physical_source,
+            multi_layout,
+            planned_update_expressions.unwrap_or_default(),
+            fk_triggers,
+            dml,
+        );
+    }
+    run_update_with_physical_ref(
+        update,
+        catalog,
+        current_db,
+        ctx,
+        physical_source.as_deref(),
+        planned_update_expressions,
+        fast_update_list,
+        fk_triggers,
+        multi_layout,
+        dml,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_update_with_physical_ref(
+    update: &tidb_ast::UpdateStmt,
+    catalog: &mut SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+    physical_source: Option<&tidb_planner_core_operator_physicalop::PhysicalPlan>,
     planned_update_expressions: Option<&[Option<Expression>]>,
     fast_update_list: bool,
     fk_triggers: &[FkTriggerNode],
@@ -2982,23 +3249,8 @@ fn run_update_with_physical(
     // planner and executor never read `UpdateStmt.Returning`. `StmtContext`
     // already carries `IgnoreErr`, so casts, bad NULLs, and other value-level
     // write checks use the same warning-and-coercion path as INSERT IGNORE.
-    let table_ref = match &update.kind {
-        tidb_ast::UpdateKind::Single(table_ref) => table_ref,
-        // A multi-table write reads a joined row source that carries every
-        // target's row identity, which is a different read path -- see
-        // `multi_dml`'s shared metadata and row-identity owners.
-        tidb_ast::UpdateKind::Multi { .. } => {
-            return super::multi_dml::run_multi_update(
-                update,
-                catalog,
-                ctx,
-                physical_source,
-                multi_layout,
-                planned_update_expressions.unwrap_or_default(),
-                fk_triggers,
-                dml,
-            );
-        }
+    let tidb_ast::UpdateKind::Single(table_ref) = &update.kind else {
+        unreachable!("multi-table UPDATE handled by run_update_with_physical");
     };
     let collect_stats = CollectUpdateStats::install(ctx, dml.update_stats());
     let (database, name) = single_table_name(table_ref, current_db)?;
@@ -3030,55 +3282,40 @@ fn run_update_with_physical(
         }
         _ => {}
     }
-    let mut column_list = table.column_list();
-    let column_meta = column_metadata(table);
-    // Go exposes the heap handle to expressions and assignment admission,
-    // independently of whether the WHERE or a value expression names it.
-    // It remains outside the table's writable row.
-    let extra_handle_slot = crate::driver::from::extra_handle_column(table).map(|column| {
-        column_list.push(column);
-        column_list.len() - 1
-    });
-    let column_list = column_list;
-    // The rows are stored rows and the planner's assignment offsets address
-    // them (`TableInfo.Columns`, hidden columns included), with the extra
-    // handle one past the last column; the statement's expressions read the
-    // visible columns.
-    let stored_meta = stored_column_metadata(table);
-    let stored_handle_slot = extra_handle_slot.map(|_| stored_meta.len());
-    let visible_offsets: Vec<usize> = match table {
-        TableEntry::Kv(kv) => kv.visible_offsets().to_vec(),
-        _ => (0..column_meta.len()).collect(),
+    let kv_table = match table {
+        TableEntry::Kv(kv) => Arc::clone(kv),
+        TableEntry::View(_) | TableEntry::Sequence(_) => unreachable!("rejected above"),
     };
-    let handle_type = extra_handle_slot.map(|slot| column_list[slot].1.clone());
-    let assignment_type = |offset: usize| -> FieldType {
-        match stored_meta.get(offset) {
-            Some(meta) => meta.field_type.clone(),
-            None => handle_type.clone().expect("only the extra handle follows the columns"),
-        }
-    };
+    let has_extra_handle =
+        kv_table.pk_handle_offset().is_none() && kv_table.common_handle_offsets().is_empty();
+    let stored_handle_slot = has_extra_handle.then_some(kv_table.columns().len());
 
-    // Go `buildUpdateLists` resolved every SET item at plan time: the planner's
-    // assignments name the target column of each expression.
-    let assignments: Vec<(usize, usize)> = multi_layout
-        .1
-        .iter()
-        .map(|assign| (assign.expr, assign.column))
-        .collect();
     // Go builds every ordered-list expression in the planner
     // (`buildUpdateLists`, or the fast plan's `buildOrderedList`).
-    let mut set_exprs = Vec::with_capacity(assignments.len());
-    for (assignment_index, offset) in &assignments {
+    let mut set_exprs: Vec<(usize, std::borrow::Cow<'_, Expression>)> =
+        Vec::with_capacity(multi_layout.1.len());
+    for assign in multi_layout.1 {
         let planned = planned_update_expressions
-            .and_then(|expressions| expressions.get(*assignment_index))
+            .and_then(|expressions| expressions.get(assign.expr))
             .and_then(Option::as_ref)
             .ok_or_else(|| DriverError::unsupported("an UPDATE assignment was not planned"))?;
-        set_exprs.push((*offset, planned.clone()));
+        set_exprs.push((assign.column, std::borrow::Cow::Borrowed(planned)));
     }
-    let on_update_now =
-        PreparedOnUpdateNow::new(&stored_meta, set_exprs.iter().map(|(offset, _)| *offset))?;
+    let on_update_now = PreparedOnUpdateNow::from_kv_table(
+        &kv_table,
+        set_exprs.iter().map(|(offset, _)| *offset),
+    )?;
 
-    let field_types: Vec<FieldType> = column_list.iter().map(|(_, ft)| ft.clone()).collect();
+    // Build visible field_types only when ON UPDATE CURRENT_TIMESTAMP needs a row chunk.
+    let field_types: Vec<FieldType> = if on_update_now.is_empty() {
+        Vec::new()
+    } else {
+        let mut column_list = table.column_list();
+        if let Some(column) = crate::driver::from::extra_handle_column(table) {
+            column_list.push(column);
+        }
+        column_list.into_iter().map(|(_, ft)| ft).collect()
+    };
     // Finish the physical read before evaluating the predicate. The Apply's
     // inner query needs an immutable view of the complete statement snapshot,
     // including the target table itself, and no write is applied until every
@@ -3095,15 +3332,28 @@ fn run_update_with_physical(
             )
         })
     {
+        let handle_type = has_extra_handle
+            .then(|| crate::driver::from::extra_handle_column(table).map(|(_, ft)| ft))
+            .flatten();
+        let cols = kv_table.columns();
         for (offset, expression) in &mut set_exprs {
-            *expression = tidb_planner::plan_builder::ordered_list::cast_point_update_assignment(
-                expression.clone(),
-                &assignment_type(*offset),
-                ctx,
-            )
-            .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
+            let target_type = match cols.get(*offset) {
+                Some(col) => col.read().field_type.clone(),
+                None => handle_type
+                    .clone()
+                    .expect("only the extra handle follows the columns"),
+            };
+            *expression = std::borrow::Cow::Owned(
+                tidb_planner::plan_builder::ordered_list::cast_point_update_assignment(
+                    expression.as_ref().clone(),
+                    &target_type,
+                    ctx,
+                )
+                .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?,
+            );
         }
     }
+    let set_exprs_row_cols = collect_update_exprs_row_cols(&set_exprs);
     let partition_ids = match catalog.get_in(&database, &name) {
         Some(TableEntry::Kv(kv)) if table_ref.partitions.is_empty() => None,
         Some(TableEntry::Kv(kv)) => {
@@ -3135,7 +3385,6 @@ fn run_update_with_physical(
         _ => None,
     };
     let physical = physical_source
-        .as_deref_mut()
         .ok_or_else(|| DriverError::unsupported("UPDATE has no retained physical child"))?;
     let mut matched = 0u64;
     let mut rewrites = Vec::new();
@@ -3192,9 +3441,10 @@ fn run_update_with_physical(
                 let handle = extra_handle_value(&row.id);
                 let mut new_row = UpdateRowEvaluator {
                     field_types: &field_types,
-                    stored_meta: &stored_meta,
-                    visible_offsets: &visible_offsets,
+                    stored_columns: kv_table.columns(),
+                    visible_offsets: kv_table.visible_offsets(),
                     set_exprs: &set_exprs,
+                    set_exprs_row_cols,
                     ctx,
                     on_update_now: &on_update_now,
                     stored_handle_slot,
@@ -3244,9 +3494,10 @@ fn run_update_with_physical(
     )?;
     let row_evaluator = UpdateRowEvaluator {
         field_types: &field_types,
-        stored_meta: &stored_meta,
-        visible_offsets: &visible_offsets,
+        stored_columns: kv_table.columns(),
+        visible_offsets: kv_table.visible_offsets(),
         set_exprs: &set_exprs,
+        set_exprs_row_cols,
         ctx,
         on_update_now: &on_update_now,
         stored_handle_slot,
@@ -3324,15 +3575,76 @@ pub(crate) fn kv_handle(id: &TableHandle) -> Result<tidb_kv::Handle, DriverError
     })
 }
 
+/// Collects the bitmask of physical-input column indices referenced by `expr`.
+/// Returns `Some(0)` if no column is read, `Some(mask)` when all referenced
+/// indices fit in `0..128`, or `None` to fall back to populating every column.
+fn collect_update_expr_row_cols(expr: &Expression, mask: &mut u128) -> bool {
+    match expr {
+        Expression::Column(col) => {
+            if col.index < 0 || col.index >= 128 {
+                return false;
+            }
+            *mask |= 1u128 << (col.index as u32);
+            true
+        }
+        Expression::Constant(constant) => constant
+            .deferred_expr
+            .as_deref()
+            .is_none_or(|deferred| collect_update_expr_row_cols(deferred, mask)),
+        Expression::ScalarFunction(func) => func
+            .args
+            .iter()
+            .all(|arg| collect_update_expr_row_cols(arg, mask)),
+        Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => true,
+    }
+}
+
+fn collect_update_exprs_row_cols(
+    set_exprs: &[(usize, std::borrow::Cow<'_, Expression>)],
+) -> Option<u128> {
+    let mut mask = 0u128;
+    for (_, expr) in set_exprs {
+        if !collect_update_expr_row_cols(expr, &mut mask) {
+            return None;
+        }
+    }
+    Some(mask)
+}
+
+fn row_chunk_masked(
+    row: &[Datum],
+    field_types: &[FieldType],
+    col_mask: Option<u128>,
+) -> Result<tidb_chunk::chunk::Chunk, DriverError> {
+    let Some(mask) = col_mask else {
+        return row_chunk(row, field_types);
+    };
+    let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(field_types, 1);
+    for (i, value) in row.iter().take(field_types.len()).enumerate() {
+        if i < 128 && (mask & (1u128 << i)) != 0 {
+            chunk.append_datum(i, value);
+        } else {
+            chunk.append_null(i);
+        }
+    }
+    for i in row.len()..field_types.len() {
+        chunk.append_null(i);
+    }
+    Ok(chunk)
+}
+
 struct UpdateRowEvaluator<'a> {
     /// The statement's visible columns, then Go's extra handle column when
-    /// the table has one.
+    /// the table has one (empty when `on_update_now` is empty).
     field_types: &'a [FieldType],
     /// Every column of the stored row, which `set_exprs` offsets address.
-    stored_meta: &'a [ColumnDefaultMeta],
+    stored_columns: &'a [tidb_table::column::Column],
     /// The stored offsets of the visible columns, in order.
     visible_offsets: &'a [usize],
-    set_exprs: &'a [(usize, Expression)],
+    set_exprs: &'a [(usize, std::borrow::Cow<'a, Expression>)],
+    /// `Some(0)` if `set_exprs` read no columns; `Some(mask)` for columns `< 128`;
+    /// `None` if any referenced column index is `>= 128`.
+    set_exprs_row_cols: Option<u128>,
     ctx: &'a crate::StmtContext,
     on_update_now: &'a PreparedOnUpdateNow,
     /// The extra handle's assignment offset, one past the stored row: Go
@@ -3350,17 +3662,21 @@ impl UpdateRowEvaluator<'_> {
         physical_input: Option<(&[Datum], &[FieldType])>,
         matched: &mut u64,
     ) -> Result<Vec<Datum>, DriverError> {
-        let mut evaluated: Vec<Datum> =
-            self.visible_offsets.iter().map(|offset| row[*offset].clone()).collect();
-        if self.stored_handle_slot.is_some() {
-            evaluated.push(handle.map_or(Datum::Null, Datum::Int));
-        }
-        let sql_row = evaluated.as_slice();
-        let chunk = row_chunk(sql_row, self.field_types)?;
-        let physical_chunk = physical_input
-            .map(|(values, field_types)| row_chunk(values, field_types))
-            .transpose()?;
-        let physical_row = physical_chunk.as_ref().map(|chunk| chunk.get_row(0));
+        let needs_row = self.set_exprs_row_cols != Some(0);
+        let physical_chunk = if needs_row {
+            physical_input
+                .map(|(values, field_types)| {
+                    row_chunk_masked(values, field_types, self.set_exprs_row_cols)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let physical_row = if needs_row {
+            physical_chunk.as_ref().map(|chunk| chunk.get_row(0))
+        } else {
+            physical_input.map(|_| tidb_chunk::row::Row::empty())
+        };
         // Matched rows include unchanged rows; the record owner separately
         // counts touched and affected rows.
         let row_index = *matched as usize;
@@ -3390,16 +3706,25 @@ impl UpdateRowEvaluator<'_> {
             if self.stored_handle_slot == Some(*offset) {
                 continue;
             }
+            let col_info = self.stored_columns[*offset].read();
             new_row[*offset] = handle_update_error(
                 value,
-                &self.stored_meta[*offset].field_type,
-                &self.stored_meta[*offset].name,
+                &col_info.field_type,
+                col_info.name.original(),
                 row_index,
                 self.ctx,
             )?;
         }
-        self.on_update_now
-            .apply(row, &mut new_row, self.ctx, chunk.get_row(0))?;
+        if !self.on_update_now.is_empty() {
+            let mut evaluated: Vec<Datum> =
+                self.visible_offsets.iter().map(|offset| row[*offset].clone()).collect();
+            if self.stored_handle_slot.is_some() {
+                evaluated.push(handle.map_or(Datum::Null, Datum::Int));
+            }
+            let chunk = row_chunk(evaluated.as_slice(), self.field_types)?;
+            self.on_update_now
+                .apply(row, &mut new_row, self.ctx, chunk.get_row(0))?;
+        }
         Ok(new_row)
     }
 }
@@ -3580,37 +3905,104 @@ pub fn run_delete_stmt_with_physical(
     Ok(ctx.affected_rows())
 }
 
-
-
+/// Runs a cached prepared DELETE over a shared `Arc<PhysicalPlan>` without
+/// `PhysicalPlan::deep_clone()` on the common single-table non-FK path.
+pub fn run_delete_stmt_with_shared_physical(
+    delete: &tidb_ast::DeleteStmt,
+    catalog: &mut SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+    shared: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+) -> Result<u64, DriverError> {
+    let can_share = matches!(delete.kind, tidb_ast::DeleteKind::Single(_))
+        && matches!(
+            shared.as_ref(),
+            tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root)
+                if root.go_operator.eq_ignore_ascii_case("Delete")
+                    && root.fk_triggers.is_empty()
+                    && root.select_plan.is_some()
+        );
+    if !can_share {
+        let plan = super::physical_builder::unique_plan(shared);
+        return run_delete_stmt_with_physical(delete, catalog, current_db, ctx, Some(plan));
+    }
+    {
+        let plan = super::physical_builder::unique_plan(shared);
+        mark_dml_point_source_lock(plan, ctx.pessimistic_transaction());
+        super::physical_builder::prepare_execution_plan(plan, catalog, ctx)?;
+        crate::isolation_advise::advise_optimize_with_plan(ctx, plan, false);
+    }
+    crate::explain::publish_shared_physical_process_info(ctx, shared, catalog)?;
+    crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
+    let _execution = super::begin_dml_execution("*executor.DeleteExec.Next");
+    let plan: &tidb_planner_core_operator_physicalop::PhysicalPlan = shared;
+    let dml = super::physical_builder::DmlExec::new(plan, ctx);
+    let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = plan else {
+        unreachable!("checked above");
+    };
+    let _ = run_delete_with_physical_ref(
+        delete,
+        catalog,
+        current_db,
+        ctx,
+        root.select_plan.as_deref(),
+        root.fk_triggers.as_slice(),
+        root.delete_col_pos.as_ref(),
+        &dml,
+    )?;
+    Ok(ctx.affected_rows())
+}
 
 fn run_delete_with_physical(
     delete: &tidb_ast::DeleteStmt,
     catalog: &mut SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-    mut physical_source: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    physical_source: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
     fk_triggers: &[FkTriggerNode],
     delete_col_pos: Option<&tidb_planner_core_operator_physicalop::DeleteColPos>,
     delete_tables: &[tidb_planner_core_operator_physicalop::DeleteTablePos],
     dml: &super::physical_builder::DmlExec,
 ) -> Result<(u64, crate::foreign_key::WithForeignKeyTrigger), DriverError> {
+    if matches!(delete.kind, tidb_ast::DeleteKind::Multi { .. }) {
+        return super::multi_dml::run_multi_delete(
+            delete,
+            catalog,
+            ctx,
+            physical_source,
+            delete_tables,
+            fk_triggers,
+            dml,
+        );
+    }
+    run_delete_with_physical_ref(
+        delete,
+        catalog,
+        current_db,
+        ctx,
+        physical_source.as_deref(),
+        fk_triggers,
+        delete_col_pos,
+        dml,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_delete_with_physical_ref(
+    delete: &tidb_ast::DeleteStmt,
+    catalog: &mut SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+    physical_source: Option<&tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    fk_triggers: &[FkTriggerNode],
+    delete_col_pos: Option<&tidb_planner_core_operator_physicalop::DeleteColPos>,
+    dml: &super::physical_builder::DmlExec,
+) -> Result<(u64, crate::foreign_key::WithForeignKeyTrigger), DriverError> {
     // `DELETE IGNORE` differs from a plain `DELETE` only in what it does with
     // a referential violation: Go downgrades it from a statement error to a
     // per-row skip with a warning. `QUICK` is parser-only and needs no branch.
-    let table_ref = match &delete.kind {
-        tidb_ast::DeleteKind::Single(table_ref) => table_ref,
-        // See `multi_dml`'s shared metadata and row-identity owners.
-        tidb_ast::DeleteKind::Multi { .. } => {
-            return super::multi_dml::run_multi_delete(
-                delete,
-                catalog,
-                ctx,
-                physical_source,
-                delete_tables,
-                fk_triggers,
-                dml,
-            );
-        }
+    let tidb_ast::DeleteKind::Single(table_ref) = &delete.kind else {
+        unreachable!("multi-table DELETE handled by run_delete_with_physical");
     };
     let (database, name) = single_table_name(table_ref, current_db)?;
     if !table_ref.partitions.is_empty()
@@ -3624,7 +4016,6 @@ fn run_delete_with_physical(
         ));
     }
     let physical = physical_source
-        .as_deref_mut()
         .ok_or_else(|| DriverError::unsupported("DELETE has no retained physical child"))?;
     // Go `DeleteExec.deleteSingleTableByChunk` removes each chunk's rows
     // before asking its source for the next chunk.
@@ -3859,7 +4250,7 @@ impl PhysicalWriteShape {
 /// Only an assignment that reads the catalog needs this; every other write
 /// applies each row as the source delivers it ([`stream_physical_write_rows`]).
 fn execute_physical_write_rows(
-    physical: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+    physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &mut SessionExtendedInfoSchema,
     database: &str,
     name: &str,
@@ -3890,7 +4281,7 @@ fn execute_physical_write_rows(
 /// `SelectLockExec`'s lock) comes after the last chunk's writes. Returns the
 /// source's column types. `dml` is the write executor the loop runs as.
 fn stream_physical_write_rows(
-    physical: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+    physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &mut SessionExtendedInfoSchema,
     database: &str,
     name: &str,
@@ -3900,7 +4291,7 @@ fn stream_physical_write_rows(
     mut apply: impl FnMut(&mut SessionExtendedInfoSchema, PhysicalWriteRow, &[FieldType]) -> Result<(), DriverError>,
 ) -> Result<Vec<FieldType>, DriverError> {
     let shape = PhysicalWriteShape::new(physical, catalog, database, name, pruning)?;
-    super::physical_builder::execute_dml_source_writing(
+    super::physical_builder::execute_dml_source_writing_prepared(
         physical,
         catalog,
         ctx,

@@ -51,7 +51,7 @@ use tidb_driver_error::ExecError;
 use tidb_variable::mem_quota::StatementMemory;
 use crate::{compare_rows, eval_sort_key};
 use tidb_expression_aggregation::ByItems;
-use tidb_chunk::compare::ColumnCompareFunc;
+use tidb_chunk::compare::ColumnComparator;
 use tidb_chunk::ColumnRead;
 
 /// Go `spillChunkSize`: rows per chunk written to the spill file.
@@ -146,10 +146,11 @@ pub struct SortPartition {
     sorted: bool,
     /// Go `inDisk`: `None` until the spill fires.
     in_disk: Option<DataInDiskByChunks>,
-    /// Go `memTracker`, attached to the sort's operator tracker.
-    mem_tracker: Arc<Tracker>,
-    /// Go `diskTracker`.
-    disk_tracker: Arc<disk::Tracker>,
+    /// Go `memTracker`, attached to the sort's operator tracker (`None` for
+    /// detached parallel-sort runs whose memory the fetcher already accounts).
+    mem_tracker: Option<Arc<Tracker>>,
+    /// Go `diskTracker` (initialized lazily when detached).
+    disk_tracker: Option<Arc<disk::Tracker>>,
     /// The statement's immutable physical spill authority.
     spill_storage: Arc<SpillStorage>,
     spill_chunk_size: usize,
@@ -179,8 +180,8 @@ impl SortPartition {
             rows: Vec::new(),
             sorted: false,
             in_disk: None,
-            mem_tracker,
-            disk_tracker: disk::new_tracker(LABEL_FOR_ROW_CONTAINER, -1),
+            mem_tracker: Some(mem_tracker),
+            disk_tracker: Some(disk::new_tracker(LABEL_FOR_ROW_CONTAINER, -1)),
             spill_storage,
             spill_chunk_size: SPILL_CHUNK_SIZE,
             cursor: 0,
@@ -201,8 +202,8 @@ impl SortPartition {
             rows: Vec::new(),
             sorted: false,
             in_disk: None,
-            mem_tracker: Tracker::new(LABEL_FOR_ROW_CONTAINER, -1),
-            disk_tracker: disk::new_tracker(LABEL_FOR_ROW_CONTAINER, -1),
+            mem_tracker: None,
+            disk_tracker: None,
             spill_storage,
             spill_chunk_size: SPILL_CHUNK_SIZE,
             cursor: 0,
@@ -223,7 +224,7 @@ impl SortPartition {
         spill_storage: Arc<SpillStorage>,
         runs: Vec<SortPartition>,
         by_items: &[ByItems],
-        compare_funcs: &[Option<ColumnCompareFunc>],
+        compare_funcs: &[Option<ColumnComparator>],
         ctx: &C,
         mut check: impl FnMut(u64) -> Result<(), ExecError>,
     ) -> Result<SortPartition, ExecError> {
@@ -318,7 +319,7 @@ impl SortPartition {
     pub(crate) fn sort_with_checkpoint<C: Columns>(
         &mut self,
         by_items: &[ByItems],
-        compare_funcs: &[Option<ColumnCompareFunc>],
+        compare_funcs: &[Option<ColumnComparator>],
         ctx: &C,
         memory: &StatementMemory,
         checkpoint: u64,
@@ -328,8 +329,10 @@ impl SortPartition {
 
     /// Attaches this run's disk tracker under the sort's (Go
     /// `inDisk.GetDiskTracker().AttachTo(sortExec.diskTracker)`).
-    pub(crate) fn attach_disk_tracker(&self, parent: &Arc<disk::Tracker>) {
-        self.disk_tracker.attach_to(parent);
+    pub(crate) fn attach_disk_tracker(&mut self, parent: &Arc<disk::Tracker>) {
+        self.disk_tracker
+            .get_or_insert_with(|| disk::new_tracker(LABEL_FOR_ROW_CONTAINER, -1))
+            .attach_to(parent);
     }
 
     /// Test hook for Go `SetSmallSpillChunkSizeForTest`.
@@ -339,12 +342,16 @@ impl SortPartition {
 
     /// Go `sortPartition.getMemTracker`.
     pub fn mem_tracker(&self) -> &Arc<Tracker> {
-        &self.mem_tracker
+        self.mem_tracker
+            .as_ref()
+            .expect("attached sort partition has mem_tracker")
     }
 
     /// Go `sortPartition.getDiskTracker`.
     pub fn disk_tracker(&self) -> &Arc<disk::Tracker> {
-        &self.disk_tracker
+        self.disk_tracker
+            .as_ref()
+            .expect("attached sort partition has disk_tracker")
     }
 
     /// Whether this partition's rows live on disk (Go `isSpillTriggered`).
@@ -374,15 +381,21 @@ impl SortPartition {
     /// `chunk.RowSize*rowNum + chk.MemoryUsage()`; this port owns the chunk,
     /// which is the same memory, charged the same way.
     pub fn add(&mut self, chunk: Chunk) -> Result<(), tidb_memory::KillStop> {
-        let rows = i64::try_from(chunk.num_rows()).unwrap_or(i64::MAX);
-        let consumed = chunk.memory_usage() + tidb_chunk::row::ROW_SIZE * rows;
+        let num_rows = chunk.num_rows();
+        let consumed = self.mem_tracker.as_ref().map(|_| {
+            let rows = i64::try_from(num_rows).unwrap_or(i64::MAX);
+            chunk.memory_usage() + tidb_chunk::row::ROW_SIZE * rows
+        });
         let chunk_index = self.chunks.len();
         self.rows
-            .extend((0..chunk.num_rows()).map(|row_index| (chunk_index, row_index)));
+            .extend((0..num_rows).map(|row_index| (chunk_index, row_index)));
         self.chunks.push(chunk);
         self.sorted = false;
         // Commit the complete chunk before its quota action can observe it.
-        self.mem_tracker.consume(consumed)
+        if let (Some(tracker), Some(consumed)) = (&self.mem_tracker, consumed) {
+            tracker.consume(consumed)?;
+        }
+        Ok(())
     }
 
     /// Go `sortPartition.sortNoLock`: order the rows this partition holds.
@@ -390,7 +403,7 @@ impl SortPartition {
     pub fn sort<C: Columns>(
         &mut self,
         by_items: &[ByItems],
-        compare_funcs: &[Option<ColumnCompareFunc>],
+        compare_funcs: &[Option<ColumnComparator>],
         ctx: &C,
     ) -> Result<(), ExecError> {
         self.sort_no_lock(by_items, compare_funcs, ctx, None)
@@ -402,7 +415,7 @@ impl SortPartition {
     pub fn sort_with_memory<C: Columns>(
         &mut self,
         by_items: &[ByItems],
-        compare_funcs: &[Option<ColumnCompareFunc>],
+        compare_funcs: &[Option<ColumnComparator>],
         ctx: &C,
         memory: &StatementMemory,
     ) -> Result<(), ExecError> {
@@ -419,7 +432,7 @@ impl SortPartition {
     fn sort_no_lock<C: Columns>(
         &mut self,
         by_items: &[ByItems],
-        compare_funcs: &[Option<ColumnCompareFunc>],
+        compare_funcs: &[Option<ColumnComparator>],
         ctx: &C,
         memory: Option<(&StatementMemory, u64)>,
     ) -> Result<(), ExecError> {
@@ -442,7 +455,7 @@ impl SortPartition {
     fn sort_impl<C: Columns>(
         &mut self,
         by_items: &[ByItems],
-        compare_funcs: &[Option<ColumnCompareFunc>],
+        compare_funcs: &[Option<ColumnComparator>],
         ctx: &C,
         memory: Option<(&StatementMemory, u64)>,
     ) -> Result<(), ExecError> {
@@ -450,6 +463,118 @@ impl SortPartition {
             return Ok(());
         }
         let chunks = &self.chunks;
+        let failpoints_active = tidb_failpoint::has_active_failpoints();
+
+        // Fast path: single sort key over a single chunk with no active
+        // failpoints. Hoists the column read view, raw byte buffer, and
+        // nullness outside `go_sort_func_by` with zero allocations.
+        if !failpoints_active && by_items.len() == 1 && chunks.len() == 1 {
+            if let (Some(cmp_kind), Some(col_idx)) = (
+                compare_funcs[0],
+                by_items[0]
+                    .expr
+                    .as_column()
+                    .and_then(|c| usize::try_from(c.index).ok())
+                    .filter(|&idx| idx < chunks[0].num_cols()),
+            ) {
+                let col = chunks[0].column(col_idx);
+                let desc = by_items[0].desc;
+                let has_nulls = col.null_count() > 0;
+                let mut sort_err: Option<ExecError> = None;
+                let mut compare_count = 0u64;
+                let mut check_kill = || -> bool {
+                    if let Some((memory, checkpoint)) = memory {
+                        if compare_count >= checkpoint {
+                            if let Err(error) = memory.check().map_err(ExecError::from) {
+                                if sort_err.is_none() {
+                                    sort_err = Some(error);
+                                }
+                                return false;
+                            }
+                            compare_count = 0;
+                        }
+                        compare_count += 1;
+                    }
+                    true
+                };
+                match cmp_kind {
+                    ColumnComparator::String(collator) if !has_nulls => {
+                        if let Some(data) = col.borrow_var_data() {
+                            tidb_goruntime::go_pdqsort::go_sort_func_by(
+                                &mut self.rows,
+                                |&(_, left_row), &(_, right_row)| {
+                                    if !check_kill() {
+                                        return Ordering::Equal;
+                                    }
+                                    let ord = collator.compare(
+                                        col.slice_var_cell(data, left_row),
+                                        col.slice_var_cell(data, right_row),
+                                    );
+                                    if desc { ord.reverse() } else { ord }
+                                },
+                            );
+                            if let Some(error) = sort_err {
+                                return Err(error);
+                            }
+                            self.sorted = true;
+                            return Ok(());
+                        }
+                    }
+                    ColumnComparator::Int64 if !has_nulls => {
+                        tidb_goruntime::go_pdqsort::go_sort_func_by(
+                            &mut self.rows,
+                            |&(_, left_row), &(_, right_row)| {
+                                if !check_kill() {
+                                    return Ordering::Equal;
+                                }
+                                let ord = col.get_int64(left_row).cmp(&col.get_int64(right_row));
+                                if desc { ord.reverse() } else { ord }
+                            },
+                        );
+                        if let Some(error) = sort_err {
+                            return Err(error);
+                        }
+                        self.sorted = true;
+                        return Ok(());
+                    }
+                    ColumnComparator::Uint64 if !has_nulls => {
+                        tidb_goruntime::go_pdqsort::go_sort_func_by(
+                            &mut self.rows,
+                            |&(_, left_row), &(_, right_row)| {
+                                if !check_kill() {
+                                    return Ordering::Equal;
+                                }
+                                let ord = col.get_uint64(left_row).cmp(&col.get_uint64(right_row));
+                                if desc { ord.reverse() } else { ord }
+                            },
+                        );
+                        if let Some(error) = sort_err {
+                            return Err(error);
+                        }
+                        self.sorted = true;
+                        return Ok(());
+                    }
+                    other => {
+                        tidb_goruntime::go_pdqsort::go_sort_func_by(
+                            &mut self.rows,
+                            |&(_, left_row), &(_, right_row)| {
+                                if !check_kill() {
+                                    return Ordering::Equal;
+                                }
+                                let ord = other.compare(&col, left_row, &col, right_row);
+                                if desc { ord.reverse() } else { ord }
+                            },
+                        );
+                        if let Some(error) = sort_err {
+                            return Err(error);
+                        }
+                        self.sorted = true;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         // Go's row handles point straight at their chunk columns. Retain the
         // equivalent Rust read views for the whole sort so the comparator
         // neither reopens a ColumnSlot nor copies a shared variable-width
@@ -458,7 +583,7 @@ impl SortPartition {
             .iter()
             .enumerate()
             .map(|(index, item)| {
-                compare_funcs[index].as_ref()?;
+                compare_funcs[index]?;
                 let column = usize::try_from(item.expr.as_column()?.index).ok()?;
                 chunks
                     .iter()
@@ -486,22 +611,24 @@ impl SortPartition {
                         }
                         compare_count = 0;
                     }
-                    // Go `keyColumnsLess` / `parallelSortWorker.keyColumnsLess`.
-                    tidb_failpoint::inject(
-                        "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
-                        |value| {
-                            if value.bool() {
-                                compare_count += 1024;
-                            }
-                        },
-                    );
+                    if failpoints_active {
+                        // Go `keyColumnsLess` / `parallelSortWorker.keyColumnsLess`.
+                        tidb_failpoint::inject(
+                            "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
+                            |value| {
+                                if value.bool() {
+                                    compare_count += 1024;
+                                }
+                            },
+                        );
+                    }
                     compare_count += 1;
                 }
                 let result = (|| {
                     for (index, item) in by_items.iter().enumerate() {
-                        let ordering = match (&compare_funcs[index], &column_views[index]) {
+                        let ordering = match (compare_funcs[index], &column_views[index]) {
                             (Some(compare), Some(columns)) => {
-                                let mut ordering = compare(
+                                let mut ordering = compare.compare(
                                     &columns[left_chunk],
                                     left_row,
                                     &columns[right_chunk],
@@ -549,7 +676,7 @@ impl SortPartition {
     pub fn spill_to_disk<C: Columns>(
         &mut self,
         by_items: &[ByItems],
-        compare_funcs: &[Option<ColumnCompareFunc>],
+        compare_funcs: &[Option<ColumnComparator>],
         ctx: &C,
     ) -> Result<(), ExecError> {
         self.sort(by_items, compare_funcs, ctx)?;
@@ -561,7 +688,7 @@ impl SortPartition {
     pub fn spill_to_disk_with_memory<C: Columns>(
         &mut self,
         by_items: &[ByItems],
-        compare_funcs: &[Option<ColumnCompareFunc>],
+        compare_funcs: &[Option<ColumnComparator>],
         ctx: &C,
         memory: &StatementMemory,
     ) -> Result<(), ExecError> {
@@ -602,7 +729,10 @@ impl SortPartition {
             "",
             Arc::clone(&self.spill_storage),
         );
-        in_disk.disk_tracker().attach_to(&self.disk_tracker);
+        let disk_tracker = self
+            .disk_tracker
+            .get_or_insert_with(|| disk::new_tracker(LABEL_FOR_ROW_CONTAINER, -1));
+        in_disk.disk_tracker().attach_to(disk_tracker);
         let mut tmp = Chunk::new_chunk_with_capacity(&self.field_types, self.spill_chunk_size);
         for &(chunk_index, row_index) in &self.rows[self.cursor..] {
             tmp.append_row(self.chunks[chunk_index].get_row(row_index));
@@ -622,7 +752,9 @@ impl SortPartition {
         self.chunks = Vec::new();
         self.rows = Vec::new();
         self.cursor = 0;
-        self.mem_tracker.replace_bytes_used(0)?;
+        if let Some(tracker) = &self.mem_tracker {
+            tracker.replace_bytes_used(0)?;
+        }
         Ok(())
     }
 
@@ -684,6 +816,11 @@ impl SortPartition {
         req: &mut Chunk,
         limit: usize,
     ) -> Result<(), ExecError> {
+        if self.in_disk.is_none() && self.chunks.len() == 1 {
+            let remaining = self.rows.len().saturating_sub(self.cursor);
+            let to_copy = limit.saturating_sub(req.num_rows()).min(remaining);
+            req.reserve_var_bytes_from(&self.chunks[0], to_copy);
+        }
         while req.num_rows() < limit {
             if self.in_disk.is_some() {
                 if !self.position_disk_cursor()? {
@@ -735,7 +872,9 @@ impl SortPartition {
         self.chunks = Vec::new();
         self.rows = Vec::new();
         self.disk_chunk = None;
-        let _ = self.mem_tracker.replace_bytes_used(0);
+        if let Some(tracker) = &self.mem_tracker {
+            let _ = tracker.replace_bytes_used(0);
+        }
     }
 }
 

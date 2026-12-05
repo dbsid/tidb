@@ -592,3 +592,59 @@ fn ddl_job_metadata_uses_the_session_snapshot() {
         assert_eq!(context.ddl_sql_mode(), original_mode);
     }
 }
+
+#[test]
+fn stmt_context_recycling_hits_under_default_cop_store_limit_and_scrubs_limiter() {
+    let mut session = Session::new();
+    // Default tidb_query_cop_store_limit is 15; recycling must still hit.
+    assert_eq!(session.vars.query_cop_store_limit(), 15);
+
+    let sel_ptr = {
+        let ctx = session.statement_context(false);
+        assert_eq!(
+            ctx.query_cop_store_limiter().expect("default limiter").capacity(),
+            15
+        );
+        ctx.add_affected_rows(9);
+        std::ptr::from_ref::<tidb_sessionctx::StmtContextData>(&*ctx) as usize
+    };
+    let dml_ptr = {
+        let ctx = session.statement_context(true);
+        assert_eq!(
+            ctx.query_cop_store_limiter().expect("default limiter").capacity(),
+            15
+        );
+        ctx.add_updated_rows(4);
+        std::ptr::from_ref::<tidb_sessionctx::StmtContextData>(&*ctx) as usize
+    };
+    assert_ne!(sel_ptr, dml_ptr);
+
+    // Alternating SELECT and DML should both hit the two-slot per-thread recycle cache
+    // and arrive scrubbed of previous statement counters.
+    {
+        let ctx = session.statement_context(false);
+        assert_eq!(
+            std::ptr::from_ref::<tidb_sessionctx::StmtContextData>(&*ctx) as usize,
+            sel_ptr,
+            "SELECT StmtContextData should recycle under default tidb_query_cop_store_limit"
+        );
+        assert_eq!(ctx.affected_rows(), 0);
+    }
+    {
+        let ctx = session.statement_context(true);
+        assert_eq!(
+            std::ptr::from_ref::<tidb_sessionctx::StmtContextData>(&*ctx) as usize,
+            dml_ptr,
+            "DML StmtContextData should recycle under default tidb_query_cop_store_limit"
+        );
+        assert_eq!(ctx.updated_rows(), 0);
+    }
+
+    // Changing tidb_query_cop_store_limit must invalidate the recycled key and apply new capacity.
+    session.run("SET tidb_query_cop_store_limit = 7").unwrap();
+    let ctx_new = session.statement_context(true);
+    assert_eq!(
+        ctx_new.query_cop_store_limiter().expect("updated limiter").capacity(),
+        7
+    );
+}

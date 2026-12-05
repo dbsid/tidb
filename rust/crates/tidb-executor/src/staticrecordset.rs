@@ -33,7 +33,7 @@ pub struct StaticRecordSet {
     /// Go `fields`, as the result columns and the inputs of
     /// `colNames2ResultFields`.
     columns: Vec<(String, FieldType)>,
-    output_names: Vec<tidb_datatype::FieldNameMetadata>,
+    output_names: std::sync::Arc<[tidb_datatype::FieldNameMetadata]>,
     current_db: String,
     /// Go `executor`; `None` once closed (Go sets it to nil).
     executor: Option<Box<dyn Executor>>,
@@ -47,7 +47,7 @@ impl StaticRecordSet {
     #[must_use]
     pub(crate) fn new(
         columns: Vec<(String, FieldType)>,
-        output_names: Vec<tidb_datatype::FieldNameMetadata>,
+        output_names: std::sync::Arc<[tidb_datatype::FieldNameMetadata]>,
         current_db: String,
         executor: Box<dyn Executor>,
         memory: StatementMemory,

@@ -17,20 +17,20 @@ use tidb_executor_internal_exec::Executor;
 
 /// Go `executor.runtimeStatsWithSnapshot`: a point reader's snapshot RPCs.
 pub(crate) struct RuntimeStatsWithSnapshot {
-    snapshot: Option<tikv_client::SnapshotRuntimeStats>,
+    snapshot: Option<std::sync::Arc<tikv_client::SnapshotRuntimeStats>>,
 }
 
 impl RuntimeStatsWithSnapshot {
-    pub(crate) fn new(snapshot: &tikv_client::SnapshotRuntimeStats) -> Self {
+    pub(crate) fn new(snapshot: std::sync::Arc<tikv_client::SnapshotRuntimeStats>) -> Self {
         Self {
-            snapshot: Some(snapshot.clone()),
+            snapshot: Some(snapshot),
         }
     }
 }
 
 impl RuntimeStats for RuntimeStatsWithSnapshot {
     fn string(&self) -> String {
-        self.snapshot.as_ref().map(ToString::to_string).unwrap_or_default()
+        self.snapshot.as_deref().map(ToString::to_string).unwrap_or_default()
     }
 
     fn merge(&mut self, other: &dyn RuntimeStats) {
@@ -42,13 +42,16 @@ impl RuntimeStats for RuntimeStatsWithSnapshot {
         };
         match &self.snapshot {
             Some(mine) => mine.merge(theirs),
-            None => self.snapshot = Some(theirs.clone()),
+            None => self.snapshot = Some(std::sync::Arc::new((**theirs).clone())),
         }
     }
 
     fn clone_box(&self) -> Box<dyn RuntimeStats> {
         Box::new(Self {
-            snapshot: self.snapshot.clone(),
+            snapshot: self
+                .snapshot
+                .as_deref()
+                .map(|stats| std::sync::Arc::new(stats.clone())),
         })
     }
 

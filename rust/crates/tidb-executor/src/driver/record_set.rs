@@ -25,7 +25,7 @@ pub struct RecordSet {
     columns: Vec<(String, FieldType)>,
     /// Go `ExecStmt.OutputNames`, one per column; empty when the plan has
     /// none.
-    output_names: Vec<tidb_datatype::FieldNameMetadata>,
+    output_names: std::sync::Arc<[tidb_datatype::FieldNameMetadata]>,
     /// Go `SessionVars.CurrentDB` when the statement opened.
     current_db: String,
     memory: StatementMemory,
@@ -52,7 +52,7 @@ impl RecordSet {
             max_chunk_size: executor.max_chunk_size(),
             executor: Some(executor),
             columns,
-            output_names: Vec::new(),
+            output_names: std::sync::Arc::from([]),
             current_db: String::new(),
             memory,
             found_rows: None,
@@ -87,6 +87,19 @@ impl RecordSet {
         current_db: &str,
     ) -> Self {
         if output_names.len() == self.columns.len() {
+            self.output_names = std::sync::Arc::from(output_names);
+            current_db.clone_into(&mut self.current_db);
+        }
+        self
+    }
+
+    #[must_use]
+    pub(super) fn with_output_names_arc(
+        mut self,
+        output_names: std::sync::Arc<[tidb_datatype::FieldNameMetadata]>,
+        current_db: &str,
+    ) -> Self {
+        if output_names.len() == self.columns.len() {
             self.output_names = output_names;
             current_db.clone_into(&mut self.current_db);
         }
@@ -102,6 +115,10 @@ impl RecordSet {
     /// none.
     pub fn output_names(&self) -> &[tidb_datatype::FieldNameMetadata] {
         &self.output_names
+    }
+
+    pub fn output_names_arc(&self) -> std::sync::Arc<[tidb_datatype::FieldNameMetadata]> {
+        std::sync::Arc::clone(&self.output_names)
     }
 
     /// Go `SessionVars.CurrentDB` as the statement saw it.

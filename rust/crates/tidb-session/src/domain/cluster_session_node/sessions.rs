@@ -446,7 +446,9 @@ impl DomainSessions for Domain {
             .stats_usage_workers
             .get()
             .is_some_and(|workers| workers.flush_on_drop)
-            && tidb_config::config_tree::config::get_global_config().enable_collect_execution_info
+            && tidb_config::config_tree::config::with_global_config(|cfg| {
+                cfg.enable_collect_execution_info
+            })
         {
             session.set_session_index_usage_collector(
                 self.stats_usage.new_session_index_usage_collector(),
@@ -509,7 +511,7 @@ impl DomainSessions for Domain {
         // read at statement time rather than captured when the session opens.
         let catalog_versions = Arc::clone(&self.catalog);
         session.set_cluster_schema_version_source(Arc::new(move || {
-            catalog_versions.get_latest().schema_meta_version()
+            catalog_versions.latest_schema_meta_version()
         }));
         session.set_latest_info_schema(Arc::new(NodeLatestInfoSchema {
             catalog: Arc::clone(&self.catalog),
@@ -1540,10 +1542,12 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
 
     fn cost_model_version(&self) -> i64 {
         self.with_session(|session| {
+            static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+                tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION);
             Ok(session
                 .session
                 .vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION)
+                .system_value_at(IDX.get())
                 .ok()
                 .and_then(|value| value.parse::<i64>().ok())
                 .unwrap_or(0))
@@ -1553,10 +1557,12 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
 
     fn enable_paging(&self) -> bool {
         self.with_session(|session| {
+            static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+                tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE_PAGING);
             Ok(session
                 .session
                 .vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_PAGING)
+                .system_value_at(IDX.get())
                 .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)))
         })
         .unwrap_or(false)
@@ -1710,6 +1716,10 @@ struct NodeLatestInfoSchema {
 impl crate::LatestInfoSchema for NodeLatestInfoSchema {
     fn latest(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
         self.catalog.get_latest()
+    }
+
+    fn latest_schema_meta_version(&self) -> i64 {
+        self.catalog.latest_schema_meta_version()
     }
 
     fn table_from_meta(

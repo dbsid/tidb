@@ -97,22 +97,41 @@ pub fn is_internal_sql(in_restricted_sql: bool, user_name: &str, in_explain_expl
 /// Go: `ExecStmt.SummaryStmt` at `pkg/executor/adapter.go:2189`.
 #[must_use]
 pub fn decide_summary_stmt(gate: &SummaryGate) -> SummaryAction {
-    let is_internal = is_internal_sql(
+    decide_summary_stmt_ref(
         gate.in_restricted_sql,
         &gate.user_name,
         gate.in_explain_explore,
-    );
-    if !gate.summary_enabled || (is_internal && !gate.summary_internal_enabled) {
+        gate.summary_enabled,
+        gate.summary_internal_enabled,
+        gate.stmt_kind,
+        &gate.prev_stmt_digest,
+    )
+}
+
+/// Borrowed counterpart of [`decide_summary_stmt`] that avoids allocating
+/// `user_name` / `prev_stmt_digest` on the per-statement hot path.
+#[must_use]
+pub fn decide_summary_stmt_ref(
+    in_restricted_sql: bool,
+    user_name: &str,
+    in_explain_explore: bool,
+    summary_enabled: bool,
+    summary_internal_enabled: bool,
+    stmt_kind: SummaryStmtKind,
+    prev_stmt_digest: &str,
+) -> SummaryAction {
+    let is_internal = is_internal_sql(in_restricted_sql, user_name, in_explain_explore);
+    if !summary_enabled || (is_internal && !summary_internal_enabled) {
         return SummaryAction::ClearPrevDigestAndSkip;
     }
-    if gate.stmt_kind == SummaryStmtKind::Prepare {
+    if stmt_kind == SummaryStmtKind::Prepare {
         return SummaryAction::SkipPrepare;
     }
-    let attributed_prev_digest = if gate.stmt_kind == SummaryStmtKind::Commit {
-        if gate.prev_stmt_digest.is_empty() {
+    let attributed_prev_digest = if stmt_kind == SummaryStmtKind::Commit {
+        if prev_stmt_digest.is_empty() {
             return SummaryAction::SkipCommitWithoutPrevDigest;
         }
-        Some(gate.prev_stmt_digest.clone())
+        Some(prev_stmt_digest.to_owned())
     } else {
         None
     };

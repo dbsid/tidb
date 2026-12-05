@@ -151,12 +151,12 @@ impl TableCommon {
     /// what decides the domain every later id is compared and counted in
     /// (Go's `isUnsigned`, taken from the same `ColumnInfo` flag).
     pub fn set_auto_increment_offset(&mut self, offset: usize) {
-        self.auto_increment_offset = Some(offset);
+        self.inner_mut().auto_increment_offset = Some(offset);
         let unsigned = self
             .public_columns
             .get(offset)
             .is_some_and(|column| column.read().field_type.is_unsigned());
-        self.auto_id.set_unsigned(unsigned);
+        self.inner_mut().auto_id.set_unsigned(unsigned);
     }
 
     /// Gives the table an allocator built elsewhere and kept alive across
@@ -177,7 +177,7 @@ impl TableCommon {
     /// [`set_auto_increment_offset`](Self::set_auto_increment_offset) may run
     /// on either side of this call.
     pub fn set_auto_id(&mut self, shared: TableAutoId) {
-        self.auto_id = shared.0.into();
+        self.inner_mut().auto_id = shared.0.into();
         if let Some(offset) = self.auto_increment_offset {
             self.set_auto_increment_offset(offset);
         }
@@ -279,11 +279,11 @@ impl TableCommon {
         } else {
             cache
         };
-        self.auto_id = self.auto_id.with_step(step).into();
+        self.inner_mut().auto_id = self.auto_id.with_step(step).into();
         if cache == 1 && self.row_id.is_none() {
-            self.row_id = Some(AutoIdAllocator::new());
+            self.inner_mut().row_id = Some(AutoIdAllocator::new());
         }
-        self.auto_random_id = self.auto_random_id.with_step(step).into();
+        self.inner_mut().auto_random_id = self.auto_random_id.with_step(step).into();
         self.update_meta(|meta| meta.auto_id_cache = i64::try_from(cache).unwrap_or(i64::MAX));
     }
 
@@ -306,7 +306,7 @@ impl TableCommon {
     /// Go's CREATE stores the base in meta (`CreateTableAndSetAutoID`) and the
     /// table's allocator is loaded empty, so the first draw reserves the
     /// default step from that base rather than an adapted one.
-    pub fn rebase_auto_increment(&mut self, next_id: i64) -> Result<(), AutoIdStoreError> {
+    pub fn rebase_auto_increment(&self, next_id: i64) -> Result<(), AutoIdStoreError> {
         self.auto_id.rebase_to_next(next_id as u64)?;
         self.auto_id.forget_reservation();
         Ok(())
@@ -349,7 +349,7 @@ impl TableCommon {
     /// one per explicit id in the batch. Measured against TiDB -- see the
     /// receipt on `RetryAutoIds`.
     pub fn adjust_auto_increment_datum(
-        &mut self,
+        &self,
         row: &mut [Datum],
         step: (u64, u64),
         reuse: impl FnOnce() -> Option<u64>,
@@ -403,7 +403,7 @@ impl TableCommon {
     /// ([`Self::alloc_batch_auto_increment_value`]): it is placed as an
     /// allocated one without drawing again.
     pub fn apply_auto_increment_in(
-        &mut self,
+        &self,
         row: &mut [Datum],
         step: (u64, u64),
         reuse: impl FnOnce() -> Option<u64>,

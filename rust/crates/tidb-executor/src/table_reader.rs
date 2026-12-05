@@ -154,8 +154,8 @@ pub struct TableReaderExecutor {
     /// the login user on the DAG and, for a table on the DDL owner, that
     /// server (`SetTiDBServerID`).
     tidb_store: Option<TiDbStoreTarget>,
-    /// Go `tablePlan`.
-    table_plan: PhysicalPlan,
+    /// Go `tablePlan`. Readers for handle batches share their parent's plan.
+    table_plan: Option<Arc<PhysicalPlan>>,
     /// Go `getPhysicalPlanIDs(e.plans)`.
     plan_ids: Vec<isize>,
     /// Go `table.GetPhysicalID()`.
@@ -223,7 +223,10 @@ impl TableReaderExecutor {
         {
             return false;
         }
-        let Some(table) = scanned_table(&self.table_plan) else {
+        let Some(table_plan) = self.table_plan.as_deref() else {
+            return false;
+        };
+        let Some(table) = scanned_table(table_plan) else {
             return false;
         };
         if !crate::index_reader::adaptive_limit_single_read_table(Some(&table)) {
@@ -252,9 +255,10 @@ pub(crate) struct TableReaderForHandles<'a> {
     /// The reader's shape: the lookup's schema under its table plans' root.
     pub meta: ExecutorMeta,
     pub ctx: &'a crate::StmtContext,
+    pub statement: Option<&'a crate::remote_scan::PushdownStatementContext>,
     pub client: Arc<dyn tidb_kv::Client>,
     /// Go `tblPlans`' root.
-    pub table_plan: &'a PhysicalPlan,
+    pub table_plan: Option<&'a Arc<PhysicalPlan>>,
     /// Go `getPhysicalPlanIDs(e.tblPlans)`.
     pub plan_ids: Vec<isize>,
     /// Go `tableRequest`.
@@ -290,7 +294,7 @@ impl TableReaderExecutor {
             net_data_size: e.net_data_size,
             client: e.client,
             tidb_store: None,
-            table_plan: e.table_plan.clone(),
+            table_plan: e.table_plan.cloned(),
             plan_ids: e.plan_ids,
             physical_table_id: e.physical_table_id,
             is_common_handle: e.is_common_handle,
@@ -317,8 +321,11 @@ impl TableReaderExecutor {
             dummy: false,
             meta: e.meta,
         };
-        let statement = crate::remote_scan::pushdown_statement_context(&reader.ctx)
-            .with_estimated_net_bytes(reader.net_data_size);
+        let statement = match e.statement {
+            Some(base) => base.clone().with_estimated_net_bytes(reader.net_data_size),
+            None => crate::remote_scan::pushdown_statement_context(&reader.ctx)
+                .with_estimated_net_bytes(reader.net_data_size),
+        };
         let result = reader.select_result(
             &statement,
             KvReq { dag: e.dag, key_ranges: kv_ranges, key_range_hints: hints, partition_id_and_ranges: Vec::new() },
@@ -427,7 +434,9 @@ impl TableReaderExecutor {
     /// The scan's table metadata.
     fn table_info(&self) -> Result<tidb_model::TableInfo, ExecError> {
         let mut table_scans = Vec::new();
-        crate::mpp_gather::get_table_scans(&self.table_plan, &mut table_scans);
+        if let Some(table_plan) = self.table_plan.as_deref() {
+            crate::mpp_gather::get_table_scans(table_plan, &mut table_scans);
+        }
         let [ts] = table_scans[..] else {
             return Err(ExecError::Internal("TableReader should only contain 1 table scan".into()));
         };
@@ -515,7 +524,7 @@ impl TableReaderExecutor {
             ),
             client,
             tidb_store: None,
-            table_plan: table_plan.clone(),
+            table_plan: Some(Arc::new(table_plan.clone())),
             plan_ids,
             physical_table_id: ts.physical_table_id,
             is_common_handle: table.is_common_handle,
@@ -571,7 +580,9 @@ impl TableReaderExecutor {
     #[must_use]
     pub(crate) fn with_scan_grouped_ranges(mut self) -> Self {
         let mut table_scans = Vec::new();
-        crate::mpp_gather::get_table_scans(&self.table_plan, &mut table_scans);
+        if let Some(table_plan) = self.table_plan.as_deref() {
+            crate::mpp_gather::get_table_scans(table_plan, &mut table_scans);
+        }
         if let [ts] = table_scans[..] {
             self.group_by_col_idxs = ts.group_by_col_idxs.clone();
             self.grouped_ranges = ts.grouped_ranges.clone();
@@ -601,7 +612,11 @@ impl TableReaderExecutor {
     ) -> Result<(), ExecError> {
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)
             .with_estimated_net_bytes(self.net_data_size);
-        let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan);
+        let plans = self
+            .table_plan
+            .as_deref()
+            .map(tidb_planner_core_operator_physicalop::flatten_list_push_down_plan)
+            .unwrap_or_default();
         let mut dag = crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, self.store_type)
             .map_err(|error| ExecError::Internal(error.to_string().into()))?;
         dag.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
@@ -937,9 +952,12 @@ impl Executor for TableReaderExecutor {
         // (the table plan itself for `kv.TiFlash`), rebuilt here, so a
         // correlated filter reads the outer row as `corColInFilter` does.
         let plans = if self.store_type == tidb_kv::store_type::StoreType::TiFlash {
-            vec![&self.table_plan]
+            self.table_plan.as_deref().into_iter().collect()
         } else {
-            tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan)
+            self.table_plan
+                .as_deref()
+                .map(tidb_planner_core_operator_physicalop::flatten_list_push_down_plan)
+                .unwrap_or_default()
         };
         let mut dag = crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, self.store_type)
             .map_err(|error| ExecError::Internal(error.to_string().into()))?;
@@ -1092,5 +1110,76 @@ impl Executor for TableReaderExecutor {
 
     fn new_chunk(&self) -> Chunk {
         self.meta.new_chunk()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+#[derive(Debug)]
+struct EmptyResponse;
+
+impl tidb_kv::Response for EmptyResponse {
+    fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
+        Ok(None)
+    }
+
+    fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct NoClient;
+
+impl tidb_kv::Client for NoClient {
+    fn send(&self, _request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
+        Box::new(EmptyResponse)
+    }
+
+    fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
+        true
+    }
+}
+
+    #[test]
+    fn table_readers_for_handle_batches_share_the_lookup_plan() {
+        let plan = Arc::new(PhysicalPlan::TableScan(Default::default()));
+        let ctx = crate::StmtContext::for_query();
+        let client: Arc<dyn tidb_kv::Client> = Arc::new(NoClient);
+        for handle in [3, 7] {
+            let mut reader = TableReaderExecutor::build_table_reader_from_handles(
+                TableReaderForHandles {
+                    meta: ExecutorMeta::new(Schema::default(), 1, 32, 32),
+                    ctx: &ctx,
+                    statement: None,
+                    client: Arc::clone(&client),
+                    table_plan: Some(&plan),
+                    plan_ids: vec![1],
+                    dag: tipb::DagRequest {
+                        executors: vec![tipb::Executor {
+                            tp: Some(tipb::ExecType::TypeTableScan as i32),
+                            tbl_scan: Some(tipb::TableScan {
+                                table_id: Some(42),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    physical_table_id: 42,
+                    is_common_handle: false,
+                    columns: Vec::new(),
+                    start_ts: 10,
+                    net_data_size: 0.0,
+                },
+                &mut [tidb_kv::Handle::Int(tidb_kv::IntHandle::new(handle))],
+            )
+            .unwrap();
+            let reader_plan: &PhysicalPlan = reader.table_plan.as_deref().unwrap();
+            assert!(std::ptr::eq(reader_plan, plan.as_ref()));
+            reader.close().unwrap();
+        }
     }
 }

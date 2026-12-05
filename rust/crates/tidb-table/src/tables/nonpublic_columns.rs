@@ -53,14 +53,14 @@ impl TableCommon {
     /// Records Go `ColumnInfo.ChangingFieldType` for the public column at
     /// `offset`.
     pub fn set_changing_field_type(&mut self, offset: usize, field_type: FieldType) {
-        self.changing_field_types.insert(offset, field_type);
+        self.inner_mut().changing_field_types.insert(offset, field_type);
     }
 
     /// Records the key parts of index `index_id` that use their column's
     /// changing type (Go `IndexColumn.UseChangingType`).
     pub fn set_changing_index_parts(&mut self, index_id: i64, parts: Vec<usize>) {
         if !parts.is_empty() {
-            self.changing_index_parts.insert(index_id, parts);
+            self.inner_mut().changing_index_parts.insert(index_id, parts);
         }
     }
 
@@ -250,7 +250,7 @@ impl TableCommon {
     /// present, else a changing column's cast of its dependency and any
     /// other column's original default.
     fn stored_nonpublic_values(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old: &[Datum],
@@ -305,7 +305,7 @@ impl TableCommon {
     /// the cast of the dependency's old value, which its index entries were
     /// filed under.
     pub(crate) fn update_write_rows(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old: &[Datum],
@@ -356,7 +356,7 @@ impl TableCommon {
     /// The row `RemoveRecord` removes: the public row extended with what the
     /// record holds for each non-public column (Go `DeletableCols`).
     pub(crate) fn delete_write_row(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old: &[Datum],

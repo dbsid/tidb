@@ -1089,7 +1089,7 @@ const fn cell_matches_result_type(cell: &BinaryResultCell, type_code: u8) -> boo
 /// Incremental binary result-set framing for the bounded column types.
 #[derive(Debug)]
 pub struct BinaryResultSetStream {
-    columns: Vec<ColumnInfo>,
+    columns: std::sync::Arc<[ColumnInfo]>,
     options: ResultSetOptions,
     /// Per-column result encoders resolved once when the stream is created.
     /// Prepared executions reuse the same column metadata shape, so looking up
@@ -1116,6 +1116,16 @@ impl BinaryResultSetStream {
     /// of the result reaches the client.
     pub fn new(
         columns: Vec<ColumnInfo>,
+        options: ResultSetOptions,
+    ) -> Result<Self, PreparedStatementError> {
+        Self::from_shared(std::sync::Arc::from(columns), options)
+    }
+
+    /// Creates a binary stream from shared immutable result column metadata,
+    /// avoiding a deep clone when a prepared statement reuses converted
+    /// descriptions (Go `tidbResultSet.Columns`).
+    pub fn from_shared(
+        columns: std::sync::Arc<[ColumnInfo]>,
         options: ResultSetOptions,
     ) -> Result<Self, PreparedStatementError> {
         for (column, metadata) in columns.iter().enumerate() {
@@ -1188,7 +1198,7 @@ impl BinaryResultSetStream {
         if let Err(error) = emit(payload) {
             return Ok(Err(error));
         }
-        for column in &self.columns {
+        for column in self.columns.iter() {
             payload.clear();
             column.dump(payload, &self.options.result_encoder);
             if let Err(error) = emit(payload) {
@@ -1217,7 +1227,7 @@ impl BinaryResultSetStream {
         let mut count = Vec::new();
         append_length_encoded_int(&mut count, self.columns.len() as u64);
         packets.push(count);
-        for column in &self.columns {
+        for column in self.columns.iter() {
             let mut payload = Vec::new();
             column.dump(&mut payload, &self.options.result_encoder);
             packets.push(payload);
@@ -1246,7 +1256,7 @@ impl BinaryResultSetStream {
                 actual: cells.len(),
             });
         }
-        for (column, (cell, metadata)) in cells.iter().zip(&self.columns).enumerate() {
+        for (column, (cell, metadata)) in cells.iter().zip(self.columns.iter()).enumerate() {
             if !cell_matches_result_type(cell, metadata.type_code) {
                 return Err(PreparedStatementError::MismatchedBinaryResultCell {
                     column,
@@ -1289,7 +1299,7 @@ impl BinaryResultSetStream {
                 actual: cells.len(),
             });
         }
-        for (column, (cell, metadata)) in cells.iter().zip(&self.columns).enumerate() {
+        for (column, (cell, metadata)) in cells.iter().zip(self.columns.iter()).enumerate() {
             if !cell_matches_result_type(cell, metadata.type_code) {
                 return Err(PreparedStatementError::MismatchedBinaryResultCell {
                     column,
@@ -1319,7 +1329,7 @@ impl BinaryResultSetStream {
                 actual: fields.len(),
             });
         }
-        for (column, (field, metadata)) in fields.iter().zip(&self.columns).enumerate() {
+        for (column, (field, metadata)) in fields.iter().zip(self.columns.iter()).enumerate() {
             let code = match field.code() {
                 tidb_datatype::FieldTypeCode::Varchar => TYPE_VAR_STRING,
                 code => code.mysql_type(),
