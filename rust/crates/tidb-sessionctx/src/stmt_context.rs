@@ -736,6 +736,8 @@ pub struct RecycledStatementRefresh {
     pub statement_timestamp: Option<f64>,
     pub time_zone: Option<tidb_datatype::SessionTimeZone>,
     pub dynamic_privilege: Option<DynamicPrivilegeCheck>,
+    pub schema_read_only_write: Option<SchemaReadOnlyWriteCheck>,
+    pub sequence_read_only_check: Option<SequenceReadOnlyCheck>,
     pub view_definer_privilege: Option<ViewDefinerPrivilegeCheck>,
     pub session_privilege: Option<SessionPrivilegeCheck>,
     pub tiflash_cluster_info: Option<Arc<dyn TiFlashClusterInfo>>,
@@ -836,6 +838,8 @@ impl StmtContextData {
         self.top_profiling_registration = None;
         self.breakpoint_notify_func = None;
         self.dynamic_privilege = None;
+        self.schema_read_only_write = None;
+        self.sequence_read_only_check = None;
         self.view_definer_privilege = None;
         self.session_privilege = None;
         self.tiflash_cluster_info = None;
@@ -893,6 +897,8 @@ impl StmtContextData {
         self.statement_timestamp = refresh.statement_timestamp;
         self.time_zone = refresh.time_zone;
         self.dynamic_privilege = refresh.dynamic_privilege;
+        self.schema_read_only_write = refresh.schema_read_only_write;
+        self.sequence_read_only_check = refresh.sequence_read_only_check;
         self.view_definer_privilege = refresh.view_definer_privilege;
         self.session_privilege = refresh.session_privilege;
         self.tiflash_cluster_info = refresh.tiflash_cluster_info;
@@ -1124,6 +1130,14 @@ pub struct StmtContextSessionState {
     /// The session's dynamic-privilege answer (Go's `PrivilegeChecker`
     /// property); `None` is an unrestricted session.
     pub dynamic_privilege: Option<DynamicPrivilegeCheck>,
+    /// Go `privilege.HasExplicitReplicaWriterAdmin` (`None` asked) and
+    /// `privilege.CanWriteReadOnlySchema` (`Some(database)`) for this
+    /// session (bf712cf67f6); `None` answers false to both.
+    pub schema_read_only_write: Option<SchemaReadOnlyWriteCheck>,
+    /// Go `sequenceOperator.checkReadOnly`'s refusal (bf712cf67f6): the
+    /// latest schema's read-only flag for a sequence's database, unless the
+    /// session may write it.
+    pub sequence_read_only_check: Option<SequenceReadOnlyCheck>,
     /// Go `RequestVerificationWithUser`, which the planner asks for a
     /// `SQL SECURITY DEFINER` view's definer; `None` is a session that
     /// enforces no privileges.
@@ -1199,6 +1213,8 @@ impl Default for StmtContextSessionState {
             connection_collation: Arc::from("utf8mb4_bin"),
             default_collation_for_utf8mb4: Arc::from("utf8mb4_bin"),
             dynamic_privilege: None,
+            schema_read_only_write: None,
+            sequence_read_only_check: None,
             view_definer_privilege: None,
             session_privilege: None,
             mdl_related_table: None,
@@ -1219,6 +1235,12 @@ impl Default for StmtContextSessionState {
 /// Go `PrivilegeChecker.RequestDynamicVerification(privName, grantable)` as
 /// an extension function asks it while building and evaluating.
 pub type DynamicPrivilegeCheck = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
+
+/// See [`StmtContextSessionState::schema_read_only_write`].
+pub type SchemaReadOnlyWriteCheck = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+
+/// See [`StmtContextSessionState::sequence_read_only_check`].
+pub type SequenceReadOnlyCheck = Arc<dyn Fn(&str) -> Result<(), tidb_terror::TerrorError> + Send + Sync>;
 
 /// Go `kv.Storage` as `sessionexpr` hands it to expressions: the session's
 /// store, a `helper.Storage` over its regions.
@@ -1528,6 +1550,10 @@ impl tidb_sessionexpr::PropSessionContext for StmtContext {
         // object, fails here.
         self.resolve_sequence(&path).map_err(tidb_expropt::ExprOptError::from_eval)?;
         Ok(Arc::new(StmtSequenceTable { ctx: self.clone(), path }))
+    }
+
+    fn check_sequence_read_only(&self, db: &str) -> Result<(), tidb_terror::TerrorError> {
+        StmtContext::check_sequence_read_only(self, db)
     }
 
     fn has_optional_prop(&self, key: tidb_exprctx::OptionalEvalPropKey) -> bool {
@@ -2028,6 +2054,10 @@ pub struct StmtContextData {
     default_collation_for_utf8mb4: Arc<str>,
     /// See [`StmtContextSessionState::dynamic_privilege`].
     dynamic_privilege: Option<DynamicPrivilegeCheck>,
+    /// See [`StmtContextSessionState::schema_read_only_write`].
+    schema_read_only_write: Option<SchemaReadOnlyWriteCheck>,
+    /// See [`StmtContextSessionState::sequence_read_only_check`].
+    sequence_read_only_check: Option<SequenceReadOnlyCheck>,
     /// See [`StmtContextSessionState::view_definer_privilege`].
     view_definer_privilege: Option<ViewDefinerPrivilegeCheck>,
     /// See [`StmtContextSessionState::session_privilege`].
@@ -4383,6 +4413,8 @@ impl StmtContext {
             connection_collation: session.connection_collation,
             default_collation_for_utf8mb4: session.default_collation_for_utf8mb4,
             dynamic_privilege: session.dynamic_privilege,
+            schema_read_only_write: session.schema_read_only_write,
+            sequence_read_only_check: session.sequence_read_only_check,
             view_definer_privilege: session.view_definer_privilege,
             session_privilege: session.session_privilege,
             plan_privilege_check: None,
@@ -5940,6 +5972,26 @@ impl StmtContext {
     }
 
     /// The privilege answer the planner asks for a DEFINER view's definer.
+    /// Go `privilege.HasExplicitReplicaWriterAdmin` (`None`) or
+    /// `privilege.CanWriteReadOnlySchema(database)` (bf712cf67f6).
+    #[must_use]
+    pub fn can_write_read_only_schema(&self, database: Option<&str>) -> bool {
+        self.schema_read_only_write
+            .as_ref()
+            .is_some_and(|check| check(database))
+    }
+
+    /// The statement's answer to `sequenceOperator.checkReadOnly`'s flag
+    /// check (bf712cf67f6).
+    ///
+    /// # Errors
+    ///
+    /// `ErrSchemaInReadOnlyMode` for a read-only database the session may
+    /// not write.
+    pub fn check_sequence_read_only(&self, database: &str) -> Result<(), tidb_terror::TerrorError> {
+        self.sequence_read_only_check.as_ref().map_or(Ok(()), |check| check(database))
+    }
+
     pub fn view_definer_privilege(&self) -> Option<&ViewDefinerPrivilegeCheck> {
         self.view_definer_privilege.as_ref()
     }

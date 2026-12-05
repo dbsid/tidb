@@ -95,6 +95,7 @@ mod predicate_pushdown;
 mod prepared_params;
 mod primary_keys;
 mod repair_table;
+mod schema_read_only;
 mod select_clauses;
 mod select_into;
 mod session_schema_changes;
@@ -216,7 +217,7 @@ fn a_node_serves_a_store_of_either_layout_by_name() {
         return;
     }
     for (layout, first_user_table) in [
-        (BootstrapLayout::Classic, "117"),
+        (BootstrapLayout::Classic, "129"),
         (BootstrapLayout::NextGen, "8"),
     ] {
         crate::bootstrap_publish::override_layout_on_this_thread(Some(layout));
