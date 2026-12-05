@@ -46,6 +46,29 @@ func TestPending(t *testing.T) {
 	require.EqualValues(t, 0, p.InFlight())
 }
 
+func TestReleaseValidationAndReuse(t *testing.T) {
+	// Invalid channels must be silently ignored and never poison the pool.
+	Release(nil)
+	Release(make(chan Result))
+	Release(make(chan Result, 2))
+	nonEmpty := make(chan Result, 1)
+	nonEmpty <- Result{Code: 99}
+	Release(nonEmpty)
+
+	var p Pending
+	for range 128 {
+		tok, ch := p.Add()
+		require.Equal(t, 1, cap(ch))
+		require.Equal(t, 0, len(ch))
+		w := p.Take(tok)
+		w <- Result{Code: 0, Data: []byte("ok")}
+		res := <-ch
+		require.Equal(t, int32(0), res.Code)
+		Release(ch)
+	}
+	require.EqualValues(t, 0, p.InFlight())
+}
+
 func TestPendingConcurrent(t *testing.T) {
 	var p Pending
 	var wg sync.WaitGroup
@@ -53,10 +76,28 @@ func TestPendingConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 1000 {
+			for i := range 1000 {
 				tok, ch := p.Add()
-				go func() { p.Take(tok) <- Result{} }()
+				if i%4 == 0 {
+					p.NoCallback(tok)
+					continue
+				}
+				if i%4 == 1 {
+					p.Abandon(tok)
+					go func() {
+						if w := p.Take(tok); w != nil {
+							w <- Result{}
+						}
+					}()
+					continue
+				}
+				go func() {
+					if w := p.Take(tok); w != nil {
+						w <- Result{}
+					}
+				}()
 				<-ch
+				Release(ch)
 			}
 		}()
 	}
