@@ -1431,15 +1431,168 @@ impl<PdC: PdClient> KvStore<PdC> {
         Req: crate::request::KvRequest + crate::request::RegionPinned,
         Req::Response: crate::store::HasRegionError,
     {
+        use crate::store::KvClient as _;
         request.pin_region(region);
-        crate::region_request::send_req_ctx_with_stats(
+
+        let fast_eligible = {
+            #[cfg(any(test, feature = "failpoints"))]
+            let fp = crate::util::failpoints_enabled();
+            #[cfg(not(any(test, feature = "failpoints")))]
+            let fp = false;
+            !fp && self.inner.keyspace() == crate::request::Keyspace::Disable
+                && !crate::trace::client_spans_enabled()
+                && !crate::trace::client_span_scope_present()
+                && crate::trace::current_execution_details_trace_handler().is_none()
+        };
+        if fast_eligible {
+            let ctx_ok = request.tikv_context().map(|ctx| {
+                (!ctx.stale_read && !ctx.replica_read, ctx.busy_threshold_ms)
+            });
+            if let Some((true, busy_threshold_ms)) = ctx_ok {
+                let bo_ok = backoffer.try_lock().ok().is_some_and(|bo| {
+                    !bo.cancellation().is_cancelled()
+                        && bo.rpc_interceptor().is_none_or(|chain| chain.is_passthrough())
+                });
+                if bo_ok {
+                    if let Some(route) = self
+                        .pd_client()
+                        .try_fast_leader_route_by_ver_id_sync(region, busy_threshold_ms)
+                    {
+                        if crate::store::Request::max_execution_duration_ms(&request) == 0 {
+                            crate::store::Request::set_max_execution_duration_ms(
+                                &mut request,
+                                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                            );
+                        }
+                        let trace_context = crate::trace::current_trace_context();
+                        let has_ctx_interceptor =
+                            crate::interceptor::get_rpc_interceptor_from_ctx(&trace_context)
+                                .is_some_and(|chain| !chain.is_passthrough());
+                        let trace_flags = crate::trace::trace_control_flags(&trace_context).0;
+                        request.apply_fast_leader_peer(
+                            route.leader_peer.clone(),
+                            trace_context.trace_id().filter(|id| !id.is_empty()),
+                            trace_flags,
+                        );
+                        let effective_ru_details =
+                            crate::util::ru_details_from_context(&trace_context);
+                        let effective_exec_details =
+                            crate::util::exec_details_from_context(&trace_context);
+                        let resource_control = crate::resource_control::global_controller();
+                        let selected_rc = resource_control.as_ref().and_then(|controller| {
+                            crate::resource_control::select(
+                                controller,
+                                &request,
+                                route.replica_number as i64,
+                                route.access_location,
+                                0,
+                            )
+                        });
+                        let mut rc_ok = !has_ctx_interceptor;
+                        if rc_ok {
+                        if let Some(selected) = &selected_rc {
+                            let wait_res = match selected.controller.try_on_request_wait_sync(
+                                &selected.resource_group_name,
+                                selected.request,
+                            ) {
+                                Some(res) => res,
+                                None => {
+                                    Box::pin(selected.controller.on_request_wait(
+                                        &selected.resource_group_name,
+                                        selected.request,
+                                    ))
+                                    .await
+                                }
+                            };
+                            match wait_res {
+                                Ok(wait) => {
+                                    if let Some(ru) = effective_ru_details {
+                                        ru.update(&wait.consumption, wait.wait_duration);
+                                    }
+                                    request.set_resource_control_penalty(wait.penalty);
+                                    request.set_resource_control_priority_if_unset(wait.priority);
+                                }
+                                Err(_) => {
+                                    rc_ok = false;
+                                }
+                            }
+                        }
+                        }
+                        if rc_ok {
+                            let started_at = std::time::Instant::now();
+                            let dispatch_res = route
+                                .client
+                                .dispatch_with_timeout_and_forwarded_host(
+                                    &request,
+                                    Some(timeout),
+                                    "",
+                                )
+                                .await;
+                            let elapsed = started_at.elapsed();
+                            if let Ok(raw) = dispatch_res {
+                                if let Ok(response) = raw.downcast::<Req::Response>() {
+                                    let mut response = *response;
+                                    let region_err =
+                                        crate::store::HasRegionError::region_error(&mut response);
+                                    if region_err.is_none() {
+                                        if let Some(stats) = &stats {
+                                            if let Some(cmd) =
+                                                crate::store::CommandType::from_request_label(
+                                                    crate::store::Request::label(&request),
+                                                )
+                                            {
+                                                stats.record_rpc(cmd, elapsed);
+                                            }
+                                        }
+                                        route.health_status.record_client_side_latency(elapsed);
+                                        if let Some(details) = effective_exec_details {
+                                            details.add_wait_kv_response(elapsed);
+                                        }
+                                        let network_collector = crate::traffic::NetworkCollector {
+                                            stale_read: false,
+                                            access_location: route.access_location,
+                                            endpoint_type: EndpointType::TiKv,
+                                            exec_details: effective_exec_details.cloned(),
+                                            details: crate::traffic::current_network_traffic_details(),
+                                        };
+                                        let req_size = network_collector.on_request(&request);
+                                        network_collector.on_response(&request, &response, req_size);
+                                        if let Some(selected) = selected_rc {
+                                            let response_info =
+                                                crate::resource_control::ResponseInfo::from_dispatch_response(
+                                                    &response,
+                                                );
+                                            if let Ok(settlement) = selected.controller.on_response_wait(
+                                                &selected.resource_group_name,
+                                                selected.request,
+                                                response_info,
+                                            ) {
+                                                if let Some(ru) = effective_ru_details {
+                                                    ru.update(
+                                                        &settlement.consumption,
+                                                        settlement.wait_duration,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        return Ok((response, Some(route.target_store.address.clone())));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Box::pin(crate::region_request::send_req_ctx_with_stats(
             self.pd_client(),
             self.inner.keyspace(),
             request,
             backoffer,
             timeout,
             stats,
-        )
+        ))
         .await
     }
 
@@ -1542,7 +1695,9 @@ impl<PdC: PdClient> KvStore<PdC> {
         }
         // client-go `interceptedClient.SendRequest`: the ctx's interceptor
         // (`interceptor.GetRPCInterceptorFromCtx`) runs around the send.
-        let response = match crate::interceptor::get_rpc_interceptor_from_ctx(&trace_context) {
+        let response = match crate::interceptor::get_rpc_interceptor_from_ctx(&trace_context)
+            .filter(|chain| !chain.is_passthrough())
+        {
             None => client.dispatch_with_timeout(&*request, Some(timeout)).await?,
             Some(interceptor) => {
                 let request: &dyn Request = &*request;

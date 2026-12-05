@@ -27,15 +27,34 @@ fn on_committed(
     result: Result<u64, Box<dyn std::error::Error + Send + Sync>>,
 ) -> Result<u64, SqlQueryError> {
     if let Some(hook) = hook {
-        let info = tikv_client::transaction::TxnInfo {
-            txn_scope: "global".to_owned(),
-            start_ts,
-            commit_ts: *result.as_ref().unwrap_or(&0),
-            txn_commit_mode: "2pc".to_owned(),
-            err_msg: result.as_ref().err().map(ToString::to_string).unwrap_or_default(),
-            ..Default::default()
-        };
-        (hook.0)(info.marshal(), result.as_ref().err().map(ToString::to_string));
+        let err = result.as_ref().err().map(ToString::to_string);
+        let commit_ts = *result.as_ref().unwrap_or(&0);
+        if let Some(info_cb) = &hook.info {
+            info_cb(
+                tikv_client::transaction::CommitTxnInfo {
+                    txn_scope: std::borrow::Cow::Borrowed("global"),
+                    start_ts,
+                    commit_ts,
+                    txn_commit_mode: "2pc",
+                    async_commit_fallback: false,
+                    one_pc_fallback: false,
+                    err_msg: err.clone(),
+                    pipelined: false,
+                    flush_wait_ms: 0,
+                },
+                err,
+            );
+        } else if let Some(raw_cb) = &hook.raw {
+            let info = tikv_client::transaction::TxnInfo {
+                txn_scope: "global".to_owned(),
+                start_ts,
+                commit_ts,
+                txn_commit_mode: "2pc".to_owned(),
+                err_msg: err.clone().unwrap_or_default(),
+                ..Default::default()
+            };
+            raw_cb(info.marshal(), err);
+        }
     }
     result.map_err(commit_error)
 }

@@ -5470,6 +5470,7 @@ dependencies = [
  "tikv-client",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tonic",
 ]
 
@@ -12762,6 +12763,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

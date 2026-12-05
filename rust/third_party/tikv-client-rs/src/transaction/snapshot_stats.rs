@@ -863,6 +863,31 @@ impl SnapshotRuntimeStats {
         }
     }
 
+    /// Fast-path single-lock recording for a clean `GetResponse` (no region error).
+    pub(crate) fn record_get_fast(&self, elapsed: Duration, response: &kvrpcpb::GetResponse) {
+        self.region_request_stats
+            .record_rpc(crate::CommandType::Get, elapsed);
+        let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
+        let stat = inner.rpc.entry(SnapshotRpcCommand::Get).or_default();
+        stat.count += 1;
+        stat.duration += elapsed;
+        if response.region_error.is_none() {
+            let payload_bytes = if response.error.is_none() {
+                response.value.len() as u64
+            } else {
+                0
+            };
+            let detail = response.exec_details_v2.as_deref();
+            let scan_detail = detail.and_then(|d| d.scan_detail_v2.as_ref());
+            inner
+                .point_response
+                .record_response(scan_detail, payload_bytes);
+            if let Some(detail) = detail {
+                Self::merge_exec_detail(&mut inner, detail);
+            }
+        }
+    }
+
     pub(crate) fn record_resolve_lock(&self, duration: Duration) {
         self.inner
             .lock()
@@ -1166,6 +1191,10 @@ impl RpcInterceptor for SnapshotRuntimeStatsInterceptor {
             result
         })
     }
+}
+
+pub(crate) fn observe_snapshot_get_sli(response: &kvrpcpb::GetResponse) {
+    observe_snapshot_read_sli(response);
 }
 
 fn observe_snapshot_read_sli(response: &dyn Any) {

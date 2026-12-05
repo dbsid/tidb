@@ -244,17 +244,45 @@ fn acquire_statement_locks<S: StoreClient>(
 /// range put 192 of 4195 samples in the handshake this removes -- the whole
 /// cost of shipping a purely local `begin_read_only_at` to another thread and
 /// waiting for it to come back.
+/// The read-only transaction behind a [`StatementSnapshot`].
+///
+/// A statement that reads only through coprocessor requests names the
+/// snapshot's timestamp and never reads through the transaction, so the first
+/// read that does opens it lazily at `start_ts`.
+enum StatementSnapshotState<S: StoreClient> {
+    Pending {
+        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        settings: Vec<PendingSnapshotSetting>,
+    },
+    Open {
+        transaction: TikvTxn<S>,
+        snapshot: crate::transaction::snapshot::TikvSnapshot<S>,
+    },
+    Finished,
+}
+
+enum PendingSnapshotSetting {
+    ReadOptions(tidb_kv::SnapshotReadOptions),
+    RequestSource(tidb_kv::RequestSource),
+    KvContext(tidb_kv::StatementKvContextCell),
+}
+
+impl PendingSnapshotSetting {
+    fn apply<S: StoreClient>(self, transaction: &mut TikvTxn<S>) {
+        match self {
+            Self::ReadOptions(options) => transaction.set_snapshot_read_options(&options),
+            Self::RequestSource(source) => transaction.set_request_source(&source),
+            Self::KvContext(context) => transaction.set_statement_kv_context(context),
+        }
+    }
+}
+
 pub struct StatementSnapshot<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,
 {
-    /// The statement's read transaction; a statement setting takes the lock
-    /// (Go `SetOption` under `KVSnapshot.mu`). `None` once it has finished.
-    transaction: std::sync::Mutex<Option<TikvTxn<S>>>,
-    /// The transaction's reads, which the statement's readers share; `None`
-    /// once the statement has finished, and every read after that is
-    /// refused.
-    snapshot: Option<crate::transaction::snapshot::TikvSnapshot<S>>,
+    /// The statement's lazily-opened read transaction and shared snapshot.
+    state: std::sync::Mutex<StatementSnapshotState<S>>,
     start_ts: u64,
     timeout: Duration,
     /// Reused by all reads in this statement; see `SessionSnapshot`.
@@ -285,10 +313,11 @@ impl<S: StoreClient> PreparedStatementSnapshot<S> {
             .start_ts
             .wait()
             .map_err(tidb_kv::Error::from)?;
-        let transaction = self.opener.begin_read_only_at(start_ts)?;
         Ok(StatementSnapshot {
-            snapshot: Some(transaction.snapshot()),
-            transaction: std::sync::Mutex::new(Some(transaction)),
+            state: std::sync::Mutex::new(StatementSnapshotState::Pending {
+                opener: self.opener,
+                settings: Vec::new(),
+            }),
             start_ts,
             timeout: self.timeout,
             cancellation: tidb_gocontext::Context::background(),
@@ -301,7 +330,10 @@ impl<S: StoreClient> fmt::Debug for StatementSnapshot<S> {
         formatter
             .debug_struct("StatementSnapshot")
             .field("start_ts", &self.start_ts)
-            .field("open", &self.snapshot.is_some())
+            .field("open", &matches!(
+                &*self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                StatementSnapshotState::Pending { .. } | StatementSnapshotState::Open { .. }
+            ))
             .finish()
     }
 }
@@ -313,10 +345,11 @@ impl StatementSnapshot {
         start_ts: u64,
         timeout: Duration,
     ) -> Result<StatementSnapshot<S>, tidb_kv::Error> {
-        let transaction = opener.begin_read_only_at(start_ts)?;
         Ok(StatementSnapshot {
-            snapshot: Some(transaction.snapshot()),
-            transaction: std::sync::Mutex::new(Some(transaction)),
+            state: std::sync::Mutex::new(StatementSnapshotState::Pending {
+                opener,
+                settings: Vec::new(),
+            }),
             start_ts,
             timeout,
             cancellation: tidb_gocontext::Context::background(),
@@ -361,8 +394,13 @@ impl<S: StoreClient> StatementSnapshot<S> {
     ///
     /// Calling it twice is a no-op: the statement is already finished.
     pub fn finish(&mut self) -> Result<(), StorageError> {
-        self.snapshot = None;
-        let Some(transaction) = self.transaction.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
+        let prev = std::mem::replace(
+            self.state
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            StatementSnapshotState::Finished,
+        );
+        let StatementSnapshotState::Open { transaction, .. } = prev else {
             return Ok(());
         };
         transaction
@@ -379,39 +417,59 @@ impl<S: StoreClient> StatementSnapshot<S> {
         tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0
     }
 
-    fn reader(&self) -> Result<&crate::transaction::snapshot::TikvSnapshot<S>, StorageError> {
-        self.snapshot
-            .as_ref()
-            .ok_or_else(|| invalid_txn())
+    fn reader(&self) -> Result<crate::transaction::snapshot::TikvSnapshot<S>, StorageError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, StatementSnapshotState::Pending { .. }) {
+            let StatementSnapshotState::Pending { opener, settings } =
+                std::mem::replace(&mut *guard, StatementSnapshotState::Finished)
+            else {
+                unreachable!("snapshot state was pending");
+            };
+            let mut transaction = opener
+                .begin_read_only_at(self.start_ts)
+                .map_err(|error| StorageError::Backend(error.to_string()))?;
+            for setting in settings {
+                setting.apply(&mut transaction);
+            }
+            let snapshot = transaction.snapshot();
+            *guard = StatementSnapshotState::Open {
+                transaction,
+                snapshot: snapshot.clone(),
+            };
+            return Ok(snapshot);
+        }
+        match &*guard {
+            StatementSnapshotState::Open { snapshot, .. } => Ok(snapshot.clone()),
+            _ => Err(invalid_txn()),
+        }
     }
 
-    /// A statement setting on the open transaction.
-    fn with_transaction(&self, set: impl FnOnce(&mut TikvTxn<S>)) {
-        if let Some(transaction) = self
-            .transaction
+    /// Hands `setting` to the open transaction, or queues it until first read.
+    fn apply_setting(&self, setting: PendingSnapshotSetting) {
+        let mut guard = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-        {
-            set(transaction);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *guard {
+            StatementSnapshotState::Open { transaction, .. } => setting.apply(transaction),
+            StatementSnapshotState::Pending { settings, .. } => settings.push(setting),
+            StatementSnapshotState::Finished => {}
         }
     }
 }
 
 impl<S: StoreClient> Drop for StatementSnapshot<S> {
     fn drop(&mut self) {
-        // Go abandons an autocommit read snapshot after the statement: there
-        // are no writes or locks whose cleanup the foreground must observe.
-        // Ending it here costs nothing to wait for -- `finish_without_writes`
-        // on a read-only transaction is a local state transition and sends no
-        // request -- which is why this no longer has to be detached to keep
-        // the next statement off its critical path.
-        if let Some(transaction) = self
-            .transaction
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+        let prev = std::mem::replace(
+            self.state
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            StatementSnapshotState::Finished,
+        );
+        if let StatementSnapshotState::Open { transaction, .. } = prev {
             let _ = transaction.rollback();
         }
     }
@@ -419,20 +477,26 @@ impl<S: StoreClient> Drop for StatementSnapshot<S> {
 
 impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
-        self.with_transaction(|transaction| transaction.set_snapshot_read_options(&options));
+        self.apply_setting(PendingSnapshotSetting::ReadOptions(options));
     }
 
     fn set_request_source(&self, source: &tidb_kv::RequestSource) {
-        self.with_transaction(|transaction| transaction.set_request_source(source));
+        self.apply_setting(PendingSnapshotSetting::RequestSource(source.clone()));
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
-        self.with_transaction(|transaction| transaction.set_statement_kv_context(context.clone()));
+        self.apply_setting(PendingSnapshotSetting::KvContext(context.clone()));
     }
 
     fn point_rpc_counts(&self) -> (u64, u64) {
-        self.reader()
-            .map_or((0, 0), |snapshot| snapshot.snapshot_point_rpc_counts())
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            StatementSnapshotState::Open { snapshot, .. } => snapshot.snapshot_point_rpc_counts(),
+            _ => (0, 0),
+        }
     }
 
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
@@ -2128,8 +2192,7 @@ mod tests {
     /// snapshot itself.
     fn a_finished_statement_snapshot_refuses_reads_and_finishes_once() {
         let mut snapshot: StatementSnapshot = StatementSnapshot {
-            transaction: std::sync::Mutex::new(None),
-            snapshot: None,
+            state: std::sync::Mutex::new(StatementSnapshotState::Finished),
             start_ts: 42,
             timeout: Duration::from_secs(1),
             cancellation: tidb_gocontext::Context::background(),

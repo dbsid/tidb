@@ -1193,45 +1193,17 @@ where
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         );
     }
-    let address = std::sync::Arc::new(Mutex::new(None::<String>));
-    // client-go runs the ctx's interceptors around every RPC the sender
-    // issues (`interceptor.GetRPCInterceptorFromCtx`).
-    let mut interceptors = caller_interceptor.unwrap_or_default();
-    let recorded = std::sync::Arc::clone(&address);
-    interceptors.link(crate::interceptor::new_rpc_interceptor(
-        "send-req-ctx-address",
-        move |target, _request, next| {
-            *recorded
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target.to_owned());
-            Box::pin(next())
-                as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
-        },
-    ));
-    let plan = crate::request::PlanBuilder::new(pd_client, keyspace, request)
-        .rpc_interceptor(interceptors)
+    crate::request::PlanBuilder::new(pd_client, keyspace, request)
+        .rpc_interceptor_option(caller_interceptor)
         .request_timeout(timeout)
         .region_request_runtime_stats(stats)
         .retry_region_request(crate::request::plan::SenderBackoffer::new(
             backoffer,
             cancellation,
         ))
-        .plan();
-    // This sender owns the plan and backoffer for the lifetime of the call.
-    let mut responses = Box::pin(plan.execute_once()).await?;
-    let response = match (responses.pop(), responses.is_empty()) {
-        (Some(response), true) => response?,
-        _ => {
-            return Err(Error::StringError(
-                "a region request answered other than once".to_owned(),
-            ))
-        }
-    };
-    let address = address
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    Ok((response, address))
+        .plan()
+        .execute_with_store_address()
+        .await
 }
 
 /// client-go `failpointSendReqResult`, failpoint `tikvStoreSendReqResult`,
@@ -1239,6 +1211,9 @@ where
 /// retries anything. A region error comes back as the sender returns one.
 #[cfg(any(test, feature = "failpoints"))]
 fn failpoint_send_req_result<T>(label: &str) -> Option<crate::Result<T>> {
+    if !crate::util::failpoints_enabled() {
+        return None;
+    }
     let value = fail::eval("tikvStoreSendReqResult", |value| value).flatten()?;
     let region_error = |error: errorpb::Error| Some(Err(Error::RegionError(Box::new(error))));
     let not_leader = || errorpb::Error {
@@ -1299,6 +1274,79 @@ mod send_req_tests {
             },
         )));
         (pd, sent)
+    }
+
+    #[tokio::test]
+    async fn a_get_and_a_pinned_send_locate_their_region_without_building_shard_streams() {
+        use crate::backoff::DEFAULT_REGION_BACKOFF;
+        use crate::request::plan::SHARD_STREAMS;
+        use crate::request::PlanBuilder;
+
+        SHARD_STREAMS.with(|count| count.set(0));
+        let get_pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|req| {
+            let get = req.downcast_ref::<kvrpcpb::GetRequest>().unwrap();
+            assert_eq!(get.key, vec![1]);
+            assert_eq!(get.context.as_ref().unwrap().region_id, 1);
+            Ok(Box::new(kvrpcpb::GetResponse::default()))
+        })));
+        let request = kvrpcpb::GetRequest {
+            key: vec![1],
+            ..Default::default()
+        };
+        let result = PlanBuilder::new(get_pd, Keyspace::Disable, request)
+            .retry_multi_region(DEFAULT_REGION_BACKOFF)
+            .plan()
+            .execute_once()
+            .await
+            .unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(result[0].is_ok());
+
+        let (pd, sent) = client(|_| coprocessor::Response::default());
+        let backoffer = Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
+            crate::async_util::Cancellation::default(),
+            1_000,
+        )));
+        send_req(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            backoffer,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(SHARD_STREAMS.with(|count| count.get()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_single_key_with_a_shard_decorator_sends_the_decorated_request() {
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|req| {
+            let get = req.downcast_ref::<kvrpcpb::GetRequest>().unwrap();
+            assert_eq!(get.context.as_ref().unwrap().resource_group_tag, vec![17]);
+            Ok(Box::new(kvrpcpb::GetResponse::default()))
+        })));
+        let request = kvrpcpb::GetRequest {
+            key: vec![1],
+            ..Default::default()
+        };
+        let results = crate::request::PlanBuilder::new(pd, Keyspace::Disable, request)
+            .decorate_shard_request(
+                |req| vec![req.key.clone()],
+                |req| {
+                    req.context
+                        .get_or_insert_with(Default::default)
+                        .resource_group_tag = vec![17]
+                },
+            )
+            .retry_multi_region(crate::backoff::DEFAULT_REGION_BACKOFF)
+            .plan()
+            .execute_once()
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_ok());
     }
 
     fn region_error(error: errorpb::Error) -> coprocessor::Response {
@@ -1440,6 +1488,48 @@ mod send_req_tests {
         assert_eq!(sent.load(AtomicOrdering::SeqCst), 2);
         // client-go passes `bo` by pointer: the sender's sleep is the caller's.
         assert!(backoffer.lock().await.total_sleep_ms() > 0);
+    }
+
+    /// Go records the selected RPC context before running user interceptors.
+    #[tokio::test]
+    async fn a_short_circuited_region_send_keeps_the_selected_address_and_caller_interceptor() {
+        let (pd, sent) = client(|_| coprocessor::Response::default());
+        let mut interceptors = crate::interceptor::RpcInterceptorChain::new();
+        interceptors.link(crate::interceptor::new_rpc_interceptor(
+            "send-req-ctx-address",
+            |target, _request, _next| {
+                // The mock store has an empty but present target.
+                assert!(target.is_empty());
+                Box::pin(async {
+                    Ok(Box::new(coprocessor::Response {
+                        data: vec![7, 11].into(),
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                })
+                    as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
+            },
+        ));
+        let backoffer = Arc::new(tokio::sync::Mutex::new(
+            crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000)
+                .with_rpc_interceptor(interceptors),
+        ));
+
+        let (response, address) = super::send_req_ctx(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            backoffer,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sent.load(AtomicOrdering::SeqCst),
+            0,
+            "the region sender replaced the caller interceptor"
+        );
+        assert_eq!(&response.data[..], &[7, 11]);
+        assert_eq!(address.as_deref(), Some(""));
     }
 
     /// client-go runs the ctx's interceptors (`WithRPCInterceptor` on

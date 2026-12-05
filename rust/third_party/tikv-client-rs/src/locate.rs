@@ -8,10 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
 
 use crate::retry::RetryConfig;
 
@@ -250,22 +249,67 @@ pub struct StoreHealthStatus {
     is_slow: AtomicBool,
 }
 
-#[derive(Debug, Default)]
+fn slow_score_epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+const SLOW_SCORE_UNSET_NS: i64 = i64::MIN;
+
+fn encode_slow_score_instant(now: Instant) -> i64 {
+    let epoch = slow_score_epoch();
+    let signed = if let Some(d) = now.checked_duration_since(epoch) {
+        i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
+    } else if let Some(d) = epoch.checked_duration_since(now) {
+        let mag = i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
+        (-mag).max(SLOW_SCORE_UNSET_NS + 1)
+    } else {
+        0
+    };
+    if signed == SLOW_SCORE_UNSET_NS {
+        SLOW_SCORE_UNSET_NS + 1
+    } else {
+        signed
+    }
+}
+
+#[derive(Debug)]
 struct TikvSideSlowScore {
     // Go reads these fields independently without taking the writer mutex.
-    // ArcSwap retains the immutable Instant while a reader observes it.
+    // `last_update_ns` encodes `i64::MIN` as unset and signed nanoseconds
+    // relative to `slow_score_epoch()` as set, avoiding heap allocation,
+    // `arc_swap` global debt scans, and saturation for instants before epoch.
     has_feedback: AtomicBool,
     score: AtomicI64,
-    last_update: ArcSwapOption<Instant>,
+    last_update_ns: AtomicI64,
     feedback: Mutex<()>,
+}
+
+impl Default for TikvSideSlowScore {
+    fn default() -> Self {
+        Self {
+            has_feedback: AtomicBool::new(false),
+            score: AtomicI64::new(0),
+            last_update_ns: AtomicI64::new(SLOW_SCORE_UNSET_NS),
+            feedback: Mutex::new(()),
+        }
+    }
 }
 
 impl TikvSideSlowScore {
     fn elapsed_since_update(&self, now: Instant) -> Option<Duration> {
-        self.last_update
-            .load()
-            .as_ref()
-            .map(|last| now.saturating_duration_since(**last))
+        let last_ns = self.last_update_ns.load(Ordering::Acquire);
+        if last_ns == SLOW_SCORE_UNSET_NS {
+            return None;
+        }
+        let now_ns = encode_slow_score_instant(now);
+        let diff = now_ns.saturating_sub(last_ns);
+        Some(Duration::from_nanos(u64::try_from(diff).unwrap_or(0)))
+    }
+
+    fn store_last_update(&self, now: Instant) {
+        self.last_update_ns
+            .store(encode_slow_score_instant(now), Ordering::Release);
     }
 
     fn needs_refreshing(&self, now: Instant) -> bool {
@@ -282,7 +326,7 @@ impl TikvSideSlowScore {
                     Err(TryLockError::WouldBlock) => return,
                     result => result.unwrap(),
                 };
-                self.last_update.store(Some(Arc::new(now)));
+                self.store_last_update(now);
             }
             return;
         }
@@ -305,7 +349,7 @@ impl TikvSideSlowScore {
             return;
         }
         self.score.store(score, Ordering::Release);
-        self.last_update.store(Some(Arc::new(now)));
+        self.store_last_update(now);
     }
 
     fn decay(&self, now: Instant) {
@@ -332,7 +376,7 @@ impl TikvSideSlowScore {
             .round() as i64)
             .max(1);
         self.score.store(score, Ordering::Release);
-        self.last_update.store(Some(Arc::new(now)));
+        self.store_last_update(now);
     }
 }
 
@@ -522,6 +566,21 @@ struct PendingBackoff {
 }
 
 impl ReplicaSelectorState {
+    #[inline]
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.attempts.is_empty()
+            && self.attempted_time.is_empty()
+            && self.deadline_exceeded.is_empty()
+            && self.data_is_not_ready.is_empty()
+            && self.leader_busy_peer_id.is_none()
+            && self.suspect_not_leader.is_empty()
+            && !self.force_leader
+            && self.no_leader.is_empty()
+            && self.server_busy.is_empty()
+            && !self.busy_threshold_disabled
+            && self.pending_backoffs.is_empty()
+    }
+
     pub fn attempts(&self, peer_id: u64) -> u8 {
         self.attempts.get(&peer_id).copied().unwrap_or_default()
     }

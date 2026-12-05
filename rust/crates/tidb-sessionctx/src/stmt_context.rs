@@ -839,9 +839,13 @@ impl StmtContextData {
         self.view_definer_privilege = None;
         self.session_privilege = None;
         self.tiflash_cluster_info = None;
-        if let Some(limiter) = self.query_cop_store_limiter.as_ref() {
-            let cap = limiter.capacity() as isize;
-            self.query_cop_store_limiter = tidb_kv::new_query_cop_store_limiter(cap);
+        if let Some(limiter) = self.query_cop_store_limiter.as_mut() {
+            if let Some(inner) = Arc::get_mut(limiter) {
+                inner.clear_stores();
+            } else {
+                self.query_cop_store_limiter =
+                    tidb_kv::new_query_cop_store_limiter(limiter.capacity() as isize);
+            }
         }
         self.current_tso = CurrentTso::default();
         self.shared = Arc::default();

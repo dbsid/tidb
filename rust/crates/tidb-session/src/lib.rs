@@ -1132,9 +1132,21 @@ impl Session {
         vars.swap_globals(Some(std::sync::Arc::new(GlobalSysvars::new())));
         let cached_commit_hook = {
             let last_txn_info = vars.last_txn_info.clone();
-            tidb_store_driver_txn::session_commit_protocol::CommitHook(std::sync::Arc::new(move |info, _| {
-                last_txn_info.set(info.to_owned());
-            }))
+            tidb_store_driver_txn::session_commit_protocol::CommitHook::from_info(
+                std::sync::Arc::new(move |info, _| {
+                    last_txn_info.set_committed(
+                        info.txn_scope,
+                        info.start_ts,
+                        info.commit_ts,
+                        info.txn_commit_mode,
+                        info.async_commit_fallback,
+                        info.one_pc_fallback,
+                        info.err_msg,
+                        info.pipelined,
+                        info.flush_wait_ms,
+                    );
+                }),
+            )
         };
         let chunk_alloc = tidb_chunk::alloc::ChunkAllocator::new();
         let use_chunk_alloc: std::sync::Arc<std::sync::atomic::AtomicBool> = std::sync::Arc::default();

@@ -285,6 +285,10 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// way client-go does. Callers that do not know which they hold should use
     /// [`Self::kv_finish_without_writes`].
     pub fn kv_rollback(&mut self) -> Result<(), TikvTransactionError> {
+        if let Some(result) = self.kv_txn.try_rollback_sync() {
+            result?;
+            return Ok(());
+        }
         self.run(|transaction| transaction.rollback())?;
         Ok(())
     }
@@ -474,6 +478,9 @@ impl<PdC: PdClient> TikvTxn<PdC> {
 
     /// Closes the statement scope, keeping its locks for the transaction.
     pub fn done_statement_locking(&mut self) -> Result<(), TikvTransactionError> {
+        if self.kv_txn.inner_mut().try_done_aggressive_locking_sync() {
+            return Ok(());
+        }
         self.run(|transaction| transaction.done_aggressive_locking())?;
         Ok(())
     }

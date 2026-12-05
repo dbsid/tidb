@@ -213,6 +213,7 @@ pub struct ResourceGroupsController {
     pub(crate) client_unique_id: u64,
     pub(crate) provider: Arc<dyn ResourceGroupProvider>,
     pub(crate) groups_controller: RwLock<HashMap<String, Arc<GroupCostController>>>,
+    groups_generation: std::sync::atomic::AtomicU64,
     pub(crate) request_source_states: Mutex<HashMap<String, Arc<RequestSourceMetricsState>>>,
     /// Go's `ruConfig` and its concurrency-safe copy `safeRuConfig`: the
     /// configuration is immutable once published, so one snapshot serves both.
@@ -367,6 +368,7 @@ impl ResourceGroupsController {
             client_unique_id,
             provider,
             groups_controller: RwLock::new(HashMap::new()),
+            groups_generation: std::sync::atomic::AtomicU64::new(1),
             request_source_states: Mutex::new(HashMap::new()),
             calculators: vec![
                 Box::new(new_kv_calculator(ru_config.clone())),
@@ -776,12 +778,63 @@ impl ResourceGroupsController {
         Ok(())
     }
 
+    pub(crate) fn with_group_controller<R>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&GroupCostController) -> R,
+    ) -> Option<R> {
+        thread_local! {
+            static LAST_GROUP: std::cell::RefCell<(usize, u64, String, Option<Arc<GroupCostController>>)> =
+                std::cell::RefCell::new((0, 0, String::new(), None));
+        }
+        let self_ptr = self as *const Self as usize;
+        let gen = self.groups_generation.load(std::sync::atomic::Ordering::Acquire);
+        LAST_GROUP.with(|cell| {
+            let mut cached = cell.borrow_mut();
+            if cached.0 == self_ptr && cached.1 == gen && cached.2 == name {
+                return cached.3.as_deref().map(f);
+            }
+            let guard = self
+                .groups_controller
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let fresh_gen = self.groups_generation.load(std::sync::atomic::Ordering::Acquire);
+            let found = guard.get(name).cloned();
+            drop(guard);
+            cached.0 = self_ptr;
+            cached.1 = fresh_gen;
+            cached.2.clear();
+            cached.2.push_str(name);
+            cached.3 = found;
+            cached.3.as_deref().map(f)
+        })
+    }
+
     pub(crate) fn load_group_controller(&self, name: &str) -> Option<Arc<GroupCostController>> {
-        self.groups_controller
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .cloned()
+        thread_local! {
+            static LAST_GROUP: std::cell::RefCell<(usize, u64, String, Option<Arc<GroupCostController>>)> =
+                std::cell::RefCell::new((0, 0, String::new(), None));
+        }
+        let self_ptr = self as *const Self as usize;
+        let gen = self.groups_generation.load(std::sync::atomic::Ordering::Acquire);
+        LAST_GROUP.with(|cell| {
+            let mut cached = cell.borrow_mut();
+            if cached.0 == self_ptr && cached.1 == gen && cached.2 == name {
+                return cached.3.clone();
+            }
+            let guard = self
+                .groups_controller
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let fresh_gen = self.groups_generation.load(std::sync::atomic::Ordering::Acquire);
+            let found = guard.get(name).cloned();
+            cached.0 = self_ptr;
+            cached.1 = fresh_gen;
+            cached.2.clear();
+            cached.2.push_str(name);
+            cached.3 = found.clone();
+            found
+        })
     }
 
     /// Go `sync.Map.LoadOrStore`: the stored controller and whether it was
@@ -799,23 +852,28 @@ impl ResourceGroupsController {
             Some(existing) => (existing.clone(), true),
             None => {
                 groups.insert(name.to_owned(), gc.clone());
+                self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
                 (gc, false)
             }
         }
     }
 
     pub(crate) fn store_group_controller(&self, name: &str, gc: Arc<GroupCostController>) {
-        self.groups_controller
+        let mut groups = self
+            .groups_controller
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_owned(), gc);
+            .unwrap_or_else(|e| e.into_inner());
+        groups.insert(name.to_owned(), gc);
+        self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn delete_group_controller(&self, name: &str) {
-        self.groups_controller
+        let mut groups = self
+            .groups_controller
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(name);
+            .unwrap_or_else(|e| e.into_inner());
+        groups.remove(name);
+        self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Go `sync.Map.CompareAndSwap` by controller identity.
@@ -832,6 +890,7 @@ impl ResourceGroupsController {
         match groups.get(name) {
             Some(current) if Arc::ptr_eq(current, old) => {
                 groups.insert(name.to_owned(), new);
+                self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
                 true
             }
             _ => false,
@@ -1173,11 +1232,13 @@ impl ResourceGroupsController {
         req: &dyn RequestInfo,
         resp: &dyn ResponseInfo,
     ) -> crate::Result<Consumption> {
-        let Some(gc) = self.load_group_controller(resource_group_name) else {
+        let Some(result) =
+            self.with_group_controller(resource_group_name, |gc| gc.on_response_impl(req, resp))
+        else {
             log::warn!(name:% = resource_group_name; "[resource group controller] resource group name does not exist");
             return Ok(Consumption::default());
         };
-        gc.on_response_impl(req, resp)
+        result
     }
 
     /// Consumes tokens after receiving a response, waiting for large ones.
@@ -1286,6 +1347,18 @@ impl ResourceGroupsController {
     }
 
     /// The meta setting of the given resource group.
+    /// Synchronous fast path returning cached group metadata without entering async machinery.
+    pub fn get_cached_resource_group(
+        &self,
+        resource_group_name: &str,
+    ) -> Option<Arc<ResourceGroup>> {
+        let gc = self.load_group_controller(resource_group_name)?;
+        if gc.tombstone.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(gc.get_meta())
+    }
+
     pub async fn get_resource_group(
         &self,
         resource_group_name: &str,
@@ -1524,6 +1597,30 @@ impl ResourceGroupKVInterceptor for ResourceGroupsController {
 /// client-rust's dispatch reaches it through this interceptor.
 #[async_trait]
 impl crate::resource_control::ResourceGroupController for ResourceGroupsController {
+    fn try_on_request_wait_sync(
+        &self,
+        resource_group_name: &str,
+        request: crate::resource_control::RequestInfo,
+    ) -> Option<crate::Result<crate::resource_control::RequestWaitResult>> {
+        let name = if resource_group_name.is_empty() {
+            DEFAULT_RESOURCE_GROUP_NAME
+        } else {
+            resource_group_name
+        };
+        self.with_group_controller(name, |gc| gc.try_on_request_wait_sync(&request))
+            .flatten()
+            .map(|res| {
+                res.map(|(consumption, penalty, wait_duration, priority)| {
+                    crate::resource_control::RequestWaitResult {
+                        consumption,
+                        penalty: Some(penalty),
+                        wait_duration,
+                        priority: u64::from(priority),
+                    }
+                })
+            })
+    }
+
     async fn on_request_wait(
         &self,
         resource_group_name: &str,

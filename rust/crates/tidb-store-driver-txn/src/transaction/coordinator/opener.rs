@@ -275,12 +275,14 @@ where
         call: &tidb_gocontext::Context,
         options: &tidb_kv::SnapshotReadOptions,
     ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
-        let snapshot = self.max_ts_snapshot(options)?;
-        let result = snapshot
-            .snapshot_get(key, call)
-            .map(|result| (result.value, result.rpc_count));
-        snapshot.rollback()?;
-        result
+        crate::transaction::snapshot::DirectTikvSnapshot::open(
+            &self.store,
+            u64::MAX,
+            options,
+            self.resource_group_name.as_deref(),
+        )
+        .get(key, call)
+        .map(|result| (result.value, result.rpc_count))
     }
 
     /// Reads a bounded range at `u64::MAX` without activating a transaction.

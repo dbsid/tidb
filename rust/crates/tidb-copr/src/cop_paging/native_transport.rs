@@ -344,6 +344,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             cancellation,
             call,
             rpc_interceptor: request.rpc_interceptor(),
+            statement_trace_ctx: kv_context.trace_context(),
             kv_context,
             variables: request.variables(),
             timeout,
@@ -353,6 +354,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             logical_order,
             active_attempts,
             logical_index: 0,
+            initial_replies: None,
             closed: false,
             backoffers: BTreeMap::new(),
             exceeds_bound: BTreeMap::new(),
@@ -409,6 +411,8 @@ pub struct NativeCopResponse<S: ?Sized> {
     /// Go `bo.GetCtx()`'s statement values: the `RUDetails` and
     /// `ExecDetails` charged for every send and lock resolution of the read.
     kv_context: tidb_kv::StatementKvContext,
+    /// Pre-built trace context derived once from `kv_context`.
+    statement_trace_ctx: Option<tikv_client::trace::TraceContext>,
     variables: Option<Arc<tikv_client::Variables>>,
     timeout: Duration,
     metadata: Arc<tidb_kv::KvRequestMetadata>,
@@ -419,6 +423,8 @@ pub struct NativeCopResponse<S: ?Sized> {
     logical_order: Vec<u64>,
     active_attempts: BTreeMap<u64, u64>,
     logical_index: usize,
+    // Replies of the first wave, keyed by attempt for ordered delivery and paging fallback.
+    initial_replies: Option<Vec<(u64, Result<InitialReply, NativeCopError>)>>,
     closed: bool,
     /// Go's per-task `bo`, by logical task.
     backoffers: BTreeMap<u64, CopBackoffer>,
@@ -437,8 +443,25 @@ pub struct NativeCopResponse<S: ?Sized> {
     kv_client_stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
 }
 
+/// State needed to apply one physical RPC's answer to its logical task.
+struct CopSendAttempt {
+    logical_task_id: u64,
+    attempt_id: u64,
+    context: tidb_proto::KvrpcContext,
+    region: (u64, u64, u64),
+    backoffer: CopBackoffer,
+    stats: Arc<tikv_client::RegionRequestRuntimeStats>,
+    timeout: Duration,
+}
+
+struct InitialReply {
+    attempt: CopSendAttempt,
+    sent: Result<NativeCopSend, tikv_client::Error>,
+    elapsed: Duration,
+}
+
 impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
-    fn fail(&mut self, message: String) -> Result<Option<QueryResultSubset>, QueryResponseError> {
+    fn fail<T>(&mut self, message: String) -> Result<T, QueryResponseError> {
         self.closed = true;
         Err(QueryResponseError::Source(message))
     }
@@ -468,46 +491,46 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     }
 
     fn backoffer(&mut self, logical_task_id: u64) -> CopBackoffer {
+        if let Some(existing) = self.backoffers.get(&logical_task_id) {
+            return Arc::clone(existing);
+        }
         let interceptor = self.rpc_interceptor.handle().cloned();
         let trace_parent = self.trace_parent.clone();
-        let statement_ctx = self.kv_context.trace_context();
+        let statement_ctx = self.statement_trace_ctx.clone();
         let variables = self.variables.clone();
-        Arc::clone(self.backoffers.entry(logical_task_id).or_insert_with(|| {
-            // Go `distsql.WithSQLKvExecCounterInterceptor` on the request's
-            // ctx: TopSQL's counter sees every RPC the task's sends issue,
-            // the sender's retries and lock resolution included.
-            // The statement ctx's own interceptor runs first, as Go's
-            // `WithSQLKvExecCounterInterceptor` chains onto the ctx's.
-            let mut interceptors = statement_ctx
-                .as_ref()
-                .and_then(tikv_client::get_rpc_interceptor_from_ctx)
-                .unwrap_or_default();
-            if let Some(interceptor) = interceptor {
-                interceptors.link(interceptor);
+        let mut interceptors = statement_ctx
+            .as_ref()
+            .and_then(tikv_client::get_rpc_interceptor_from_ctx)
+            .unwrap_or_default();
+        if let Some(interceptor) = interceptor {
+            interceptors.link(interceptor);
+        }
+        // Go `backoff.NewBackofferWithVars(ctx, ...)` on the worker's
+        // ctx: the backoffer's `bo.ctx` is `distsql.Select`'s span and
+        // the statement ctx, whose `ExecDetails` its sleeps charge and
+        // whose `TxnStartKey` its `retry later` lines report.
+        let backoffer = tidb_kv::rpc::trace::build_in_ctx(trace_parent, statement_ctx, || {
+            let bo = crate::cop_client::new_backoffer_with_vars(
+                crate::cop_client::COP_NEXT_MAX_BACKOFF,
+                variables,
+            );
+            if interceptors.is_empty() {
+                bo
+            } else {
+                bo.with_rpc_interceptor(interceptors)
             }
-            // Go `backoff.NewBackofferWithVars(ctx, ...)` on the worker's
-            // ctx: the backoffer's `bo.ctx` is `distsql.Select`'s span and
-            // the statement ctx, whose `ExecDetails` its sleeps charge and
-            // whose `TxnStartKey` its `retry later` lines report.
-            let backoffer =
-                tidb_kv::rpc::trace::build_in_ctx(trace_parent, statement_ctx, || {
-                    crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, variables)
-                    .with_rpc_interceptor(interceptors)
-                });
-            Arc::new(tokio::sync::Mutex::new(backoffer))
-        }))
+        });
+        let bo = Arc::new(tokio::sync::Mutex::new(backoffer));
+        self.backoffers.insert(logical_task_id, Arc::clone(&bo));
+        bo
     }
 
-    /// Go `copIteratorWorker.handleTaskOnce` for the task's active attempt.
-    fn dispatch(&mut self, logical_task_id: u64, attempt_id: u64) -> Result<(), NativeCopError> {
-        // The worker runs the task with `distsql.Select`'s ctx, whichever
-        // thread it is on: the store calls below report their client spans
-        // under that span (or the backoffer's ctx) and bring back execution
-        // details.
-        let _ctx = self
-            .trace_parent
-            .clone()
-            .map(|span| tidb_tracing::with_thread_span(Some(span)));
+    /// Build the physical request for the active logical attempt.
+    fn prepare_send(
+        &mut self,
+        logical_task_id: u64,
+        attempt_id: u64,
+    ) -> Result<(CopSendAttempt, tikv_client::proto::coprocessor::Request), NativeCopError> {
         self.check_active()?;
         let prepared = self.runtime.activate_attempt(attempt_id)?;
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/handleTaskOnceError").is_some_and(|value| value.bool()) {
@@ -562,16 +585,35 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             self.kv_client_stats
                 .get_or_insert_with(|| Arc::new(tikv_client::RegionRequestRuntimeStats::new())),
         );
-        let send_started = std::time::Instant::now();
-        let sent = self.store.send_prepared(
-            &backoffer,
-            prepared.request(),
-            &context,
+        let mut wire = prepared.request().to_proto();
+        wire.context = Some(context.clone());
+        let attempt = CopSendAttempt {
+            logical_task_id,
+            attempt_id,
+            context,
             region,
-            timeout.min(tidb_kv::rpc::time_until_deadline(&self.call)),
-            &self.kv_context,
-            Some(Arc::clone(&req_stats)),
-        );
+            backoffer,
+            stats: req_stats,
+            timeout: timeout.min(tidb_kv::rpc::time_until_deadline(&self.call)),
+        };
+        Ok((attempt, wire))
+    }
+
+    fn accept_send(
+        &mut self,
+        attempt: CopSendAttempt,
+        sent: Result<NativeCopSend, tikv_client::Error>,
+        cost_time: Duration,
+    ) -> Result<(), NativeCopError> {
+        let CopSendAttempt {
+            logical_task_id,
+            attempt_id,
+            context,
+            region,
+            backoffer,
+            stats: req_stats,
+            timeout: _,
+        } = attempt;
         // Go `err = worker.req.RunawayChecker.CheckThresholds(nil, 0, err)`.
         let sent = match (sent, &self.metadata.runaway_checker) {
             (Err(error), Some(checker)) => match checker.check_thresholds(None, 0, Some(&error.to_string())) {
@@ -580,7 +622,6 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             },
             (sent, _) => sent?,
         };
-        let cost_time = send_started.elapsed();
         let mut lock_hints = RequestLockHints {
             resolved: context.resolved_locks.clone(),
             committed: context.committed_locks.clone(),
@@ -593,7 +634,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 // (Go `handleBatchRemainsOnErr` with an empty response).
                 let remains = self.runtime.accept_batch_responses(
                     attempt_id,
-                    &tidb_proto::CoprocessorResponse::default(),
+                    &mut tidb_proto::CoprocessorResponse::default(),
                     "",
                 )?;
                 self.rebuild_after_region_error(logical_task_id, attempt_id, &backoffer, error)?;
@@ -606,7 +647,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 );
             }
         };
-        let response = classify_tikv_unary_response(response);
+        let mut response = classify_tikv_unary_response(response);
         // Go `copStats.ScanDetail.ProcessedKeys` of this response.
         let processed_keys = response
             .response_ref()
@@ -618,7 +659,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         // children are served, or remain, whatever the parent's own outcome.
         let remains =
             self.runtime
-                .accept_batch_responses(attempt_id, response.response_ref(), &address)?;
+                .accept_batch_responses(attempt_id, response.response_mut(), &address)?;
         self.handle_parent_response(
             logical_task_id,
             attempt_id,
@@ -1001,15 +1042,19 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     }
 }
 
-impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
-    fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
+type NextCopStep = std::ops::ControlFlow<Option<QueryResultSubset>, (u64, u64)>;
+
+impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
+    /// Deliver a buffered result or identify the attempt that must run next.
+    fn next_step(&mut self) -> Result<NextCopStep, QueryResponseError> {
+        use std::ops::ControlFlow;
         loop {
             if self.closed {
-                return Ok(None);
+                return Ok(ControlFlow::Break(None));
             }
             let Some(&logical_task_id) = self.logical_order.get(self.logical_index) else {
                 self.closed = true;
-                return Ok(None);
+                return Ok(ControlFlow::Break(None));
             };
             let event = self.runtime.next_response(logical_task_id).map(|(event, charge)| {
                 self.response_charge += charge;
@@ -1018,20 +1063,20 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
             match event {
                 Some(ResponseChannelEvent::Result(data)) => {
                     self.check_visibility()?;
-                    return Ok(Some(QueryResultSubset {
+                    return Ok(ControlFlow::Break(Some(QueryResultSubset {
                         data,
                         runtime: None,
-                    }));
+                    })));
                 }
                 Some(ResponseChannelEvent::ResultWithRuntime {
                     result,
                     runtime_stats,
                 }) => {
                     self.check_visibility()?;
-                    return Ok(Some(QueryResultSubset {
+                    return Ok(ControlFlow::Break(Some(QueryResultSubset {
                         data: result,
                         runtime: Some(runtime_stats),
-                    }));
+                    })));
                 }
                 Some(ResponseChannelEvent::Closed) => {
                     self.active_attempts.remove(&logical_task_id);
@@ -1048,12 +1093,86 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
             let Some(&attempt_id) = self.active_attempts.get(&logical_task_id) else {
                 return self.fail("open logical task has no active attempt".to_owned());
             };
-            if let Err(error) = self.dispatch(logical_task_id, attempt_id) {
-                self.closed = true;
-                if self.cancellation.is_cancelled() {
-                    return Err(QueryResponseError::Cancelled);
+            if let Some(reply) = self.initial_replies.as_mut().and_then(|replies| {
+                let pos = replies.iter().position(|(id, _)| *id == attempt_id)?;
+                Some(replies.swap_remove(pos).1)
+            }) {
+                let reply = reply.map_err(|error| self.send_error(error))?;
+                self.accept_send(reply.attempt, reply.sent, reply.elapsed)
+                    .map_err(|error| self.send_error(error))?;
+                continue;
+            }
+            return Ok(ControlFlow::Continue((logical_task_id, attempt_id)));
+        }
+    }
+
+    fn send_error(&mut self, error: NativeCopError) -> QueryResponseError {
+        self.closed = true;
+        if self.cancellation.is_cancelled() {
+            QueryResponseError::Cancelled
+        } else {
+            error.into()
+        }
+    }
+
+    fn dispatch(&mut self, logical: u64, id: u64) -> Result<(), NativeCopError> {
+        let _ctx = self
+            .trace_parent
+            .clone()
+            .map(|span| tidb_tracing::with_thread_span(Some(span)));
+        let (attempt, wire) = self.prepare_send(logical, id)?;
+        let started = std::time::Instant::now();
+        let sent = self.store.send(
+            &attempt.backoffer,
+            wire,
+            attempt.region,
+            attempt.timeout,
+            &self.kv_context,
+            Some(Arc::clone(&attempt.stats)),
+        );
+        self.accept_send(attempt, sent, started.elapsed())
+    }
+
+    async fn dispatch_on_worker(&mut self, logical: u64, id: u64) -> Result<(), NativeCopError> {
+        use std::future::Future;
+        let span = self.trace_parent.clone();
+        let mut send = std::pin::pin!(async {
+            let (attempt, wire) = self.prepare_send(logical, id)?;
+            let started = std::time::Instant::now();
+            let sent = self
+                .store
+                .send_async(
+                    &attempt.backoffer,
+                    wire,
+                    attempt.region,
+                    attempt.timeout,
+                    &self.kv_context,
+                    Some(Arc::clone(&attempt.stats)),
+                )
+                .await;
+            self.accept_send(attempt, sent, started.elapsed())
+        });
+        // A worker can resume on another thread. Restore the calling
+        // thread's span on every return to the scheduler, including Pending.
+        std::future::poll_fn(|cx| {
+            let _ctx = span
+                .clone()
+                .map(|span| tidb_tracing::with_thread_span(Some(span)));
+            send.as_mut().poll(cx)
+        })
+        .await
+    }
+}
+
+impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
+    fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
+        loop {
+            match self.next_step()? {
+                std::ops::ControlFlow::Break(row) => return Ok(row),
+                std::ops::ControlFlow::Continue((logical, id)) => {
+                    self.dispatch(logical, id)
+                        .map_err(|error| self.send_error(error))?;
                 }
-                return Err(error.into());
             }
         }
     }
@@ -1141,8 +1260,75 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
         self.logical_order.len()
     }
 
-    fn has_remaining_work(&self) -> bool {
-        !self.closed && self.logical_index < self.logical_order.len()
+    fn prefetch_on_connection(&mut self) -> Result<bool, QueryResponseError> {
+        let call = self.call.clone();
+        let store = Arc::clone(&self.store);
+        let trace_parent = self.trace_parent.clone();
+        let _ctx = trace_parent.map(|span| tidb_tracing::with_thread_span(Some(span)));
+        let result = store.try_connection_reads(
+            &call,
+            Box::pin(async {
+                let mut ready = Vec::with_capacity(self.active_attempts.len());
+                for index in 0..self.logical_order.len() {
+                    let logical = self.logical_order[index];
+                    if let Some(&id) = self.active_attempts.get(&logical) {
+                        ready.push((id, self.prepare_send(logical, id)));
+                    }
+                }
+                                let store = self.store.as_ref();
+                let context = &self.kv_context;
+                let sends = ready.into_iter().map(|(id, ready)| async move {
+                    let reply = match ready {
+                        Ok((attempt, wire)) => {
+                            let started = std::time::Instant::now();
+                            let sent = store
+                                .send_async(
+                                    &attempt.backoffer,
+                                    wire,
+                                    attempt.region,
+                                    attempt.timeout,
+                                    context,
+                                    Some(Arc::clone(&attempt.stats)),
+                                )
+                                .await;
+                            let elapsed = started.elapsed();
+                            Ok(InitialReply {
+                                attempt,
+                                sent,
+                                elapsed,
+                            })
+                        }
+                        Err(error) => Err(error),
+                    };
+                    (id, reply)
+                });
+                self.initial_replies = Some(futures::future::join_all(sends).await);
+            }),
+        );
+        match result {
+            Some(finished) => finished
+                .map(|()| true)
+                .map_err(super::cop_iterator::completion_error),
+            None => Ok(false),
+        }
+    }
+
+    fn needs_task_worker(&self) -> bool {
+        // Go copIterator.Next drains buffered batch responses on the reader
+        // and starts a worker only if another task still needs an RPC.
+        !self.closed
+            && !self.active_attempts.is_empty()
+            && self
+                .logical_order
+                .get(self.logical_index)
+                .is_some_and(|id| {
+                    !self.runtime.has_queued_response(*id)
+                        && !self.active_attempts.get(id).is_some_and(|attempt| {
+                            self.initial_replies
+                                .as_ref()
+                                .is_some_and(|replies| replies.iter().any(|(id, _)| id == attempt))
+                        })
+                })
     }
 
     fn call(&self) -> tidb_gocontext::Context {
@@ -1159,6 +1345,19 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
 }
 
 impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for NativeCopResponse<S> {
+    async fn next_on_worker(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
+        loop {
+            match self.next_step()? {
+                std::ops::ControlFlow::Break(row) => return Ok(row),
+                std::ops::ControlFlow::Continue((logical, id)) => {
+                    self.dispatch_on_worker(logical, id)
+                        .await
+                        .map_err(|error| self.send_error(error))?;
+                }
+            }
+        }
+    }
+
     fn keep_order(&self) -> bool {
         self.metadata.keep_order
     }
@@ -1190,6 +1389,11 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
         if self.logical_order.is_empty() {
             return Vec::new();
         }
+        // A fallback inherits already-fetched replies and the live cursor.
+        // Splitting here would lose the replies or replay retired Regions.
+        if self.initial_replies.is_some() {
+            return vec![self];
+        }
         self.runtime
             .take_tasks()
             .into_iter()
@@ -1202,6 +1406,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
                 cancellation: Arc::clone(&self.cancellation),
                 call: self.call.clone(),
                 rpc_interceptor: self.rpc_interceptor.clone(),
+                statement_trace_ctx: self.statement_trace_ctx.clone(),
                 kv_context: self.kv_context.clone(),
                 variables: self.variables.clone(),
                 timeout: self.timeout,
@@ -1216,6 +1421,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
                     .into_iter()
                     .collect(),
                 logical_index: 0,
+                initial_replies: None,
                 closed: false,
                 backoffers: BTreeMap::new(),
                 exceeds_bound: self
@@ -1525,6 +1731,7 @@ mod lock_hint_tests {
             cancellation,
             call,
             rpc_interceptor: Default::default(),
+            statement_trace_ctx: None,
             kv_context: tidb_kv::StatementKvContext::default(),
             variables: None,
             timeout: Duration::from_secs(60),
@@ -1540,6 +1747,7 @@ mod lock_hint_tests {
             snapshot_locks: Arc::new(std::sync::Mutex::new(locks)),
             build_task_elapsed: Duration::ZERO,
             kv_client_stats: None,
+            initial_replies: None,
         }
     }
 

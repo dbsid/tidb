@@ -25,7 +25,8 @@
 //! per-region fragments.
 
 use std::any::Any;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -42,24 +43,41 @@ pub(crate) struct ScanPage {
     pub(crate) pairs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
+struct CallEntry {
+    call: tidb_gocontext::Context,
+    has_deadline: bool,
+    inner_interceptor: Option<tikv_client::RpcInterceptorHandle>,
+}
+
+#[derive(Default)]
+struct CallSlotInner {
+    call: RwLock<Option<CallEntry>>,
+    pages: Mutex<Option<Vec<ScanPage>>>,
+    capturing_pages: AtomicBool,
+}
+
 /// The transaction's current call and scan-page capture, shared with its
 /// interceptor.
 #[derive(Clone, Default)]
-pub(crate) struct CallSlot {
-    call: Arc<Mutex<Option<tidb_gocontext::Context>>>,
-    pages: Arc<Mutex<Option<Vec<ScanPage>>>>,
-}
+pub(crate) struct CallSlot(Arc<CallSlotInner>);
 
 impl CallSlot {
     /// Binds the RPCs that follow to `call`.
     pub(crate) fn set(&self, call: &tidb_gocontext::Context) {
-        *self.call.lock().unwrap_or_else(PoisonError::into_inner) = Some(call.clone());
+        let has_deadline = call.deadline().is_some();
+        let inner_interceptor = tidb_kv::rpc::get_rpc_interceptor_from_ctx(call);
+        *self.0.call.write().unwrap_or_else(PoisonError::into_inner) = Some(CallEntry {
+            call: call.clone(),
+            has_deadline,
+            inner_interceptor,
+        });
     }
 
     /// Starts (`true`) or stops recording scan pages, returning what was
     /// recorded.
     pub(crate) fn capture_scan_pages(&self, capture: bool) -> Vec<ScanPage> {
-        let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        self.0.capturing_pages.store(capture, Ordering::Release);
+        let mut pages = self.0.pages.lock().unwrap_or_else(PoisonError::into_inner);
         let recorded = pages.take().unwrap_or_default();
         if capture {
             *pages = Some(Vec::new());
@@ -81,7 +99,10 @@ fn deadline_exceeded() -> tikv_client::Error {
 
 impl CallInterceptor {
     fn record_page(&self, request: &dyn Request, result: &RpcDispatchResult) {
-        let mut pages = self.0.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.0 .0.capturing_pages.load(Ordering::Acquire) {
+            return;
+        }
+        let mut pages = self.0 .0.pages.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(pages) = pages.as_mut() else {
             return;
         };
@@ -144,6 +165,24 @@ impl RpcInterceptor for CallInterceptor {
         "tidb-call-context"
     }
 
+    fn is_passthrough(&self) -> bool {
+        if self.0 .0.capturing_pages.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self.0 .0.call.read().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_ref() {
+            None => true,
+            Some(entry) => {
+                !entry.has_deadline
+                    && !entry.call.is_canceled()
+                    && entry
+                        .inner_interceptor
+                        .as_ref()
+                        .is_none_or(|interceptor| interceptor.is_passthrough())
+            }
+        }
+    }
+
     fn wrap<'a>(
         &'a self,
         target: &'a str,
@@ -151,15 +190,15 @@ impl RpcInterceptor for CallInterceptor {
         next: RpcNext<'a>,
     ) -> BoxFuture<'a, RpcDispatchResult> {
         Box::pin(async move {
-            let call = self
-                .0
-                .call
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
+            let call = {
+                let guard = self.0 .0.call.read().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .as_ref()
+                    .map(|entry| (entry.call.clone(), entry.inner_interceptor.clone()))
+            };
             let result = match call {
                 None => next().await,
-                Some(call) => {
+                Some((call, inner_interceptor)) => {
                     if call.err().is_some() {
                         return Err(tikv_client::Error::ContextCanceled);
                     }
@@ -167,28 +206,27 @@ impl RpcInterceptor for CallInterceptor {
                     if remaining.is_zero() {
                         return Err(deadline_exceeded());
                     }
-                    let timed = move |next: RpcNext<'a>| -> BoxFuture<'a, RpcDispatchResult> {
-                        Box::pin(async move {
-                            if remaining == Duration::MAX {
-                                next().await
-                            } else {
-                                tokio::time::timeout(remaining, next())
-                                    .await
-                                    .unwrap_or_else(|_| Err(deadline_exceeded()))
-                            }
-                        })
-                    };
                     // Go `txn.SetOption(kv.RPCInterceptor, ...)`: the
                     // statement's interceptor (TopSQL's KV execution
                     // counter) runs around the send.
-                    match tidb_kv::rpc::get_rpc_interceptor_from_ctx(&call) {
-                        None => timed(next).await,
+                    match inner_interceptor.filter(|interceptor| !interceptor.is_passthrough()) {
+                        None if remaining == Duration::MAX => next().await,
+                        None => tokio::time::timeout(remaining, next())
+                            .await
+                            .unwrap_or_else(|_| Err(deadline_exceeded())),
                         Some(interceptor) => {
-                            let send: RpcNext<'_> = Arc::new(move || {
-                                let future: BoxFuture<'_, RpcDispatchResult> =
-                                    timed(next.clone());
-                                future
-                            });
+                            let send: RpcNext<'_> = if remaining == Duration::MAX {
+                                Arc::new(move || next())
+                            } else {
+                                Arc::new(move || {
+                                    let next = next.clone();
+                                    Box::pin(async move {
+                                        tokio::time::timeout(remaining, next())
+                                            .await
+                                            .unwrap_or_else(|_| Err(deadline_exceeded()))
+                                    })
+                                })
+                            };
                             interceptor.wrap(target, request, send).await
                         }
                     }

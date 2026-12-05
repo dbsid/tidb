@@ -614,6 +614,35 @@ impl TimestampFuture for PdFuture {
 
 #[async_trait]
 impl ReadTimestampValidator for PdOracle {
+    fn validate_read_timestamp_sync(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        if !ENABLE_TS_VALIDATION.load(Ordering::Acquire) {
+            return Some(Ok(()));
+        }
+        if read_timestamp >= i64::MAX as u64 && read_timestamp < u64::MAX {
+            return Some(Err(Box::new(PdOracleError::InvalidReadTimestamp(
+                read_timestamp,
+            ))));
+        }
+        if read_timestamp == u64::MAX {
+            if is_stale_read {
+                return Some(Err(Box::new(super::LatestStaleReadError)));
+            }
+            return Some(Ok(()));
+        }
+        let scope = Self::scope(option);
+        let last = self.last_timestamp(scope)?;
+        if read_timestamp <= last.timestamp {
+            Some(Ok(()))
+        } else {
+            None
+        }
+    }
+
     async fn validate_read_timestamp(
         &self,
         read_timestamp: u64,
@@ -651,10 +680,11 @@ impl ReadTimestampValidator for PdOracle {
                     );
                 }
                 if read_timestamp > current {
-                    let skip_retry = fail::eval("validateReadTSRetryGetTS", |value| {
+                    let skip_retry = if crate::util::failpoints_enabled() {
+                        fail::eval("validateReadTSRetryGetTS", |value| {
                         value.as_deref() == Some("skip")
                     })
-                    .unwrap_or(false);
+                    .unwrap_or(false) } else { false };
                     if !retrying && !skip_retry {
                         retrying = true;
                         continue;
@@ -895,6 +925,15 @@ impl TimestampFuture for LocalFuture {
 
 #[async_trait]
 impl ReadTimestampValidator for LocalOracle {
+    fn validate_read_timestamp_sync(
+        &self,
+        _read_timestamp: u64,
+        _is_stale_read: bool,
+        _option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        Some(Ok(()))
+    }
+
     async fn validate_read_timestamp(
         &self,
         _read_timestamp: u64,

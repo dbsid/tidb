@@ -219,34 +219,54 @@ impl CopReadTaskResponse {
     /// `CopRuntimeStats`. `ExecDetailsV2` wins; a response with only the
     /// deprecated `ExecDetails` contributes its time detail and the write
     /// column family's scan counts.
+    /// Mutable access to the underlying coprocessor response.
+    pub fn response_mut(&mut self) -> &mut CoprocessorResponse {
+        &mut self.response
+    }
+
     #[must_use]
     pub fn collect_cop_runtime_stats(&self, callee_address: &str) -> tidb_kv::ResponseRuntimeStats {
-        let mut scan = tikv_client::util::ScanDetail::default();
-        let mut time = tikv_client::util::TimeDetail::default();
-        if let Some(details) = &self.response.exec_details_v2 {
-            if details.time_detail.is_some() || details.time_detail_v2.is_some() {
-                time.merge_from_pb(
-                    details.time_detail_v2.as_ref(),
-                    details.time_detail.as_ref(),
-                );
-            }
-            scan.merge_from_pb(details.scan_detail_v2.as_ref());
-        } else if let Some(details) = &self.response.exec_details {
-            time.merge_from_pb(None, details.time_detail.as_ref());
-            if let Some(write) = details.scan_detail.as_ref().and_then(|scan| scan.write) {
-                scan.processed_keys = write.processed;
-                scan.total_keys = write.total;
-            }
+        collect_cop_runtime_stats_from_details(
+            self.response.exec_details_v2.as_deref(),
+            self.response.exec_details.as_ref(),
+            self.response.is_cache_hit,
+            callee_address,
+        )
+    }
+}
+
+
+fn collect_cop_runtime_stats_from_details(
+    exec_details_v2: Option<&tidb_proto::kvrpcpb::ExecDetailsV2>,
+    exec_details: Option<&tidb_proto::kvrpcpb::ExecDetails>,
+    is_cache_hit: bool,
+    callee_address: &str,
+) -> tidb_kv::ResponseRuntimeStats {
+    let mut scan = tikv_client::util::ScanDetail::default();
+    let mut time = tikv_client::util::TimeDetail::default();
+    if let Some(details) = exec_details_v2 {
+        if details.time_detail.is_some() || details.time_detail_v2.is_some() {
+            time.merge_from_pb(
+                details.time_detail_v2.as_ref(),
+                details.time_detail.as_ref(),
+            );
         }
-        tidb_kv::ResponseRuntimeStats {
-            callee_address: callee_address.to_owned(),
-            scan_detail: Some(scan),
-            time_detail: time,
-            // Go `handleCopResponse`: `resp.detail.CoprCacheHit = true` for
-            // a hit the cache restores (an unrestorable one fails the task).
-            copr_cache_hit: self.response.is_cache_hit,
-            ..tidb_kv::ResponseRuntimeStats::default()
+        scan.merge_from_pb(details.scan_detail_v2.as_ref());
+    } else if let Some(details) = exec_details {
+        time.merge_from_pb(None, details.time_detail.as_ref());
+        if let Some(write) = details.scan_detail.as_ref().and_then(|scan| scan.write) {
+            scan.processed_keys = write.processed;
+            scan.total_keys = write.total;
         }
+    }
+    tidb_kv::ResponseRuntimeStats {
+        callee_address: callee_address.to_owned(),
+        scan_detail: Some(scan),
+        time_detail: time,
+        // Go `handleCopResponse`: `resp.detail.CoprCacheHit = true` for
+        // a hit the cache restores (an unrestorable one fails the task).
+        copr_cache_hit: is_cache_hit,
+        ..tidb_kv::ResponseRuntimeStats::default()
     }
 }
 
@@ -1102,7 +1122,7 @@ impl CopReadTaskRuntime {
     pub fn accept_batch_responses(
         &mut self,
         attempt_id: u64,
-        response: &CoprocessorResponse,
+        response: &mut CoprocessorResponse,
         callee_address: &str,
     ) -> Result<Vec<BatchedRemain>, CopReadTaskError> {
         let (prepared, logical_task_index) = {
@@ -1122,11 +1142,11 @@ impl CopReadTaskRuntime {
         let batched = pending.len();
         let mut remains = Vec::new();
         let mut answered = Vec::new();
-        for batch in &response.batch_responses {
+        for batch in std::mem::take(&mut response.batch_responses) {
             let task = pending.remove(&batch.task_id).ok_or_else(|| {
                 CopReadTaskError::OtherError(format!("task id {} not found", batch.task_id))
             })?;
-            let region_error = batch.region_error.clone().or_else(|| {
+            let region_error = batch.region_error.or_else(|| {
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/batchCopRegionError")
                     .map(|_| Box::default())
             });
@@ -1137,24 +1157,19 @@ impl CopReadTaskRuntime {
                 });
                 continue;
             }
-            if let Some(lock) = &batch.locked {
+            if let Some(lock) = batch.locked {
                 remains.push(BatchedRemain {
                     task,
-                    cause: BatchedRemainCause::Locked(lock.clone()),
+                    cause: BatchedRemainCause::Locked(lock),
                 });
                 continue;
             }
             if !batch.other_error.is_empty() {
-                return Err(CopReadTaskError::OtherError(batch.other_error.clone()));
+                return Err(CopReadTaskError::OtherError(batch.other_error));
             }
-            let child = CoprocessorResponse {
-                data: batch.data.clone(),
-                exec_details_v2: batch.exec_details_v2.clone(),
-                ..CoprocessorResponse::default()
-            };
             // Go `copIterator.Next` counts every response's processed keys.
             if let Some(counter) = &self.metadata.max_keys_read_counter {
-                let processed = child
+                let processed = batch
                     .exec_details_v2
                     .as_ref()
                     .and_then(|details| details.scan_detail_v2.as_ref())
@@ -1166,8 +1181,13 @@ impl CopReadTaskRuntime {
                     return Err(CopReadTaskError::MaxKeysRead);
                 }
             }
-            let runtime = CopReadTaskResponse::success(child).collect_cop_runtime_stats(callee_address);
-            answered.push((batch.data.clone(), batch.exec_details_v2.clone(), runtime));
+            let runtime = collect_cop_runtime_stats_from_details(
+                batch.exec_details_v2.as_deref(),
+                None,
+                false,
+                callee_address,
+            );
+            answered.push((batch.data, batch.exec_details_v2, runtime));
         }
         remains.extend(pending.into_values().map(|task| BatchedRemain {
             task,
@@ -1266,6 +1286,13 @@ impl CopReadTaskRuntime {
             logical_task_ids,
             active_attempt_ids,
         })
+    }
+
+    /// Whether the reader can consume another result without sending a request.
+    pub(super) fn has_queued_response(&self, logical_task_id: u64) -> bool {
+        self.tasks
+            .iter()
+            .any(|task| task.task.task_id == logical_task_id && task.paging.queued_responses > 0)
     }
 
     /// Drains the next bounded response event for one logical task.

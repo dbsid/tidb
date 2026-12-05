@@ -193,7 +193,10 @@ impl Cli {
             // A new dispatcher could be created in the meantime.
             return Err((true, error.into(), Some(request)));
         };
-        if request.request_ctx.is_cancelled() {
+        if request
+            .request_cancelled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             // The caller cancelled: no retry.
             return Err((false, Error::ContextCanceled, Some(request)));
         }
@@ -201,12 +204,14 @@ impl Cli {
             // Closed for a service-mode switch: retryable.
             return Err((true, Error::ContextCanceled, Some(request)));
         }
-        let request_ctx = request.request_ctx.clone();
+        let request_cancelled = Arc::clone(&request.request_cancelled);
         if let Err(request) = dispatcher.push(request).await {
             return Err((true, Error::ContextCanceled, Some(request)));
         }
         // The request may have reached a closed dispatcher; never retry then.
-        if request_ctx.is_cancelled() || self.core.ctx.is_cancelled() {
+        if request_cancelled.load(std::sync::atomic::Ordering::Acquire)
+            || self.core.ctx.is_cancelled()
+        {
             return Err((false, Error::ContextCanceled, None));
         }
         Ok(())
@@ -295,7 +300,7 @@ where
     })
     .await;
     match dispatched {
-        Some((client, _)) => future.wait(client.ctx()).await,
+        Some((client, _)) => future.wait_dispatched(client.ctx()).await,
         None => Err(errs::client_get_tso("tso client is nil").into()),
     }
 }

@@ -889,7 +889,7 @@ impl Session {
 
         self.statement_kv_context
             .publish(tidb_kv::StatementKvContext {
-                caller_context: Some(tikv_client::trace::current_trace_context()),
+                caller_context: tikv_client::trace::current_active_trace_context(),
                 session_id: self.vars.connection_id,
                 killed: Some(Arc::clone(&self.sql_killer().signal)),
                 lock_expired: self.txn_lock_expire(),

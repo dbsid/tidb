@@ -139,8 +139,13 @@ impl SnapshotCache {
     }
 
     fn update_point_with_limit(&mut self, key: Key, value: Option<ValueEntry>, limit: i64) {
-        self.insert(key.clone(), value);
-        self.evict_unneeded(|cached| *cached == key, limit);
+        let entry_size = snapshot_cache_entry_size(&key, &value);
+        if self.cached_size + entry_size < limit {
+            self.insert(key, value);
+        } else {
+            self.insert(key.clone(), value);
+            self.evict_unneeded(|cached| *cached == key, limit);
+        }
     }
 
     fn insert(&mut self, key: Key, value: Option<ValueEntry>) {
@@ -285,41 +290,488 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             )
         };
         let read = async move {
-            let _timer = crate::stats::snapshot_command_timer("get", internal);
-            let (cached, point_get) = {
-                let mu = self.read_mu();
-                (mu.cache.get(&key, return_commit_ts), self.point_get(&mu))
-            };
-            if let Some(entry) = cached {
-                return Ok(entry);
+            let mut key = key;
+            if let Some(fast_result) = self
+                .try_fast_leader_get(&mut key, return_commit_ts, internal)
+                .await
+            {
+                return fast_result;
             }
-            let cache_read = point_get.timestamp.version() != u64::MAX;
-            // client-go `KVSnapshot.get` opens its span and discards the
-            // derived ctx.
-            let entry = crate::trace::detached_client_span(
-                "tikvSnapshot.get",
-                point_get.run_entry(key.clone(), return_commit_ts),
-            )
-            .await?;
-            // `UpdateSnapshotCache` before the ReturnCommitTS check: a read at
-            // `MaxUint64` reads the latest data and is not cached.
-            if cache_read {
-                self.write_mu().cache.update_point(key.clone(), entry.clone());
-            }
-            crate::transaction::transaction::ensure_snapshot_commit_ts(
-                return_commit_ts,
-                entry.as_ref(),
-            )?;
-            Ok(entry.map(|mut entry| {
-                if !return_commit_ts {
-                    entry.commit_ts = 0;
+            Box::pin(async move {
+                let _timer = crate::stats::snapshot_command_timer("get", internal);
+                let (cached, point_get) = {
+                    let mu = self.read_mu();
+                    if let Some(entry) = mu.cache.get(&key, return_commit_ts) {
+                        (Some(entry), None)
+                    } else {
+                        (None, Some(self.point_get(&mu)))
+                    }
+                };
+                if let Some(entry) = cached {
+                    return Ok(entry);
                 }
-                entry
-            }))
+                let point_get = point_get.expect("cache miss always constructs point_get");
+                let cache_read = point_get.timestamp.version() != u64::MAX;
+                // client-go `KVSnapshot.get` opens its span and discards the
+                // derived ctx.
+                let entry = crate::trace::detached_client_span(
+                    "tikvSnapshot.get",
+                    point_get.run_entry(key.clone(), return_commit_ts),
+                )
+                .await?;
+                // `UpdateSnapshotCache` before the ReturnCommitTS check: a read at
+                // `MaxUint64` reads the latest data and is not cached.
+                if cache_read {
+                    self.write_mu().cache.update_point(key.clone(), entry.clone());
+                }
+                crate::transaction::transaction::ensure_snapshot_commit_ts(
+                    return_commit_ts,
+                    entry.as_ref(),
+                )?;
+                Ok(entry.map(|mut entry| {
+                    if !return_commit_ts {
+                        entry.commit_ts = 0;
+                    }
+                    entry
+                }))
+            })
+            .await
         };
         match trace {
-            Some(statement) => crate::trace::with_trace_context(statement, Box::pin(read)).await,
+            Some(statement) => crate::trace::with_trace_context(statement, read).await,
             None => read.await,
+        }
+    }
+
+    /// Direct single-key leader-hit fast path matching client-go `KVSnapshot.get`:
+    /// bypasses the generic multi-region `PlanBuilder`/`RetryableMultiRegion`/`ResolveLock`/`Dispatch`
+    /// wrapper stack when the region and store are cached, healthy, and leader-read,
+    /// falling back seamlessly to `PointGet::run_entry` on any cache miss, region error,
+    /// lock error, RPC error, stale/replica read, failpoint, or non-default condition.
+    async fn try_fast_leader_get(
+        &self,
+        key: &mut Key,
+        return_commit_ts: bool,
+        internal: bool,
+    ) -> Option<Result<Option<ValueEntry>>> {
+        use crate::store::{KvClient as _, Request as _};
+        if self.keyspace != Keyspace::Disable
+            || crate::util::failpoints_enabled()
+            || crate::kv::STORE_LIMIT.load(std::sync::atomic::Ordering::Relaxed) > 0
+            || crate::trace::is_category_enabled(crate::trace::Category::KvRequest)
+            || crate::trace::client_spans_enabled()
+        {
+            return None;
+        }
+        let trace_context = crate::trace::current_trace_context();
+        let (
+            route,
+            mut request,
+            timeout,
+            version,
+            ru_details,
+            exec_details,
+            runtime_stats,
+            resource_control,
+            own_interceptor,
+            visibility_validator,
+            pending_ts_validation,
+        ) = {
+            let mu = self.read_mu();
+            if let Some(entry) = mu.cache.get(key, return_commit_ts) {
+                crate::stats::observe_snapshot_command("get", internal, Duration::ZERO);
+                return Some(Ok(entry));
+            }
+            if mu.replica_read_config.stale_read
+                || mu.replica_read_config.read_type != crate::ReplicaReadType::Leader
+                || !mu.replica_read_config.labels.is_empty()
+                || !mu.replica_read_config.stores.is_empty()
+                || !mu.read_lock_context.is_empty()
+            {
+                return None;
+            }
+            let busy_threshold_ms = if cfg!(feature = "nextgen") {
+                0
+            } else {
+                mu.replica_read_config.busy_threshold_ms
+            };
+            let version = mu.timestamp.version();
+            let pending_ts_validation = if let Some(validator) = &mu.read_timestamp_validator {
+                let option = crate::oracle::OracleOption {
+                    txn_scope: mu.read_replica_scope.clone(),
+                };
+                match validator.validate_read_timestamp_sync(version, false, &option) {
+                    Some(Ok(())) => None,
+                    Some(Err(err)) => return Some(Err(crate::Error::Oracle(err))),
+                    None => Some((Arc::clone(validator), option)),
+                }
+            } else {
+                None
+            };
+            let route = self
+                .rpc
+                .try_fast_leader_route_sync(key, busy_threshold_ms)?;
+            let timeout = mu
+                .read_timeout
+                .unwrap_or(crate::transaction::transaction::SNAPSHOT_READ_TIMEOUT_SHORT);
+            let duration_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            let resource_group_name = mu
+                .snapshot_resource_group_name
+                .as_deref()
+                .or(mu.resource_group_name.as_deref());
+            let mut context = kvrpcpb::Context {
+                region_id: route.region_ver_id.id,
+                region_epoch: Some(crate::proto::metapb::RegionEpoch {
+                    conf_ver: route.region_ver_id.conf_ver,
+                    version: route.region_ver_id.ver,
+                }),
+                peer: Some(route.leader_peer.clone()),
+                priority: mu.priority.into(),
+                not_fill_cache: mu.not_fill_cache,
+                isolation_level: mu.isolation_level.into(),
+                task_id: mu.task_id,
+                request_source: mu.request_source.context_value(),
+                max_execution_duration_ms: duration_ms,
+                busy_threshold_ms,
+                resource_control_context: resource_group_name
+                    .filter(|name| !name.is_empty())
+                    .map(|name| kvrpcpb::ResourceControlContext {
+                        resource_group_name: name.to_owned(),
+                        ..Default::default()
+                    }),
+                ..Default::default()
+            };
+            if let Some(trace_id) = trace_context.trace_id().filter(|id| !id.is_empty()) {
+                context.trace_id = trace_id.to_vec();
+            }
+            context.trace_control_flags = crate::trace::trace_control_flags(&trace_context).0;
+            let owned_key: Vec<u8> = std::mem::take(key).into();
+            let mut request = kvrpcpb::GetRequest {
+                key: owned_key,
+                version,
+                need_commit_ts: return_commit_ts,
+                context: Some(context),
+            };
+            let resource_group_tag =
+                crate::transaction::transaction::apply_snapshot_resource_group_tag(
+                    &mut request,
+                    mu.resource_group_tag.as_ref(),
+                    mu.transaction_resource_group_tagger.as_ref(),
+                    mu.resource_group_tagger.as_ref(),
+                    crate::transaction::transaction::SnapshotRequestType::Get,
+                );
+            if let Some(tag) = resource_group_tag {
+                if let Some(ctx) = request.context.as_mut() {
+                    ctx.resource_group_tag = tag;
+                }
+            }
+            (
+                route,
+                request,
+                timeout,
+                version,
+                mu.ru_details.clone(),
+                mu.exec_details.clone(),
+                mu.runtime_stats.clone(),
+                mu.resource_control.clone(),
+                mu.rpc_interceptor.clone(),
+                mu.visibility_validator.clone(),
+                pending_ts_validation,
+            )
+        };
+        if let Some((validator, option)) = pending_ts_validation {
+            if let Err(err) =
+                Box::pin(validator.validate_read_timestamp(version, false, &option)).await
+            {
+                crate::stats::observe_snapshot_command("get", internal, Duration::ZERO);
+                return Some(Err(crate::Error::Oracle(err)));
+            }
+        }
+
+        let effective_ru_details = ru_details
+            .as_ref()
+            .or_else(|| crate::util::ru_details_from_context(&trace_context));
+        let resource_control = resource_control.or_else(crate::resource_control::global_controller);
+        let selected_resource_control = resource_control.as_ref().and_then(|controller| {
+            crate::resource_control::select(
+                controller,
+                &request,
+                route.replica_number as i64,
+                route.access_location,
+                0,
+            )
+        });
+        let started_at = std::time::Instant::now();
+        let stats = crate::stats::tikv_stats_with_start("get", started_at);
+        if let Some(selected) = &selected_resource_control {
+            let wait_res = match selected
+                .controller
+                .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
+            {
+                Some(res) => res,
+                None => {
+                    Box::pin(
+                        selected
+                            .controller
+                            .on_request_wait(&selected.resource_group_name, selected.request),
+                    )
+                    .await
+                }
+            };
+            match wait_res {
+                Ok(result) => {
+                    if let Some(ru) = effective_ru_details {
+                        ru.update(&result.consumption, result.wait_duration);
+                    }
+                    request.set_resource_control_penalty(result.penalty);
+                    request.set_resource_control_priority_if_unset(result.priority);
+                }
+                Err(error) => {
+                    let elapsed = started_at.elapsed();
+                    crate::stats::observe_snapshot_command("get", internal, elapsed);
+                    return Some(stats.done_with_elapsed(Err::<Option<ValueEntry>, _>(error), elapsed));
+                }
+            }
+        }
+        let execution_details_trace_handler = crate::trace::current_execution_details_trace_handler();
+        let interceptor = match (
+            crate::interceptor::get_rpc_interceptor_from_ctx(&trace_context),
+            own_interceptor,
+        ) {
+            (Some(mut chain), Some(own)) => {
+                chain.link(Arc::new(own));
+                Some(chain)
+            }
+            (Some(chain), None) => Some(chain),
+            (None, own) => own,
+        };
+        let mut response: kvrpcpb::GetResponse = {
+            let raw_result = match interceptor.as_ref().filter(|chain| !chain.is_passthrough()) {
+                Some(interceptor) => {
+                    Box::pin(async {
+                        let next = Arc::new(|| {
+                            Box::pin(async {
+                                let dispatch = route.client.dispatch_with_timeout_and_forwarded_host(
+                                    &request,
+                                    Some(timeout),
+                                    "",
+                                );
+                                match execution_details_trace_handler.clone() {
+                                    Some(handler) => {
+                                        crate::trace::with_trace_exec_details(handler, dispatch)
+                                            .await
+                                    }
+                                    None => dispatch.await,
+                                }
+                            })
+                                as futures::future::BoxFuture<
+                                    '_,
+                                    crate::interceptor::RpcDispatchResult,
+                                >
+                        });
+                        interceptor
+                            .dispatch(&route.target_store.address, &request, next)
+                            .await
+                    })
+                    .await
+                }
+                None => {
+                    let dispatch = route.client.dispatch_with_timeout_and_forwarded_host(
+                        &request,
+                        Some(timeout),
+                        "",
+                    );
+                    match execution_details_trace_handler {
+                        Some(handler) => {
+                            Box::pin(crate::trace::with_trace_exec_details(handler, dispatch)).await
+                        }
+                        None => dispatch.await,
+                    }
+                }
+            };
+            match raw_result {
+                Ok(raw_response) => *raw_response
+                    .downcast()
+                    .expect("Downcast failed: GetRequest response type mismatch"),
+                Err(_) => {
+                    *key = Key::from(request.key);
+                    return None;
+                }
+            }
+        };
+        let elapsed = started_at.elapsed();
+        if response.region_error.is_some() || response.error.is_some() {
+            *key = Key::from(request.key);
+            return None;
+        }
+        if let Some(runtime_stats) = &runtime_stats {
+            runtime_stats.record_get_fast(elapsed, &response);
+        }
+        crate::transaction::snapshot_stats::observe_snapshot_get_sli(&response);
+        let effective_exec_details = crate::util::exec_details_from_context(&trace_context)
+            .cloned()
+            .or(exec_details);
+        if let Some(details) = &effective_exec_details {
+            details.add_wait_kv_response(elapsed);
+        }
+        let network_collector = crate::traffic::NetworkCollector {
+            stale_read: false,
+            access_location: route.access_location,
+            endpoint_type: crate::store::EndpointType::TiKv,
+            exec_details: effective_exec_details,
+            details: crate::traffic::current_network_traffic_details(),
+        };
+        let request_size = network_collector.on_request_with_size(
+            &request,
+            selected_resource_control
+                .as_ref()
+                .map(|selected| selected.request.request_size),
+        );
+        network_collector.on_response(&request, &response, request_size);
+        if let Some(selected) = selected_resource_control {
+            let response_info =
+                crate::resource_control::ResponseInfo::from_dispatch_response(&response);
+            match selected.controller.on_response_wait(
+                &selected.resource_group_name,
+                selected.request,
+                response_info,
+            ) {
+                Ok(settlement) => {
+                    if let Some(ru) = effective_ru_details {
+                        ru.update(&settlement.consumption, settlement.wait_duration);
+                    }
+                }
+                Err(error) => {
+                    let elapsed = started_at.elapsed();
+                    crate::stats::observe_snapshot_command("get", internal, elapsed);
+                    return Some(stats.done_with_elapsed(Err::<Option<ValueEntry>, _>(error), elapsed));
+                }
+            }
+        }
+        route.health_status.record_client_side_latency(elapsed);
+        let _ = stats.done_with_elapsed(Ok(()), elapsed);
+        crate::stats::observe_snapshot_command("get", internal, elapsed);
+        if let Some(details) = response
+            .exec_details_v2
+            .as_deref_mut()
+            .filter(|_| !crate::resource_control::should_bypass(&request))
+        {
+            crate::config::update_tikv_ru_v2_from_exec_details_v2(
+                Some(details),
+                1,
+                0,
+                effective_ru_details.map(Arc::as_ref),
+            );
+        }
+        crate::stats::observe_snapshot_regions(internal, 1);
+        let entry = (!response.not_found && !response.value.is_empty())
+            .then(|| ValueEntry::new(response.value, response.commit_ts));
+        if version != u64::MAX {
+            self.write_mu()
+                .cache
+                .update_point(Key::from(request.key), entry.clone());
+        }
+        if let Some(validator) = visibility_validator {
+            if let Err(err) = validator.check_visibility(version).await {
+                return Some(Err(err));
+            }
+        }
+        if let Err(err) = crate::transaction::transaction::ensure_snapshot_commit_ts(
+            return_commit_ts,
+            entry.as_ref(),
+        ) {
+            return Some(Err(err));
+        }
+        Some(Ok(entry.map(|mut entry| {
+            if !return_commit_ts {
+                entry.commit_ts = 0;
+            }
+            entry
+        })))
+    }
+
+    /// Configures snapshot read options under a single write lock for one-shot
+    /// direct point reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_direct_read(
+        &self,
+        replica_read: crate::ReplicaReadType,
+        stale_read: bool,
+        isolation_level: kvrpcpb::IsolationLevel,
+        read_replica_scope: Option<&str>,
+        match_store_labels: Option<Vec<crate::proto::metapb::StoreLabel>>,
+        read_timeout: Option<Duration>,
+        session_resource_group: Option<&str>,
+        snapshot_resource_group: Option<&str>,
+        busy_threshold: Duration,
+        replica_read_adjuster: Option<ReplicaReadAdjuster>,
+        runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
+    ) {
+        let mut mu = self.write_mu();
+        mu.replica_read_config.read_type = replica_read;
+        mu.replica_read_config.stale_read = stale_read;
+        mu.isolation_level = isolation_level;
+        if let Some(scope) = read_replica_scope {
+            mu.read_replica_scope = scope.to_owned();
+        }
+        if let Some(labels) = match_store_labels {
+            mu.replica_read_config.labels = labels;
+        }
+        if let Some(timeout) = read_timeout {
+            mu.read_timeout = Some(timeout);
+        }
+        if let Some(name) = session_resource_group {
+            mu.resource_group_name = Some(name.to_owned());
+        }
+        if let Some(name) = snapshot_resource_group {
+            mu.snapshot_resource_group_name = Some(name.to_owned());
+        }
+        mu.replica_read_config.busy_threshold_ms = u32::try_from(busy_threshold.as_millis()).unwrap_or(u32::MAX);
+        if let Some(adjuster) = replica_read_adjuster {
+            mu.replica_read_adjuster = Some(adjuster);
+        }
+        mu.runtime_stats = runtime_stats;
+    }
+
+    /// Applies per-statement KV context handles under a single write lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_direct_kv_context(
+        &self,
+        caller_context: Option<crate::trace::TraceContext>,
+        ru_details: Option<Arc<crate::RuDetails>>,
+        exec_details: Option<Arc<crate::util::ExecDetails>>,
+        resource_group_tagger: Option<TransactionResourceGroupTagger>,
+        request_source_type: Option<String>,
+        resource_group_name: Option<String>,
+        read_timeout_override: Option<Duration>,
+        rpc_interceptor: Option<RpcInterceptorHandle>,
+    ) {
+        let mut mu = self.write_mu();
+        if let Some(caller) = caller_context {
+            mu.caller_context = Some(caller);
+        }
+        if let Some(ru) = ru_details {
+            mu.ru_details = Some(ru);
+        }
+        if let Some(exec) = exec_details {
+            mu.exec_details = Some(exec);
+        }
+        if let Some(tagger) = resource_group_tagger {
+            mu.transaction_resource_group_tagger = Some(tagger);
+        }
+        if let Some(source_type) = request_source_type {
+            mu.request_source.set_source_type(source_type);
+        }
+        if let Some(name) = resource_group_name {
+            mu.resource_group_name = Some(name);
+        }
+        if let Some(timeout) = read_timeout_override {
+            mu.read_timeout = Some(timeout);
+        }
+        if let Some(interceptor) = rpc_interceptor {
+            let mut chain = RpcInterceptorChain::default();
+            chain.link(interceptor);
+            mu.rpc_interceptor = Some(chain);
         }
     }
 
@@ -396,7 +848,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             let read = batch.run_entries(missing.clone(), return_commit_ts);
             let fetched = match trace {
                 Some(statement) => {
-                    crate::trace::with_trace_context(statement, Box::pin(read)).await?
+                    crate::trace::with_trace_context(statement, read).await?
                 }
                 None => read.await?,
             };
@@ -455,7 +907,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         };
         let read = scan.run(range, limit);
         match trace {
-            Some(statement) => crate::trace::with_trace_context(statement, Box::pin(read)).await,
+            Some(statement) => crate::trace::with_trace_context(statement, read).await,
             None => read.await,
         }
     }

@@ -68,7 +68,10 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
         F: std::future::Future<Output = Result<T>> + 'a,
     {
         let runtime = self.runtime.clone();
-        safe_block_on(&runtime, operation(&mut self.inner))
+        match crate::connection_thread::try_block_on(runtime.handle(), operation(&mut self.inner)) {
+            Ok(result) => result,
+            Err(future) => safe_block_on(&runtime, future),
+        }
     }
 
     /// Set the priority for subsequent read and write requests.
@@ -210,7 +213,14 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
     }
 
     /// Rollback the transaction.
+    pub fn try_rollback_sync(&mut self) -> Option<Result<()>> {
+        self.inner.try_rollback_sync()
+    }
+
     pub fn rollback(&mut self) -> Result<()> {
+        if let Some(result) = self.inner.try_rollback_sync() {
+            return result;
+        }
         safe_block_on(&self.runtime, self.inner.rollback())
     }
 
@@ -301,7 +311,26 @@ impl<PdC: PdClient> SyncUnionStore<PdC> {
     where
         F: std::future::Future<Output = Result<T>> + 'a,
     {
-        safe_block_on(&self.runtime, operation(&self.store))
+        match crate::connection_thread::try_block_on(self.runtime.handle(), operation(&self.store)) {
+            Ok(result) => result,
+            Err(future) => safe_block_on(&self.runtime, future),
+        }
+    }
+
+    /// Runs one point Get read on the calling SQL connection thread's reactor
+    /// when served under [`crate::connection_thread::serve`], falling back to
+    /// the shared store runtime otherwise.
+    pub fn block_on_point_get<'a, F, T>(
+        &'a self,
+        operation: impl FnOnce(&'a crate::UnionStore<PdC>) -> F,
+    ) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>> + 'a,
+    {
+        match crate::connection_thread::try_block_on(self.runtime.handle(), operation(&self.store)) {
+            Ok(result) => result,
+            Err(future) => safe_block_on(&self.runtime, future),
+        }
     }
 
     /// client-go `KVUnionStore.Get`.

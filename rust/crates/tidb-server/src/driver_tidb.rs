@@ -169,9 +169,7 @@ impl QuerySession for Session {
 
     /// The session's own `tidb_slow_log_threshold`, in milliseconds.
     fn slow_log_threshold(&self) -> Option<Duration> {
-        let raw = self.vars().get_system("tidb_slow_log_threshold").ok()?;
-        let millis: u64 = raw.parse().ok()?;
-        Some(Duration::from_millis(millis))
+        u64::try_from(self.vars().slow_log_threshold()).ok().map(Duration::from_millis)
     }
 
     fn set_connection_attributes(

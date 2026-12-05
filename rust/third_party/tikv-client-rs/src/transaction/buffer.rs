@@ -405,6 +405,14 @@ impl Buffer {
             .unwrap_or_default()
     }
 
+    /// Reads MemDB key flags directly from a logical key byte slice (valid when
+    /// `Keyspace::Disable` so logical key == physical key) without allocating a `Key`.
+    pub(crate) fn memdb_flags_slice(&self, logical_key: &[u8]) -> KeyFlags {
+        self.memdb
+            .get_flags_readonly(logical_key)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn presumes_key_not_exists(&self, key: &Key) -> bool {
         self.memdb_flags(key).has_presume_key_not_exists()
     }

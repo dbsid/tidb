@@ -87,6 +87,31 @@ pub trait NativeCopStore: Send + Sync + 'static {
         self.send(backoffer, request, region, timeout, kv_context, stats)
     }
 
+    /// Poll a small group of reads on its synchronous caller, using the connection
+    /// or store transport. Other stores leave scheduling to their existing task workers.
+    fn try_connection_reads(
+        &self,
+        _call: &tidb_gocontext::Context,
+        _reads: futures::future::BoxFuture<'_, ()>,
+    ) -> Option<Result<(), tidb_gocontext::CtxError>> {
+        None
+    }
+
+    /// Sends a concurrent worker's request, allowing it to yield while TiKV
+    /// answers. Synchronous store implementations use their existing sender.
+    #[allow(clippy::too_many_arguments)]
+    fn send_async<'a>(
+        &'a self,
+        backoffer: &'a CopBackoffer,
+        request: CoprocessorRequest,
+        region: (u64, u64, u64),
+        timeout: Duration,
+        kv_context: &'a tidb_kv::StatementKvContext,
+        stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
+    ) -> futures::future::BoxFuture<'a, Result<NativeCopSend, tikv_client::Error>> {
+        Box::pin(async move { self.send(backoffer, request, region, timeout, kv_context, stats) })
+    }
+
     /// Go `ResolveLocksWithOpts` for a read, from `handleLockErr`, under the
     /// same `bo` ctx as [`Self::send`].
     fn resolve_lock(
@@ -171,6 +196,44 @@ where
     }
 }
 
+async fn send_tikv<PdC: tikv_client::PdClient>(
+    store: &TikvStore<PdC>,
+    backoffer: &CopBackoffer,
+    request: CoprocessorRequest,
+    region: (u64, u64, u64),
+    timeout: Duration,
+    kv_context: &tidb_kv::StatementKvContext,
+    stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
+) -> Result<NativeCopSend, tikv_client::Error> {
+    let request = match store.store().keyspace() {
+        tikv_client::request::Keyspace::Enable { keyspace_id } => {
+            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?
+                .encode_owned_coprocessor_request(request)
+        }
+        _ => request,
+    };
+    let region = tikv_client::RegionVerId {
+        id: region.0,
+        conf_ver: region.1,
+        ver: region.2,
+    };
+    let send = store.store().send_req_ctx_with_stats(
+        Arc::clone(backoffer),
+        request,
+        &region,
+        timeout,
+        stats,
+    );
+    let sent = with_statement_kv_context(kv_context, send).await;
+    match sent {
+        Ok((response, address)) => Ok(NativeCopSend::Response(response, address)),
+        Err(tikv_client::Error::RegionError(error)) => {
+            Ok(NativeCopSend::RegionError(format!("{error:?}")))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn send_coprocessor_request<PdC: tikv_client::PdClient>(
     store: &TikvStore<PdC>,
     backoffer: &CopBackoffer,
@@ -185,10 +248,17 @@ fn send_coprocessor_request<PdC: tikv_client::PdClient>(
         conf_ver: region.1,
         ver: region.2,
     };
+    let is_dag = request.tp == tidb_kv::REQ_TYPE_DAG;
     let send = store
         .store()
         .send_req_ctx_with_stats(Arc::clone(backoffer), request, &region, timeout, stats);
-    match store.block_on(with_statement_kv_context(kv_context, send)) {
+    let send = with_statement_kv_context(kv_context, send);
+    let sent = if is_dag {
+        store.block_on_connection_read(send)
+    } else {
+        store.block_on(send)
+    };
+    match sent {
         Ok((response, address)) => Ok(NativeCopSend::Response(response, address)),
         Err(tikv_client::Error::RegionError(error)) => {
             Ok(NativeCopSend::RegionError(format!("{error:?}")))
@@ -207,27 +277,143 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
         kv_context: &tidb_kv::StatementKvContext,
     ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
-        self.block_on(with_statement_kv_context(kv_context, async {
-            let pd = self.store().pd_client();
-            let codec = match self.store().keyspace() {
-                tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
-                    tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?,
-                ),
-                _ => None,
+        let pd = self.store().pd_client();
+        let codec = match self.store().keyspace() {
+            tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
+                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?,
+            ),
+            _ => None,
+        };
+        let prefix = codec.as_ref().map(tikv_client::request::ApiV2Codec::prefix);
+        let prefix = prefix.as_ref().map(|prefix| prefix.as_slice());
+        let mut regions: Vec<tikv_client::RegionWithLeader> = Vec::new();
+        let mut current: Option<(Vec<u8>, Vec<u8>)> = None;
+
+        let push_located = |regions: &mut Vec<tikv_client::RegionWithLeader>,
+                            current: &mut Option<(Vec<u8>, Vec<u8>)>,
+                            mut region: tikv_client::RegionWithLeader,
+                            located_from: &[u8]|
+         -> Result<Vec<u8>, tikv_client::Error> {
+            let region_end = region.region.end_key.clone();
+            if region.region.start_key.as_slice() < located_from
+                && current.as_ref().is_some_and(|(_, current_end)| {
+                    region.region.start_key < *current_end
+                })
+            {
+                region.region.start_key.clear();
+                region.region.start_key.extend_from_slice(located_from);
+            }
+            *current = Some((region.region.start_key.clone(), region_end.clone()));
+            if regions.last().is_none_or(|last| last.region.id != region.region.id) {
+                if let Some(codec) = &codec {
+                    (region.region.start_key, region.region.end_key) =
+                        codec.decode_range(&region.region.start_key, &region.region.end_key)?;
+                    if let Some(buckets) = &mut region.buckets {
+                        let wire = tikv_client::request::ApiV1Codec::new(
+                            tikv_client::request::KeyMode::Txn,
+                        );
+                        let encoded = buckets
+                            .keys
+                            .iter()
+                            .map(|key| wire.encode_region_key(key))
+                            .collect::<Vec<_>>();
+                        buckets.keys = codec.decode_bucket_keys(&encoded)?;
+                    }
+                }
+                regions.push(region);
+            }
+            Ok(region_end)
+        };
+
+        let mut missed: Option<(tikv_client::Key, Cow<'a, [u8]>)> = None;
+        while let Some((start, end)) = ranges.next() {
+            if current.as_ref().is_some_and(|bounds| {
+                location_covers_logical_range(bounds, start, end, prefix)
+            }) {
+                continue;
+            }
+            let (mut next, end) = if let Some(codec) = &codec {
+                let (start, end) = codec.encode_range(start, end);
+                (Cow::Owned(start), Cow::Owned(end))
+            } else {
+                (Cow::Borrowed(start), Cow::Borrowed(end))
             };
-            let prefix = codec.as_ref().map(tikv_client::request::ApiV2Codec::prefix);
-            let prefix = prefix.as_ref().map(|prefix| prefix.as_slice());
-            let mut regions: Vec<tikv_client::RegionWithLeader> = Vec::new();
-            // The physical bounds of the location in use (Go's `loc`).
-            let mut current: Option<(Vec<u8>, Vec<u8>)> = None;
+            loop {
+                if let Some((_, current_end)) = current
+                    .as_ref()
+                    .filter(|(start, end)| location_contains(start, end, &next))
+                {
+                    if current_end.is_empty()
+                        || (!end.is_empty() && current_end.as_slice() >= end.as_ref())
+                    {
+                        break;
+                    }
+                    next = Cow::Owned(current_end.clone());
+                    continue;
+                }
+                let lookup_key = tikv_client::Key::from(next.into_owned());
+                if let Some(region) = pd.try_region_for_key_sync(&lookup_key) {
+                    let located_from: &[u8] = (&lookup_key).into();
+                    let region_end = push_located(&mut regions, &mut current, region, located_from)?;
+                    if region_end.is_empty()
+                        || (!end.is_empty() && region_end.as_slice() >= end.as_ref())
+                    {
+                        break;
+                    }
+                    next = Cow::Owned(region_end);
+                } else {
+                    missed = Some((lookup_key, end));
+                    break;
+                }
+            }
+            if missed.is_some() {
+                break;
+            }
+        }
+        let Some((first_lookup_key, first_end)) = missed else {
+            return Ok(regions);
+        };
+
+        self.block_on_connection_read(with_statement_kv_context(kv_context, async {
+            let mut region = pd.region_for_key(&first_lookup_key).await?;
+            let located_from: &[u8] = (&first_lookup_key).into();
+            let mut region_end = push_located(&mut regions, &mut current, region, located_from)?;
+            if !(region_end.is_empty()
+                || (!first_end.is_empty() && region_end.as_slice() >= first_end.as_ref()))
+            {
+                let mut next = Cow::Owned(region_end);
+                loop {
+                    if let Some((_, current_end)) = current
+                        .as_ref()
+                        .filter(|(start, end)| location_contains(start, end, &next))
+                    {
+                        if current_end.is_empty()
+                            || (!first_end.is_empty()
+                                && current_end.as_slice() >= first_end.as_ref())
+                        {
+                            break;
+                        }
+                        next = Cow::Owned(current_end.clone());
+                        continue;
+                    }
+                    let lookup_key = tikv_client::Key::from(next.into_owned());
+                    region = pd.region_for_key(&lookup_key).await?;
+                    let located_from: &[u8] = (&lookup_key).into();
+                    region_end = push_located(&mut regions, &mut current, region, located_from)?;
+                    if region_end.is_empty()
+                        || (!first_end.is_empty() && region_end.as_slice() >= first_end.as_ref())
+                    {
+                        break;
+                    }
+                    next = Cow::Owned(region_end);
+                }
+            }
             for (start, end) in ranges {
                 if current.as_ref().is_some_and(|bounds| {
                     location_covers_logical_range(bounds, start, end, prefix)
                 }) {
                     continue;
                 }
-                // Go `CodecPDClient`: TiDB sees logical boundaries, while
-                // the native client's region cache retains physical keys.
                 let (mut next, end) = if let Some(codec) = &codec {
                     let (start, end) = codec.encode_range(start, end);
                     (Cow::Owned(start), Cow::Owned(end))
@@ -235,11 +421,6 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
                     (Cow::Borrowed(start), Cow::Borrowed(end))
                 };
                 loop {
-                    // Go `SplitKeyRangesByLocations`: a key the current
-                    // location contains stays with it, and only a key past it
-                    // is located again. Two locations therefore never overlap,
-                    // however the region cache changed between two lookups (a
-                    // split of the table being read).
                     if let Some((_, current_end)) = current
                         .as_ref()
                         .filter(|(start, end)| location_contains(start, end, &next))
@@ -253,32 +434,12 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
                         continue;
                     }
                     let lookup_key = tikv_client::Key::from(next.into_owned());
-                    let mut region = pd.region_for_key(&lookup_key).await?;
+                    let region = pd.region_for_key(&lookup_key).await?;
                     let located_from: &[u8] = (&lookup_key).into();
-                    let region_end = region.region.end_key.clone();
-                    // A location refreshed since the previous one was read may
-                    // begin before that one ends; it is used from this key on.
-                    if region.region.start_key.as_slice() < located_from
-                        && current.as_ref().is_some_and(|(_, current_end)| {
-                            region.region.start_key < *current_end
-                        })
+                    let region_end = push_located(&mut regions, &mut current, region, located_from)?;
+                    if region_end.is_empty()
+                        || (!end.is_empty() && region_end.as_slice() >= end.as_ref())
                     {
-                        region.region.start_key.clear();
-                        region.region.start_key.extend_from_slice(located_from);
-                    }
-                    current = Some((region.region.start_key.clone(), region_end.clone()));
-                    if regions.last().is_none_or(|last| last.region.id != region.region.id) {
-                        if let Some(codec)=&codec {
-                            (region.region.start_key,region.region.end_key)=codec.decode_range(&region.region.start_key,&region.region.end_key)?;
-                            if let Some(buckets)=&mut region.buckets {
-                                let wire=tikv_client::request::ApiV1Codec::new(tikv_client::request::KeyMode::Txn);
-                                let encoded=buckets.keys.iter().map(|key|wire.encode_region_key(key)).collect::<Vec<_>>();
-                                buckets.keys=codec.decode_bucket_keys(&encoded)?;
-                            }
-                        }
-                        regions.push(region);
-                    }
-                    if region_end.is_empty() || (!end.is_empty() && region_end.as_slice() >= end.as_ref()) {
                         break;
                     }
                     next = Cow::Owned(region_end);
@@ -322,6 +483,55 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         let mut request = request.to_proto_for_keyspace(self.store().keyspace())?;
         request.context = Some(context.clone());
         send_coprocessor_request(self, backoffer, request, region, timeout, kv_context, stats)
+    }
+
+    fn try_connection_reads(
+        &self,
+        call: &tidb_gocontext::Context,
+        reads: futures::future::BoxFuture<'_, ()>,
+    ) -> Option<Result<(), tidb_gocontext::CtxError>> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return None;
+        }
+        if tikv_client::connection_thread::in_serve() {
+            let call_clone = call.clone();
+            let outcome = self.block_on_connection_read(async move {
+                if let Some(err) = call_clone.err() {
+                    return Err(err);
+                }
+                tokio::select! {
+                    biased;
+                    () = call_clone.done_async() => {
+                        Err(call_clone.err().unwrap_or(tidb_gocontext::CtxError::Canceled))
+                    }
+                    () = reads => Ok(()),
+                }
+            });
+            return Some(outcome);
+        }
+        let reads = tokio_util::context::TokioContext::new(reads, self.runtime().handle().clone());
+        Some(tidb_kv::rpc::wait_with_call(reads, call))
+    }
+
+    fn send_async<'a>(
+        &'a self,
+        backoffer: &'a CopBackoffer,
+        request: CoprocessorRequest,
+        region: (u64, u64, u64),
+        timeout: Duration,
+        kv_context: &'a tidb_kv::StatementKvContext,
+        stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
+    ) -> futures::future::BoxFuture<'a, Result<NativeCopSend, tikv_client::Error>> {
+        let send = send_tikv(self, backoffer, request, region, timeout, kv_context, stats);
+        let traced = tidb_kv::rpc::trace::with_span_ctx(tidb_tracing::current_span(), send);
+        if tikv_client::connection_thread::is_active() {
+            Box::pin(traced)
+        } else {
+            Box::pin(tokio_util::context::TokioContext::new(
+                traced,
+                self.runtime().handle().clone(),
+            ))
+        }
     }
 
     fn resolve_lock(

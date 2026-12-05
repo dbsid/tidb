@@ -104,7 +104,29 @@ pub struct SessionTransactionOptions {
 /// Go `kv.CommitHook`'s `func(info string, err error)`. Equal when they are
 /// the same hook.
 #[derive(Clone)]
-pub struct CommitHook(pub std::sync::Arc<dyn Fn(String, Option<String>) + Send + Sync>);
+pub struct CommitHook {
+    pub raw: Option<std::sync::Arc<dyn Fn(String, Option<String>) + Send + Sync>>,
+    pub info: Option<tikv_client::transaction::CommitInfoCallback>,
+}
+
+impl CommitHook {
+    /// Legacy string-based `kv.CommitHook`.
+    pub fn new(f: std::sync::Arc<dyn Fn(String, Option<String>) + Send + Sync>) -> Self {
+        Self {
+            raw: Some(f),
+            info: None,
+        }
+    }
+
+    /// Zero-allocation structured `kv.CommitHook` that defers JSON formatting
+    /// until `@@tidb_last_txn_info` is actually read.
+    pub fn from_info(f: tikv_client::transaction::CommitInfoCallback) -> Self {
+        Self {
+            raw: None,
+            info: Some(f),
+        }
+    }
+}
 
 impl std::fmt::Debug for CommitHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -114,7 +136,17 @@ impl std::fmt::Debug for CommitHook {
 
 impl PartialEq for CommitHook {
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
+        let raw_eq = match (&self.raw, &other.raw) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let info_eq = match (&self.info, &other.info) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        raw_eq && info_eq
     }
 }
 
@@ -191,7 +223,12 @@ impl SessionTransactionOptions {
             Some(tables) => transaction.set_kv_filter(std::sync::Arc::new(
                 TemporaryTableKVFilter { tables },
             )),
-            None => transaction.set_kv_filter(std::sync::Arc::new(TiDBKVFilter)),
+            None => {
+                static STATIC_TIDB_KV_FILTER: std::sync::LazyLock<
+                    std::sync::Arc<dyn tikv_client::KvFilter>,
+                > = std::sync::LazyLock::new(|| std::sync::Arc::new(TiDBKVFilter));
+                transaction.set_kv_filter(std::sync::Arc::clone(&STATIC_TIDB_KV_FILTER));
+            }
         }
         transaction.set_commit_protocol(self.commit_protocol);
         transaction.set_assertion_level(self.assertion_level);

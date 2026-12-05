@@ -91,7 +91,7 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
     // Go `kv.CommitHook`: client-go's `TxnInfo` names the protocol granted.
     let commit_info = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let slot = commit_info.clone();
-    transaction.set_commit_hook(tidb_store_driver_txn::session_commit_protocol::CommitHook(
+    transaction.set_commit_hook(tidb_store_driver_txn::session_commit_protocol::CommitHook::new(
         std::sync::Arc::new(move |info, _| *slot.lock().unwrap() = info),
     ));
 
@@ -172,7 +172,7 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
     // Go `kv.CommitHook`: client-go's `TxnInfo` names the protocol granted.
     let commit_info = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let slot = commit_info.clone();
-    transaction.set_commit_hook(tidb_store_driver_txn::session_commit_protocol::CommitHook(
+    transaction.set_commit_hook(tidb_store_driver_txn::session_commit_protocol::CommitHook::new(
         std::sync::Arc::new(move |info, _| *slot.lock().unwrap() = info),
     ));
     let labels = record_rpc_labels(&mut transaction);

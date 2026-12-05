@@ -136,6 +136,15 @@ impl<PdC: tikv_client::PdClient> tidb_resourcegroup_runaway::ResourceGroupsContr
             .map_err(|error| error.to_string())
     }
 
+    fn has_runaway_settings(&self, name: &str) -> Result<bool, String> {
+        if let Some(group) = self.controller.get_cached_resource_group(name) {
+            return Ok(group.runaway_settings.is_some());
+        }
+        Ok(self
+            .get_resource_group(name)?
+            .is_some_and(|group| group.runaway_settings.is_some()))
+    }
+
     fn get_config(&self) -> Arc<tikv_client::pd_resource_group::controller::RUConfig> {
         self.controller.get_config()
     }

@@ -1246,20 +1246,22 @@ fn serve_connection_work<F: QuerySessionFactory>(
             tikv_client::connection_thread::serve(run);
         });
     });
-    if let Err(error) = serve_mysql_connection_with_runtime(
-        stream,
-        peer_addr,
-        cancellation,
-        factory.as_ref(),
-        users.as_ref(),
-        tracker,
-        MysqlConnectionRuntime {
-            server_port: Some(connection.server_port),
-            max_allowed_packet: connection.max_allowed_packet,
-            tls: tls.as_ref(),
-            client_registration: Some(registration),
-        },
-    ) {
+    if let Err(error) = tikv_client::connection_thread::serve(|| {
+        serve_mysql_connection_with_runtime(
+            stream,
+            peer_addr,
+            cancellation,
+            factory.as_ref(),
+            users.as_ref(),
+            tracker,
+            MysqlConnectionRuntime {
+                server_port: Some(connection.server_port),
+                max_allowed_packet: connection.max_allowed_packet,
+                tls: tls.as_ref(),
+                client_registration: Some(registration),
+            },
+        )
+    }) {
         log_connection_error(&error, peer_addr);
     }
 }

@@ -51,8 +51,11 @@ impl Queue {
         }
     }
 
-    async fn receive(&self, cancellation: &Cancellation) -> Option<Deadline> {
-        let mut changed = self.changed.subscribe();
+    async fn receive(
+        &self,
+        cancellation: &Cancellation,
+        changed: &mut watch::Receiver<()>,
+    ) -> Option<Deadline> {
         loop {
             if cancellation.is_cancelled() {
                 return None;
@@ -106,7 +109,11 @@ impl Watcher {
         let source = source.into();
         let worker = tokio::spawn(async move {
             log::info!(source:% = source; "[pd] start the deadline watcher");
-            while let Some(deadline) = worker_queue.receive(&worker_cancellation).await {
+            let mut changed = worker_queue.changed.subscribe();
+            while let Some(deadline) = worker_queue.receive(&worker_cancellation, &mut changed).await {
+                if deadline.done.is_cancelled() {
+                    continue;
+                }
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline.at) => {
                         log::error!(source:% = source; "[pd] the deadline is reached");
@@ -149,7 +156,7 @@ impl Watcher {
             cancel: Box::new(cancel),
         });
         let queue = &self.inner.queue;
-        let mut changed = queue.changed.subscribe();
+        let mut changed: Option<tokio::sync::watch::Receiver<()>> = None;
         loop {
             if self.inner.cancellation.is_cancelled() || caller.is_cancelled() {
                 return None;
@@ -166,7 +173,11 @@ impl Watcher {
                     queue.changed.send_replace(());
                     return Some(DeadlineDone(done));
                 }
+                if changed.is_none() {
+                    changed = Some(queue.changed.subscribe());
+                }
             }
+            let changed = changed.as_mut().unwrap();
             tokio::select! {
                 _ = self.inner.cancellation.cancelled() => return None,
                 _ = caller.cancelled() => return None,

@@ -263,8 +263,14 @@ pub fn select_staged_value(buffer: &tikv_client::transaction::unionstore::MemDb,
 pub struct MutationBuffer {
     /// The binding (Go `LazyTxn`'s transaction, whose MemDB the writes go
     /// to): swapped whole when the buffer binds or its transaction ends, so
-    /// a staged write takes the MemDB's own lock alone.
-    state: Arc<arc_swap::ArcSwap<BufferState>>,
+    /// a staged write takes the MemDB's own lock alone. Uses a per-buffer
+    /// `RwLock` rather than `ArcSwap` so per-transaction resets do not walk
+    /// `arc_swap`'s process-wide thread debt list.
+    state: Arc<std::sync::RwLock<Arc<BufferState>>>,
+    /// Set once the current `BufferState` has been bound, staged into, or had
+    /// a footprint hook installed, so `reset()` on untouched read-only
+    /// statements avoids allocating or acquiring the write lock.
+    dirty: Arc<std::sync::atomic::AtomicBool>,
     /// Go `tikvTxn.idxNameCache`.
     idx_name_cache: TableInfoCache,
     /// Go `LazyTxn.inStmtBufCleanup`: the statement-buffer owner sets this
@@ -446,6 +452,7 @@ impl MutationBuffer {
     /// write a peer committed after the transaction started.
     pub fn lock_keys_optimistically(&self, keys: &[Vec<u8>]) {
         use tikv_client::kv::FlagsOp;
+        self.mark_dirty();
         self.state().memdb.write(|buffer| {
             for key in keys {
                 buffer.update_flags(
@@ -491,7 +498,7 @@ impl MutationBuffer {
         }
         let mut bound = BufferState::default();
         bound.memdb.bound = Some((owner, native));
-        self.state.store(Arc::new(bound));
+        self.store_state(Arc::new(bound), true);
     }
     /// The bound native transaction's start timestamp and MemDB, if any: a
     /// session that serves another owner's transaction (Go's DDL step
@@ -510,7 +517,7 @@ impl MutationBuffer {
     }
     /// Stages a nonempty SQL value.
     pub fn set(&self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
-        self.state().stage(key, Some(value))
+        { self.mark_dirty(); self.state().stage(key, Some(value)) }
     }
 
     /// Stages a batch of owned entries while holding the buffer lock once.
@@ -520,13 +527,13 @@ impl MutationBuffer {
     where
         I: IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_kv::AssertionOp)>,
     {
-        self.state().stage_batch(writes)
+        { self.mark_dirty(); self.state().stage_batch(writes) }
     }
 
     /// Stages a delete as a tombstone, so the read path stops seeing the
     /// snapshot's value for the key.
     pub fn delete(&self, key: Key) -> Result<(), StorageError> {
-        self.state().stage(key, None)
+        { self.mark_dirty(); self.state().stage(key, None) }
     }
     /// Returns the staged value or tombstone; a missing entry requires a snapshot read.
     pub fn get(&self, key: &Key) -> Option<Option<Vec<u8>>> {
@@ -534,7 +541,7 @@ impl MutationBuffer {
     }
     /// Go `MemBuffer.UpdateFlags`: flags for `key` with no write.
     pub fn update_flags(&self, key: &Key, flags: &[tikv_client::kv::FlagsOp]) {
-        self.state().memdb.update_flags(key.as_bytes(), flags);
+        { self.mark_dirty(); self.state().memdb.update_flags(key.as_bytes(), flags); }
     }
     /// Go `MemBuffer.SetWithFlags` / `DeleteWithFlags` (a `None` value is
     /// the tombstone) followed by the owner's `setAssertion`.
@@ -545,7 +552,7 @@ impl MutationBuffer {
         flags: &[tikv_client::kv::FlagsOp],
         assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
-        self.state().set_with_flags(key, value, flags, assertion)
+        { self.mark_dirty(); self.state().set_with_flags(key, value, flags, assertion) }
     }
     /// Go `tikvTxn.CacheTableInfo`: a table whose keys this transaction
     /// writes, to name a duplicate a deferred absence check finds.
@@ -621,7 +628,7 @@ impl MutationBuffer {
     /// Go `MemBuffer.Staging()` for one table write (`AddRecord` /
     /// `UpdateRecord`), nested inside the statement's checkpoint.
     pub fn staging(&self) -> usize {
-        self.state().memdb.staging()
+        { self.mark_dirty(); self.state().memdb.staging() }
     }
 
     /// Go `MemBuffer.Cleanup(h)` of [`Self::staging`].
@@ -636,7 +643,7 @@ impl MutationBuffer {
 
     /// Go `MemBuffer.RemoveFromBuffer(key)`.
     pub fn remove_from_buffer(&self, key: &Key) {
-        self.state().memdb.write(|buffer| buffer.remove_from_buffer(key.as_bytes()));
+        { self.mark_dirty(); self.state().memdb.write(|buffer| buffer.remove_from_buffer(key.as_bytes())); }
     }
 
     /// Go `MemBuffer.InspectStage(h, f)`.
@@ -660,6 +667,7 @@ impl MutationBuffer {
         let native = if state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
             0
         } else {
+            self.mark_dirty();
             state.memdb.staging()
         };
         BufferCheckpoint { native }
@@ -723,6 +731,7 @@ impl MutationBuffer {
         if checkpoint.native == 0 {
             return;
         }
+        self.mark_dirty();
         self.state().memdb.write(|buffer| {
             let mut keys = Vec::new();
             buffer.inspect_stage(checkpoint.native, |key, flags, _| {
@@ -836,7 +845,7 @@ impl MutationBuffer {
         if state.memdb.bound.is_none() {
             let mut pending = BufferState::clone(&state);
             pending.memdb.pending_hook = Some(hook);
-            self.state.store(Arc::new(pending));
+            self.store_state(Arc::new(pending), true);
         }
     }
     /// Go `LazyTxn.inStmtBufCleanup`, shared with the footprint hook.
@@ -855,7 +864,12 @@ impl MutationBuffer {
     /// native owner (only this boundary may detach it, as the cleanup also
     /// runs after that owner is consumed), and the local one is replaced.
     pub fn reset(&self) {
-        self.state.store(Arc::default());
+        if self
+            .dirty
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.store_state(Arc::default(), false);
+        }
         self.idx_name_cache.clear();
     }
     /// Rolls back through native staging while retaining the checkpoint for another retry.
@@ -896,8 +910,30 @@ impl MutationBuffer {
         self.state().memdb.read(|db| db.get_flags_readonly(key).ok())
     }
 
-    fn state(&self) -> arc_swap::Guard<Arc<BufferState>> {
-        self.state.load()
+    fn state(&self) -> Arc<BufferState> {
+        Arc::clone(
+            &self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn store_state(&self, next: Arc<BufferState>, dirty: bool) {
+        *self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        self.dirty
+            .store(dirty, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn mark_dirty(&self) {
+        if !self.dirty.load(std::sync::atomic::Ordering::Relaxed) {
+            self.dirty
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
     /// Drops the binding to a native transaction that has already finished
     /// and reports whether it did. A statement whose lock or write request
@@ -907,7 +943,7 @@ impl MutationBuffer {
     fn detach_finished(&self, state: &BufferState) -> bool {
         let finished = state.memdb.finished();
         if finished {
-            self.state.store(Arc::default());
+            self.store_state(Arc::default(), false);
         }
         finished
     }
@@ -1405,31 +1441,20 @@ impl ClusterSnapshot for CacheTableSnapshot {
 /// Cloning shares both halves, so every table of one session stages into the
 /// same buffer and reads at the same timestamp.
 #[derive(Clone, Debug)]
-pub struct ClusterTableStorage {
+struct ClusterTableStorageShared {
     buffer: MutationBuffer,
     snapshot: Arc<dyn ClusterSnapshot>,
-    /// Whether THIS table handle was truncated (see [`Self::check_usable`]).
-    ///
-    /// Deliberately a plain `bool` and not shared: the buffer and the snapshot
-    /// belong to the SESSION and every table of it stages into them, but a
-    /// TRUNCATE names ONE table. Sharing the flag made one `TRUNCATE TABLE t`
-    /// refuse every subsequent statement on every other table of the
-    /// connection, which Go never does -- it swaps the truncated table for a
-    /// fresh one with a new id and the session carries on.
-    truncated: bool,
-    /// Go `kv.Storage.GetMPPClient()`: the node's TiFlash MPP client, when it
-    /// has one. A read named TiFlash without it is refused rather than
-    /// answered from row storage.
     mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
-    /// Go `kv.Storage.GetClient()`: the node's coprocessor client, when it
-    /// was given one. `None` keeps every scan on the byte-level merge below.
     client: Option<Arc<dyn tidb_kv::Client>>,
-    /// Go `sctx.GetStore()`: the node's storage new transactions begin on.
     kv_storage: Option<Arc<dyn tidb_kv::storage::KvStorage>>,
-    /// The session's read-timestamp slot (Go `GetSnapshotWithStmtReadTS`),
-    /// bound for a statement whose locking readers read at the for-update
-    /// timestamp while its other readers read at the statement's read one.
     read_view_slot: Option<Arc<SwappableSnapshot>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClusterTableStorage {
+    shared: Arc<ClusterTableStorageShared>,
+    /// Whether THIS table handle was truncated (see [`Self::check_usable`]).
+    truncated: bool,
 }
 
 impl ClusterTableStorage {
@@ -1437,13 +1462,15 @@ impl ClusterTableStorage {
     #[must_use]
     pub fn new(buffer: MutationBuffer, snapshot: Arc<dyn ClusterSnapshot>) -> Self {
         ClusterTableStorage {
-            buffer,
-            snapshot,
+            shared: Arc::new(ClusterTableStorageShared {
+                buffer,
+                snapshot,
+                mpp_client: None,
+                client: None,
+                kv_storage: None,
+                read_view_slot: None,
+            }),
             truncated: false,
-            mpp_client: None,
-            client: None,
-            kv_storage: None,
-            read_view_slot: None,
         }
     }
 
@@ -1451,7 +1478,7 @@ impl ClusterTableStorage {
     /// reads through while a statement has it bound.
     #[must_use]
     pub fn with_read_view_slot(mut self, slot: Arc<SwappableSnapshot>) -> Self {
-        self.read_view_slot = Some(slot);
+        Arc::make_mut(&mut self.shared).read_view_slot = Some(slot);
         self
     }
 
@@ -1459,10 +1486,12 @@ impl ClusterTableStorage {
     /// transaction's UnionStore. Keep snapshot/scanner ownership and isolate writes.
     #[must_use]
     pub fn snapshot_only(&self) -> Self {
+        let mut shared = (*self.shared).clone();
+        shared.buffer = MutationBuffer::new();
+        shared.snapshot = Arc::new(CommittedOnlySnapshot(Arc::clone(&self.shared.snapshot)));
         Self {
-            buffer: MutationBuffer::new(),
-            snapshot: Arc::new(CommittedOnlySnapshot(Arc::clone(&self.snapshot))),
-            ..self.clone()
+            shared: Arc::new(shared),
+            truncated: self.truncated,
         }
     }
 
@@ -1470,12 +1499,14 @@ impl ClusterTableStorage {
     /// with its point reads answered by a cached table's copy.
     #[must_use]
     pub fn with_cache_table_snapshot(&self, cache: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>) -> Self {
+        let mut shared = (*self.shared).clone();
+        shared.snapshot = Arc::new(CacheTableSnapshot {
+            snapshot: CommittedOnlySnapshot(Arc::clone(&self.shared.snapshot)),
+            cache,
+        });
         Self {
-            snapshot: Arc::new(CacheTableSnapshot {
-                snapshot: CommittedOnlySnapshot(Arc::clone(&self.snapshot)),
-                cache,
-            }),
-            ..self.clone()
+            shared: Arc::new(shared),
+            truncated: self.truncated,
         }
     }
 
@@ -1484,7 +1515,7 @@ impl ClusterTableStorage {
     /// TiFlash for.
     #[must_use]
     pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_kv::MppClient>) -> Self {
-        self.mpp_client = Some(mpp);
+        Arc::make_mut(&mut self.shared).mpp_client = Some(mpp);
         self
     }
 
@@ -1497,21 +1528,21 @@ impl ClusterTableStorage {
     /// the executor's remote scan for how the two are merged.
     #[must_use]
     pub fn with_client(mut self, client: Arc<dyn tidb_kv::Client>) -> Self {
-        self.client = Some(client);
+        Arc::make_mut(&mut self.shared).client = Some(client);
         self
     }
 
     /// Gives this session's tables the node's storage (Go `sctx.GetStore()`).
     #[must_use]
     pub fn with_kv_storage(mut self, storage: Arc<dyn tidb_kv::storage::KvStorage>) -> Self {
-        self.kv_storage = Some(storage);
+        Arc::make_mut(&mut self.shared).kv_storage = Some(storage);
         self
     }
 
     /// The session buffer these tables stage into, for the COMMIT path.
     #[must_use]
     pub fn buffer(&self) -> MutationBuffer {
-        self.buffer.clone()
+        self.shared.buffer.clone()
     }
 
     fn check_usable(&self) -> Result<(), StorageError> {
@@ -1525,7 +1556,7 @@ impl ClusterTableStorage {
     }
 
     fn snapshot_get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        self.snapshot.get(key)
+        self.shared.snapshot.get(key)
     }
 }
 
@@ -1547,29 +1578,29 @@ impl TableStorage for ClusterTableStorage {
     /// Go `txn.Size()`: the transaction buffer's key/value bytes, which
     /// `handleTempTableSize` diffs around each temporary-table write.
     fn size_bytes(&self) -> u64 {
-        self.buffer.staged_bytes() as u64
+        self.shared.buffer.staged_bytes() as u64
     }
 
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
-        self.snapshot
+        self.shared.snapshot
 
             .set_snapshot_read_options(options);
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
-        self.snapshot
+        self.shared.snapshot
 
             .set_check_ts_in_write_stmt(check_ts);
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
-        self.snapshot
+        self.shared.snapshot
 
             .stmt_for_update_ts()
     }
 
     fn stmt_read_ts(&self) -> Result<u64, StorageError> {
-        self.snapshot.stmt_read_ts()
+        self.shared.snapshot.stmt_read_ts()
     }
 
     fn has_external_statement_rollback(&self) -> bool {
@@ -1577,18 +1608,18 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn staging(&mut self) -> StagingHandle {
-        StagingHandle(self.buffer.staging())
+        StagingHandle(self.shared.buffer.staging())
     }
 
     fn cleanup(&mut self, handle: StagingHandle) {
         if handle.0 != 0 {
-            self.buffer.cleanup(handle.0);
+            self.shared.buffer.cleanup(handle.0);
         }
     }
 
     fn release(&mut self, handle: StagingHandle) {
         if handle.0 != 0 {
-            self.buffer.release_staging(handle.0);
+            self.shared.buffer.release_staging(handle.0);
         }
     }
 
@@ -1598,16 +1629,16 @@ impl TableStorage for ClusterTableStorage {
         inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8]),
     ) {
         if handle.0 != 0 {
-            self.buffer.inspect_stage(handle.0, inspect);
+            self.shared.buffer.inspect_stage(handle.0, inspect);
         }
     }
 
     fn remove_from_buffer(&mut self, key: &Key) {
-        self.buffer.remove_from_buffer(key);
+        self.shared.buffer.remove_from_buffer(key);
     }
 
     fn point_rpc_counts(&mut self) -> (u64, u64) {
-        self.snapshot
+        self.shared.snapshot
             .point_rpc_counts()
     }
 
@@ -1622,7 +1653,7 @@ impl TableStorage for ClusterTableStorage {
         keys: &[Key],
     ) -> Result<(), StorageError> {
         self.check_usable()?;
-        self.snapshot.lock_keys(lock_ctx, keys)
+        self.shared.snapshot.lock_keys(lock_ctx, keys)
     }
 
     fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
@@ -1633,7 +1664,7 @@ impl TableStorage for ClusterTableStorage {
         // buffer answers is still one `get` here, because the shape the count
         // describes is the plan's, not the transport's.
         tidb_kv::storage::note_storage_op(|ops| ops.gets += 1);
-        match self.buffer.get(key) {
+        match self.shared.buffer.get(key) {
             Some(Some(value)) => Ok(value),
             Some(None) => Err(StorageError::NotFound),
             None => match self.snapshot_get(key)? {
@@ -1650,7 +1681,7 @@ impl TableStorage for ClusterTableStorage {
     ) -> Result<(), StorageError> {
         self.check_usable()?;
         tidb_kv::storage::note_storage_op(|ops| ops.gets += 1);
-        let staged = self.buffer.state().with_value(&key, |value| {
+        let staged = self.shared.buffer.state().with_value(&key, |value| {
             let value = value.ok_or(StorageError::NotFound)?;
             consume(Cow::Borrowed(value));
             Ok(())
@@ -1668,7 +1699,7 @@ impl TableStorage for ClusterTableStorage {
         self.check_usable()?;
         // Strictly the staged writes -- never the snapshot. An empty answer
         // is a tombstone, the same shape Go's `GetLocal` hands back.
-        match self.buffer.get(key) {
+        match self.shared.buffer.get(key) {
             Some(Some(value)) => Ok(value),
             Some(None) => Ok(Vec::new()),
             None => Err(StorageError::NotFound),
@@ -1676,7 +1707,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn cache_table_info(&mut self, id: i64, info: &GoShared<TableInfo>) {
-        self.buffer.cache_table_info(id, info);
+        self.shared.buffer.cache_table_info(id, info);
     }
 
     fn batch_get(&mut self, keys: &[Key]) -> Result<HashMap<Key, Vec<u8>>, StorageError> {
@@ -1688,7 +1719,7 @@ impl TableStorage for ClusterTableStorage {
         let mut values = HashMap::with_capacity(keys.len());
         let mut missing = Vec::with_capacity(keys.len());
         for key in keys {
-            match self.buffer.get(key) {
+            match self.shared.buffer.get(key) {
                 Some(Some(value)) => {
                     values.insert(key.clone(), value);
                 }
@@ -1698,6 +1729,7 @@ impl TableStorage for ClusterTableStorage {
         }
         if !missing.is_empty() {
             let snapshot_values = self
+                .shared
                 .snapshot
                 .batch_get(&missing)?;
             for (key, value) in snapshot_values {
@@ -1709,12 +1741,12 @@ impl TableStorage for ClusterTableStorage {
 
     fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
         self.check_usable()?;
-        self.buffer.set(key, value)
+        self.shared.buffer.set(key, value)
     }
 
     fn delete(&mut self, key: Key) -> Result<(), StorageError> {
         self.check_usable()?;
-        self.buffer.delete(key)
+        self.shared.buffer.delete(key)
     }
 
     fn set_with_assertion(
@@ -1724,7 +1756,7 @@ impl TableStorage for ClusterTableStorage {
         assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
-        self.buffer
+        self.shared.buffer
             .stage_owned_batch([(key, Some(value), false, assertion)])
     }
 
@@ -1737,7 +1769,7 @@ impl TableStorage for ClusterTableStorage {
     ) -> Result<(), StorageError> {
         self.check_usable()?;
         let flags = crate::driver::tikv_mem_buffer::to_tikv_flags_ops(flags);
-        self.buffer.set_with_flags(&key, Some(&value), &flags, assertion)
+        self.shared.buffer.set_with_flags(&key, Some(&value), &flags, assertion)
     }
 
     fn delete_with_assertion(
@@ -1746,7 +1778,7 @@ impl TableStorage for ClusterTableStorage {
         assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
-        self.buffer
+        self.shared.buffer
             .stage_owned_batch([(key, None, false, assertion)])
     }
 
@@ -1762,9 +1794,9 @@ impl TableStorage for ClusterTableStorage {
             ));
         };
         tidb_kv::storage::note_storage_op(|ops| ops.scans += 1);
-        let staged = self.buffer.range(start, end);
+        let staged = self.shared.buffer.range(start, end);
         Ok(Box::new(MergedIterator::open(
-            Arc::clone(&self.snapshot),
+            Arc::clone(&self.shared.snapshot),
             start.clone(),
             end.clone(),
             staged,
@@ -1782,7 +1814,7 @@ impl TableStorage for ClusterTableStorage {
                 "cluster storage requires a bounded scan range".to_owned(),
             ));
         };
-        let staged = self.buffer.range(start, end);
+        let staged = self.shared.buffer.range(start, end);
         // A staged row can displace or shadow the snapshot prefix. Keep the
         // ordinary merge in that case; the native one-row request is only a
         // safe replacement for a clean table.
@@ -1797,7 +1829,7 @@ impl TableStorage for ClusterTableStorage {
             return Ok(first);
         }
         tidb_kv::storage::note_storage_op(|ops| ops.scans += 1);
-        self.snapshot
+        self.shared.snapshot
             .scan(start, end, Some(1))
             .map(|pairs| {
                 pairs
@@ -1814,7 +1846,7 @@ impl TableStorage for ClusterTableStorage {
     ) -> Result<Option<(Key, Vec<u8>)>, StorageError> {
         self.check_usable()?;
         tidb_kv::storage::note_storage_op(|ops| ops.scans += 1);
-        self.snapshot
+        self.shared.snapshot
             .scan_committed(start, upper_bound, Some(1))
             .map(|pairs| {
                 pairs
@@ -1829,16 +1861,16 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn mem_buffer_snapshot(&self, ranges: &[(Key, Key)]) -> Option<Arc<MemBufferSnapshot>> {
-        Some(Arc::new(self.buffer.snapshot_of(ranges)))
+        Some(Arc::new(self.shared.buffer.snapshot_of(ranges)))
     }
 
     fn start_ts(&self) -> u64 {
-        self.snapshot
+        self.shared.snapshot
             .start_ts()
     }
 
     fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::storage::KvStorage>> {
-        self.kv_storage.clone()
+        self.shared.kv_storage.clone()
     }
 
     fn with_cache_table_snapshot(
@@ -1851,15 +1883,15 @@ impl TableStorage for ClusterTableStorage {
     /// A truncated handle has no coprocessor: its reads fall to `iter`,
     /// which refuses the handle.
     fn client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
-        self.client.clone().filter(|_| !self.truncated)
+        self.shared.client.clone().filter(|_| !self.truncated)
     }
 
     fn mpp_client(&self) -> Option<Arc<dyn tidb_kv::MppClient>> {
-        self.mpp_client.clone()
+        self.shared.mpp_client.clone()
     }
 
     fn key_count(&self) -> usize {
-        self.buffer.len()
+        self.shared.buffer.len()
     }
 
     fn clear(&mut self) {
@@ -1873,23 +1905,27 @@ impl TableStorage for ClusterTableStorage {
     fn snapshot_reader_at(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Box<dyn TableStorage>> {
         let slot = SwappableSnapshot::new();
         drop(slot.bind(snapshot));
+        let mut shared = (*self.shared).clone();
+        shared.buffer = MutationBuffer::new();
+        shared.snapshot = Arc::new(slot) as Arc<dyn ClusterSnapshot>;
+        shared.read_view_slot = None;
         Some(Box::new(Self {
-            buffer: MutationBuffer::new(),
-            snapshot: Arc::new(slot) as Arc<dyn ClusterSnapshot>,
-            read_view_slot: None,
-            ..self.clone()
+            shared: Arc::new(shared),
+            truncated: self.truncated,
         }))
     }
 
     fn statement_read_view(&self) -> Option<Box<dyn TableStorage>> {
-        let slot = self.read_view_slot.as_ref()?;
+        let slot = self.shared.read_view_slot.as_ref()?;
         if !slot.is_bound() {
             return None;
         }
+        let mut shared = (*self.shared).clone();
+        shared.snapshot = Arc::clone(slot) as Arc<dyn ClusterSnapshot>;
+        shared.read_view_slot = None;
         Some(Box::new(Self {
-            snapshot: Arc::clone(slot) as Arc<dyn ClusterSnapshot>,
-            read_view_slot: None,
-            ..self.clone()
+            shared: Arc::new(shared),
+            truncated: self.truncated,
         }))
     }
 }
@@ -2807,5 +2843,28 @@ mod tests {
             snapshot.lock().unwrap().scans.len() > 1,
             "a 1000-row range is more than one batch, so it took more than one scan"
         );
+    }
+
+    #[test]
+    fn mutation_buffer_reset_skips_clean_and_clears_dirty_state() {
+        let buf = MutationBuffer::default();
+        let initial_ptr = Arc::as_ptr(&buf.state());
+        buf.reset();
+        assert_eq!(
+            Arc::as_ptr(&buf.state()),
+            initial_ptr,
+            "untouched buffer reset should not allocate a new BufferState"
+        );
+        buf.set(key(b"k1"), b"v1".to_vec()).unwrap();
+        assert!(buf.get(&key(b"k1")).is_some());
+        buf.reset();
+        assert!(buf.get(&key(b"k1")).is_none());
+        let after_reset_ptr = Arc::as_ptr(&buf.state());
+        buf.reset();
+        assert_eq!(Arc::as_ptr(&buf.state()), after_reset_ptr);
+        // Checkpoint marks dirty even without staged keys so reset detaches stages.
+        let _cp = buf.checkpoint();
+        buf.reset();
+        assert_ne!(Arc::as_ptr(&buf.state()), after_reset_ptr);
     }
 }

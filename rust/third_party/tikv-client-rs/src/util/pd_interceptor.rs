@@ -59,6 +59,35 @@ where
 {
     type KvClient = C::KvClient;
 
+    const DIRECT_SINGLE_KEY_LOOKUP: bool = true;
+
+    fn try_fast_leader_route_sync(
+        &self,
+        key: &Key,
+        busy_threshold_ms: u32,
+    ) -> Option<crate::pd::FastLeaderRoute<Self::KvClient>> {
+        self.inner.try_fast_leader_route_sync(key, busy_threshold_ms)
+    }
+
+    fn try_fast_leader_route_by_ver_id_sync(
+        &self,
+        ver_id: &RegionVerId,
+        busy_threshold_ms: u32,
+    ) -> Option<crate::pd::FastLeaderRoute<Self::KvClient>> {
+        self.inner
+            .try_fast_leader_route_by_ver_id_sync(ver_id, busy_threshold_ms)
+    }
+
+    fn try_fast_leader_store_sync(
+        &self,
+        region: RegionWithLeader,
+        busy_threshold_ms: u32,
+        source_leader_read: bool,
+    ) -> std::result::Result<RegionStore, RegionWithLeader> {
+        self.inner
+            .try_fast_leader_store_sync(region, busy_threshold_ms, source_leader_read)
+    }
+
     async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore> {
         self.inner.clone().map_region_to_store(region).await
     }
@@ -86,6 +115,10 @@ where
             .clone()
             .map_region_to_tiflash_store(region, load_balance, labels)
             .await
+    }
+
+    fn try_region_for_key_sync(&self, key: &Key) -> Option<RegionWithLeader> {
+        self.inner.try_region_for_key_sync(key)
     }
 
     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {
@@ -309,5 +342,107 @@ mod tests {
         })
         .await;
         assert_eq!(details.snapshot(), before);
+    }
+
+    #[test]
+    fn intercepted_pd_client_forwards_fast_leader_route_sync() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::locate::StoreHealthStatus;
+        use crate::mock::MockKvClient;
+        use crate::pd::FastLeaderRoute;
+        use crate::AccessLocationType;
+
+        struct FastRoutePd {
+            inner: Arc<MockPdClient>,
+            hits: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl PdClient for FastRoutePd {
+            type KvClient = MockKvClient;
+
+            fn try_fast_leader_route_sync(
+                &self,
+                _key: &Key,
+                _busy_threshold_ms: u32,
+            ) -> Option<FastLeaderRoute<Self::KvClient>> {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                Some(FastLeaderRoute {
+                    region_ver_id: RegionVerId {
+                        id: 11,
+                        conf_ver: 2,
+                        ver: 3,
+                    },
+                    leader_peer: metapb::Peer {
+                        id: 12,
+                        store_id: 1,
+                        ..Default::default()
+                    },
+                    replica_number: 1,
+                    target_store: Arc::new(metapb::Store {
+                        id: 1,
+                        address: "127.0.0.1:20160".to_owned(),
+                        ..Default::default()
+                    }),
+                    health_status: Arc::new(StoreHealthStatus::default()),
+                    access_location: AccessLocationType::Unknown,
+                    client: MockKvClient::default(),
+                })
+            }
+
+            async fn map_region_to_store(
+                self: Arc<Self>,
+                region: RegionWithLeader,
+            ) -> Result<RegionStore> {
+                self.inner.clone().map_region_to_store(region).await
+            }
+
+            async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {
+                self.inner.region_for_key(key).await
+            }
+
+            async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {
+                self.inner.region_for_id(id).await
+            }
+
+            async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
+                self.inner.clone().get_timestamp().await
+            }
+
+            async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool> {
+                self.inner.clone().update_safepoint(safepoint).await
+            }
+
+            async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
+                self.inner.load_keyspace(keyspace).await
+            }
+
+            async fn all_stores(&self) -> Result<Vec<Store>> {
+                self.inner.all_stores().await
+            }
+
+            async fn update_leader(&self, id: RegionVerId, leader: metapb::Peer) -> Result<()> {
+                self.inner.update_leader(id, leader).await
+            }
+
+            async fn invalidate_region_cache(&self, ver_id: RegionVerId) {
+                self.inner.invalidate_region_cache(ver_id).await
+            }
+
+            async fn invalidate_store_cache(&self, store_id: StoreId) {
+                self.inner.invalidate_store_cache(store_id).await
+            }
+        }
+
+        let inner = Arc::new(FastRoutePd {
+            inner: Arc::new(MockPdClient::default()),
+            hits: AtomicUsize::new(0),
+        });
+        let intercepted = InterceptedPdClient::new(Arc::clone(&inner));
+        let route = intercepted
+            .try_fast_leader_route_sync(&Key::from(b"k".to_vec()), 1000)
+            .expect("InterceptedPdClient must forward try_fast_leader_route_sync");
+        assert_eq!(route.region_ver_id.id, 11);
+        assert_eq!(inner.hits.load(Ordering::Relaxed), 1);
     }
 }

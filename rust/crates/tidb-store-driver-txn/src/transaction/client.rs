@@ -202,7 +202,7 @@ impl<S: PdClient> TikvTxn<S> {
             None => options,
         };
         let mut transaction = store
-            .block_on(store.store().begin_with_options(options))
+            .block_on_connection_read(store.store().begin_with_options(options))
             .map_err(Self::client_read_error)?;
         transaction.add_rpc_interceptor(calls.interceptor());
         // Go `newTiKVTxn` -> `txn.SetKVFilter(TiDBKVFilter{})`.
@@ -287,14 +287,9 @@ impl<S: PdClient> TikvTxn<S> {
             let pipelined =
                 applied.is_some() && self.kv_txn.inner_mut().is_pipelined();
             if !pipelined && !applied.is_some_and(|applied| Arc::ptr_eq(applied, tagger)) {
-                let tagger = Arc::clone(tagger);
                 self.kv_txn
                     .inner_mut()
-                    .set_resource_group_tagger(Some(Arc::new(
-                        move |request: &mut dyn tikv_client::tikv::Request| {
-                            tagger().build(Some(&mut tidb_kv::ClientRequest(request)));
-                        },
-                    )));
+                    .set_resource_group_tagger(context.resolved_tikv_resource_group_tagger());
             }
         }
         // Go `txn.SetOption(kv.RequestSourceType, ...)` per statement
@@ -644,13 +639,8 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(caller) = &self.applied_kv_context.caller_context {
             transaction.set_caller_context(caller.clone());
         }
-        if let Some(tagger) = &self.applied_kv_context.resource_group_tagger {
-            let tagger = Arc::clone(tagger);
-            transaction.set_resource_group_tagger(Some(Arc::new(
-                move |request: &mut dyn tikv_client::tikv::Request| {
-                    tagger().build(Some(&mut tidb_kv::ClientRequest(request)));
-                },
-            )));
+        if let Some(tagger) = self.applied_kv_context.resolved_tikv_resource_group_tagger() {
+            transaction.set_resource_group_tagger(Some(tagger));
         }
         Ok(tikv_client::transaction::SyncTransaction::new(
             transaction,
@@ -766,7 +756,11 @@ impl<S: PdClient> TikvTxn<S> {
     /// Go `tikvTxn.SetOption(kv.CommitHook, ...)` (`txn_driver.go`):
     /// client-go's `SetCommitCallback`.
     pub fn set_commit_hook(&mut self, hook: crate::session_commit_protocol::CommitHook) {
-        self.kv_txn.inner_mut().set_commit_callback(move |info, error| (hook.0)(info, error));
+        if let Some(info_cb) = hook.info {
+            self.kv_txn.inner_mut().set_commit_info_callback_arc(info_cb);
+        } else if let Some(raw_cb) = hook.raw {
+            self.kv_txn.inner_mut().set_commit_callback_arc(raw_cb);
+        }
     }
     /// Go `tikvTxn.CacheTableInfo`'s cache: the SQL buffer's, which the
     /// executors fill.
@@ -1040,10 +1034,17 @@ impl<S: PdClient> TikvTxn<S> {
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Vec<u8>],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self
+            .kv_txn
+            .inner_mut()
+            .try_lock_keys_already_locked(lock_ctx, keys)
+        {
+            return generate_write_conflict_for_locked_with_conflict(self.start_ts(), lock_ctx, keys);
+        }
         self.run(|transaction| {
             let lock_ctx = &mut *lock_ctx;
             let keys = keys.to_vec();
-            async move { transaction.lock_keys_with_context(lock_ctx, keys).await }
+            async move { Box::pin(transaction.lock_keys_with_context(lock_ctx, keys)).await }
         })
         .map_err(|error| self.extract_key_err(crate::TikvTransactionError::Client(error)))?;
         generate_write_conflict_for_locked_with_conflict(self.start_ts, lock_ctx, keys)

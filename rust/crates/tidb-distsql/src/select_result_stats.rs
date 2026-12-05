@@ -194,11 +194,9 @@ impl RuntimeStats for SelectResultRuntimeStats {
                     buf.push_str(&format_duration(self.total_wait_time));
                 }
             }
-            if tidb_config::tikvcfg::get_global_config()
-                .tikv_client
-                .copr_cache
-                .capacity_mb
-                > 0.0
+            if tidb_config::tikvcfg::with_global_config(|cfg| {
+                cfg.tikv_client.copr_cache.capacity_mb > 0.0
+            })
             {
                 buf.push_str(&format!(
                     ", copr_cache_hit_ratio: {:.2}",

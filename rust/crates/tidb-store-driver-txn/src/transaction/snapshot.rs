@@ -19,7 +19,7 @@
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use tikv_client::PdClient;
+use tikv_client::{PdClient, TimestampExt};
 
 use super::call_interceptor::CallSlot;
 use super::client::TikvTxn;
@@ -181,6 +181,18 @@ impl<S: PdClient> TikvSnapshot<S> {
             .block_on(move |store| tidb_kv::rpc::trace::with_span_ctx(span, operation(store)))
     }
 
+    fn read_point_get<'a, F, T>(
+        &'a self,
+        operation: impl FnOnce(&'a tikv_client::UnionStore<S>) -> F,
+    ) -> tikv_client::Result<T>
+    where
+        F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
+    {
+        let span = tidb_tracing::current_span();
+        self.union
+            .block_on_point_get(move |store| tidb_kv::rpc::trace::with_span_ctx(span, operation(store)))
+    }
+
     /// Prepares one read: Go passes the read the statement ctx (its deadline
     /// and interceptor, its `RUDetails`, `ExecDetails` and tagger, which
     /// `SetOption` installs on the `KVSnapshot`).
@@ -204,13 +216,8 @@ impl<S: PdClient> TikvSnapshot<S> {
             if let Some(exec_details) = &context.exec_details {
                 snapshot.set_exec_details(Arc::clone(exec_details));
             }
-            if let Some(tagger) = &context.resource_group_tagger {
-                let tagger = Arc::clone(tagger);
-                snapshot.set_resource_group_tagger(Some(Arc::new(
-                    move |request: &mut dyn tikv_client::tikv::Request| {
-                        tagger().build(Some(&mut tidb_kv::ClientRequest(request)));
-                    },
-                )));
+            if let Some(tagger) = context.resolved_tikv_resource_group_tagger() {
+                snapshot.set_resource_group_tagger(Some(tagger));
             }
             if let Some(source_type) = &context.request_source_type {
                 snapshot.set_request_source_type(source_type.clone());
@@ -220,9 +227,7 @@ impl<S: PdClient> TikvSnapshot<S> {
             }
         }
         snapshot.set_enable_async_batch_get(
-            tidb_config::config_tree::config::get_global_config()
-                .performance
-                .enable_async_batch_get,
+            tidb_config::tikvcfg::async_batch_get_enabled(),
         );
     }
 
@@ -235,7 +240,7 @@ impl<S: PdClient> TikvSnapshot<S> {
         self.prepare_read(call);
         let before = self.snapshot_point_rpc_counts().0;
         let value = self
-            .read(|store| store.get(key.to_vec()))
+            .read_point_get(|store| store.get(key.to_vec()))
             .map_err(TikvTxn::<S>::client_read_error)?;
         // The store checks the read against its txn safe point after it
         // returns (client-go `KVSnapshot.Get`'s `CheckVisibility`).
@@ -291,4 +296,274 @@ impl<S: PdClient> TikvSnapshot<S> {
             .map(|pair| (Vec::from(pair.0), pair.1))
             .collect())
     }
+}
+
+
+/// Go `tikvStore.GetSnapshot(ts)` -> `txn_driver.tikvSnapshot` over client-go's
+/// `KVSnapshot`, used for direct MaxTS point reads without opening or rolling
+/// back a transaction.
+pub struct DirectTikvSnapshot<'a, S: PdClient> {
+    store: &'a tidb_kv::driver::tikv_store::TikvStore<S>,
+    snapshot: tikv_client::transaction::KvSnapshot<S>,
+    start_ts: u64,
+    read_timeout_ms: u64,
+    stats: Arc<tikv_client::SnapshotRuntimeStats>,
+    rpc_interceptor: tidb_kv::RpcInterceptorOption,
+    kv_context: Option<tidb_kv::StatementKvContextCell>,
+}
+
+impl<'a, S: PdClient> DirectTikvSnapshot<'a, S> {
+    /// Opens a store snapshot at `start_ts` carrying the statement's read
+    /// options and session resource group.
+    pub fn open(
+        store: &'a tidb_kv::driver::tikv_store::TikvStore<S>,
+        start_ts: u64,
+        options: &tidb_kv::SnapshotReadOptions,
+        session_resource_group: Option<&str>,
+    ) -> Self {
+        use std::time::Duration;
+        use tikv_client::{ReplicaReadAdjustment, ReplicaReadSelectorOption, ReplicaReadType};
+        let snapshot = store
+            .store()
+            .kv_snapshot(tikv_client::Timestamp::from_version(start_ts));
+        let mode = match options.replica_read.raw() {
+            1 => ReplicaReadType::Follower,
+            2..=4 => ReplicaReadType::Mixed,
+            5 => ReplicaReadType::Learner,
+            6 => ReplicaReadType::PreferLeader,
+            _ => ReplicaReadType::Leader,
+        };
+        let isolation_level = if options.rc_check_ts {
+            tikv_client::proto::kvrpcpb::IsolationLevel::RcCheckTs
+        } else if options.weak_consistency {
+            tikv_client::proto::kvrpcpb::IsolationLevel::Rc
+        } else {
+            tikv_client::proto::kvrpcpb::IsolationLevel::Si
+        };
+        let scope = if options.read_replica_scope.is_empty() {
+            "global"
+        } else {
+            options.read_replica_scope.as_str()
+        };
+        let match_store_labels = if options.replica_read.is_closest_read() && scope != "global" {
+            Some(vec![tikv_client::proto::metapb::StoreLabel {
+                key: "zone".into(),
+                value: scope.into(),
+            }])
+        } else {
+            None
+        };
+        let adjuster = if options.adaptive.is_some() || mode != ReplicaReadType::Leader {
+            let adaptive = options.adaptive.clone();
+            Some(Arc::new(move |count: usize| {
+                let Some((avg, threshold, zone)) = &adaptive else {
+                    return ReplicaReadAdjustment::new(None, mode);
+                };
+                let bytes = avg * count as f64;
+                let estimate = if !bytes.is_finite() || bytes >= 9_223_372_036_854_775_808.0 {
+                    i64::MIN
+                } else {
+                    bytes as i64
+                };
+                if estimate >= *threshold {
+                    ReplicaReadAdjustment::new(
+                        Some(ReplicaReadSelectorOption::MatchLabels(vec![
+                            tikv_client::proto::metapb::StoreLabel {
+                                key: "zone".into(),
+                                value: zone.clone(),
+                            },
+                        ])),
+                        ReplicaReadType::Mixed,
+                    )
+                } else {
+                    ReplicaReadAdjustment::new(None, ReplicaReadType::Leader)
+                }
+            }) as tikv_client::ReplicaReadAdjuster)
+        } else {
+            None
+        };
+        let stats = options
+            .runtime_stats
+            .as_ref()
+            .map(|stats| Arc::clone(&stats.0))
+            .unwrap_or_else(|| Arc::new(tikv_client::SnapshotRuntimeStats::new()));
+        snapshot.configure_direct_read(
+            mode,
+            options.is_staleness,
+            isolation_level,
+            (scope != "global").then_some(scope),
+            match_store_labels,
+            (options.read_timeout_ms > 0).then(|| Duration::from_millis(options.read_timeout_ms)),
+            session_resource_group,
+            options.resource_group_name.as_deref().filter(|s| !s.is_empty()),
+            Duration::from_nanos(options.busy_threshold_ns.max(0) as u64),
+            adjuster,
+            Some(Arc::clone(&stats)),
+        );
+        Self {
+            store,
+            snapshot,
+            start_ts,
+            read_timeout_ms: options.read_timeout_ms,
+            stats,
+            rpc_interceptor: options.rpc_interceptor.clone(),
+            kv_context: options.kv_context.clone(),
+        }
+    }
+
+    /// Reads one key at `start_ts` on the SQL connection thread when available.
+    pub fn get(
+        &self,
+        key: &[u8],
+        call: &tidb_gocontext::Context,
+    ) -> Result<SnapshotGetResult, tidb_kv::Error> {
+        use std::time::Duration;
+        if call.err().is_some() {
+            return Err(TikvTxn::<S>::client_read_error(
+                tikv_client::Error::ContextCanceled,
+            ));
+        }
+        let remaining = tidb_kv::rpc::time_until_deadline(call);
+        if remaining.is_zero() {
+            return Err(TikvTxn::<S>::client_read_error(
+                tikv_client::Error::StringError("context deadline exceeded".to_owned()),
+            ));
+        }
+        let read_timeout_override = if remaining != Duration::MAX {
+            let base = if self.read_timeout_ms > 0 {
+                Duration::from_millis(self.read_timeout_ms)
+            } else {
+                Duration::from_secs(30)
+            };
+            Some(base.min(remaining))
+        } else {
+            None
+        };
+        let call_interceptor = tidb_kv::rpc::get_rpc_interceptor_from_ctx(call);
+        let effective_interceptor = if self.rpc_interceptor.handle().is_some() || call_interceptor.is_some()
+        {
+            let ctx_with_opt =
+                tidb_kv::rpc::with_rpc_interceptor(call, self.rpc_interceptor.clone());
+            tidb_kv::rpc::get_rpc_interceptor_from_ctx(&ctx_with_opt)
+        } else {
+            None
+        };
+        let kv_ctx = self.kv_context.as_ref().map(|cell| cell.get());
+        if kv_ctx.is_some() || read_timeout_override.is_some() || effective_interceptor.is_some() {
+            let (caller, ru, exec, tagger, source_type, rg_name) = match kv_ctx {
+                Some(context) => (
+                    context.caller_context.clone(),
+                    context.ru_details.as_ref().map(Arc::clone),
+                    context.exec_details.as_ref().map(Arc::clone),
+                    context.resolved_tikv_resource_group_tagger(),
+                    context.request_source_type.clone(),
+                    context.resource_group_name.clone(),
+                ),
+                None => (None, None, None, None, None, None),
+            };
+            self.snapshot.apply_direct_kv_context(
+                caller,
+                ru,
+                exec,
+                tagger,
+                source_type,
+                rg_name,
+                read_timeout_override,
+                effective_interceptor,
+            );
+        }
+        let before = self.stats.rpc_count(tikv_client::SnapshotRpcCommand::Get);
+        let fut = self.snapshot.get(key.to_vec());
+        let value = if remaining != Duration::MAX {
+            self.store
+                .block_on_connection_read(async move {
+                    tokio::time::timeout(remaining, fut)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(tikv_client::Error::StringError(
+                                "context deadline exceeded".to_owned(),
+                            ))
+                        })
+                })
+                .map_err(TikvTxn::<S>::client_read_error)?
+        } else {
+            self.store
+                .block_on_connection_read(fut)
+                .map_err(TikvTxn::<S>::client_read_error)?
+        };
+        Ok(SnapshotGetResult {
+            start_ts: self.start_ts,
+            value,
+            rpc_count: self
+                .stats
+                .rpc_count(tikv_client::SnapshotRpcCommand::Get)
+                .saturating_sub(before),
+        })
+    }
+}
+
+fn apply_snapshot_read_options_to_kv_snapshot<S: PdClient>(
+    snapshot: &tikv_client::transaction::KvSnapshot<S>,
+    options: &tidb_kv::SnapshotReadOptions,
+) {
+    use std::time::Duration;
+    use tikv_client::{ReplicaReadAdjustment, ReplicaReadSelectorOption, ReplicaReadType};
+    let mode = match options.replica_read.raw() {
+        1 => ReplicaReadType::Follower,
+        2..=4 => ReplicaReadType::Mixed,
+        5 => ReplicaReadType::Learner,
+        6 => ReplicaReadType::PreferLeader,
+        _ => ReplicaReadType::Leader,
+    };
+    snapshot.set_replica_read(mode);
+    snapshot.set_stale_read(options.is_staleness);
+    snapshot.set_isolation_level(if options.rc_check_ts {
+        tikv_client::proto::kvrpcpb::IsolationLevel::RcCheckTs
+    } else if options.weak_consistency {
+        tikv_client::proto::kvrpcpb::IsolationLevel::Rc
+    } else {
+        tikv_client::proto::kvrpcpb::IsolationLevel::Si
+    });
+    let scope = if options.read_replica_scope.is_empty() {
+        "global"
+    } else {
+        &options.read_replica_scope
+    };
+    snapshot.set_read_replica_scope(scope);
+    if options.replica_read.is_closest_read() && scope != "global" {
+        snapshot.set_match_store_labels(vec![tikv_client::proto::metapb::StoreLabel {
+            key: "zone".into(),
+            value: scope.into(),
+        }]);
+    }
+    snapshot.set_snapshot_read_timeout(Duration::from_millis(options.read_timeout_ms));
+    snapshot.set_snapshot_resource_group_name(options.resource_group_name.clone());
+    snapshot.set_load_based_replica_read_threshold(Duration::from_nanos(
+        options.busy_threshold_ns.max(0) as u64,
+    ));
+    let adaptive = options.adaptive.clone();
+    snapshot.set_replica_read_adjuster(Arc::new(move |count| {
+        let Some((avg, threshold, zone)) = &adaptive else {
+            return ReplicaReadAdjustment::new(None, mode);
+        };
+        let bytes = avg * count as f64;
+        let estimate = if !bytes.is_finite() || bytes >= 9_223_372_036_854_775_808.0 {
+            i64::MIN
+        } else {
+            bytes as i64
+        };
+        if estimate >= *threshold {
+            ReplicaReadAdjustment::new(
+                Some(ReplicaReadSelectorOption::MatchLabels(vec![
+                    tikv_client::proto::metapb::StoreLabel {
+                        key: "zone".into(),
+                        value: zone.clone(),
+                    },
+                ])),
+                ReplicaReadType::Mixed,
+            )
+        } else {
+            ReplicaReadAdjustment::new(None, ReplicaReadType::Leader)
+        }
+    }));
 }

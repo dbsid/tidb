@@ -62,8 +62,10 @@ impl KvExecCounterHandle {
     #[must_use]
     pub fn rpc_interceptor(&self) -> tikv_client::RpcInterceptorHandle {
         let counter = self.clone();
-        tikv_client::new_rpc_interceptor(
+        let passthrough = self.clone();
+        tikv_client::new_rpc_interceptor_with_passthrough(
             "kv-exec-counter",
+            move || !top_sql_enabled() || passthrough.0.get().is_none(),
             move |target, _request, next| {
                 counter.mark(target);
                 next()
