@@ -19,7 +19,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/pingcap/errors"
@@ -46,17 +45,9 @@ import (
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/redact"
-	"github.com/pingcap/tidb/pkg/util/rowcodec"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tipb/go-tipb"
 )
-
-// PointGetCachedMeta holds lazily-initialized, immutable execution metadata
-// shared safely across clones (including Instance Plan Cache) via atomics.
-type PointGetCachedMeta struct {
-	RowDecoderMeta atomic.Pointer[rowcodec.ChunkDecoderMeta]
-	IndexFullName  atomic.Pointer[string]
-}
 
 // PointGetPlan is a fast plan for simple point get.
 // When we detect that the statement has a unique equal access condition, this plan is used.
@@ -91,7 +82,6 @@ type PointGetPlan struct {
 	outputNames      []*types.FieldName `plan-cache-clone:"shallow"`
 	LockWaitTime     int64
 	Columns          []*model.ColumnInfo `plan-cache-clone:"shallow"`
-	CachedMeta       *PointGetCachedMeta `plan-cache-clone:"shallow"`
 
 	// required by cost model
 	cost         float64
@@ -109,9 +99,6 @@ func (p PointGetPlan) Init(ctx base.PlanContext, stats *property.StatsInfo, offs
 	p.Plan = baseimpl.NewBasePlan(ctx, plancodec.TypePointGet, offset)
 	p.SetStats(stats)
 	p.Columns = ExpandVirtualColumn(p.Columns, p.schema, p.TblInfo.Columns)
-	if p.CachedMeta == nil {
-		p.CachedMeta = &PointGetCachedMeta{}
-	}
 	return &p
 }
 
@@ -400,83 +387,42 @@ func (p *PointGetPlan) PrunePartitions(sctx sessionctx.Context) (bool, error) {
 	if pt == nil {
 		return false, errors.Errorf("table %d is not partitioned", p.TblInfo.ID)
 	}
-	var partIdx int
-	var err error
-	fastPruned := false
-	// Fast path for single-column HASH(col) partitioning: avoid allocating a full row []types.Datum
-	// and copying every index column when only one integer partition column is needed.
-	if fastPt, ok := pt.(interface{ SingleHashPartitionColumn() (int, uint64, bool) }); ok {
-		if hashColOffset, numParts, ok := fastPt.SingleHashPartitionColumn(); ok {
-			var hashVal types.Datum
-			found := false
-			if p.HandleConstant == nil && len(p.IndexValues) > 0 && p.IndexInfo != nil {
-				evalCtx := sctx.GetExprCtx().GetEvalCtx()
-				for i := range p.IndexInfo.Columns {
-					if p.IndexInfo.Columns[i].Offset == hashColOffset {
-						if i < len(p.IdxCols) && !collate.IsBinCollation(p.IdxCols[i].GetType(evalCtx).GetCollate()) {
-							break
-						}
-						hashVal = p.IndexValues[i]
-						found = true
-						break
-					}
+	row := make([]types.Datum, len(p.TblInfo.Columns))
+	if p.HandleConstant == nil && len(p.IndexValues) > 0 {
+		indexValues := p.IndexValues
+		evalCtx := sctx.GetExprCtx().GetEvalCtx()
+		// If the plan is created via the fast path, `IdxCols` will be nil here,
+		// and the fast path does not convert the values to `sortKey`.
+		for _, col := range p.IdxCols {
+			// TODO: We could check whether `col` belongs to the partition columns to avoid unnecessary ranger building.
+			// https://github.com/pingcap/tidb/pull/62002#discussion_r2171420731
+			if !collate.IsBinCollation(col.GetType(evalCtx).GetCollate()) {
+				// If a non-binary collation is used, the values in `p.IndexValues` are sort keys and cannot be used for partition pruning.
+				r, err := ranger.DetachCondAndBuildRangeForPartition(sctx.GetRangerCtx(), p.AccessConditions, p.IdxCols, p.IdxColLens, sctx.GetSessionVars().RangeMaxSize)
+				if err != nil {
+					return false, err
 				}
-			} else if p.HandleColOffset == hashColOffset && p.Handle != nil {
-				if p.UnsignedHandle {
-					hashVal = types.NewUintDatum(uint64(p.Handle.IntValue()))
-				} else {
-					hashVal = types.NewIntDatum(p.Handle.IntValue())
+				if len(r.Ranges) != 1 || !r.Ranges[0].IsPoint(sctx.GetRangerCtx()) {
+					return false, errors.Errorf("internal error, build ranger for PointGet failed")
 				}
-				found = true
-			}
-			if found && (hashVal.Kind() == types.KindInt64 || hashVal.Kind() == types.KindUint64) {
-				ret := hashVal.GetInt64() % int64(numParts)
-				if ret < 0 {
-					ret = -ret
-				}
-				partIdx = int(ret)
-				fastPruned = true
+				indexValues = r.Ranges[0].LowVal
+				break
 			}
 		}
-	}
-	if !fastPruned {
-		row := make([]types.Datum, len(p.TblInfo.Columns))
-		if p.HandleConstant == nil && len(p.IndexValues) > 0 {
-			indexValues := p.IndexValues
-			evalCtx := sctx.GetExprCtx().GetEvalCtx()
-			// If the plan is created via the fast path, `IdxCols` will be nil here,
-			// and the fast path does not convert the values to `sortKey`.
-			for _, col := range p.IdxCols {
-				// TODO: We could check whether `col` belongs to the partition columns to avoid unnecessary ranger building.
-				// https://github.com/pingcap/tidb/pull/62002#discussion_r2171420731
-				if !collate.IsBinCollation(col.GetType(evalCtx).GetCollate()) {
-					// If a non-binary collation is used, the values in `p.IndexValues` are sort keys and cannot be used for partition pruning.
-					r, err := ranger.DetachCondAndBuildRangeForPartition(sctx.GetRangerCtx(), p.AccessConditions, p.IdxCols, p.IdxColLens, sctx.GetSessionVars().RangeMaxSize)
-					if err != nil {
-						return false, err
-					}
-					if len(r.Ranges) != 1 || !r.Ranges[0].IsPoint(sctx.GetRangerCtx()) {
-						return false, errors.Errorf("internal error, build ranger for PointGet failed")
-					}
-					indexValues = r.Ranges[0].LowVal
-					break
-				}
-			}
-			for i := range p.IndexInfo.Columns {
-				// TODO: Skip copying non-partitioning columns?
-				indexValues[i].Copy(&row[p.IndexInfo.Columns[i].Offset])
-			}
+		for i := range p.IndexInfo.Columns {
+			// TODO: Skip copying non-partitioning columns?
+			indexValues[i].Copy(&row[p.IndexInfo.Columns[i].Offset])
+		}
+	} else {
+		var dVal types.Datum
+		if p.UnsignedHandle {
+			dVal = types.NewUintDatum(uint64(p.Handle.IntValue()))
 		} else {
-			var dVal types.Datum
-			if p.UnsignedHandle {
-				dVal = types.NewUintDatum(uint64(p.Handle.IntValue()))
-			} else {
-				dVal = types.NewIntDatum(p.Handle.IntValue())
-			}
-			dVal.Copy(&row[p.HandleColOffset])
+			dVal = types.NewIntDatum(p.Handle.IntValue())
 		}
-		partIdx, err = pt.GetPartitionIdxByRow(sctx.GetExprCtx().GetEvalCtx(), row)
+		dVal.Copy(&row[p.HandleColOffset])
 	}
+	partIdx, err := pt.GetPartitionIdxByRow(sctx.GetExprCtx().GetEvalCtx(), row)
 	partIdx, err = pt.Meta().Partition.ReplaceWithOverlappingPartitionIdx(partIdx, err)
 	noMatch := !isInExplicitPartitions(pi, partIdx, p.PartitionNames)
 	if err != nil || noMatch || partIdx < 0 {

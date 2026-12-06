@@ -513,10 +513,8 @@ func (*BasicRuntimeStats) Tp() int {
 
 // RootRuntimeStats is the executor runtime stats that combine with multiple runtime stats.
 type RootRuntimeStats struct {
-	basic         *BasicRuntimeStats
-	basicVal      BasicRuntimeStats
-	groupRss      []RuntimeStats
-	groupRssSmall [2]RuntimeStats
+	basic    *BasicRuntimeStats
+	groupRss []RuntimeStats
 }
 
 // NewRootRuntimeStats returns a new RootRuntimeStats
@@ -635,22 +633,19 @@ func NewRuntimeStatsColl(reuse *RuntimeStatsColl) *RuntimeStatsColl {
 		// Go compiler optimize this cleanup code pattern to a clearmap() function.
 		reuse.mu.Lock()
 		defer reuse.mu.Unlock()
-		if len(reuse.rootStats) > 0 {
-			clear(reuse.rootStats)
+		for k := range reuse.rootStats {
+			delete(reuse.rootStats, k)
 		}
-		if len(reuse.copStats) > 0 {
-			clear(reuse.copStats)
+		for k := range reuse.copStats {
+			delete(reuse.copStats, k)
 		}
-		if len(reuse.tiFlashExecutionUnits) > 0 {
-			clear(reuse.tiFlashExecutionUnits)
+		clear(reuse.tiFlashExecutionUnits)
+		for k := range reuse.analyzeScanBytes {
+			delete(reuse.analyzeScanBytes, k)
 		}
-		if len(reuse.analyzeScanBytes) > 0 {
-			clear(reuse.analyzeScanBytes)
+		for k := range reuse.copResponseSummaryExpected {
+			delete(reuse.copResponseSummaryExpected, k)
 		}
-		if len(reuse.copResponseSummaryExpected) > 0 {
-			clear(reuse.copResponseSummaryExpected)
-		}
-		reuse.stmtCopStats = StmtCopRuntimeStats{}
 		return reuse
 	}
 	return &RuntimeStatsColl{
@@ -727,9 +722,6 @@ func (e *RuntimeStatsColl) RegisterStats(planID int, info RuntimeStats) {
 		}
 	}
 	if !found {
-		if stats.groupRss == nil {
-			stats.groupRss = stats.groupRssSmall[:0]
-		}
 		stats.groupRss = append(stats.groupRss, info)
 	}
 }
@@ -751,7 +743,7 @@ func (e *RuntimeStatsColl) GetBasicRuntimeStats(planID int, initNewExecutorStats
 	}
 
 	if stats.basic == nil && initNewExecutorStats {
-		stats.basic = &stats.basicVal
+		stats.basic = &BasicRuntimeStats{}
 		stats.basic.executorCount.Add(1)
 	} else if stats.basic != nil && initNewExecutorStats {
 		stats.basic.executorCount.Add(1)

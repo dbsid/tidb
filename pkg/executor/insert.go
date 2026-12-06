@@ -361,7 +361,7 @@ func getPessimisticLazyCheckMode(vars *variable.SessionVars) table.PessimisticLa
 // Next implements the Executor Next interface.
 func (e *InsertExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	req.Reset()
-	if e.collectRuntimeStatsEnabled() && e.stats.AllocatorRuntimeStats != nil {
+	if e.collectRuntimeStatsEnabled() {
 		ctx = context.WithValue(ctx, autoid.AllocatorRuntimeStatsCtxKey, e.stats.AllocatorRuntimeStats)
 	}
 

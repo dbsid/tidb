@@ -966,7 +966,6 @@ type ResourceGroupTagBuilder struct {
 	sqlDigest    *parser.Digest
 	planDigest   *parser.Digest
 	keyspaceName []byte
-	protoTagger  tikvrpc.ResourceGroupTagger
 }
 
 // NewResourceGroupTagBuilder creates a new ResourceGroupTagBuilder.
@@ -986,19 +985,8 @@ func (b *ResourceGroupTagBuilder) SetPlanDigest(digest *parser.Digest) *Resource
 	return b
 }
 
-// FreezeProtoTagger pre-binds BuildProtoTagger once for immutable cached builders.
-func (b *ResourceGroupTagBuilder) FreezeProtoTagger() *ResourceGroupTagBuilder {
-	if b.protoTagger == nil {
-		b.protoTagger = b.Build
-	}
-	return b
-}
-
 // BuildProtoTagger sets the access key for the request.
 func (b *ResourceGroupTagBuilder) BuildProtoTagger() tikvrpc.ResourceGroupTagger {
-	if b.protoTagger != nil {
-		return b.protoTagger
-	}
 	return func(req *tikvrpc.Request) {
 		b.Build(req)
 	}

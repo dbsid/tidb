@@ -20,7 +20,6 @@ import (
 
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/statistics/handle/usage/collector"
-	"github.com/pingcap/tidb/pkg/util/intest"
 )
 
 // GlobalIndexID is the key type for indexUsageMap.
@@ -214,15 +213,8 @@ func (c *Collector) GCIndexUsage(tableMetaLookup func(id int64) (*model.TableInf
 type SessionIndexUsageCollector struct {
 	indexUsage indexUsage
 
-	collector      collector.SessionCollector[indexUsage]
-	pendingReports int
-	lastReportTime time.Time
+	collector collector.SessionCollector[indexUsage]
 }
-
-const (
-	sessionIndexUsageReportBatch    = 32
-	sessionIndexUsageReportInterval = 50 * time.Millisecond
-)
 
 // Update updates the indexUsage in SessionIndexUsageCollector
 func (s *SessionIndexUsageCollector) Update(tableID int64, indexID int64, sample Sample) {
@@ -234,14 +226,8 @@ func (s *SessionIndexUsageCollector) Report() {
 	if len(s.indexUsage) == 0 {
 		return
 	}
-	s.pendingReports++
-	if !intest.InTest && s.pendingReports < sessionIndexUsageReportBatch && !s.lastReportTime.IsZero() && time.Since(s.lastReportTime) < sessionIndexUsageReportInterval {
-		return
-	}
 	if s.collector.SendDelta(s.indexUsage) {
 		s.indexUsage = indexUsagePool.Get().(indexUsage)
-		s.pendingReports = 0
-		s.lastReportTime = time.Now()
 	}
 }
 
@@ -253,8 +239,6 @@ func (s *SessionIndexUsageCollector) Flush() {
 	}
 	s.collector.SendDeltaSync(s.indexUsage)
 	s.indexUsage = indexUsagePool.Get().(indexUsage)
-	s.pendingReports = 0
-	s.lastReportTime = time.Now()
 }
 
 // StmtIndexUsageCollector removes the duplicates index for recording `QueryTotal` in session collector
@@ -297,8 +281,7 @@ func (s *StmtIndexUsageCollector) Update(tableID int64, indexID int64, sample Sa
 // Reset resets the recorded index in the collector to avoid re-allocating for each statement.
 func (s *StmtIndexUsageCollector) Reset() {
 	s.Lock()
-	if len(s.recordedIndex) > 0 {
-		clear(s.recordedIndex)
-	}
-	s.Unlock()
+	defer s.Unlock()
+
+	clear(s.recordedIndex)
 }

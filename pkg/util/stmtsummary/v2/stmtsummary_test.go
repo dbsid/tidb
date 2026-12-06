@@ -528,30 +528,3 @@ func TestEvictedConcurrentWithRotate(t *testing.T) {
 
 	wg.Wait()
 }
-
-func TestLRUPromotionUnderFastPath(t *testing.T) {
-	ss := NewStmtSummary4Test(4)
-	defer ss.Close()
-
-	ss.Add(GenerateStmtExecInfo4Test("hot"))
-	ss.Add(GenerateStmtExecInfo4Test("cold1"))
-	ss.Add(GenerateStmtExecInfo4Test("cold2"))
-	for range 70 {
-		ss.Add(GenerateStmtExecInfo4Test("hot"))
-	}
-	ss.Add(GenerateStmtExecInfo4Test("new1"))
-	ss.Add(GenerateStmtExecInfo4Test("new2"))
-
-	ss.windowLock.RLock()
-	defer ss.windowLock.RUnlock()
-	foundHot := false
-	for _, v := range ss.window.lru.Values() {
-		rec := v.(*lockedStmtRecord)
-		rec.Lock()
-		if rec.Digest == "hot" {
-			foundHot = true
-		}
-		rec.Unlock()
-	}
-	require.True(t, foundHot, "hot digest must survive eviction after periodic LRU promotion")
-}

@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/domain"
-	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
@@ -101,7 +100,7 @@ func testLRUPCPut(t *testing.T) {
 	for i := range 2 {
 		bucket, exist := lru.buckets[keys[i]]
 		require.True(t, exist)
-		for _, element := range bucket {
+		for element := range bucket {
 			require.NotEqual(t, vals[i], element.Value.(*planCacheEntry).PlanValue)
 		}
 	}
@@ -307,7 +306,7 @@ func testLRUPCSetCapacity(t *testing.T) {
 	for i := range 2 {
 		bucket, exist := lru.buckets[keys[i]]
 		require.True(t, exist)
-		for _, element := range bucket {
+		for element := range bucket {
 			require.NotEqual(t, vals[i], element.Value.(*planCacheEntry).PlanValue)
 		}
 	}
@@ -472,24 +471,4 @@ func testPlanCacheExactDecimalPrecision(t *testing.T) {
 			require.Same(t, relaxed, v)
 		})
 	}
-}
-
-func TestIsUnmodifiedSessionInfoSchemaAndSnapshotVersions(t *testing.T) {
-	baseIS := infoschema.MockInfoSchema(nil)
-	require.True(t, isUnmodifiedSessionInfoSchema(baseIS))
-
-	extPlain := &infoschema.SessionExtendedInfoSchema{InfoSchema: baseIS}
-	require.True(t, isUnmodifiedSessionInfoSchema(extPlain))
-
-	extTemp := &infoschema.SessionExtendedInfoSchema{
-		InfoSchema:           baseIS,
-		LocalTemporaryTables: &infoschema.SessionTables{},
-	}
-	require.False(t, isUnmodifiedSessionInfoSchema(extTemp))
-
-	extMDL := &infoschema.SessionExtendedInfoSchema{
-		InfoSchema: baseIS,
-		MdlTables:  &infoschema.SessionTables{},
-	}
-	require.False(t, isUnmodifiedSessionInfoSchema(extMDL))
 }

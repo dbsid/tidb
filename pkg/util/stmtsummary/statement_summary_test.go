@@ -37,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/ppcpuusage"
-	"github.com/pingcap/tidb/pkg/util/set"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -2199,73 +2198,4 @@ func TestAddStatementPlanEncodeError(t *testing.T) {
 	require.Equal(t, plancodec.PlanDiscardedEncoded, elem.samplePlan)
 	require.Equal(t, int64(1), elem.execCount)
 	ssbd.Unlock()
-}
-
-func TestAddStatementConcurrentClearHistoryAndLRUPromotion(t *testing.T) {
-	t.Run("concurrent AddStatement, clearHistory, and filtered readers", func(t *testing.T) {
-		ssMap := newStmtSummaryByDigestMap()
-		ssMap.beginTimeForCurInterval = time.Now().Unix() + 60
-		reader := newStmtSummaryReaderForTest(ssMap)
-		checker := NewStmtSummaryChecker(set.NewStringSet("digest_0", "digest_5"))
-		reader.SetChecker(checker)
-		cumReader := newStmtSummaryReaderWithColumnNamesForTest(ssMap, DigestStr, ExecCountStr)
-		cumReader.SetChecker(checker)
-
-		var wg sync.WaitGroup
-		for g := range 4 {
-			wg.Add(1)
-			go func(id int) {
-				defer wg.Done()
-				sei := generateAnyExecInfo()
-				for i := range 100 {
-					sei.Digest = fmt.Sprintf("digest_%d", (id*100+i)%20)
-					ssMap.AddStatement(sei)
-				}
-			}(g)
-		}
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			for range 50 {
-				ssMap.clearHistory()
-			}
-		}()
-		go func() {
-			defer wg.Done()
-			for range 50 {
-				_ = reader.GetStmtSummaryCurrentRows()
-				_ = cumReader.GetStmtSummaryCumulativeRows()
-			}
-		}()
-		wg.Wait()
-	})
-
-	t.Run("hot digest promoted under fast path survives eviction", func(t *testing.T) {
-		ssMap := newStmtSummaryByDigestMap()
-		require.NoError(t, ssMap.SetMaxStmtCount(4))
-		ssMap.beginTimeForCurInterval = time.Now().Unix() + 60
-
-		// Insert 3 digests (below capacity 4), then hit digest_0 70 times so
-		// periodic LRU promotion moves it ahead of digest_1 and digest_2.
-		for i := range 3 {
-			sei := generateAnyExecInfo()
-			sei.Digest = fmt.Sprintf("d_%d", i)
-			ssMap.AddStatement(sei)
-		}
-		hot := generateAnyExecInfo()
-		hot.Digest = "d_0"
-		for range 70 {
-			ssMap.AddStatement(hot)
-		}
-		// Fill capacity and force 1 eviction.
-		for _, d := range []string{"d_3", "d_4"} {
-			sei := generateAnyExecInfo()
-			sei.Digest = d
-			ssMap.AddStatement(sei)
-		}
-		key := &StmtDigestKey{}
-		key.Init(hot.SchemaName, "d_0", "", hot.PlanDigest, hot.ResourceGroupName, "")
-		_, exists := ssMap.summaryMap.Peek(key)
-		require.True(t, exists, "hot digest must be promoted and survive first eviction")
-	})
 }

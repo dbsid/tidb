@@ -91,31 +91,14 @@ func (t *partitionedTable) GetPartitionedTable() table.PartitionedTable {
 	return t
 }
 
-// ContainsPartitionID reports whether id belongs to this partitioned table's active definitions.
-// The second return value is false when DDL is modifying the partition map and callers should
-// fall back to scanning PartitionInfo.Definitions.
-func (t *partitionedTable) ContainsPartitionID(id int64) (contains bool, fast bool) {
-	if !t.hasActivePartRange {
-		return false, false
-	}
-	if id < t.minPartID || id > t.maxPartID {
-		return false, true
-	}
-	_, ok := t.partitions[id]
-	return ok, true
-}
-
 // partitionedTable implements the table.PartitionedTable interface.
 // partitionedTable is a table, it contains many Partitions.
 type partitionedTable struct {
 	TableCommon
-	partitionExpr      *PartitionExpr
-	partitions         map[int64]*partition
-	minPartID          int64
-	maxPartID          int64
-	hasActivePartRange bool
-	evalBufferTypes    []*types.FieldType
-	evalBufferPool     sync.Pool
+	partitionExpr   *PartitionExpr
+	partitions      map[int64]*partition
+	evalBufferTypes []*types.FieldType
+	evalBufferPool  sync.Pool
 
 	// Only used during Reorganize partition
 	// reorganizePartitions is the currently used partitions that are reorganized
@@ -190,15 +173,7 @@ func newPartitionedTable(tbl *TableCommon, tblInfo *model.TableInfo) (table.Part
 		addMap[def.ID] = struct{}{}
 	}
 	partitions := make(map[int64]*partition, len(pi.Definitions))
-	minPartID := pi.Definitions[0].ID
-	maxPartID := pi.Definitions[0].ID
 	for _, p := range pi.Definitions {
-		if p.ID < minPartID {
-			minPartID = p.ID
-		}
-		if p.ID > maxPartID {
-			maxPartID = p.ID
-		}
 		var t partition
 		if _, drop := dropMap[p.ID]; drop {
 			tblInfo.Indices = DroppingDefinitionIndices
@@ -215,11 +190,6 @@ func newPartitionedTable(tbl *TableCommon, tblInfo *model.TableInfo) (table.Part
 		partitions[p.ID] = &t
 	}
 	ret.partitions = partitions
-	if pi.DDLAction != model.ActionTruncateTablePartition && len(pi.DroppingDefinitions) == 0 && len(pi.AddingDefinitions) == 0 {
-		ret.minPartID = minPartID
-		ret.maxPartID = maxPartID
-		ret.hasActivePartRange = true
-	}
 	switch pi.DDLAction {
 	case model.ActionReorganizePartition, model.ActionRemovePartitioning,
 		model.ActionAlterTablePartitioning:
@@ -1742,26 +1712,6 @@ func (t *partitionedTable) GetPartitionByRow(ctx expression.EvalContext, r []typ
 // GetPartitionIdxByRow returns the index in PartitionDef for the matching partition
 func (t *partitionedTable) GetPartitionIdxByRow(ctx expression.EvalContext, r []types.Datum) (int, error) {
 	return t.locatePartitionIdx(ctx, r)
-}
-
-// SingleHashPartitionColumn returns (colOffset, numParts, true) when the table uses
-// single-column HASH(col) partitioning with no active partition reorganization DDL.
-func (t *partitionedTable) SingleHashPartitionColumn() (int, uint64, bool) {
-	pi := t.Meta().GetPartitionInfo()
-	if pi == nil || pi.Type != ast.PartitionTypeHash || len(pi.Columns) != 0 || pi.Num == 0 {
-		return 0, 0, false
-	}
-	if pi.DDLState != model.StatePublic && pi.DDLState != model.StateNone {
-		return 0, 0, false
-	}
-	if t.partitionExpr == nil {
-		return 0, 0, false
-	}
-	col, ok := t.partitionExpr.Expr.(*expression.Column)
-	if !ok {
-		return 0, 0, false
-	}
-	return col.Index, pi.Num, true
 }
 
 // GetPartitionByRow returns a Table, which is actually a Partition.

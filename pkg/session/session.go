@@ -147,7 +147,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/topsql/stmtstats"
 	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"github.com/pingcap/tidb/pkg/util/tracing"
-	"github.com/prometheus/client_golang/prometheus"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/trace"
@@ -200,22 +199,14 @@ func (h *StmtHistory) Count() int {
 }
 
 type session struct {
-	// processInfoBuf holds the latest ProcessInfo updated in-place under processInfoMu;
-	// publishedPI caches a heap snapshot lazily materialized for ShowProcess() callers.
-	processInfoMu  sync.Mutex
-	processInfoBuf sessmgr.ProcessInfo
-	publishedPI    *sessmgr.ProcessInfo
-	hasProcessInfo bool
-	maxExecTime    atomic.Uint64
-	txn            LazyTxn
+	// processInfo is used by ShowProcess(), and should be modified atomically.
+	processInfo atomic.Pointer[sessmgr.ProcessInfo]
+	txn         LazyTxn
 
 	mu struct {
 		sync.RWMutex
 		values map[fmt.Stringer]any
 	}
-	// sessionBindHandle mirrors mu.values[bindinfo.SessionBindInfoKeyType] for lock-free hot-path reads.
-	sessionBindHandle       atomic.Pointer[any]
-	expensiveTxnLogTimeNano atomic.Int64
 
 	currentCtx  context.Context // only use for runtime.trace, Please NEVER use it.
 	currentPlan base.Plan
@@ -280,9 +271,6 @@ type session struct {
 
 	// Used to wait for all async commit background jobs to finish.
 	commitWaitGroup sync.WaitGroup
-
-	// Reusable scratch buffer for binary protocol parameter parsing.
-	binaryParamBuf expression.BinaryParamBuf
 }
 
 // GetTraceCtx returns the trace context of the session.
@@ -1817,117 +1805,84 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		sqlCPUUsages = nil
 	}
 
-	// Build the new ProcessInfo directly into s.processInfoBuf under s.processInfoMu
-	// so the hot execution path incurs zero heap allocations, while ShowProcess()
-	// lazily materializes an immutable snapshot only when inspected.
-	briefBinaryPlan := plannercore.GetBriefBinaryPlan(p)
-	_, digest := s.sessionVars.StmtCtx.SQLDigest()
-	digestStr := digest.String()
-	status := s.Status()
-	oomInfo := s.getOomAlarmVariablesInfo()
-	var user, host string
-	if s.sessionVars.User != nil {
-		user = s.sessionVars.User.Username
-		host = s.sessionVars.User.Hostname
+	pi := sessmgr.ProcessInfo{
+		ID:                    s.sessionVars.ConnectionID,
+		Port:                  s.sessionVars.Port,
+		DB:                    s.sessionVars.CurrentDB,
+		Command:               command,
+		Plan:                  p,
+		BriefBinaryPlan:       plannercore.GetBriefBinaryPlan(p),
+		RuntimeStatsColl:      s.sessionVars.StmtCtx.RuntimeStatsColl,
+		Time:                  t,
+		State:                 s.Status(),
+		Info:                  sql,
+		CurTxnStartTS:         curTxnStartTS,
+		CurTxnCreateTime:      curTxnCreateTime,
+		StmtCtx:               s.sessionVars.StmtCtx,
+		SQLCPUUsage:           sqlCPUUsages,
+		RefCountOfStmtCtx:     &s.sessionVars.RefCountOfStmtCtx,
+		MemTracker:            s.sessionVars.MemTracker,
+		DiskTracker:           s.sessionVars.DiskTracker,
+		RunawayChecker:        s.sessionVars.StmtCtx.RunawayChecker,
+		StatsInfo:             physicalop.GetStatsInfo,
+		OOMAlarmVariablesInfo: s.getOomAlarmVariablesInfo(),
+		TableIDs:              s.sessionVars.StmtCtx.TableIDs,
+		IndexNames:            s.sessionVars.StmtCtx.IndexNames,
+		MaxExecutionTime:      maxExecutionTime,
+		RedactSQL:             s.sessionVars.EnableRedactLog,
+		ResourceGroupName:     s.sessionVars.StmtCtx.ResourceGroupName,
+		SessionAlias:          s.sessionVars.SessionAlias,
+		CursorTracker:         s.cursorTracker,
 	}
+	oldPi := s.ShowProcess()
+	if p == nil {
+		// Store the last valid plan when the current plan is nil.
+		// This is for `explain for connection` statement has the ability to query the last valid plan.
+		if oldPi != nil && oldPi.Plan != nil && len(oldPi.BriefBinaryPlan) > 0 {
+			pi.Plan = oldPi.Plan
+			pi.RuntimeStatsColl = oldPi.RuntimeStatsColl
+			pi.BriefBinaryPlan = oldPi.BriefBinaryPlan
+		}
+	}
+	// Preserve the statement start time across process-info updates and retries.
+	if oldPi != nil && (oldPi.Info == pi.Info && oldPi.Command == pi.Command ||
+		s.sessionVars.RetryInfo.Retrying) {
+		pi.Time = oldPi.Time
+	}
+	if oldPi != nil && oldPi.CurTxnStartTS != 0 && oldPi.CurTxnStartTS == pi.CurTxnStartTS {
+		// Keep the last expensive txn log time, avoid print too many expensive txn logs.
+		pi.ExpensiveTxnLogTime = oldPi.ExpensiveTxnLogTime
+	}
+	_, digest := s.sessionVars.StmtCtx.SQLDigest()
+	pi.Digest = digest.String()
 	// DO NOT reset the currentPlan to nil until this query finishes execution, otherwise reentrant calls
 	// of SetProcessInfo would override Plan and BriefBinaryPlan to nil.
 	if command == mysql.ComSleep {
 		s.currentPlan = nil
 	}
-
-	s.processInfoMu.Lock()
-	var prevPlan any
-	var prevRuntimeStatsColl *execdetails.RuntimeStatsColl
-	var prevBriefBinaryPlan string
-	var prevTime time.Time
-	var prevInfo string
-	var prevCommand byte
-	var prevCurTxnStartTS uint64
-	hadPrev := s.hasProcessInfo
-	if hadPrev {
-		oldPi := &s.processInfoBuf
-		prevPlan = oldPi.Plan
-		prevRuntimeStatsColl = oldPi.RuntimeStatsColl
-		prevBriefBinaryPlan = oldPi.BriefBinaryPlan
-		prevTime = oldPi.Time
-		prevInfo = oldPi.Info
-		prevCommand = oldPi.Command
-		prevCurTxnStartTS = oldPi.CurTxnStartTS
+	if s.sessionVars.User != nil {
+		pi.User = s.sessionVars.User.Username
+		pi.Host = s.sessionVars.User.Hostname
 	}
-	if !hadPrev || prevCurTxnStartTS == 0 || prevCurTxnStartTS != curTxnStartTS {
-		s.expensiveTxnLogTimeNano.Store(0)
-	}
-
-	pi := &s.processInfoBuf
-	*pi = sessmgr.ProcessInfo{
-		ID:                      s.sessionVars.ConnectionID,
-		Port:                    s.sessionVars.Port,
-		DB:                      s.sessionVars.CurrentDB,
-		Command:                 command,
-		Plan:                    p,
-		BriefBinaryPlan:         briefBinaryPlan,
-		RuntimeStatsColl:        s.sessionVars.StmtCtx.RuntimeStatsColl,
-		Time:                    t,
-		State:                   status,
-		Info:                    sql,
-		CurTxnStartTS:           curTxnStartTS,
-		CurTxnCreateTime:        curTxnCreateTime,
-		ExpensiveTxnLogTimeAtom: &s.expensiveTxnLogTimeNano,
-		StmtCtx:                 s.sessionVars.StmtCtx,
-		SQLCPUUsage:             sqlCPUUsages,
-		RefCountOfStmtCtx:       &s.sessionVars.RefCountOfStmtCtx,
-		MemTracker:              s.sessionVars.MemTracker,
-		DiskTracker:             s.sessionVars.DiskTracker,
-		RunawayChecker:          s.sessionVars.StmtCtx.RunawayChecker,
-		StatsInfo:               physicalop.GetStatsInfo,
-		OOMAlarmVariablesInfo:   oomInfo,
-		TableIDs:                s.sessionVars.StmtCtx.TableIDs,
-		IndexNames:              s.sessionVars.StmtCtx.IndexNames,
-		MaxExecutionTime:        maxExecutionTime,
-		RedactSQL:               s.sessionVars.EnableRedactLog,
-		ResourceGroupName:       s.sessionVars.StmtCtx.ResourceGroupName,
-		SessionAlias:            s.sessionVars.SessionAlias,
-		CursorTracker:           s.cursorTracker,
-		Digest:                  digestStr,
-		User:                    user,
-		Host:                    host,
-	}
-	if p == nil && hadPrev && prevPlan != nil && len(prevBriefBinaryPlan) > 0 {
-		// Store the last valid plan when the current plan is nil.
-		// This is for `explain for connection` statement has the ability to query the last valid plan.
-		pi.Plan = prevPlan
-		pi.RuntimeStatsColl = prevRuntimeStatsColl
-		pi.BriefBinaryPlan = prevBriefBinaryPlan
-	}
-	// Preserve the statement start time across process-info updates and retries.
-	if hadPrev && (prevInfo == pi.Info && prevCommand == pi.Command ||
-		s.sessionVars.RetryInfo.Retrying) {
-		pi.Time = prevTime
-	}
-	s.hasProcessInfo = true
-	s.publishedPI = nil
-	s.maxExecTime.Store(pi.MaxExecutionTime)
-	s.processInfoMu.Unlock()
+	s.processInfo.Store(&pi)
 }
 
 // UpdateProcessInfo updates the session's process info for the running statement.
 func (s *session) UpdateProcessInfo() {
-	s.processInfoMu.Lock()
-	if !s.hasProcessInfo || s.processInfoBuf.CurTxnStartTS != 0 {
-		s.processInfoMu.Unlock()
+	pi := s.ShowProcess()
+	if pi == nil || pi.CurTxnStartTS != 0 {
 		return
 	}
-	// Update the current transaction start timestamp in place and invalidate any published snapshot.
-	curTxnStartTS := s.sessionVars.TxnCtx.StartTS
-	if curTxnStartTS == 0 {
+	// do not modify this two fields in place, see issue: issues/50607
+	shallowCP := pi.Clone()
+	// Update the current transaction start timestamp.
+	shallowCP.CurTxnStartTS = s.sessionVars.TxnCtx.StartTS
+	if shallowCP.CurTxnStartTS == 0 {
 		// For stale read and autocommit path, the `TxnCtx.StartTS` is 0.
-		curTxnStartTS = s.sessionVars.TxnCtx.StaleReadTs
+		shallowCP.CurTxnStartTS = s.sessionVars.TxnCtx.StaleReadTs
 	}
-	s.processInfoBuf.CurTxnStartTS = curTxnStartTS
-	s.processInfoBuf.CurTxnCreateTime = s.sessionVars.TxnCtx.CreateTime
-	s.publishedPI = nil
-	s.processInfoMu.Unlock()
+	shallowCP.CurTxnCreateTime = s.sessionVars.TxnCtx.CreateTime
+	s.processInfo.Store(shallowCP)
 }
 
 func (s *session) getOomAlarmVariablesInfo() sessmgr.OOMAlarmVariablesInfo {
@@ -2613,34 +2568,9 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 	if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok {
 		if binParam, ok := execStmt.BinaryArgs.([]param.BinaryParam); ok {
-			var paramBuf *expression.BinaryParamBuf
-			if !sessVars.HasStatusFlag(mysql.ServerStatusCursorExists) &&
-				!sessVars.TxnCtx.CouldRetry &&
-				(sessVars.TxnCtx.IsPessimistic || sessVars.DisableTxnAutoRetry) {
-				hasOpenCursor := false
-				if s.cursorTracker != nil {
-					s.cursorTracker.RangeCursor(func(cursor.Handle) bool {
-						hasOpenCursor = true
-						return false
-					})
-				}
-				if !hasOpenCursor {
-					paramBuf = &s.binaryParamBuf
-				}
-			}
-			args, err := expression.ExecBinaryParamWithBuf(s.GetSessionVars().StmtCtx.TypeCtx(), binParam, paramBuf)
+			args, err := expression.ExecBinaryParam(s.GetSessionVars().StmtCtx.TypeCtx(), binParam)
 			if err != nil {
-				if paramBuf != nil {
-					paramBuf.Clear()
-				}
 				return nil, err
-			}
-			if paramBuf != nil {
-				defer func() {
-					if recordSet == nil {
-						paramBuf.Clear()
-					}
-				}()
 			}
 			execStmt.BinaryArgs = args
 		}
@@ -2680,16 +2610,8 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	})
 
 	var stmtLabel string
-	var cachedPreparedStmt *plannercore.PlanCacheStmt
-	if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok {
-		if prep, err := plannercore.GetPreparedStmt(execStmt, sessVars); err == nil && prep != nil {
-			cachedPreparedStmt = prep
-			if prep.PreparedAst != nil && prep.PreparedAst.Stmt != nil {
-				stmtLabel = stmtctx.GetStmtLabel(ctx, prep.PreparedAst.Stmt)
-			}
-		}
-	} else {
-		stmtLabel = stmtctx.GetStmtLabel(ctx, stmtNode)
+	if resolvedStmt, err := resolvePreparedStmt(stmtNode, s.sessionVars); err == nil && resolvedStmt != nil {
+		stmtLabel = stmtctx.GetStmtLabel(ctx, resolvedStmt)
 	}
 	if stmtLabel == "" {
 		stmtLabel = stmtctx.GetStmtLabel(ctx, stmtNode)
@@ -2703,27 +2625,7 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	compilePlanMemQuota := int64(0) // mem quota for compiler & optimizer
 	quotaReserved := int64(0)
 	if execUseArbitrator {
-		if cachedPreparedStmt != nil {
-			if sessVars.StmtCtx.InSelectStmt {
-				cachedQuota := cachedPreparedStmt.TiDBOneCompileQuotaSel.Load()
-				if cachedQuota == 0 {
-					compilePlanMemQuota = approxCompilePlanMemQuota(normalizedSQL, true)
-					cachedPreparedStmt.TiDBOneCompileQuotaSel.Store(compilePlanMemQuota + 1)
-				} else {
-					compilePlanMemQuota = cachedQuota - 1
-				}
-			} else {
-				cachedQuota := cachedPreparedStmt.TiDBOneCompileQuotaNonSel.Load()
-				if cachedQuota == 0 {
-					compilePlanMemQuota = approxCompilePlanMemQuota(normalizedSQL, false)
-					cachedPreparedStmt.TiDBOneCompileQuotaNonSel.Store(compilePlanMemQuota + 1)
-				} else {
-					compilePlanMemQuota = cachedQuota - 1
-				}
-			}
-		} else {
-			compilePlanMemQuota = approxCompilePlanMemQuota(normalizedSQL, sessVars.StmtCtx.InSelectStmt)
-		}
+		compilePlanMemQuota = approxCompilePlanMemQuota(normalizedSQL, sessVars.StmtCtx.InSelectStmt)
 		execUseArbitrator = compilePlanMemQuota > 0
 	}
 
@@ -2924,7 +2826,7 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	// current session is attached with a resource group.
 	resourceGroupName := s.GetSessionVars().StmtCtx.ResourceGroupName
 	if len(resourceGroupName) > 0 {
-		getResourceGroupQueryTotalCounter(resourceGroupName).Inc()
+		metrics.ResourceGroupQueryTotalCounter.WithLabelValues(resourceGroupName, resourceGroupName).Inc()
 	}
 
 	if err != nil {
@@ -3133,11 +3035,6 @@ func (s stmtLabelAlias) stmtLabelDumpTriggerCheck(config *traceevent.DumpTrigger
 // resetStmtTraceID generates a new trace ID for the current statement,
 // injects it into the session context for cross-statement correlation, and returns the previous trace ID.
 func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte) {
-	if !traceevent.IsEnabled(traceevent.AllCategories) && tracing.GetEnabledCategories() == 0 && !traceevent.IsFlightRecorderEnabled() {
-		se.currentCtx = ctx
-		se.sessionVars.PrevTraceID = nil
-		return ctx, nil
-	}
 	// Capture previous trace ID from session variables (for statement chaining)
 	// We store it in session variables instead of context because the context
 	// is recreated for each statement and doesn't persist across executions
@@ -3166,13 +3063,10 @@ func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.
 		}
 	})
 
-	if tracing.HasRegionTracing(ctx) {
-		var r tracing.Region
-		r, ctx = tracing.StartRegionEx(ctx, "session.runStmt")
-		defer r.End()
-		if r.Span != nil {
-			r.Span.LogKV("sql", s.Text())
-		}
+	r, ctx := tracing.StartRegionEx(ctx, "session.runStmt")
+	defer r.End()
+	if r.Span != nil {
+		r.Span.LogKV("sql", s.Text())
 	}
 
 	ctx, prevTraceID := resetStmtTraceID(ctx, se)
@@ -3647,14 +3541,6 @@ func (s *session) Txn(active bool) (kv.Transaction, error) {
 func (s *session) SetValue(key fmt.Stringer, value any) {
 	s.mu.Lock()
 	s.mu.values[key] = value
-	if key == bindinfo.SessionBindInfoKeyType {
-		if value == nil {
-			s.sessionBindHandle.Store(nil)
-		} else {
-			v := value
-			s.sessionBindHandle.Store(&v)
-		}
-	}
 	s.mu.Unlock()
 }
 
@@ -3668,18 +3554,7 @@ func (s *session) Value(key fmt.Stringer) any {
 func (s *session) ClearValue(key fmt.Stringer) {
 	s.mu.Lock()
 	delete(s.mu.values, key)
-	if key == bindinfo.SessionBindInfoKeyType {
-		s.sessionBindHandle.Store(nil)
-	}
 	s.mu.Unlock()
-}
-
-// GetSessionBindingHandle returns the session binding handle without locking s.mu.
-func (s *session) GetSessionBindingHandle() any {
-	if p := s.sessionBindHandle.Load(); p != nil {
-		return *p
-	}
-	return nil
 }
 
 type inCloseSession struct{}
@@ -5617,77 +5492,8 @@ func (s *session) GetStore() kv.Storage {
 	return s.store
 }
 
-type rgQueryTotalDefSnapshot struct {
-	vec *prometheus.CounterVec
-	def prometheus.Counter
-}
-
-type rgQueryTotalMetricKey struct {
-	vec  *prometheus.CounterVec
-	name string
-}
-
-var (
-	resourceGroupQueryTotalDefSnap atomic.Pointer[rgQueryTotalDefSnapshot]
-	resourceGroupQueryTotalCache   sync.Map // map[rgQueryTotalMetricKey]prometheus.Counter
-	resourceGroupQueryTotalCount   atomic.Int32
-)
-
-func getResourceGroupQueryTotalCounter(name string) prometheus.Counter {
-	vec := metrics.ResourceGroupQueryTotalCounter
-	if name == resourcegroup.DefaultResourceGroupName {
-		if s := resourceGroupQueryTotalDefSnap.Load(); s != nil && s.vec == vec {
-			return s.def
-		}
-		s := &rgQueryTotalDefSnapshot{
-			vec: vec,
-			def: vec.WithLabelValues(resourcegroup.DefaultResourceGroupName, resourcegroup.DefaultResourceGroupName),
-		}
-		resourceGroupQueryTotalDefSnap.Store(s)
-		return s.def
-	}
-	k := rgQueryTotalMetricKey{vec: vec, name: name}
-	if v, ok := resourceGroupQueryTotalCache.Load(k); ok {
-		return v.(prometheus.Counter)
-	}
-	c := vec.WithLabelValues(name, name)
-	if resourceGroupQueryTotalCount.Load() < 256 {
-		if _, loaded := resourceGroupQueryTotalCache.LoadOrStore(k, c); !loaded {
-			resourceGroupQueryTotalCount.Add(1)
-		}
-	}
-	return c
-}
-
-// MaxExecutionDeadline returns the statement max-execution deadline without
-// allocating a ShowProcess() snapshot.
-func (s *session) MaxExecutionDeadline() (time.Time, bool) {
-	if s.maxExecTime.Load() == 0 {
-		return time.Time{}, false
-	}
-	s.processInfoMu.Lock()
-	if !s.hasProcessInfo || s.processInfoBuf.Time.IsZero() || s.processInfoBuf.MaxExecutionTime == 0 {
-		s.processInfoMu.Unlock()
-		return time.Time{}, false
-	}
-	d := s.processInfoBuf.Time.Add(time.Duration(s.processInfoBuf.MaxExecutionTime) * time.Millisecond)
-	s.processInfoMu.Unlock()
-	return d, true
-}
-
 func (s *session) ShowProcess() *sessmgr.ProcessInfo {
-	s.processInfoMu.Lock()
-	if !s.hasProcessInfo {
-		s.processInfoMu.Unlock()
-		return nil
-	}
-	if s.publishedPI == nil {
-		cp := s.processInfoBuf
-		s.publishedPI = &cp
-	}
-	pi := s.publishedPI
-	s.processInfoMu.Unlock()
-	return pi
+	return s.processInfo.Load()
 }
 
 // GetStartTSFromSession returns the startTS in the session `se`

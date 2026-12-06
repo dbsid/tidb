@@ -25,7 +25,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
-	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/set"
@@ -117,9 +116,6 @@ func IsReadOnlyInternal(node ast.Node, vars *variable.SessionVars, checkGlobalVa
 		if err != nil {
 			logutil.BgLogger().Warn("GetPreparedStmt failed", zap.Error(err))
 			return false
-		}
-		if checkGlobalVars {
-			return prepareStmt.IsReadOnlyCached()
 		}
 		return ast.IsReadOnly(prepareStmt.PreparedAst.Stmt, checkGlobalVars)
 	}
@@ -233,113 +229,6 @@ func extractStringFromBoolSlice(slice []bool) string {
 
 // tableHasDirtyContent checks whether the table or its partitions have dirty content in the current transaction.
 func tableHasDirtyContent(ctx base.PlanContext, tableInfo *model.TableInfo) bool {
-	return tableHasDirtyContentWithTable(ctx, nil, tableInfo)
-}
-
-func tableHasDirtyContentWithTable(ctx base.PlanContext, tbl table.Table, tableInfo *model.TableInfo) bool {
-	var buf []int64
-	if vars := ctx.GetSessionVars(); vars != nil {
-		buf = vars.DirtyTableIDsBuf[:0]
-	} else {
-		var stackBuf [16]int64
-		buf = stackBuf[:0]
-	}
-	var partLookup interface{ ContainsPartitionID(int64) (bool, bool) }
-	if tbl != nil {
-		partLookup, _ = tbl.(interface{ ContainsPartitionID(int64) (bool, bool) })
-	}
-	if checker, ok := ctx.(interface {
-		DirtyTableIDsExact([]int64) ([]int64, bool, bool)
-	}); ok {
-		if dirtyIDs, complete, exact := checker.DirtyTableIDsExact(buf); complete {
-			if len(dirtyIDs) == 0 {
-				return false
-			}
-			pi := tableInfo.GetPartitionInfo()
-			if pi == nil {
-				for _, did := range dirtyIDs {
-					if did == tableInfo.ID {
-						if exact {
-							return true
-						}
-						return ctx.HasDirtyContent(tableInfo.ID)
-					}
-				}
-				return false
-			}
-			if partLookup != nil {
-				allFast := true
-				for _, did := range dirtyIDs {
-					contains, fast := partLookup.ContainsPartitionID(did)
-					if !fast {
-						allFast = false
-						break
-					}
-					if contains && (exact || ctx.HasDirtyContent(did)) {
-						return true
-					}
-				}
-				if allFast {
-					return false
-				}
-			}
-			for _, did := range dirtyIDs {
-				for i := range pi.Definitions {
-					if pi.Definitions[i].ID == did {
-						if exact || ctx.HasDirtyContent(did) {
-							return true
-						}
-						break
-					}
-				}
-			}
-			return false
-		}
-	} else if checker, ok := ctx.(interface{ DirtyTableIDs([]int64) ([]int64, bool) }); ok {
-		if dirtyIDs, complete := checker.DirtyTableIDs(buf); complete {
-			if len(dirtyIDs) == 0 {
-				return false
-			}
-			pi := tableInfo.GetPartitionInfo()
-			if pi == nil {
-				for _, did := range dirtyIDs {
-					if did == tableInfo.ID {
-						return ctx.HasDirtyContent(tableInfo.ID)
-					}
-				}
-				return false
-			}
-			if partLookup != nil {
-				allFast := true
-				for _, did := range dirtyIDs {
-					contains, fast := partLookup.ContainsPartitionID(did)
-					if !fast {
-						allFast = false
-						break
-					}
-					if contains && ctx.HasDirtyContent(did) {
-						return true
-					}
-				}
-				if allFast {
-					return false
-				}
-			}
-			for _, did := range dirtyIDs {
-				for i := range pi.Definitions {
-					if pi.Definitions[i].ID == did {
-						if ctx.HasDirtyContent(did) {
-							return true
-						}
-						break
-					}
-				}
-			}
-			return false
-		}
-	} else if checker, ok := ctx.(interface{ HasAnyDirtyContent() bool }); ok && !checker.HasAnyDirtyContent() {
-		return false
-	}
 	pi := tableInfo.GetPartitionInfo()
 	if pi == nil {
 		return ctx.HasDirtyContent(tableInfo.ID)

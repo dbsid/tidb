@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -243,9 +242,8 @@ type planReplayerTaskCollectorHandle struct {
 		sync.RWMutex
 		tasks map[replayer.PlanReplayerTaskKey]struct{}
 	}
-	hasTasks atomic.Bool
-	ctx      context.Context
-	sctx     sessionctx.Context
+	ctx  context.Context
+	sctx sessionctx.Context
 }
 
 // CollectPlanReplayerTask collects all unhandled plan replayer task
@@ -273,16 +271,8 @@ func (h *planReplayerTaskCollectorHandle) CollectPlanReplayerTask() error {
 	return nil
 }
 
-// HasTasks reports whether any plan replayer capture tasks are currently registered.
-func (h *planReplayerTaskCollectorHandle) HasTasks() bool {
-	return h != nil && h.hasTasks.Load()
-}
-
 // GetTasks get all tasks
 func (h *planReplayerTaskCollectorHandle) GetTasks() []replayer.PlanReplayerTaskKey {
-	if !h.hasTasks.Load() {
-		return nil
-	}
 	tasks := make([]replayer.PlanReplayerTaskKey, 0)
 	h.taskMu.RLock()
 	defer h.taskMu.RUnlock()
@@ -300,14 +290,12 @@ func (h *planReplayerTaskCollectorHandle) setupTasks(tasks []replayer.PlanReplay
 	h.taskMu.Lock()
 	defer h.taskMu.Unlock()
 	h.taskMu.tasks = r
-	h.hasTasks.Store(len(r) > 0)
 }
 
 func (h *planReplayerTaskCollectorHandle) removeTask(taskKey replayer.PlanReplayerTaskKey) {
 	h.taskMu.Lock()
 	defer h.taskMu.Unlock()
 	delete(h.taskMu.tasks, taskKey)
-	h.hasTasks.Store(len(h.taskMu.tasks) > 0)
 }
 
 func (h *planReplayerTaskCollectorHandle) collectAllPlanReplayerTask(ctx context.Context) ([]replayer.PlanReplayerTaskKey, error) {

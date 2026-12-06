@@ -510,11 +510,10 @@ func LockKeys(ctx context.Context, sctx sessionctx.Context, lockWaitTime int64, 
 	}
 
 	txnCtx := sessVars.TxnCtx
-	lctx, err := acquireLockCtx(sctx, lockWaitTime, len(keys), false)
+	lctx, err := newLockCtx(sctx, lockWaitTime, len(keys), false)
 	if err != nil {
 		return err
 	}
-	defer releaseLockCtx(lctx)
 	if txnCtx.IsPessimistic {
 		lctx.InitReturnValues(len(keys))
 	}

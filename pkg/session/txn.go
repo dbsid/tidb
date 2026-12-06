@@ -78,11 +78,6 @@ type LazyTxn struct {
 
 	// commit ts of the last successful transaction, to ensure ordering of TS
 	lastCommitTS uint64
-
-	// Reusable scratch buffer and callback for KeysNeedToLock to avoid
-	// per-statement slice and closure allocations.
-	lockKeysBuf       []kv.Key
-	lockKeysCollector func(k kv.Key, flags kv.KeyFlags, v []byte)
 }
 
 // GetTableInfo returns the cached index name.
@@ -591,26 +586,9 @@ func (txn *LazyTxn) reset() {
 	txn.changeToInvalid()
 }
 
-const maxRetainedLockKeysCap = 4096
-
 func (txn *LazyTxn) cleanup() {
 	txn.cleanupStmtBuf()
 	txn.initStmtBuf()
-	if cap(txn.lockKeysBuf) > 0 {
-		clear(txn.lockKeysBuf[:cap(txn.lockKeysBuf)])
-		if cap(txn.lockKeysBuf) > maxRetainedLockKeysCap {
-			txn.lockKeysBuf = nil
-		} else {
-			txn.lockKeysBuf = txn.lockKeysBuf[:0]
-		}
-	}
-}
-
-func (txn *LazyTxn) collectKeyNeedToLock(k kv.Key, flags kv.KeyFlags, v []byte) {
-	if !KeyNeedToLock(k, v, flags) {
-		return
-	}
-	txn.lockKeysBuf = append(txn.lockKeysBuf, k)
 }
 
 // KeysNeedToLock returns the keys need to be locked.
@@ -618,22 +596,16 @@ func (txn *LazyTxn) KeysNeedToLock() ([]kv.Key, error) {
 	if txn.stagingHandle == kv.InvalidStagingHandle {
 		return nil, nil
 	}
-	hint := txn.countHint()
-	if cap(txn.lockKeysBuf) > maxRetainedLockKeysCap && hint <= maxRetainedLockKeysCap {
-		txn.lockKeysBuf = make([]kv.Key, 0, hint)
-	} else if cap(txn.lockKeysBuf) < hint {
-		txn.lockKeysBuf = make([]kv.Key, 0, hint)
-	} else {
-		clear(txn.lockKeysBuf[:cap(txn.lockKeysBuf)])
-		txn.lockKeysBuf = txn.lockKeysBuf[:0]
-	}
-	if txn.lockKeysCollector == nil {
-		txn.lockKeysCollector = txn.collectKeyNeedToLock
-	}
+	keys := make([]kv.Key, 0, txn.countHint())
 	buf := txn.Transaction.GetMemBuffer()
-	buf.InspectStage(txn.stagingHandle, txn.lockKeysCollector)
+	buf.InspectStage(txn.stagingHandle, func(k kv.Key, flags kv.KeyFlags, v []byte) {
+		if !KeyNeedToLock(k, v, flags) {
+			return
+		}
+		keys = append(keys, k)
+	})
 
-	return txn.lockKeysBuf, nil
+	return keys, nil
 }
 
 // Wait converts pending txn to valid
@@ -766,51 +738,6 @@ func (tf *txnFuture) wait() (kv.Transaction, error) {
 	return tf.store.Begin(options...)
 }
 
-// HasAnyDirtyContent reports whether the current transaction may have any dirty table writes.
-func (s *session) HasAnyDirtyContent() bool {
-	if s.txn.Transaction == nil || s.txn.Transaction.IsPipelined() {
-		return false
-	}
-	mb := s.txn.GetMemBuffer()
-	if mb.Len() == 0 {
-		return false
-	}
-	if checker, ok := mb.(interface{ HasDirtyTablePrefix() bool }); ok {
-		return checker.HasDirtyTablePrefix()
-	}
-	return true
-}
-
-// DirtyTableIDs appends the tracked dirty table IDs in the current transaction into dst.
-// Returns (dst, true) if complete (possibly empty), or (nil, false) on overflow/unsupported membuf.
-func (s *session) DirtyTableIDs(dst []int64) ([]int64, bool) {
-	ids, complete, _ := s.DirtyTableIDsExact(dst)
-	return ids, complete
-}
-
-// DirtyTableIDsExact appends the tracked dirty table IDs in the current transaction into dst.
-// Returns (dst, complete, exact): when exact is true, no staging revert occurred since Reset
-// so every returned table ID is guaranteed to have live dirty entries.
-func (s *session) DirtyTableIDsExact(dst []int64) ([]int64, bool, bool) {
-	if s.txn.Transaction == nil || s.txn.Transaction.IsPipelined() {
-		return dst, true, true
-	}
-	mb := s.txn.GetMemBuffer()
-	if mb.Len() == 0 {
-		return dst, true, true
-	}
-	if checker, ok := mb.(interface {
-		DirtyTableIDsExact([]int64) ([]int64, bool, bool)
-	}); ok {
-		return checker.DirtyTableIDsExact(dst)
-	}
-	if checker, ok := mb.(interface{ DirtyTableIDs([]int64) ([]int64, bool) }); ok {
-		ids, ok := checker.DirtyTableIDs(dst)
-		return ids, ok, false
-	}
-	return nil, false, false
-}
-
 // HasDirtyContent checks whether there's dirty update on the given table.
 // Put this function here is to avoid cycle import.
 func (s *session) HasDirtyContent(tid int64) bool {
@@ -818,16 +745,8 @@ func (s *session) HasDirtyContent(tid int64) bool {
 	if s.txn.Transaction == nil || s.txn.Transaction.IsPipelined() {
 		return false
 	}
-	mb := s.txn.GetMemBuffer()
-	if mb.Len() == 0 {
-		return false
-	}
-	if checker, ok := mb.(interface{ MaybeHasTableID(int64) bool }); ok && !checker.MaybeHasTableID(tid) {
-		return false
-	}
-	var buf [9]byte
-	seekKey := tablecodec.AppendTablePrefix(buf[:0], tid)
-	it, err := mb.Iter(seekKey, nil)
+	seekKey := tablecodec.EncodeTablePrefix(tid)
+	it, err := s.txn.GetMemBuffer().Iter(seekKey, nil)
 	terror.Log(err)
 	return it.Valid() && bytes.HasPrefix(it.Key(), seekKey)
 }

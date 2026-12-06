@@ -63,14 +63,11 @@ type txnManager struct {
 	events          []event
 	lastInstant     time.Time
 	enterTxnInstant time.Time
-	trackingEvents  bool
 }
 
 type event struct {
-	event         string
-	redact        string
-	duration      time.Duration
-	needNormalize bool
+	event    string
+	duration time.Duration
 }
 
 func (s event) MarshalLogObject(enc zapcore.ObjectEncoder) error {
@@ -187,48 +184,23 @@ func (m *txnManager) EnterNewTxn(ctx context.Context, r *sessiontxn.EnterNewTxnR
 		traceevent.TraceEvent(ctx, traceevent.TxnLifecycle, "txn.enter", fields...)
 	}
 
-	slowEnabled := m.sctx.GetSessionVars().SlowTxnThreshold > 0
-	if slowEnabled || traceevent.IsEnabled(traceevent.TxnLifecycle) {
-		m.trackingEvents = true
-		m.resetEvents()
-		if slowEnabled {
-			m.recordEvent("enter txn")
-		}
-	} else {
-		m.trackingEvents = false
-		m.enterTxnInstant = time.Time{}
-		m.lastInstant = time.Time{}
-		if len(m.events) > 0 {
-			clear(m.events)
-			m.events = m.events[:0]
-		}
-	}
+	m.resetEvents()
+	m.recordEvent("enter txn")
 	return nil
 }
 
 func (m *txnManager) OnTxnEnd() {
 	m.ctxProvider = nil
 	m.stmtNode = nil
-	tracking := m.trackingEvents
-	m.trackingEvents = false
 
-	threshold := m.sctx.GetSessionVars().SlowTxnThreshold
-	traceEnabled := traceevent.IsEnabled(traceevent.TxnLifecycle)
-	if !tracking || m.enterTxnInstant.IsZero() || (threshold == 0 && !traceEnabled) {
-		m.enterTxnInstant = time.Time{}
-		m.lastInstant = time.Time{}
-		if len(m.events) > 0 {
-			clear(m.events)
-			m.events = m.events[:0]
-		}
-		return
-	}
+	m.events = append(m.events, event{event: "txn end", duration: time.Since(m.lastInstant)})
 
 	duration := time.Since(m.enterTxnInstant)
+	threshold := m.sctx.GetSessionVars().SlowTxnThreshold
 	slow := threshold > 0 && uint64(duration.Milliseconds()) >= threshold
 
 	// Emit txn.end trace event
-	if traceEnabled {
+	if traceevent.IsEnabled(traceevent.TxnLifecycle) {
 		sessVars := m.sctx.GetSessionVars()
 		traceevent.TraceEvent(context.Background(), traceevent.TxnLifecycle, "txn.end",
 			zap.Duration("duration", duration),
@@ -239,13 +211,6 @@ func (m *txnManager) OnTxnEnd() {
 	}
 
 	if slow {
-		m.events = append(m.events, event{event: "txn end", duration: time.Since(m.lastInstant)})
-		for i := range m.events {
-			if m.events[i].needNormalize {
-				m.events[i].event = parser.Normalize(m.events[i].event, m.events[i].redact)
-				m.events[i].needNormalize = false
-			}
-		}
 		logutil.BgLogger().Info(
 			"slow transaction", zap.Duration("duration", duration),
 			zap.Uint64("conn", m.sctx.GetSessionVars().ConnectionID),
@@ -254,16 +219,7 @@ func (m *txnManager) OnTxnEnd() {
 		)
 	}
 
-	m.enterTxnInstant = time.Time{}
-	if len(m.events) > 0 {
-		clear(m.events)
-		m.events = m.events[:0]
-	}
-	if threshold > 0 {
-		m.lastInstant = time.Now()
-	} else {
-		m.lastInstant = time.Time{}
-	}
+	m.lastInstant = time.Now()
 }
 
 func (m *txnManager) GetCurrentStmt() ast.StmtNode {
@@ -278,23 +234,18 @@ func (m *txnManager) OnStmtStart(ctx context.Context, node ast.StmtNode) error {
 		return errors.New("context provider not set")
 	}
 
-	if m.trackingEvents && m.sctx.GetSessionVars().SlowTxnThreshold > 0 {
-		var sql string
-		needNorm := false
-		if node != nil {
-			sql = node.OriginalText()
-			needNorm = sql != ""
-		}
-		m.recordRawEvent(sql, needNorm, m.sctx.GetSessionVars().EnableRedactLog)
+	var sql string
+	if node != nil {
+		sql = node.OriginalText()
+		sql = parser.Normalize(sql, m.sctx.GetSessionVars().EnableRedactLog)
 	}
+	m.recordEvent(sql)
 	return m.ctxProvider.OnStmtStart(ctx, m.stmtNode)
 }
 
 // OnStmtEnd implements the TxnManager interface
 func (m *txnManager) OnStmtEnd() {
-	if m.trackingEvents && m.sctx.GetSessionVars().SlowTxnThreshold > 0 {
-		m.recordEvent("stmt end")
-	}
+	m.recordEvent("stmt end")
 }
 
 // OnPessimisticStmtStart is the hook that should be called when starts handling a pessimistic DML or
@@ -344,34 +295,25 @@ func (m *txnManager) OnStmtCommit(ctx context.Context) error {
 	if m.ctxProvider == nil {
 		return errors.New("context provider not set")
 	}
-	if m.trackingEvents && m.sctx.GetSessionVars().SlowTxnThreshold > 0 {
-		m.recordEvent("stmt commit")
-	}
+	m.recordEvent("stmt commit")
 	return m.ctxProvider.OnStmtCommit(ctx)
 }
 
 func (m *txnManager) recordEvent(eventName string) {
-	m.recordRawEvent(eventName, false, "")
-}
-
-func (m *txnManager) recordRawEvent(eventName string, needNormalize bool, redact string) {
 	if m.events == nil {
 		m.resetEvents()
 	}
-	now := time.Now()
-	m.events = append(m.events, event{event: eventName, redact: redact, duration: now.Sub(m.lastInstant), needNormalize: needNormalize})
-	m.lastInstant = now
+	m.events = append(m.events, event{event: eventName, duration: time.Since(m.lastInstant)})
+	m.lastInstant = time.Now()
 }
 
 func (m *txnManager) resetEvents() {
 	if m.events == nil {
 		m.events = make([]event, 0, 10)
 	} else {
-		clear(m.events)
 		m.events = m.events[:0]
 	}
 	m.enterTxnInstant = time.Now()
-	m.lastInstant = m.enterTxnInstant
 }
 
 // OnStmtRollback is the hook that should be called when a statement fails to execute.
@@ -379,9 +321,7 @@ func (m *txnManager) OnStmtRollback(ctx context.Context, isForPessimisticRetry b
 	if m.ctxProvider == nil {
 		return errors.New("context provider not set")
 	}
-	if m.trackingEvents && m.sctx.GetSessionVars().SlowTxnThreshold > 0 {
-		m.recordEvent("stmt rollback")
-	}
+	m.recordEvent("stmt rollback")
 	return m.ctxProvider.OnStmtRollback(ctx, isForPessimisticRetry)
 }
 

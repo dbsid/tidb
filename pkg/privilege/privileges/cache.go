@@ -1639,12 +1639,6 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 		return true
 	}
 
-	// Fast path: user privileges are additive across roles, so if the user's own
-	// global privilege record already grants priv, avoid allocating roleList.
-	if userRecord := p.matchUser(user, host); userRecord != nil && userRecord.Privileges&priv > 0 {
-		return true
-	}
-
 	roleList := p.FindAllUserEffectiveRoles(user, host, activeRoles)
 	roleList = append(roleList, &auth.RoleIdentity{Username: user, Hostname: host})
 
