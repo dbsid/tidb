@@ -69,9 +69,6 @@ type UpdateExec struct {
 	virtualAssignmentsOffset  int
 	drained                   bool
 	memTracker                *memory.Tracker
-	ownMemTracker             bool
-	bAssignFlag               []bool
-	skipRowKeyTracking        bool
 
 	stats *updateRuntimeStats
 
@@ -86,49 +83,22 @@ type UpdateExec struct {
 	fkCascades map[int64][]*FKCascadeExec
 
 	IgnoreError bool
-
-	// Inline scratch storage avoiding per-statement heap allocations on the
-	// hot single-table UPDATE path.
-	inlineMemTracker     memory.Tracker
-	inlineWriteStats     execdetails.WriteRuntimeStats
-	inlineWriteRows      [1]int
-	inlineStats          updateRuntimeStats
-	inlineSnapStats      txnsnapshot.SnapshotRuntimeStats
-	inlineHandles        [1]kv.Handle
-	inlineRowKeys        [1]kv.Handle
-	inlineTableUpdatable [1]bool
-	inlineChanged        [1]bool
-	inlineMatches        [1]bool
-	inlineAssignFlag     [24]int
-	inlineBAssignFlag    [24]bool
-}
-
-func tableNeedsAutoIDStats(tblInfo *mmodel.TableInfo) bool {
-	if tblInfo == nil {
-		return true
-	}
-	return tblInfo.GetAutoIncrementColInfo() != nil || tblInfo.AutoRandomBits > 0 || (!tblInfo.PKIsHandle && !tblInfo.IsCommonHandle)
 }
 
 // prepare `handles`, `tableUpdatable`, `changed` to avoid re-computations.
 func (e *UpdateExec) prepare(row []types.Datum) (err error) {
-	if !e.skipRowKeyTracking && e.updatedRowKeys == nil {
+	if e.updatedRowKeys == nil {
 		e.updatedRowKeys = make(map[int]*kv.MemAwareHandleMap[bool])
 	}
-	if cap(e.handles) == 0 {
-		e.handles = e.inlineHandles[:0]
-		e.rowKeys = e.inlineRowKeys[:0]
-		e.tableUpdatable = e.inlineTableUpdatable[:0]
-		e.changed = e.inlineChanged[:0]
-		e.matches = e.inlineMatches[:0]
-	} else {
-		e.handles = e.handles[:0]
-		e.rowKeys = e.rowKeys[:0]
-		e.tableUpdatable = e.tableUpdatable[:0]
-		e.changed = e.changed[:0]
-		e.matches = e.matches[:0]
-	}
+	e.handles = e.handles[:0]
+	e.rowKeys = e.rowKeys[:0]
+	e.tableUpdatable = e.tableUpdatable[:0]
+	e.changed = e.changed[:0]
+	e.matches = e.matches[:0]
 	for _, content := range e.tblColPosInfos {
+		if e.updatedRowKeys[content.Start] == nil {
+			e.updatedRowKeys[content.Start] = kv.NewMemAwareHandleMap[bool]()
+		}
 		handle, err := content.HandleCols.BuildHandleByDatums(e.Ctx().GetSessionVars().StmtCtx, row)
 		if err != nil {
 			return err
@@ -147,15 +117,6 @@ func (e *UpdateExec) prepare(row []types.Datum) (err error) {
 			updatable = false
 		}
 		e.tableUpdatable = append(e.tableUpdatable, updatable)
-		if e.skipRowKeyTracking {
-			e.rowKeys = append(e.rowKeys, nil)
-			e.changed = append(e.changed, false)
-			e.matches = append(e.matches, true)
-			continue
-		}
-		if e.updatedRowKeys[content.Start] == nil {
-			e.updatedRowKeys[content.Start] = kv.NewMemAwareHandleMap[bool]()
-		}
 		rowKey := handle
 		if updatable {
 			rowKey = e.partitionRowKey(content, handle, row)
@@ -324,19 +285,8 @@ func (e *UpdateExec) exec(
 	rowIdx int, row, newData []types.Datum,
 	dupKeyCheck table.DupKeyCheckMode,
 ) error {
-	if trace.IsEnabled() {
-		defer trace.StartRegion(ctx, "UpdateExec").End()
-	}
-	if cap(e.bAssignFlag) < len(e.assignFlag) {
-		if len(e.assignFlag) <= len(e.inlineBAssignFlag) {
-			e.bAssignFlag = e.inlineBAssignFlag[:len(e.assignFlag)]
-		} else {
-			e.bAssignFlag = make([]bool, len(e.assignFlag))
-		}
-	} else {
-		e.bAssignFlag = e.bAssignFlag[:len(e.assignFlag)]
-	}
-	bAssignFlag := e.bAssignFlag
+	defer trace.StartRegion(ctx, "UpdateExec").End()
+	bAssignFlag := make([]bool, len(e.assignFlag))
 	for i, flag := range e.assignFlag {
 		bAssignFlag[i] = flag >= 0
 	}
@@ -367,9 +317,9 @@ func (e *UpdateExec) exec(
 		tbl := e.tblID2table[content.TblID]
 		handle := e.handles[i]
 
-		oldData := row[content.Start:content.End:content.End]
-		newTableData := newData[content.Start:content.End:content.End]
-		flags := bAssignFlag[content.Start:content.End:content.End]
+		oldData := row[content.Start:content.End]
+		newTableData := newData[content.Start:content.End]
+		flags := bAssignFlag[content.Start:content.End]
 
 		// Evaluate generated columns and write to table.
 		// Evaluated values will be stored in newRow.
@@ -444,7 +394,7 @@ func unmatchedOuterRow(tblPos physicalop.TblColPosInfo, waitUpdateRow []types.Da
 func (e *UpdateExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	req.Reset()
 	if !e.drained {
-		if e.collectRuntimeStatsEnabled() && e.stats.AllocatorRuntimeStats != nil {
+		if e.collectRuntimeStatsEnabled() {
 			ctx = context.WithValue(ctx, autoid.AllocatorRuntimeStatsCtxKey, e.stats.AllocatorRuntimeStats)
 		}
 		numRows, err := e.updateRows(ctx)
@@ -462,17 +412,13 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 	colsInfo := physicalop.GetUpdateColumnsInfo(e.tblID2table, e.tblColPosInfos, len(fields))
 	globalRowIdx := 0
 	chk := newDMLChildChunk(e, fields, e.Children(0).InitCap())
-	singleTableSimple := len(e.tblID2table) == 1 && len(e.tblColPosInfos) == 1 && len(e.multiUpdateOnSameTable) == 0 && len(e.fkChecks) == 0 && len(e.fkCascades) == 0
-	hasVirtual := e.virtualAssignmentsOffset < len(e.OrderedList)
-	if hasVirtual || (!singleTableSimple && !e.allAssignmentsAreConstant) {
+	if !e.allAssignmentsAreConstant {
 		e.evalBuffer = chunk.MutRowFromTypes(fields)
 	}
-	maxChunkSize := e.MaxChunkSize()
-	if childMax := e.Children(0).MaxChunkSize(); childMax > 0 && childMax < maxChunkSize {
-		maxChunkSize = childMax
+	composeFunc := e.fastComposeNewRow
+	if !e.allAssignmentsAreConstant {
+		composeFunc = e.composeNewRow
 	}
-	const maxReusableUpdateDatumBufCap = 256
-	var datumBuf []types.Datum
 	memUsageOfChk := int64(0)
 	totalNumRows := 0
 
@@ -481,7 +427,7 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
-	if hasVirtual {
+	if e.virtualAssignmentsOffset < len(e.OrderedList) {
 		e.assignmentsPerTable = make(map[int][]*expression.Assignment, 0)
 		for _, assign := range e.OrderedList[e.virtualAssignmentsOffset:] {
 			tblIdx := e.assignFlag[assign.Col.Index]
@@ -496,21 +442,8 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 	}
 
 	dupKeyCheck := optimizeDupKeyCheckForUpdate(txn, e.IgnoreError)
-	defer func() {
-		if memUsageOfChk != 0 {
-			e.memTracker.Consume(-memUsageOfChk)
-			memUsageOfChk = 0
-		}
-		if datumBuf != nil {
-			clear(datumBuf)
-			if singleTableSimple && cap(datumBuf) <= maxReusableUpdateDatumBufCap {
-				e.Ctx().GetSessionVars().UpdateDatumBuf = datumBuf
-			}
-		}
-	}()
 	for {
 		e.memTracker.Consume(-memUsageOfChk)
-		memUsageOfChk = 0
 		err := exec.Next(ctx, e.Children(0), chk)
 		if err != nil {
 			return 0, err
@@ -535,54 +468,24 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 				txn.SetOption(kv.RPCInterceptor, sc.KvExecCounter.RPCInterceptor())
 			}
 		}
-		if singleTableSimple && datumBuf == nil {
-			need := 2 * len(fields)
-			vars := e.Ctx().GetSessionVars()
-			buf := vars.UpdateDatumBuf
-			vars.UpdateDatumBuf = nil
-			if cap(buf) < need {
-				buf = make([]types.Datum, need)
-			} else {
-				buf = buf[:need]
-			}
-			datumBuf = buf
-		}
 		for rowIdx := range chk.NumRows() {
 			chunkRow := chk.GetRow(rowIdx)
-			var datumRow, newRow []types.Datum
-			if singleTableSimple {
-				datumRow = chunkRow.GetDatumRowWithBuffer(fields, datumBuf[:len(fields):len(fields)])
-			} else {
-				datumRow = chunkRow.GetDatumRow(fields)
-			}
+			datumRow := chunkRow.GetDatumRow(fields)
 			// precomputes handles
 			if err := e.prepare(datumRow); err != nil {
 				return 0, err
 			}
 			// compose non-generated columns
-			if singleTableSimple {
-				newRowBuf := datumBuf[len(fields) : 2*len(fields) : 2*len(fields)]
-				if e.allAssignmentsAreConstant {
-					newRow, err = e.fastComposeNewRowWithBuf(globalRowIdx, datumRow, newRowBuf, colsInfo)
-				} else {
-					newRow, err = e.composeNewRowFromChunkRow(globalRowIdx, chunkRow, datumRow, newRowBuf, colsInfo)
-				}
-			} else if e.allAssignmentsAreConstant {
-				newRow, err = e.fastComposeNewRow(globalRowIdx, datumRow, colsInfo)
-			} else {
-				newRow, err = e.composeNewRow(globalRowIdx, datumRow, colsInfo)
-			}
+			newRow, err := composeFunc(globalRowIdx, datumRow, colsInfo)
 			if err != nil {
 				return 0, err
 			}
 			// merge non-generated columns
-			if !singleTableSimple {
-				if err := e.mergeNonGenerated(datumRow, newRow); err != nil {
-					return 0, err
-				}
+			if err := e.mergeNonGenerated(datumRow, newRow); err != nil {
+				return 0, err
 			}
 
-			if hasVirtual {
+			if e.virtualAssignmentsOffset < len(e.OrderedList) {
 				e.evalBuffer.SetDatums(newRow...)
 			}
 
@@ -594,15 +497,7 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 			globalRowIdx++
 		}
 		totalNumRows += chk.NumRows()
-		if singleTableSimple {
-			if chk.Capacity() >= maxChunkSize {
-				chk.Reset()
-			} else {
-				chk.GrowAndReset(maxChunkSize)
-			}
-		} else {
-			chk = chunk.Renew(chk, maxChunkSize)
-		}
+		chk = chunk.Renew(chk, e.MaxChunkSize())
 	}
 	return totalNumRows, nil
 }
@@ -629,16 +524,6 @@ func handleUpdateError(sctx sessionctx.Context, colName ast.CIStr, colInfo *mmod
 
 func (e *UpdateExec) fastComposeNewRow(rowIdx int, oldRow []types.Datum, cols []*table.Column) ([]types.Datum, error) {
 	newRowData := types.CloneRow(oldRow)
-	return e.evalConstantAssignments(rowIdx, newRowData, cols)
-}
-
-func (e *UpdateExec) fastComposeNewRowWithBuf(rowIdx int, oldRow, newRowData []types.Datum, cols []*table.Column) ([]types.Datum, error) {
-	copy(newRowData, oldRow)
-	return e.evalConstantAssignments(rowIdx, newRowData, cols)
-}
-
-func (e *UpdateExec) evalConstantAssignments(rowIdx int, newRowData []types.Datum, cols []*table.Column) ([]types.Datum, error) {
-	evalCtx := e.Ctx().GetExprCtx().GetEvalCtx()
 	for _, assign := range e.OrderedList {
 		var colInfo *mmodel.ColumnInfo
 		if cols[assign.Col.Index] != nil {
@@ -650,7 +535,7 @@ func (e *UpdateExec) evalConstantAssignments(rowIdx int, newRowData []types.Datu
 			continue
 		}
 		con := assign.Expr.(*expression.Constant)
-		val, err := con.Eval(evalCtx, emptyRow)
+		val, err := con.Eval(e.Ctx().GetExprCtx().GetEvalCtx(), emptyRow)
 		if err = handleUpdateError(e.Ctx(), assign.ColName, colInfo, rowIdx, err); err != nil {
 			return nil, err
 		}
@@ -659,34 +544,6 @@ func (e *UpdateExec) evalConstantAssignments(rowIdx int, newRowData []types.Datu
 		// No need to cast `_tidb_rowid` column value.
 		if cols[assign.Col.Index] != nil {
 			val, err = table.CastValue(e.Ctx(), val, cols[assign.Col.Index].ColumnInfo, false, false)
-			if err = handleUpdateError(e.Ctx(), assign.ColName, colInfo, rowIdx, err); err != nil {
-				return nil, err
-			}
-		}
-
-		val.Copy(&newRowData[assign.Col.Index])
-	}
-	return newRowData, nil
-}
-
-func (e *UpdateExec) composeNewRowFromChunkRow(rowIdx int, evalRow chunk.Row, oldRow, newRowData []types.Datum, cols []*table.Column) ([]types.Datum, error) {
-	copy(newRowData, oldRow)
-	evalCtx := e.Ctx().GetExprCtx().GetEvalCtx()
-	for _, assign := range e.OrderedList[:e.virtualAssignmentsOffset] {
-		tblIdx := e.assignFlag[assign.Col.Index]
-		if tblIdx >= 0 && !e.tableUpdatable[tblIdx] {
-			continue
-		}
-		val, err := assign.Expr.Eval(evalCtx, evalRow)
-		if err != nil {
-			return nil, err
-		}
-
-		// info of `_tidb_rowid` column is nil.
-		// No need to cast `_tidb_rowid` column value.
-		if cols[assign.Col.Index] != nil {
-			colInfo := cols[assign.Col.Index].ColumnInfo
-			val, err = table.CastValue(e.Ctx(), val, colInfo, false, false)
 			if err = handleUpdateError(e.Ctx(), assign.ColName, colInfo, rowIdx, err); err != nil {
 				return nil, err
 			}
@@ -733,9 +590,7 @@ func (e *UpdateExec) Close() error {
 		}
 		defer e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), e.writeStats)
 	}
-	if e.ownMemTracker {
-		defer e.memTracker.ReplaceBytesUsed(0)
-	}
+	defer e.memTracker.ReplaceBytesUsed(0)
 	e.setMessage()
 	if e.RuntimeStats() != nil && e.stats != nil {
 		txn, err := e.Ctx().Txn(false)
@@ -744,28 +599,7 @@ func (e *UpdateExec) Close() error {
 		}
 		defer e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), e.stats)
 	}
-	err := exec.Close(e.Children(0))
-	// Release heavy executor references so embedded inline stats registered in
-	// RuntimeStatsColl do not pin tables, maps, or buffers across idle sessions.
-	e.OrderedList = nil
-	e.assignmentsPerTable = nil
-	e.updatedRowKeys = nil
-	e.tblID2table = nil
-	e.mergedRowData = nil
-	e.multiUpdateOnSameTable = nil
-	e.tblColPosInfos = nil
-	e.assignFlag = nil
-	e.evalBuffer = chunk.MutRow{}
-	e.bAssignFlag = nil
-	e.handles = nil
-	e.rowKeys = nil
-	e.tableUpdatable = nil
-	e.changed = nil
-	e.matches = nil
-	e.fkChecks = nil
-	e.fkCascades = nil
-	e.writeRows = nil
-	return err
+	return exec.Close(e.Children(0))
 }
 
 // Open implements the Executor Open interface.
@@ -773,27 +607,11 @@ func (e *UpdateExec) Open(ctx context.Context) error {
 	e.writeStats = nil
 	e.writeRows = nil
 	if e.RuntimeStats() != nil {
-		e.inlineWriteStats = execdetails.WriteRuntimeStats{}
-		e.writeStats = &e.inlineWriteStats
-		if len(e.tblColPosInfos) <= len(e.inlineWriteRows) {
-			e.inlineWriteRows = [1]int{}
-			e.writeRows = e.inlineWriteRows[:len(e.tblColPosInfos)]
-		} else {
-			e.writeRows = make([]int, len(e.tblColPosInfos))
-		}
+		e.writeStats = &execdetails.WriteRuntimeStats{}
+		e.writeRows = make([]int, len(e.tblColPosInfos))
 	}
-	_, isPG := e.Children(0).(*PointGetExecutor)
-	e.skipRowKeyTracking = isPG && !e.isMultiTable
-	if e.skipRowKeyTracking && e.RuntimeStats() == nil {
-		e.memTracker = e.Ctx().GetSessionVars().StmtCtx.MemTracker
-		e.ownMemTracker = false
-	} else {
-		e.inlineMemTracker = memory.Tracker{}
-		memory.InitTracker(&e.inlineMemTracker, e.ID(), -1, nil)
-		e.memTracker = &e.inlineMemTracker
-		e.memTracker.AttachTo(e.Ctx().GetSessionVars().StmtCtx.MemTracker)
-		e.ownMemTracker = true
-	}
+	e.memTracker = memory.NewTracker(e.ID(), -1)
+	e.memTracker.AttachTo(e.Ctx().GetSessionVars().StmtCtx.MemTracker)
 
 	return exec.Open(ctx, e.Children(0))
 }
@@ -811,19 +629,10 @@ func (e *UpdateExec) setMessage() {
 func (e *UpdateExec) collectRuntimeStatsEnabled() bool {
 	if e.RuntimeStats() != nil {
 		if e.stats == nil {
-			var allocStats *autoid.AllocatorRuntimeStats
-			for _, tbl := range e.tblID2table {
-				if tbl == nil || tableNeedsAutoIDStats(tbl.Meta()) {
-					allocStats = autoid.NewAllocatorRuntimeStats()
-					break
-				}
+			e.stats = &updateRuntimeStats{
+				SnapshotRuntimeStats:  &txnsnapshot.SnapshotRuntimeStats{},
+				AllocatorRuntimeStats: autoid.NewAllocatorRuntimeStats(),
 			}
-			e.inlineSnapStats = txnsnapshot.SnapshotRuntimeStats{}
-			e.inlineStats = updateRuntimeStats{
-				SnapshotRuntimeStats:  &e.inlineSnapStats,
-				AllocatorRuntimeStats: allocStats,
-			}
-			e.stats = &e.inlineStats
 		}
 		return true
 	}

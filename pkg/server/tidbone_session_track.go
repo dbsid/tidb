@@ -57,10 +57,6 @@ func init() {
 		Name:  TiDBOneSessionTrack,
 		Value: vardef.Off,
 		Type:  vardef.TypeBool,
-		SetSession: func(s *variable.SessionVars, val string) error {
-			s.TiDBOneSessionTrack = variable.TiDBOptOn(val)
-			return nil
-		},
 	})
 	// The router sets the session group on each backend connection of a
 	// client session; see sessiontrack.SessionGroupVar.
@@ -89,7 +85,8 @@ func (cc *clientConn) tidbOneForgetConn() {
 }
 
 func tidbOneTracking(vars *variable.SessionVars) bool {
-	return vars.TiDBOneSessionTrack
+	v, ok := vars.GetSystemVar(TiDBOneSessionTrack)
+	return ok && v == vardef.On
 }
 
 // tidbOneBeginStmt records, before stmt runs, whether it may change the
@@ -107,23 +104,7 @@ func (cc *clientConn) tidbOneBeginStmt(stmt ast.StmtNode) {
 // prepStmt; it inspects the prepared statement, not the EXECUTE wrapper.
 func (cc *clientConn) tidbOneBeginExecute(prepStmt any, execStmt *ast.ExecuteStmt) {
 	if p, ok := prepStmt.(*plannercore.PlanCacheStmt); ok && p.PreparedAst != nil {
-		vars := cc.ctx.GetSessionVars()
-		changed := false
-		if tidbOneTracking(vars) {
-			state := p.TiDBOneMayChangeState.Load()
-			if state == 0 {
-				if sessiontrack.MayChangeSessionState(p.PreparedAst.Stmt) {
-					state = 2
-				} else {
-					state = 1
-				}
-				p.TiDBOneMayChangeState.Store(state)
-			}
-			changed = state == 2
-		}
-		if changed || vars.Status()&TiDBOneStatusStateChanged != 0 {
-			vars.SetStatusFlag(TiDBOneStatusStateChanged, changed)
-		}
+		cc.tidbOneBeginStmt(p.PreparedAst.Stmt)
 		return
 	}
 	cc.tidbOneBeginStmt(execStmt)

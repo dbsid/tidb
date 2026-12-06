@@ -19,7 +19,6 @@ import (
 	stderrors "errors"
 	"runtime/pprof"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -299,11 +298,10 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	for id := range e.tblID2Handle {
 		e.UpdateDeltaForTableID(id)
 	}
-	lockCtx, err := acquireLockCtx(e.Ctx(), lockWaitTime, len(e.keys), false)
+	lockCtx, err := newLockCtx(e.Ctx(), lockWaitTime, len(e.keys), false)
 	if err != nil {
 		return err
 	}
-	defer releaseLockCtx(lockCtx)
 	return doLockKeys(ctx, e.Ctx(), lockCtx, e.keys...)
 }
 
@@ -311,9 +309,6 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 func getMaxExecutionDeadline(sctx sessionctx.Context) (time.Time, bool) {
 	if sctx == nil {
 		return time.Time{}, false
-	}
-	if fast, ok := sctx.(interface{ MaxExecutionDeadline() (time.Time, bool) }); ok {
-		return fast.MaxExecutionDeadline()
 	}
 	processInfo := sctx.ShowProcess()
 	if processInfo == nil || processInfo.Time.IsZero() || processInfo.MaxExecutionTime == 0 {
@@ -341,27 +336,27 @@ func checkMaxExecutionTimeExceeded(sctx sessionctx.Context) error {
 	return nil
 }
 
-var lockCtxPool = sync.Pool{
-	New: func() any {
-		return &tikvstore.LockCtx{}
-	},
-}
-
-func onDeadlockRecord(deadlock *tikverr.ErrDeadlock) {
-	cfg := config.GetGlobalConfig()
-	if deadlock.IsRetryable && !cfg.PessimisticTxn.DeadlockHistoryCollectRetryable {
-		return
+func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inSharedMode bool) (*tikvstore.LockCtx, error) {
+	seVars := sctx.GetSessionVars()
+	forUpdateTS, err := sessiontxn.GetTxnManager(sctx).GetStmtForUpdateTS()
+	if err != nil {
+		return nil, err
 	}
-	rec := deadlockhistory.ErrDeadlockToDeadlockRecord(deadlock)
-	deadlockhistory.GlobalDeadlockHistory.Push(rec)
-}
+	lockCtx := tikvstore.NewLockCtx(forUpdateTS, lockWaitTime, seVars.StmtCtx.GetLockWaitStartTime())
+	lockCtx.Killed = &seVars.SQLKiller.Signal
+	lockCtx.LockExpired = &seVars.TxnCtx.LockExpire
+	lockCtx.InShareMode = inSharedMode
+	lockCtx.AllowSharedLockUpgrade = seVars.EnableSharedLockUpgrade
 
-func getLockResourceGroupTagger(seVars *variable.SessionVars) func(*kvrpcpb.PessimisticLockRequest) []byte {
-	if seVars.LockResourceGroupTagger != nil {
-		return seVars.LockResourceGroupTagger.(func(*kvrpcpb.PessimisticLockRequest) []byte)
+	if deadline, ok := getMaxExecutionDeadline(sctx); ok {
+		lockCtx.MaxExecutionDeadline = deadline
 	}
-	tagger := func(req *kvrpcpb.PessimisticLockRequest) []byte {
-		if req == nil || len(req.Mutations) == 0 {
+
+	lockCtx.ResourceGroupTagger = func(req *kvrpcpb.PessimisticLockRequest) []byte {
+		if req == nil {
+			return nil
+		}
+		if len(req.Mutations) == 0 {
 			return nil
 		}
 		if mutation := req.Mutations[0]; mutation != nil {
@@ -378,56 +373,17 @@ func getLockResourceGroupTagger(seVars *variable.SessionVars) func(*kvrpcpb.Pess
 		}
 		return nil
 	}
-	seVars.LockResourceGroupTagger = tagger
-	return tagger
-}
-
-func initLockCtxFields(sctx sessionctx.Context, lockCtx *tikvstore.LockCtx, numKeys int, inSharedMode bool) {
-	seVars := sctx.GetSessionVars()
-	lockCtx.Killed = &seVars.SQLKiller.Signal
-	lockCtx.LockExpired = &seVars.TxnCtx.LockExpire
-	lockCtx.InShareMode = inSharedMode
-	lockCtx.AllowSharedLockUpgrade = seVars.EnableSharedLockUpgrade
-
-	if deadline, ok := getMaxExecutionDeadline(sctx); ok {
-		lockCtx.MaxExecutionDeadline = deadline
+	lockCtx.OnDeadlock = func(deadlock *tikverr.ErrDeadlock) {
+		cfg := config.GetGlobalConfig()
+		if deadlock.IsRetryable && !cfg.PessimisticTxn.DeadlockHistoryCollectRetryable {
+			return
+		}
+		rec := deadlockhistory.ErrDeadlockToDeadlockRecord(deadlock)
+		deadlockhistory.GlobalDeadlockHistory.Push(rec)
 	}
-
-	lockCtx.ResourceGroupTagger = getLockResourceGroupTagger(seVars)
-	lockCtx.OnDeadlock = onDeadlockRecord
 	if lockCtx.ForUpdateTS > 0 && seVars.AssertionLevel != variable.AssertionLevelOff {
 		lockCtx.InitCheckExistence(numKeys)
 	}
-}
-
-func acquireLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inSharedMode bool) (*tikvstore.LockCtx, error) {
-	seVars := sctx.GetSessionVars()
-	forUpdateTS, err := sessiontxn.GetTxnManager(sctx).GetStmtForUpdateTS()
-	if err != nil {
-		return nil, err
-	}
-	lockCtx := lockCtxPool.Get().(*tikvstore.LockCtx)
-	lockCtx.Reset(forUpdateTS, lockWaitTime, seVars.StmtCtx.GetLockWaitStartTime())
-	initLockCtxFields(sctx, lockCtx, numKeys, inSharedMode)
-	return lockCtx, nil
-}
-
-func releaseLockCtx(lockCtx *tikvstore.LockCtx) {
-	if lockCtx == nil {
-		return
-	}
-	lockCtx.Reset(0, 0, time.Time{})
-	lockCtxPool.Put(lockCtx)
-}
-
-func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inSharedMode bool) (*tikvstore.LockCtx, error) {
-	seVars := sctx.GetSessionVars()
-	forUpdateTS, err := sessiontxn.GetTxnManager(sctx).GetStmtForUpdateTS()
-	if err != nil {
-		return nil, err
-	}
-	lockCtx := tikvstore.NewLockCtx(forUpdateTS, lockWaitTime, seVars.StmtCtx.GetLockWaitStartTime())
-	initLockCtxFields(sctx, lockCtx, numKeys, inSharedMode)
 	return lockCtx, nil
 }
 
@@ -450,13 +406,11 @@ func doLockKeys(ctx context.Context, se sessionctx.Context, lockCtx *tikvstore.L
 	keys = filterTemporaryTableKeys(sessVars, keys)
 
 	keys = filterLockTableKeys(sessVars.StmtCtx, keys)
-	connID := sessVars.ConnectionID
-	if v := ctx.Value(tikvutil.SessionID); v == nil || v.(uint64) != connID {
-		ctx = tikvutil.SetSessionID(ctx, connID)
-	}
-	err = txn.LockKeys(ctx, lockCtx, keys...)
-	if lockCtx.Stats != nil {
-		sctx.MergeLockKeysExecDetails(lockCtx.Stats)
+	var lockKeyStats *tikvutil.LockKeysDetails
+	ctx = context.WithValue(ctx, tikvutil.LockKeysDetailCtxKey, &lockKeyStats)
+	err = txn.LockKeys(tikvutil.SetSessionID(ctx, se.GetSessionVars().ConnectionID), lockCtx, keys...)
+	if lockKeyStats != nil {
+		sctx.MergeLockKeysExecDetails(lockKeyStats)
 	}
 	return err
 }
@@ -1000,15 +954,13 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	// registry before plan selection, including fast and cached plans that can
 	// bypass the reset in buildLogicalPlan.
 	vars.MapScalarSubQ = nil
-	if len(vars.StmtCtx.SetVarHintRestore) > 0 {
-		for name, val := range vars.StmtCtx.SetVarHintRestore {
-			err := vars.SetSystemVar(name, val)
-			if err != nil {
-				logutil.BgLogger().Warn("Failed to restore the variable after SET_VAR hint", zap.String("variable name", name), zap.String("expected value", val))
-			}
+	for name, val := range vars.StmtCtx.SetVarHintRestore {
+		err := vars.SetSystemVar(name, val)
+		if err != nil {
+			logutil.BgLogger().Warn("Failed to restore the variable after SET_VAR hint", zap.String("variable name", name), zap.String("expected value", val))
 		}
-		vars.StmtCtx.SetVarHintRestore = nil
 	}
+	vars.StmtCtx.SetVarHintRestore = nil
 	var sc *stmtctx.StatementContext
 	if vars.TxnCtx.CouldRetry || vars.HasStatusFlag(mysql.ServerStatusCursorExists) {
 		// Must construct new statement context object, the retry history need context for every statement.
@@ -1021,26 +973,18 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	sc.TaskID = stmtctx.AllocateTaskID()
 	if sc.CTEStorageMap == nil {
 		sc.CTEStorageMap = map[int]*CTEStorages{}
-	} else if m := sc.CTEStorageMap.(map[int]*CTEStorages); len(m) > 0 {
-		clear(m)
+	} else {
+		clear(sc.CTEStorageMap.(map[int]*CTEStorages))
 	}
 	// These maps are lazily initialized at their write sites to avoid
 	// allocation overhead for simple queries (e.g. point-gets) that never
 	// use them.  If already allocated (reused StatementContext), clear to
 	// preserve the backing array for the next complex query.  All read
 	// sites handle nil maps safely (len(nil)==0, range over nil is a no-op).
-	if len(sc.LockTableIDs) > 0 {
-		clear(sc.LockTableIDs)
-	}
-	if len(sc.TableStats) > 0 {
-		clear(sc.TableStats)
-	}
-	if len(sc.RelatedTableIDs) > 0 {
-		clear(sc.RelatedTableIDs)
-	}
-	if len(sc.TblInfo2UnionScan) > 0 {
-		clear(sc.TblInfo2UnionScan)
-	}
+	clear(sc.LockTableIDs)
+	clear(sc.TableStats)
+	clear(sc.RelatedTableIDs)
+	clear(sc.TblInfo2UnionScan)
 	sc.IsStaleness = false
 	sc.IsSyncStatsFailed = false
 	sc.IsExplainAnalyzeDML = false
@@ -1066,12 +1010,7 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	vars.MemTracker.UnbindActions()
 	vars.MemTracker.SetBytesLimit(vars.MemQuotaQuery)
 	vars.MemTracker.ResetMaxConsumed()
-	enableTmpStorage := vardef.EnableTmpStorageOnOOM.Load()
-	keepGlobalDiskAttach := enableTmpStorage && GlobalDiskUsageTracker != nil &&
-		vars.DiskTracker.IsAttachedTo(GlobalDiskUsageTracker) && vars.DiskTracker.BytesConsumed() == 0
-	if !keepGlobalDiskAttach {
-		vars.DiskTracker.Detach()
-	}
+	vars.DiskTracker.Detach()
 	vars.DiskTracker.ResetMaxConsumed()
 	vars.MemTracker.SessionID.Store(vars.ConnectionID)
 	vars.MemTracker.Killer = &vars.SQLKiller
@@ -1084,13 +1023,11 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	vars.ResetRelevantOptVarsAndFixes(false)
 
 	isAnalyze := false
-	var execPrepareStmt *plannercore.PlanCacheStmt
 	if execStmt, ok := s.(*ast.ExecuteStmt); ok {
 		prepareStmt, err := plannercore.GetPreparedStmt(execStmt, vars)
 		if err != nil {
 			return err
 		}
-		execPrepareStmt = prepareStmt
 		sc.MemSensitive = true
 		_, isAnalyze = prepareStmt.PreparedAst.Stmt.(*ast.AnalyzeTableStmt)
 	} else if _, ok := s.(*ast.AnalyzeTableStmt); ok {
@@ -1107,48 +1044,35 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	sessDom := domain.GetDomain(ctx)
 	var logOnQueryExceedMemQuota func(uint64)
 	if sessDom != nil {
-		if vars.OOMLogHookDom != sessDom {
-			vars.OOMLogHookDom = sessDom
-			vars.OOMLogHook = sessDom.ExpensiveQueryHandle().LogOnQueryExceedMemQuota
-		}
-		logOnQueryExceedMemQuota = vars.OOMLogHook
+		logOnQueryExceedMemQuota = sessDom.ExpensiveQueryHandle().LogOnQueryExceedMemQuota
 	}
 	switch vardef.OOMAction.Load() {
 	case vardef.OOMActionCancel:
-		action := vars.OOMPanicAction
-		if action == nil {
-			action = &memory.PanicOnExceed{ConnID: vars.ConnectionID, Killer: vars.MemTracker.Killer}
-			action.SetLogHook(logOnQueryExceedMemQuota)
-			vars.OOMPanicAction = action
-		} else {
-			action.ResetWith(vars.ConnectionID, vars.MemTracker.Killer, logOnQueryExceedMemQuota)
-		}
+		action := &memory.PanicOnExceed{ConnID: vars.ConnectionID, Killer: vars.MemTracker.Killer}
+		action.SetLogHook(logOnQueryExceedMemQuota)
 		vars.MemTracker.SetActionOnExceed(action)
 	case vardef.OOMActionLog:
 		fallthrough
 	default:
-		action := vars.OOMLogAction
-		if action == nil {
-			action = &memory.LogOnExceed{ConnID: vars.ConnectionID}
-			action.SetLogHook(logOnQueryExceedMemQuota)
-			vars.OOMLogAction = action
-		} else {
-			action.ResetWith(vars.ConnectionID, logOnQueryExceedMemQuota)
-		}
+		action := &memory.LogOnExceed{ConnID: vars.ConnectionID}
+		action.SetLogHook(logOnQueryExceedMemQuota)
 		vars.MemTracker.SetActionOnExceed(action)
 	}
 	sc.MemTracker.SessionID.Store(vars.ConnectionID)
 	sc.MemTracker.AttachTo(vars.MemTracker)
 	sc.InitDiskTracker(memory.LabelForSQLText, -1)
 	globalConfig := config.GetGlobalConfig()
-	if enableTmpStorage && sc.DiskTracker != nil {
+	if vardef.EnableTmpStorageOnOOM.Load() && sc.DiskTracker != nil {
 		sc.DiskTracker.AttachTo(vars.DiskTracker)
-		if !keepGlobalDiskAttach && GlobalDiskUsageTracker != nil {
+		if GlobalDiskUsageTracker != nil {
 			vars.DiskTracker.AttachTo(GlobalDiskUsageTracker)
 		}
 	}
 	if execStmt, ok := s.(*ast.ExecuteStmt); ok {
-		prepareStmt := execPrepareStmt
+		prepareStmt, err := plannercore.GetPreparedStmt(execStmt, vars)
+		if err != nil {
+			return err
+		}
 		s = prepareStmt.PreparedAst.Stmt
 		sc.InitSQLDigest(prepareStmt.NormalizedSQL, prepareStmt.SQLDigest)
 		// For `execute stmt` SQL, should reset the SQL digest with the prepare SQL digest.

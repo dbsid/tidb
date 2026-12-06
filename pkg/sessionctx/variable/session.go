@@ -1149,36 +1149,6 @@ type SessionVars struct {
 	// See https://dev.mysql.com/doc/refman/5.7/en/time-zone-support.html
 	TimeZone *time.Location
 
-	// Cached timezone offset for plan cache key generation (valid within cachedTZOffsetSec for cachedTZLoc).
-	cachedTZLoc       *time.Location
-	cachedTZOffsetSec int64
-	cachedTZOffset    int
-
-	// Reusable scratch buffer for plan cache key construction.
-	PlanCacheKeyBuf []byte
-
-	// Reusable scratch buffer for DirtyTableIDs checks (avoids stack-to-heap escape via interface calls).
-	DirtyTableIDsBuf [16]int64
-
-	// Cached per-session resource group tagger closure for LockCtx (avoids per-LockKeys closure alloc).
-	LockResourceGroupTagger any
-
-	// Cached character_set_connection / collation_connection for fast GetCharsetInfo.
-	cachedCharsetConn   string
-	cachedCollationConn string
-
-	// Reusable scratch buffer for UpdateExec single-table datum rows (cleared after each statement).
-	UpdateDatumBuf []types.Datum
-
-	// Cached per-session OOM actions and log hook to avoid per-statement allocations in ResetContextOfStmt.
-	OOMPanicAction *memory.PanicOnExceed
-	OOMLogAction   *memory.LogOnExceed
-	OOMLogHook     func(uint64)
-	OOMLogHookDom  any
-
-	// Cached value of tidb_one_session_track session system variable.
-	TiDBOneSessionTrack bool
-
 	SQLMode mysql.SQLMode
 
 	// AutoIncrementIncrement and AutoIncrementOffset indicates the autoID's start value and increment.
@@ -2099,32 +2069,6 @@ func (s *SessionVars) GetPreparedStmtByID(stmtID uint32) (any, error) {
 	return stmt, nil
 }
 
-// TimeZoneOffset returns the cached timezone offset in seconds for TimeZone,
-// recomputing at most once per second or when TimeZone changes.
-func (s *SessionVars) TimeZoneOffset() int {
-	tz := s.TimeZone
-	if tz == nil {
-		return 0
-	}
-	if tz == time.UTC {
-		return 0
-	}
-	var sec int64
-	if !s.StartTime.IsZero() {
-		sec = s.StartTime.Unix()
-	} else {
-		sec = time.Now().Unix()
-	}
-	if s.cachedTZLoc == tz && s.cachedTZOffsetSec == sec {
-		return s.cachedTZOffset
-	}
-	_, offset := time.Unix(sec, 0).In(tz).Zone()
-	s.cachedTZLoc = tz
-	s.cachedTZOffsetSec = sec
-	s.cachedTZOffset = offset
-	return offset
-}
-
 // InitStatementContext initializes a StatementContext, the object is reused to reduce allocation.
 func (s *SessionVars) InitStatementContext() *stmtctx.StatementContext {
 	sc := &s.cachedStmtCtx[0]
@@ -2335,25 +2279,22 @@ func (p *PlanCacheParamList) AllParamValues() []types.Datum {
 
 // LazyStmtText represents the sql text of a stmt that used in log. It's lazily evaluated to reduce the mem allocs.
 type LazyStmtText struct {
-	text    string
-	hasText bool
-	SQL     string
-	Redact  string
-	Params  PlanCacheParamList
-	Format  func(string) string
+	text   *string
+	SQL    string
+	Redact string
+	Params PlanCacheParamList
+	Format func(string) string
 }
 
 // SetText sets the text directly.
 func (s *LazyStmtText) SetText(text string) {
-	s.text = text
-	s.hasText = true
+	s.text = &text
 }
 
 // Update resets the lazy text and leads to re-eval for next `s.String()`. It copies params so it's safe to use
 // `SessionVars.PlanCacheParams` directly without worrying about the params get reset later.
 func (s *LazyStmtText) Update(redact string, sql string, params *PlanCacheParamList) {
-	s.text = ""
-	s.hasText = false
+	s.text = nil
 	s.SQL = sql
 	s.Redact = redact
 	s.Params.Reset()
@@ -2368,15 +2309,14 @@ func (s *LazyStmtText) String() string {
 	if s == nil {
 		return ""
 	}
-	if !s.hasText {
+	if s.text == nil {
 		text := redact.String(s.Redact, s.SQL+s.Params.String())
 		if s.Format != nil {
 			text = s.Format(text)
 		}
-		s.text = text
-		s.hasText = true
+		s.text = &text
 	}
-	return s.text
+	return *s.text
 }
 
 // ConnectionInfo presents the connection information, which is mainly used by audit logs.
@@ -2652,9 +2592,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 	if vardef.EnableRowLevelChecksum.Load() {
 		vars.EnableRowLevelChecksum = true
 	}
-	vars.cachedCharsetConn, vars.cachedCollationConn = charset.GetDefaultCharsetAndCollate()
-	vars.systems[vardef.CharacterSetConnection] = vars.cachedCharsetConn
-	vars.systems[vardef.CollationConnection] = vars.cachedCollationConn
+	vars.systems[vardef.CharacterSetConnection], vars.systems[vardef.CollationConnection] = charset.GetDefaultCharsetAndCollate()
 	return vars
 }
 
@@ -2801,20 +2739,10 @@ func (s *SessionVars) RegisterScalarSubQ(scalarSubQ any) {
 // For comparisons of strings with column values, collation_connection does not matter because columns
 // have their own collation, which has a higher collation precedence.
 // See https://dev.mysql.com/doc/refman/5.7/en/charset-connection.html
-func (s *SessionVars) setSystemVal(name, val string) {
-	s.systems[name] = val
-	if name == vardef.CharacterSetConnection {
-		s.cachedCharsetConn = val
-	} else if name == vardef.CollationConnection {
-		s.cachedCollationConn = val
-	}
-}
-
 func (s *SessionVars) GetCharsetInfo() (charset, collation string) {
-	if s.cachedCharsetConn != "" || s.cachedCollationConn != "" {
-		return s.cachedCharsetConn, s.cachedCollationConn
-	}
-	return s.systems[vardef.CharacterSetConnection], s.systems[vardef.CollationConnection]
+	charset = s.systems[vardef.CharacterSetConnection]
+	collation = s.systems[vardef.CollationConnection]
+	return
 }
 
 // GetParseParams gets the parse parameters from session variables.
@@ -3112,10 +3040,10 @@ func (s *SessionVars) GetSessionOrGlobalSystemVar(ctx context.Context, name stri
 		if _, ok := s.systems[sv.Name]; !ok {
 			if sv.HasGlobalScope() {
 				if val, err := s.GlobalVarsAccessor.GetGlobalSysVar(sv.Name); err == nil {
-					s.setSystemVal(sv.Name, val)
+					s.systems[sv.Name] = val
 				}
 			} else {
-				s.setSystemVal(sv.Name, sv.Value) // no global scope, use default
+				s.systems[sv.Name] = sv.Value // no global scope, use default
 			}
 		}
 		return sv.GetSessionFromHook(s)

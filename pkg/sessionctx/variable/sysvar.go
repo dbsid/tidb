@@ -2203,7 +2203,7 @@ var defaultSysVars = []*SysVar{
 		return checkCollation(vars, normalizedValue, originalValue, scope)
 	}, SetSession: func(s *SessionVars, val string) error {
 		if coll, err := collate.GetCollationByName(val); err == nil {
-			s.setSystemVal(vardef.CharacterSetConnection, coll.CharsetName)
+			s.systems[vardef.CharacterSetConnection] = coll.CharsetName
 		}
 		return nil
 	}},
@@ -2271,7 +2271,7 @@ var defaultSysVars = []*SysVar{
 		return checkCharacterSet(normalizedValue, vardef.CharacterSetConnection)
 	}, SetSession: func(s *SessionVars, val string) error {
 		if cs, err := charset.GetCharsetInfo(val); err == nil {
-			s.setSystemVal(vardef.CollationConnection, cs.DefaultCollation)
+			s.systems[vardef.CollationConnection] = cs.DefaultCollation
 		}
 		return nil
 	}},

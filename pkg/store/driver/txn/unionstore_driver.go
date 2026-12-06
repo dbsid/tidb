@@ -40,40 +40,6 @@ func (m *memBuffer) Size() int {
 	return m.MemBuffer.Size()
 }
 
-// HasDirtyTablePrefix reports whether any table-prefixed value may exist in the buffer.
-func (m *memBuffer) HasDirtyTablePrefix() bool {
-	if checker, ok := m.MemBuffer.(interface{ HasDirtyTablePrefix() bool }); ok {
-		return checker.HasDirtyTablePrefix()
-	}
-	return m.MemBuffer.Len() > 0
-}
-
-// MaybeHasTableID reports whether any value for tableID may exist in the buffer.
-func (m *memBuffer) MaybeHasTableID(tableID int64) bool {
-	if checker, ok := m.MemBuffer.(interface{ MaybeHasTableID(int64) bool }); ok {
-		return checker.MaybeHasTableID(tableID)
-	}
-	return m.MemBuffer.Len() > 0
-}
-
-// DirtyTableIDs appends tracked written table IDs into dst and reports whether the list is complete.
-func (m *memBuffer) DirtyTableIDs(dst []int64) ([]int64, bool) {
-	if checker, ok := m.MemBuffer.(interface{ DirtyTableIDs([]int64) ([]int64, bool) }); ok {
-		return checker.DirtyTableIDs(dst)
-	}
-	return nil, false
-}
-
-// DirtyTableIDsExact appends tracked written table IDs into dst and reports whether the list is complete and exact.
-func (m *memBuffer) DirtyTableIDsExact(dst []int64) ([]int64, bool, bool) {
-	if checker, ok := m.MemBuffer.(interface {
-		DirtyTableIDsExact([]int64) ([]int64, bool, bool)
-	}); ok {
-		return checker.DirtyTableIDsExact(dst)
-	}
-	return nil, false, false
-}
-
 func (m *memBuffer) Delete(k kv.Key) error {
 	return m.MemBuffer.Delete(k)
 }

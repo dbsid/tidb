@@ -579,7 +579,6 @@ go_test(
         "//pkg/util/plancodec",
         "//pkg/util/ranger",
         "//pkg/util/regionsplit",
-        "//pkg/util/rowcodec",
         "//pkg/util/sem",
         "//pkg/util/sem/v2:sem",
         "//pkg/util/set",

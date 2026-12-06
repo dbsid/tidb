@@ -26,7 +26,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"github.com/pingcap/failpoint"
 	distsqlctx "github.com/pingcap/tidb/pkg/distsql/context"
@@ -573,8 +572,6 @@ type StatementContext struct {
 	// RelatedTableIDs stores the IDs of tables used in statement.
 	RelatedTableIDs map[int64]struct{}
 
-	rgTaggerCache atomic.Pointer[rgTaggerTable]
-
 	// ForShareLockEnabledByNoop indicates whether the current statement contains `for share` clause
 	// and the `for share` execution is enabled by `tidb_enable_noop_functions`, no locks should be
 	// acquired in this case.
@@ -617,42 +614,24 @@ func NewStmtCtxWithTimeZone(tz *time.Location) *StatementContext {
 // Reset resets a statement context
 func (sc *StatementContext) Reset() bool {
 	// make sure no other goroutines still get locks.
-	muLocked := false
 	if sc.mu != nil {
 		if !sc.mu.TryLock() {
 			return false
 		}
-		muLocked = true
+		defer sc.mu.Unlock()
 	}
-	cacheLocked := false
 	if sc.stmtCache != nil {
 		if !sc.stmtCache.mu.TryLock() {
-			if muLocked {
-				sc.mu.Unlock()
-			}
 			return false
 		}
-		cacheLocked = true
+		defer sc.stmtCache.mu.Unlock()
 	}
-	staleLocked := false
 	if sc.StaleTSOProvider != nil {
 		if !sc.StaleTSOProvider.TryLock() {
-			if cacheLocked {
-				sc.stmtCache.mu.Unlock()
-			}
-			if muLocked {
-				sc.mu.Unlock()
-			}
 			return false
 		}
-		staleLocked = true
+		defer sc.StaleTSOProvider.Unlock()
 	}
-	memRC := sc.cache.MemTracker.TakeReusableChildren()
-	diskRC := sc.cache.DiskTracker.TakeReusableChildren()
-	mu := sc.mu
-	stmtCache := sc.stmtCache
-	staleTSO := sc.StaleTSOProvider
-	rgCache := sc.rgTaggerCache.Load()
 	*sc = StatementContext{
 		ctxID:               contextutil.GenContextID(),
 		CTEStorageMap:       sc.CTEStorageMap,
@@ -663,13 +642,10 @@ func (sc *StatementContext) Reset() bool {
 		WarnHandler:         sc.WarnHandler,
 		ExtraWarnHandler:    sc.ExtraWarnHandler,
 		IndexUsageCollector: sc.IndexUsageCollector,
-		mu:                  mu,
-		stmtCache:           stmtCache,
-		StaleTSOProvider:    staleTSO,
+		mu:                  sc.mu,
+		stmtCache:           sc.stmtCache,
+		StaleTSOProvider:    sc.StaleTSOProvider,
 	}
-	sc.rgTaggerCache.Store(rgCache)
-	sc.cache.MemTracker.RestoreReusableChildren(memRC)
-	sc.cache.DiskTracker.RestoreReusableChildren(diskRC)
 	sc.mu = sc.mu.reset()
 	sc.affectedRows.Store(0)
 	sc.stmtCache = sc.stmtCache.reset()
@@ -687,15 +663,6 @@ func (sc *StatementContext) Reset() bool {
 		h.Reset()
 	} else {
 		sc.ExtraWarnHandler = contextutil.NewStaticWarnHandler(0)
-	}
-	if staleLocked {
-		staleTSO.Unlock()
-	}
-	if cacheLocked {
-		stmtCache.mu.Unlock()
-	}
-	if muLocked {
-		mu.Unlock()
 	}
 	return true
 }
@@ -1000,46 +967,13 @@ func (sc *StatementContext) SetBinaryPlan(binaryPlan string) {
 	sc.binaryPlan = binaryPlan
 }
 
-type cachedRGTagger struct {
-	sqlDigest  *parser.Digest
-	planDigest *parser.Digest
-	keyspace   []byte
-	builder    *kv.ResourceGroupTagBuilder
-}
-
-type rgTaggerTable [16]atomic.Pointer[cachedRGTagger]
-
 // GetResourceGroupTagger returns the implementation of kv.ResourceGroupTagBuilder related to self.
 func (sc *StatementContext) GetResourceGroupTagger() *kv.ResourceGroupTagBuilder {
-	ks := keyspace.GetKeyspaceNameBytesBySettings()
-	var sqlDigest *parser.Digest
+	tagger := kv.NewResourceGroupTagBuilder(keyspace.GetKeyspaceNameBytesBySettings()).SetPlanDigest(sc.planDigest)
 	normalized, digest := sc.SQLDigest()
 	if len(normalized) > 0 {
-		sqlDigest = digest
+		tagger.SetSQLDigest(digest)
 	}
-	planDigest := sc.planDigest
-	tbl := sc.rgTaggerCache.Load()
-	if tbl == nil {
-		tbl = new(rgTaggerTable)
-		if !sc.rgTaggerCache.CompareAndSwap(nil, tbl) {
-			tbl = sc.rgTaggerCache.Load()
-		}
-	}
-	idx := ((uintptr(unsafe.Pointer(sqlDigest)) >> 4) ^ (uintptr(unsafe.Pointer(planDigest)) >> 5)) & 15
-	if entry := tbl[idx].Load(); entry != nil && entry.sqlDigest == sqlDigest && entry.planDigest == planDigest && bytes.Equal(entry.keyspace, ks) {
-		return entry.builder
-	}
-	tagger := kv.NewResourceGroupTagBuilder(ks).SetPlanDigest(planDigest)
-	if sqlDigest != nil {
-		tagger.SetSQLDigest(sqlDigest)
-	}
-	tagger.FreezeProtoTagger()
-	tbl[idx].Store(&cachedRGTagger{
-		sqlDigest:  sqlDigest,
-		planDigest: planDigest,
-		keyspace:   ks,
-		builder:    tagger,
-	})
 	return tagger
 }
 

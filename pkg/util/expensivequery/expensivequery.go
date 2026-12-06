@@ -25,7 +25,6 @@ import (
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -59,18 +58,10 @@ func (eqh *Handle) Run() {
 	tickInterval := time.Millisecond * time.Duration(100)
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
-	sqlkiller.EnableCoarseClock()
-	defer sqlkiller.DisableCoarseClock()
-	type loggedTxnEntry struct {
-		startTS uint64
-		logTime time.Time
-	}
-	loggedTxns := make(map[uint64]loggedTxnEntry)
 	sm := eqh.sm.Load().(sessmgr.Manager)
 	for {
 		select {
 		case <-ticker.C:
-			sqlkiller.RefreshCoarseClock()
 			needMetrics := false
 			if now := time.Now(); now.Sub(lastMetricTime) > 15*time.Second {
 				// Because the reporting interval of metrics is generally 15 seconds.
@@ -78,13 +69,6 @@ func (eqh *Handle) Run() {
 				lastMetricTime = now
 			}
 			processInfo := sm.ShowProcessList()
-			if needMetrics && len(loggedTxns) > 0 {
-				for id := range loggedTxns {
-					if _, ok := processInfo[id]; !ok {
-						delete(loggedTxns, id)
-					}
-				}
-			}
 			for _, info := range processInfo {
 				if info.CurTxnStartTS != 0 {
 					txnCostTime := time.Since(info.CurTxnCreateTime)
@@ -96,27 +80,11 @@ func (eqh *Handle) Run() {
 								ongoingTxnDurationHistogramGeneral.Observe(txnCostTime.Seconds())
 							}
 						}
-						var lastExpensiveTxnLog time.Time
-						if info.ExpensiveTxnLogTimeAtom != nil {
-							if entry, ok := loggedTxns[info.ID]; ok && entry.startTS == info.CurTxnStartTS {
-								lastExpensiveTxnLog = entry.logTime
-							}
-						} else {
-							lastExpensiveTxnLog = info.ExpensiveTxnLogTime
-						}
-						if time.Since(lastExpensiveTxnLog) > 10*time.Minute && log.GetLevel() <= zapcore.WarnLevel {
+						if time.Since(info.ExpensiveTxnLogTime) > 10*time.Minute && log.GetLevel() <= zapcore.WarnLevel {
 							logExpensiveQuery(txnCostTime, info, "expensive_txn")
-							now := time.Now()
-							if info.ExpensiveTxnLogTimeAtom != nil {
-								loggedTxns[info.ID] = loggedTxnEntry{startTS: info.CurTxnStartTS, logTime: now}
-								info.ExpensiveTxnLogTimeAtom.Store(now.UnixNano())
-							} else {
-								info.ExpensiveTxnLogTime = now
-							}
+							info.ExpensiveTxnLogTime = time.Now()
 						}
 					}
-				} else if _, ok := loggedTxns[info.ID]; ok {
-					delete(loggedTxns, info.ID)
 				}
 				if len(info.Info) == 0 {
 					continue

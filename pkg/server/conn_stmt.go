@@ -132,9 +132,7 @@ func (cc *clientConn) HandleStmtPrepare(ctx context.Context, sql string) error {
 }
 
 func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err error) {
-	if trace.IsEnabled() {
-		defer trace.StartRegion(ctx, "HandleStmtExecute").End()
-	}
+	defer trace.StartRegion(ctx, "HandleStmtExecute").End()
 	if len(data) < 9 {
 		return mysql.ErrMalformPacket
 	}
@@ -181,27 +179,7 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 	)
 	cc.initInputEncoder(ctx)
 	numParams := stmt.NumParams()
-	var args []param.BinaryParam
-	if numParams > 0 {
-		const maxReusableBinaryArgsCap = 64
-		sessVars := cc.ctx.GetSessionVars()
-		canReuseArgs := numParams <= maxReusableBinaryArgsCap && !useCursor && !sessVars.TxnCtx.CouldRetry && (sessVars.TxnCtx.IsPessimistic || sessVars.DisableTxnAutoRetry)
-		if canReuseArgs {
-			if cap(cc.binaryArgsBuf) < numParams || cap(cc.binaryArgsBuf) > maxReusableBinaryArgsCap {
-				cc.binaryArgsBuf = make([]param.BinaryParam, numParams)
-			} else {
-				clear(cc.binaryArgsBuf[:cap(cc.binaryArgsBuf)])
-				cc.binaryArgsBuf = cc.binaryArgsBuf[:numParams]
-			}
-			args = cc.binaryArgsBuf
-			defer func() {
-				clear(cc.binaryArgsBuf[:cap(cc.binaryArgsBuf)])
-				cc.binaryArgsBuf = cc.binaryArgsBuf[:0]
-			}()
-		} else {
-			args = make([]param.BinaryParam, numParams)
-		}
-	}
+	args := make([]param.BinaryParam, numParams)
 	if numParams > 0 {
 		nullBitmapLen := (numParams + 7) >> 3
 		if len(data) < (pos + nullBitmapLen + 1) {
@@ -297,15 +275,15 @@ func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stm
 		sql = planCacheStmt.StmtText
 	}
 	execStmt.SetText(charset.EncodingUTF8Impl, sql)
-	installedAlive := shouldInstallConnectionAlive(execStmt, vars)
-	if installedAlive {
-		cc.installSQLKillerConnectionAlive()
-		defer cc.clearSQLKillerConnectionAlive()
+	clearConnectionAlive := func() {}
+	if shouldInstallConnectionAlive(execStmt, vars) {
+		clearConnectionAlive = cc.setSQLKillerConnectionAlive()
+		defer clearConnectionAlive()
 	}
 	cc.tidbOneBeginExecute(prepStmt, execStmt) // tidb-one: session tracking for the locality router
 	rs, err := (&cc.ctx).ExecuteStmt(ctx, execStmt)
-	if installedAlive && (rs == nil || err != nil) {
-		cc.clearSQLKillerConnectionAlive()
+	if rs == nil || err != nil {
+		clearConnectionAlive()
 	}
 	var detached bool
 	if rs != nil {

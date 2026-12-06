@@ -71,7 +71,6 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
-	"github.com/pingcap/tidb/pkg/param"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -120,7 +119,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	"github.com/prometheus/client_golang/prometheus"
-	tikvutil "github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
 )
 
@@ -158,7 +156,6 @@ func newClientConn(s *Server) *clientConn {
 		quit:         make(chan struct{}),
 		ppEnabled:    s.cfg.ProxyProtocol.Networks != "",
 	}
-	cc.connAliveFn = cc.isConnectionAlive
 
 	if intest.InTest {
 		ConnectionInMemCounterForTest.Add(1)
@@ -172,21 +169,19 @@ func newClientConn(s *Server) *clientConn {
 // clientConn represents a connection between server and client, it maintains connection specific state,
 // handles client query.
 type clientConn struct {
-	pkt           *packetio.PacketIO      // a helper to read and write data in packet format.
-	bufReadConn   *util2.BufferedReadConn // a buffered-read net.Conn or buffered-read tls.Conn.
-	tlsConn       *tls.Conn               // TLS connection, nil if not TLS.
-	tlsConnState  *tls.ConnectionState    // forwarded TLS state from gateway when starter mode is enabled.
-	connAliveFn   func() bool             // cached bound method for SQLKiller.IsConnectionAlive (zero alloc per stmt).
-	binaryArgsBuf []param.BinaryParam     // reusable buffer for COM_STMT_EXECUTE parameters.
-	server        *Server                 // a reference of server instance.
-	capability    uint32                  // client capability affects the way server handles client request.
-	connectionID  uint64                  // atomically allocated by a global variable, unique in process scope.
-	user          string                  // user of the client.
-	dbname        string                  // default database name.
-	salt          []byte                  // random bytes used for authentication.
-	alloc         arena.Allocator         // an memory allocator for reducing memory allocation.
-	chunkAlloc    chunk.Allocator
-	lastPacket    []byte // latest sql query string, currently used for logging error.
+	pkt          *packetio.PacketIO      // a helper to read and write data in packet format.
+	bufReadConn  *util2.BufferedReadConn // a buffered-read net.Conn or buffered-read tls.Conn.
+	tlsConn      *tls.Conn               // TLS connection, nil if not TLS.
+	tlsConnState *tls.ConnectionState    // forwarded TLS state from gateway when starter mode is enabled.
+	server       *Server                 // a reference of server instance.
+	capability   uint32                  // client capability affects the way server handles client request.
+	connectionID uint64                  // atomically allocated by a global variable, unique in process scope.
+	user         string                  // user of the client.
+	dbname       string                  // default database name.
+	salt         []byte                  // random bytes used for authentication.
+	alloc        arena.Allocator         // an memory allocator for reducing memory allocation.
+	chunkAlloc   chunk.Allocator
+	lastPacket   []byte // latest sql query string, currently used for logging error.
 	// ShowProcess() and mysql.ComChangeUser both visit this field, ShowProcess() read information through
 	// the TiDBContext and mysql.ComChangeUser re-create it, so a lock is required here.
 	ctx struct {
@@ -1189,7 +1184,6 @@ func (cc *clientConn) Run(ctx context.Context) {
 	var traceInfo *tracing.TraceInfo
 	trace := traceevent.NewTrace()
 	ctx = tracing.WithFlightRecorder(ctx, trace)
-	ctx = tikvutil.SetSessionID(ctx, cc.connectionID)
 
 	// Usually, client connection status changes between [dispatching] <=> [reading].
 	// When some event happens, server may notify this client connection by setting
@@ -1381,175 +1375,6 @@ func (cc *clientConn) addConnMetrics() {
 	}
 }
 
-type connCmdDurMetricKey struct {
-	vec           *prometheus.HistogramVec
-	sqlType       string
-	dbName        string
-	resourceGroup string
-}
-
-type connQueryMetricKey struct {
-	queryRPCVec          *prometheus.HistogramVec
-	queryProcessedKeyVec *prometheus.HistogramVec
-	iaCacheHitVec        *prometheus.CounterVec
-	iaSegCountVec        *prometheus.CounterVec
-	iaSegSizeVec         *prometheus.CounterVec
-	sqlType              string
-	dbName               string
-}
-
-type connQueryMetrics struct {
-	queryRPC          prometheus.Observer
-	queryProcessedKey prometheus.Observer
-	iaCacheHit        prometheus.Counter
-	iaSegCount        prometheus.Counter
-	iaSegSize         prometheus.Counter
-}
-
-func newConnQueryMetrics(sqlType, dbName string) *connQueryMetrics {
-	return &connQueryMetrics{
-		queryRPC:          metrics.QueryRPCHistogram.WithLabelValues(sqlType, dbName),
-		queryProcessedKey: metrics.QueryProcessedKeyHistogram.WithLabelValues(sqlType, dbName),
-		iaCacheHit:        metrics.IACacheHitCount.WithLabelValues(sqlType, dbName),
-		iaSegCount:        metrics.IARemoteReadSegmentCount.WithLabelValues(sqlType, dbName),
-		iaSegSize:         metrics.IARemoteReadSegmentSize.WithLabelValues(sqlType, dbName),
-	}
-}
-
-func defaultSQLTypeSlot(sqlType string) int {
-	switch sqlType {
-	case "Select":
-		return 0
-	case "Update":
-		return 1
-	case "Insert":
-		return 2
-	case "Delete":
-		return 3
-	case "Commit":
-		return 4
-	case "Begin":
-		return 5
-	case "Execute":
-		return 6
-	default:
-		return -1
-	}
-}
-
-type connCmdDurDefSnapshot struct {
-	vec   *prometheus.HistogramVec
-	slots [7]atomic.Pointer[prometheus.Observer]
-}
-
-type connQueryDefSnapshot struct {
-	queryRPCVec          *prometheus.HistogramVec
-	queryProcessedKeyVec *prometheus.HistogramVec
-	iaCacheHitVec        *prometheus.CounterVec
-	iaSegCountVec        *prometheus.CounterVec
-	iaSegSizeVec         *prometheus.CounterVec
-	slots                [7]atomic.Pointer[connQueryMetrics]
-}
-
-var (
-	connCmdDurCache   sync.Map // map[connCmdDurMetricKey]prometheus.Observer
-	connCmdDurCount   atomic.Int32
-	connQueryCache    sync.Map // map[connQueryMetricKey]*connQueryMetrics
-	connQueryCount    atomic.Int32
-	connCmdDurDefSnap atomic.Pointer[connCmdDurDefSnapshot]
-	connQueryDefSnap  atomic.Pointer[connQueryDefSnapshot]
-)
-
-func getConnCmdDurDefSnap() *connCmdDurDefSnapshot {
-	vec := metrics.CommandDurationHistogram
-	if s := connCmdDurDefSnap.Load(); s != nil && s.vec == vec {
-		return s
-	}
-	s := &connCmdDurDefSnapshot{vec: vec}
-	connCmdDurDefSnap.Store(s)
-	return s
-}
-
-func getConnQueryDefSnap() *connQueryDefSnapshot {
-	if s := connQueryDefSnap.Load(); s != nil &&
-		s.queryRPCVec == metrics.QueryRPCHistogram &&
-		s.queryProcessedKeyVec == metrics.QueryProcessedKeyHistogram &&
-		s.iaCacheHitVec == metrics.IACacheHitCount &&
-		s.iaSegCountVec == metrics.IARemoteReadSegmentCount &&
-		s.iaSegSizeVec == metrics.IARemoteReadSegmentSize {
-		return s
-	}
-	s := &connQueryDefSnapshot{
-		queryRPCVec:          metrics.QueryRPCHistogram,
-		queryProcessedKeyVec: metrics.QueryProcessedKeyHistogram,
-		iaCacheHitVec:        metrics.IACacheHitCount,
-		iaSegCountVec:        metrics.IARemoteReadSegmentCount,
-		iaSegSizeVec:         metrics.IARemoteReadSegmentSize,
-	}
-	connQueryDefSnap.Store(s)
-	return s
-}
-
-func getConnCmdDurationObserver(sqlType, dbName, rg string) prometheus.Observer {
-	if dbName == "" && rg == "default" {
-		if slot := defaultSQLTypeSlot(sqlType); slot >= 0 {
-			s := getConnCmdDurDefSnap()
-			if obs := s.slots[slot].Load(); obs != nil {
-				return *obs
-			}
-			o := s.vec.WithLabelValues(sqlType, "", "default")
-			s.slots[slot].Store(&o)
-			return o
-		}
-	}
-	vec := metrics.CommandDurationHistogram
-	k := connCmdDurMetricKey{vec: vec, sqlType: sqlType, dbName: dbName, resourceGroup: rg}
-	if v, ok := connCmdDurCache.Load(k); ok {
-		return v.(prometheus.Observer)
-	}
-	obs := vec.WithLabelValues(sqlType, dbName, rg)
-	if connCmdDurCount.Load() < 256 {
-		if _, loaded := connCmdDurCache.LoadOrStore(k, obs); !loaded {
-			connCmdDurCount.Add(1)
-		}
-	}
-	return obs
-}
-
-func getConnQueryMetrics(sqlType, dbName string) *connQueryMetrics {
-	if dbName == "" {
-		if slot := defaultSQLTypeSlot(sqlType); slot >= 0 {
-			s := getConnQueryDefSnap()
-			if m := s.slots[slot].Load(); m != nil {
-				return m
-			}
-			m := newConnQueryMetrics(sqlType, "")
-			s.slots[slot].Store(m)
-			return m
-		}
-	}
-	k := connQueryMetricKey{
-		queryRPCVec:          metrics.QueryRPCHistogram,
-		queryProcessedKeyVec: metrics.QueryProcessedKeyHistogram,
-		iaCacheHitVec:        metrics.IACacheHitCount,
-		iaSegCountVec:        metrics.IARemoteReadSegmentCount,
-		iaSegSizeVec:         metrics.IARemoteReadSegmentSize,
-		sqlType:              sqlType,
-		dbName:               dbName,
-	}
-	if v, ok := connQueryCache.Load(k); ok {
-		return v.(*connQueryMetrics)
-	}
-	m := newConnQueryMetrics(sqlType, dbName)
-	if connQueryCount.Load() < 256 {
-		if actual, loaded := connQueryCache.LoadOrStore(k, m); loaded {
-			return actual.(*connQueryMetrics)
-		}
-		connQueryCount.Add(1)
-	}
-	return m
-}
-
 // Per query metrics
 func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) {
 	if cmd == mysql.ComQuery && cc.ctx.Value(sessionctx.LastExecuteDDL) != nil {
@@ -1599,15 +1424,14 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 	execDetails := vars.StmtCtx.GetExecDetails()
 
 	for _, dbName := range metricsutil.GetDBNames(vars) {
-		getConnCmdDurationObserver(commandSQLType, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost.Seconds())
-		qm := getConnQueryMetrics(sqlType, dbName)
-		qm.queryRPC.Observe(float64(execDetails.RequestCount))
+		metrics.CommandDurationHistogram.WithLabelValues(commandSQLType, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost.Seconds())
+		metrics.QueryRPCHistogram.WithLabelValues(sqlType, dbName).Observe(float64(execDetails.RequestCount))
 		if execDetails.ScanDetail != nil {
-			qm.queryProcessedKey.Observe(float64(execDetails.ScanDetail.ProcessedKeys))
-			qm.iaCacheHit.Add(float64(execDetails.ScanDetail.IaCacheHitCount))
+			metrics.QueryProcessedKeyHistogram.WithLabelValues(sqlType, dbName).Observe(float64(execDetails.ScanDetail.ProcessedKeys))
+			metrics.IACacheHitCount.WithLabelValues(sqlType, dbName).Add(float64(execDetails.ScanDetail.IaCacheHitCount))
 			iaStats := execdetails.GetIARemoteReadSegmentStats(execDetails.ScanDetail)
-			qm.iaSegCount.Add(float64(iaStats.Count))
-			qm.iaSegSize.Add(float64(iaStats.Bytes))
+			metrics.IARemoteReadSegmentCount.WithLabelValues(sqlType, dbName).Add(float64(iaStats.Count))
+			metrics.IARemoteReadSegmentSize.WithLabelValues(sqlType, dbName).Add(float64(iaStats.Bytes))
 			if iaStats.WaitTime > 0 {
 				metrics.IARemoteReadSegmentWaitDuration.WithLabelValues(sqlType, dbName).Observe(iaStats.WaitTime.Seconds())
 			}
@@ -2023,9 +1847,6 @@ func (cc *clientConn) handlePlanReplayerDump(ctx context.Context, e *executor.Pl
 }
 
 func (cc *clientConn) audit(ctx context.Context, eventType plugin.GeneralEvent) {
-	if !plugin.IsEnable(plugin.Audit) {
-		return
-	}
 	err := plugin.ForeachPlugin(plugin.Audit, func(p *plugin.Plugin) error {
 		audit := plugin.DeclareAuditManifest(p.Manifest)
 		if audit.OnGeneralEvent != nil {
@@ -2284,8 +2105,8 @@ func (cc *clientConn) prefetchPointPlanKeys(ctx context.Context, stmts []ast.Stm
 	}
 	// Multi-statement prefetch runs before handleStmt and can wait on pessimistic
 	// locks, so it needs its own connection-liveness probe.
-	cc.installSQLKillerConnectionAlive()
-	defer cc.clearSQLKillerConnectionAlive()
+	clearConnectionAlive := cc.setSQLKillerConnectionAlive()
+	defer clearConnectionAlive()
 	snapshot := txn.GetSnapshot()
 	setResourceGroupTaggerForMultiStmtPrefetch(snapshot, sqls)
 	idxVals, err1 := snapshot.BatchGet(ctx, idxKeys)
@@ -2330,24 +2151,21 @@ func setResourceGroupTaggerForMultiStmtPrefetch(snapshot kv.Snapshot, sqls strin
 	}
 }
 
-// installSQLKillerConnectionAlive installs a connection-liveness probe on the
+// setSQLKillerConnectionAlive installs a connection-liveness probe on the
 // session SQLKiller for execution checkpoints such as HandleSignal and the
 // slow pre-commit backstop. It intentionally does not start a background
-// monitor and avoids per-statement allocations by reusing cc.connAliveFn.
-func (cc *clientConn) installSQLKillerConnectionAlive() {
-	if cc.connAliveFn == nil {
-		cc.connAliveFn = cc.isConnectionAlive
-	}
-	cc.ctx.GetSessionVars().SQLKiller.IsConnectionAlive.Store(&cc.connAliveFn)
-}
-
-func (cc *clientConn) clearSQLKillerConnectionAlive() {
-	cc.ctx.GetSessionVars().SQLKiller.IsConnectionAlive.CompareAndSwap(&cc.connAliveFn, nil)
-}
-
+// monitor, so short statements do not pay goroutine, ticker, or channel costs.
 func (cc *clientConn) setSQLKillerConnectionAlive() func() {
-	cc.installSQLKillerConnectionAlive()
-	return cc.clearSQLKillerConnectionAlive
+	sessVars := cc.ctx.GetSessionVars()
+	isAlive := cc.isConnectionAlive
+	sessVars.SQLKiller.IsConnectionAlive.Store(&isAlive)
+
+	var clearOnce sync.Once
+	return func() {
+		clearOnce.Do(func() {
+			sessVars.SQLKiller.IsConnectionAlive.CompareAndSwap(&isAlive, nil)
+		})
+	}
 }
 
 func (cc *clientConn) isConnectionAlive() bool {
@@ -2418,10 +2236,7 @@ func (cc *clientConn) handleStmt(
 	warns []contextutil.SQLWarn, lastStmt bool,
 ) (stmtRetrySafety, error) {
 	ctx = execdetails.ContextWithInitializedExecDetails(ctx)
-	var reg *trace.Region
-	if trace.IsEnabled() {
-		reg = trace.StartRegion(ctx, "ExecuteStmt")
-	}
+	reg := trace.StartRegion(ctx, "ExecuteStmt")
 	cc.audit(context.Background(), plugin.Starting)
 	retrySafety := stmtRetrySafe
 
@@ -2439,19 +2254,17 @@ func (cc *clientConn) handleStmt(
 		}
 	}
 
-	installedAlive := shouldInstallConnectionAlive(stmt, cc.ctx.GetSessionVars())
-	if installedAlive {
-		cc.installSQLKillerConnectionAlive()
-		defer cc.clearSQLKillerConnectionAlive()
+	clearConnectionAlive := func() {}
+	if shouldInstallConnectionAlive(stmt, cc.ctx.GetSessionVars()) {
+		clearConnectionAlive = cc.setSQLKillerConnectionAlive()
+		defer clearConnectionAlive()
 	}
 	cc.tidbOneBeginStmt(stmt) // tidb-one: session tracking for the locality router
 	rs, err := cc.ctx.ExecuteStmt(ctx, stmt)
-	if installedAlive && (rs == nil || err != nil) {
-		cc.clearSQLKillerConnectionAlive()
+	if rs == nil || err != nil {
+		clearConnectionAlive()
 	}
-	if reg != nil {
-		reg.End()
-	}
+	reg.End()
 	// - If rs is not nil, the statement tracker detachment from session tracker
 	//   is done in the `rs.Close` in most cases.
 	// - If the rs is nil and err is not nil, the detachment will be done in
