@@ -280,6 +280,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// A node store over a client-rust store already built on `runtime`.
     #[must_use]
     pub fn new(runtime: Arc<tokio::runtime::Runtime>, store: KvStore<PdC>) -> Self {
+        register_connection_thread_lane_wrapper();
         Self {
             runtime,
             store,
@@ -637,14 +638,68 @@ pub fn new_pd_http_client_with_mock_service_discovery(
     pd_http::new_client_with_service_discovery(source, sd, opts).map_err(|error| error.to_string())
 }
 
+/// Registers `tikv_client::connection_thread::serve` as the `tidb-goruntime`
+/// lane-thread wrapper so coprocessor and executor lane threads also drive
+/// TiKV RPCs on their own connection-thread read reactor without hopping to
+/// the shared store runtime.
+pub fn register_connection_thread_lane_wrapper() {
+    tidb_goruntime::worker_pool::register_lane_thread_wrapper(|run| {
+        tikv_client::connection_thread::serve(run);
+    });
+}
+
+/// Runs a synchronous TiKV transaction or snapshot operation, driving it on
+/// the calling thread's connection-thread read reactor when inside
+/// [`tikv_client::connection_thread::serve`] and falling back to `runtime`
+/// otherwise (matching `SyncTransaction::block_on`'s nested-runtime guard).
+pub fn block_on_transaction<F, T>(
+    runtime: &tokio::runtime::Runtime,
+    future: F,
+) -> tikv_client::Result<T>
+where
+    F: std::future::Future<Output = tikv_client::Result<T>>,
+{
+    let future = if runtime.handle().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        match tikv_client::connection_thread::try_block_on(runtime.handle(), future) {
+            Ok(output) => return output,
+            Err(future) => future,
+        }
+    } else {
+        future
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(tikv_client::Error::NestedRuntimeError(String::new()));
+    }
+    runtime.block_on(future)
+}
+
 /// [`TikvStore::block_on`] on `runtime`.
+///
+/// When the calling thread is serving a synchronous SQL connection or lane
+/// inside [`tikv_client::connection_thread::serve`], drives `operation` on
+/// that thread's current-thread read reactor via
+/// [`tikv_client::connection_thread::try_block_on`] while keeping spawned
+/// background tasks (PD, region discovery, retries) on `runtime`.
 fn block_on_runtime<F>(runtime: &tokio::runtime::Runtime, operation: F) -> F::Output
 where
     F: std::future::Future + Send,
     F::Output: Send,
 {
+    let operation =
+        if runtime.handle().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            match tikv_client::connection_thread::try_block_on(runtime.handle(), operation) {
+                Ok(output) => return output,
+                Err(operation) => operation,
+            }
+        } else {
+            operation
+        };
     match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+        Ok(handle)
+            if !tikv_client::connection_thread::is_active()
+                && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+        {
             tokio::task::block_in_place(|| runtime.block_on(operation))
         }
         Ok(_) => std::thread::scope(|scope| {
@@ -674,5 +729,95 @@ mod gc_state_tests {
         assert_eq!(pb_to_gc_state(&pb).keyspace_id, 3);
         pb.keyspace_scope = Some(pdpb::KeyspaceScope { keyspace: None });
         assert_eq!(pb_to_gc_state(&pb).keyspace_id, 0);
+    }
+
+    #[test]
+    fn connection_thread_serve_drives_block_on_in_place_and_falls_back_outside() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let caller = std::thread::current().id();
+
+        let (outside_active, outside_tid) = block_on_runtime(&runtime, async {
+            (
+                tikv_client::connection_thread::is_active(),
+                std::thread::current().id(),
+            )
+        });
+        assert!(!outside_active);
+        assert_eq!(outside_tid, caller);
+
+        let (inside_in_serve, inside_active, inside_tid) =
+            tikv_client::connection_thread::serve(|| {
+                let in_serve = tikv_client::connection_thread::in_serve();
+                let (active, tid) = block_on_runtime(&runtime, async {
+                    (
+                        tikv_client::connection_thread::is_active(),
+                        std::thread::current().id(),
+                    )
+                });
+                (in_serve, active, tid)
+            });
+        assert!(inside_in_serve);
+        assert!(inside_active);
+        assert_eq!(inside_tid, caller);
+
+        // A current-thread shared runtime has no background timer/task driver
+        // while try_block_on parks on the connection thread's local reactor;
+        // verify it falls back cleanly and completes timers without deadlock.
+        let current_thread_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ct_active, slept) = tikv_client::connection_thread::serve(|| {
+            block_on_runtime(&current_thread_rt, async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                (tikv_client::connection_thread::is_active(), true)
+            })
+        });
+        assert!(!ct_active);
+        assert!(slept);
+    }
+
+    #[test]
+    fn lane_thread_wrapper_enters_connection_thread_serve() {
+        register_connection_thread_lane_wrapper();
+        let (in_serve, active) = tidb_goruntime::worker_pool::spawn_lane(
+            "test-conn-thread-lane",
+            || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let in_serve = tikv_client::connection_thread::in_serve();
+                let active = block_on_runtime(&runtime, async {
+                    tikv_client::connection_thread::is_active()
+                });
+                (in_serve, active)
+            },
+        )
+        .recv()
+        .unwrap();
+        assert!(in_serve);
+        assert!(active);
+    }
+
+    #[test]
+    fn nested_block_on_runtime_inside_connection_thread_serve_does_not_panic() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let nested = tikv_client::connection_thread::serve(|| {
+            block_on_runtime(&runtime, async {
+                assert!(tikv_client::connection_thread::is_active());
+                block_on_runtime(&runtime, async { 42u64 })
+            })
+        });
+        assert_eq!(nested, 42);
     }
 }

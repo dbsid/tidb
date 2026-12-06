@@ -45,6 +45,7 @@ pub(crate) struct SnapshotState {
 /// `KVSnapshot.mu`.
 pub struct TikvSnapshot<S: PdClient> {
     union: tikv_client::SyncUnionStore<S>,
+    runtime: Arc<tokio::runtime::Runtime>,
     /// Go's `ctx` for the transaction's RPCs.
     calls: CallSlot,
     /// The timestamp the snapshot reads at (Go `KVSnapshot.version`).
@@ -58,6 +59,7 @@ impl<S: PdClient> Clone for TikvSnapshot<S> {
     fn clone(&self) -> Self {
         Self {
             union: self.union.clone(),
+            runtime: Arc::clone(&self.runtime),
             calls: self.calls.clone(),
             read_ts: self.read_ts,
             start_ts: self.start_ts,
@@ -70,12 +72,14 @@ impl<S: PdClient> Clone for TikvSnapshot<S> {
 impl<S: PdClient> TikvSnapshot<S> {
     pub(crate) fn new(
         union: tikv_client::SyncUnionStore<S>,
+        runtime: Arc<tokio::runtime::Runtime>,
         calls: CallSlot,
         start_ts: u64,
         stats: Arc<tikv_client::SnapshotRuntimeStats>,
     ) -> Self {
         Self {
             union,
+            runtime,
             calls,
             read_ts: start_ts,
             start_ts,
@@ -91,6 +95,7 @@ impl<S: PdClient> TikvSnapshot<S> {
     pub(crate) fn at(&self, snapshot: Arc<tikv_client::transaction::KvSnapshot<S>>, read_ts: u64) -> Self {
         Self {
             union: self.union.with_snapshot(snapshot),
+            runtime: Arc::clone(&self.runtime),
             calls: self.calls.clone(),
             read_ts,
             start_ts: self.start_ts,
@@ -177,8 +182,10 @@ impl<S: PdClient> TikvSnapshot<S> {
         F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
     {
         let span = tidb_tracing::current_span();
-        self.union
-            .block_on(move |store| tidb_kv::rpc::trace::with_span_ctx(span, operation(store)))
+        tidb_kv::driver::tikv_store::block_on_transaction(
+            &self.runtime,
+            tidb_kv::rpc::trace::with_span_ctx(span, operation(self.union.inner())),
+        )
     }
 
     /// Prepares one read: Go passes the read the statement ctx (its deadline

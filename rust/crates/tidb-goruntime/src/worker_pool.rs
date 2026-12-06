@@ -405,6 +405,18 @@ fn idle_lanes() -> &'static Mutex<HashMap<&'static str, Vec<IdleLane>>> {
     IDLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+type LaneThreadWrapper = fn(Box<dyn FnOnce()>);
+
+static LANE_THREAD_WRAPPER: OnceLock<LaneThreadWrapper> = OnceLock::new();
+
+/// Registers a process-wide scope wrapper entered once per lane OS thread
+/// (for example `tikv_client::connection_thread::serve`) before the thread
+/// runs its first lane and kept alive across idle reuse until the thread exits.
+/// Subsequent calls after the first registration are ignored.
+pub fn register_lane_thread_wrapper(wrapper: LaneThreadWrapper) {
+    let _ = LANE_THREAD_WRAPPER.set(wrapper);
+}
+
 #[cfg(test)]
 fn spawn_lane_detached_with_keep_alive(
     name: &'static str,
@@ -454,6 +466,19 @@ fn try_spawn_lane_detached_with_keep_alive(
 /// thread-local state it sets (restore it when it ends), as
 /// `tidb_cpuprofile::labels::inherit` and the tracing span guards do.
 fn run_lane_thread(name: &'static str, id: u64, keep_alive: std::time::Duration, first: LaneTask) {
+    if let Some(wrapper) = LANE_THREAD_WRAPPER.get().copied() {
+        wrapper(Box::new(move || run_lane_thread_loop(name, id, keep_alive, first)));
+    } else {
+        run_lane_thread_loop(name, id, keep_alive, first);
+    }
+}
+
+fn run_lane_thread_loop(
+    name: &'static str,
+    id: u64,
+    keep_alive: std::time::Duration,
+    first: LaneTask,
+) {
     let (sender, receiver) = std::sync::mpsc::sync_channel::<LaneTask>(1);
     let mut task = first;
     loop {

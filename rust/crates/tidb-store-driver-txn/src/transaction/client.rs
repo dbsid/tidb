@@ -148,6 +148,7 @@ impl<S: PdClient> TikvTxn<S> {
             tikv_client::transaction::SyncTransaction::new(transaction, Arc::clone(store.runtime()));
         let snapshot = TikvSnapshot::new(
             kv_txn.get_union_store(),
+            Arc::clone(store.runtime()),
             calls.clone(),
             start_ts,
             snapshot_stats,
@@ -552,7 +553,7 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(snapshot) = self.ts_snapshot.as_ref().filter(|snapshot| snapshot.read_ts() == read_ts) {
             return Ok(snapshot.clone());
         }
-        let reader = self.committed_snapshot_driver(read_ts, call)?;
+        let (reader, _) = self.committed_snapshot_driver(read_ts, call)?;
         let snapshot = self.snapshot.at(Arc::clone(reader.inner().get_snapshot()), read_ts);
         self.ts_snapshot = Some(snapshot.clone());
         Ok(snapshot)
@@ -616,11 +617,16 @@ impl<S: PdClient> TikvTxn<S> {
     /// client at `read_ts`, which has none of this transaction's staged
     /// writes (the native `Transaction::get`/`scan`/`batch_get` always merge
     /// their buffer). It shares the transaction's options and ctx.
+    /// The runtime backing this transaction's store.
+    pub(crate) fn runtime(&self) -> Arc<tokio::runtime::Runtime> {
+        Arc::clone(self.store.runtime())
+    }
+
     pub(crate) fn committed_snapshot_driver(
         &mut self,
         read_ts: u64,
         call: &tidb_gocontext::Context,
-    ) -> Result<tikv_client::transaction::SyncTransaction<S>, tidb_kv::Error> {
+    ) -> Result<(tikv_client::transaction::SyncTransaction<S>, Arc<tokio::runtime::Runtime>), tidb_kv::Error> {
         let scan_call = tidb_kv::rpc::with_rpc_interceptor(
             &call.without_deadline(),
             self.snapshot_read_options
@@ -652,9 +658,10 @@ impl<S: PdClient> TikvTxn<S> {
                 },
             )));
         }
-        Ok(tikv_client::transaction::SyncTransaction::new(
-            transaction,
-            Arc::clone(self.store.runtime()),
+        let runtime = Arc::clone(self.store.runtime());
+        Ok((
+            tikv_client::transaction::SyncTransaction::new(transaction, Arc::clone(&runtime)),
+            runtime,
         ))
     }
 
@@ -668,7 +675,7 @@ impl<S: PdClient> TikvTxn<S> {
         read_ts: u64,
         call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
-        let mut committed = self.committed_snapshot_driver(read_ts, call)?;
+        let (mut committed, runtime) = self.committed_snapshot_driver(read_ts, call)?;
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let range = (
             Included(start.to_vec()),
@@ -678,7 +685,7 @@ impl<S: PdClient> TikvTxn<S> {
                 Excluded(end.to_vec())
             },
         );
-        let values = crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| {
+        let values = crate::driver::tikv_transaction::run_kv_txn(&runtime, &mut committed, |transaction| {
                 transaction.scan(
                     range,
                     limit.unwrap_or(u32::MAX as usize).min(u32::MAX as usize) as u32,
@@ -698,8 +705,8 @@ impl<S: PdClient> TikvTxn<S> {
         read_ts: u64,
         call: &tidb_gocontext::Context,
     ) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
-        let mut committed = self.committed_snapshot_driver(read_ts, call)?;
-        crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get(key.to_vec()))
+        let (mut committed, runtime) = self.committed_snapshot_driver(read_ts, call)?;
+        crate::driver::tikv_transaction::run_kv_txn(&runtime, &mut committed, |transaction| transaction.get(key.to_vec()))
             .map_err(Self::client_read_error)
     }
 
@@ -711,8 +718,8 @@ impl<S: PdClient> TikvTxn<S> {
         read_ts: u64,
         call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
-        let mut committed = self.committed_snapshot_driver(read_ts, call)?;
-        let values = crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
+        let (mut committed, runtime) = self.committed_snapshot_driver(read_ts, call)?;
+        let values = crate::driver::tikv_transaction::run_kv_txn(&runtime, &mut committed, |transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
             .map_err(Self::client_read_error)?
             .into_iter()
             .map(|(key, entry)| (Vec::from(key), entry.value))

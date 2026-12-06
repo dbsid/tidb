@@ -631,3 +631,184 @@ fn test_lock_resolver_cache() {
         );
     }
 }
+
+fn multi_thread_runtime() -> Arc<tokio::runtime::Runtime> {
+    Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("multi-thread runtime builds"),
+    )
+}
+
+#[test]
+fn connection_thread_serve_enforces_cancellation_and_timeout_on_txn_reads() {
+    use std::any::Any;
+    use tikv_client::proto::kvrpcpb;
+    use tikv_client::TimestampExt;
+
+    let runtime = multi_thread_runtime();
+    let pd = Arc::new(tikv_client::mock::MockPdClient::new(
+        tikv_client::mock::MockKvClient::with_dispatch_hook(move |request| {
+            assert!(
+                tikv_client::connection_thread::is_active(),
+                "expected RPC dispatch inside connection_thread::serve"
+            );
+            if request.is::<kvrpcpb::GetRequest>() {
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    value: b"ok-value".to_vec(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            panic!("unexpected request in connection_thread cancellation test");
+        }),
+    ));
+    let store = runtime
+        .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+            pd.clone(),
+            Arc::new(tikv_client::tikv::MockSafePointKv::new()),
+            tikv_client::Config::default(),
+        ))
+        .unwrap();
+    let tikv_store = tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store);
+
+    tikv_client::connection_thread::serve(|| {
+        let transaction = Transaction::new(
+            tikv_client::Timestamp::from_version(10),
+            pd.clone(),
+            TransactionOptions::new_optimistic(),
+            Keyspace::Disable,
+        );
+        let txn = TikvTxn::new_tikv_txn(&tikv_store, transaction);
+        let snapshot = txn.snapshot();
+
+        // 1. Happy path runs inside connection_thread::serve.
+        let (ok_ctx, _cancel_ok) = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            std::time::Duration::from_secs(5),
+        );
+        let got = snapshot.get(b"k1", &ok_ctx).unwrap();
+        assert_eq!(got.value, Some(b"ok-value".to_vec()));
+
+        // 2. Cancelled context (KILL QUERY) aborts an uncached read immediately.
+        let (cancelled_ctx, cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        cancel.cancel();
+        let err = snapshot.get(b"k2", &cancelled_ctx).unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("cancel"),
+            "expected cancellation error under connection_thread::serve, got: {err}"
+        );
+
+        // 3. Expired deadline aborts immediately before RPC dispatch.
+        let (expired_ctx, _cancel_expired) = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            std::time::Duration::from_nanos(1),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let err = snapshot.get(b"k3", &expired_ctx).unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("cancel")
+                || err.to_string().to_lowercase().contains("deadline"),
+            "expected cancellation/deadline error under connection_thread::serve, got: {err}"
+        );
+    });
+}
+
+#[test]
+fn connection_thread_serve_retries_epoch_not_match_and_honors_failpoints() {
+    use std::any::Any;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tikv_client::proto::{errorpb, kvrpcpb};
+    use tikv_client::TimestampExt;
+
+    let runtime = multi_thread_runtime();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&attempts);
+    let pd = Arc::new(tikv_client::mock::MockPdClient::new(
+        tikv_client::mock::MockKvClient::with_dispatch_hook(move |request| {
+            assert!(
+                tikv_client::connection_thread::is_active(),
+                "expected retry attempt inside connection_thread::serve"
+            );
+            if request.is::<kvrpcpb::GetRequest>() {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        region_error: Some(Box::new(errorpb::Error {
+                            epoch_not_match: Some(errorpb::EpochNotMatch::default()),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    value: b"retried-value".to_vec(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            panic!("unexpected request in connection_thread epoch retry test");
+        }),
+    ));
+    let store = runtime
+        .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+            pd.clone(),
+            Arc::new(tikv_client::tikv::MockSafePointKv::new()),
+            tikv_client::Config::default(),
+        ))
+        .unwrap();
+    let tikv_store = tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store);
+
+    tikv_client::connection_thread::serve(|| {
+        let transaction = Transaction::new(
+            tikv_client::Timestamp::from_version(10),
+            pd.clone(),
+            TransactionOptions::new_optimistic(),
+            Keyspace::Disable,
+        );
+        let txn = TikvTxn::new_tikv_txn(&tikv_store, transaction);
+        let got = txn.snapshot().get(b"k1", &call()).unwrap();
+        assert_eq!(got.value, Some(b"retried-value".to_vec()));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Verify failpoint evaluation works inside connection_thread::serve
+        // when failpoints are compiled in, and stays a clean no-op otherwise.
+        let fp = "github.com/pingcap/tidb/pkg/store/driver/txn/connectionThreadProbe";
+        if let Ok(_guard) =
+            std::panic::catch_unwind(|| tidb_failpoint::enable_for_test(fp, "return(\"served\")"))
+        {
+            let observed = tikv_store.block_on(async {
+                assert!(tikv_client::connection_thread::is_active());
+                tidb_failpoint::eval(fp).map(|val| val.string().to_owned())
+            });
+            assert_eq!(observed.as_deref(), Some("served"));
+        }
+    });
+}
+
+
+#[test]
+fn connection_thread_serve_enforces_in_flight_deadline_timeout() {
+    let runtime = multi_thread_runtime();
+    let pd = Arc::new(tikv_client::mock::MockPdClient::default());
+    let store = runtime
+        .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+            pd,
+            Arc::new(tikv_client::tikv::MockSafePointKv::new()),
+            tikv_client::Config::default(),
+        ))
+        .unwrap();
+    let tikv_store = tidb_kv::driver::tikv_store::TikvStore::new(runtime, store);
+
+    tikv_client::connection_thread::serve(|| {
+        let result = tikv_store.block_on(async {
+            assert!(tikv_client::connection_thread::is_active());
+            tokio::time::timeout(
+                std::time::Duration::from_millis(15),
+                std::future::pending::<()>(),
+            )
+            .await
+        });
+        assert!(result.is_err(), "expected in-flight timeout under connection_thread::serve");
+    });
+}
