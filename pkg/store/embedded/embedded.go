@@ -49,6 +49,13 @@ int32_t tikv_embed_wait_ready(uint64_t timeout_ms);
 uint64_t tikv_embed_store_id(void);
 typedef void (*tikv_embed_done_fn)(uint64_t token, int32_t code, const uint8_t *resp, size_t resp_len);
 void tikv_embed_set_done_v2(tikv_embed_done_fn done);
+extern void tidbOneEmbedDone(uint64_t token, int32_t code, uint8_t *resp, size_t resp_len);
+static void tidbOneEmbedDoneBridge(uint64_t token, int32_t code, const uint8_t *resp, size_t resp_len) {
+	tidbOneEmbedDone(token, code, (uint8_t *)resp, resp_len);
+}
+static inline void tidbOneEmbedRegisterDone(void) {
+	tikv_embed_set_done_v2(tidbOneEmbedDoneBridge);
+}
 int32_t tikv_embed_submit(const uint8_t *req, size_t req_len, uint64_t token, uint64_t wait_us, uint8_t **resp, size_t *resp_len);
 int32_t tikv_embed_call_sync(const uint8_t *req, size_t req_len, uint8_t *out_buf, size_t out_cap, size_t *out_len, uint8_t **heap_out);
 
@@ -66,6 +73,8 @@ typedef struct {
 	uint64_t buckets_version;
 	uint64_t task_id;
 	uint64_t resolved_locks[4];
+	double penalty_total_cpu_time_ms;
+	double penalty_write_bytes;
 	int32_t priority;
 	int32_t isolation_level;
 	int32_t api_version;
@@ -148,18 +157,21 @@ int32_t tikv_embed_cop_sync(const tikv_embed_ctx_t *ctx,
 	uint8_t *out_buf, size_t out_cap, size_t *out_len,
 	uint8_t **heap_out, tikv_embed_sync_meta_t *meta_out);
 
+int32_t tikv_embed_prewrite_submit(uint64_t token, uint64_t wait_us, const tikv_embed_ctx_t *ctx,
+	const uint8_t *request_source, size_t request_source_len,
+	const uint8_t *resource_group_name, size_t resource_group_name_len,
+	const uint8_t *mutations_buf, size_t mutations_len, size_t mutation_count,
+	const uint8_t *primary, size_t primary_len,
+	uint64_t start_version, uint64_t lock_ttl, uint64_t txn_size,
+	uint64_t min_commit_ts, uint64_t max_commit_ts,
+	uint64_t expected_prev_commit_ts, int32_t assertion_level,
+	uint8_t skip_constraint_check,
+	uint8_t *out_buf, size_t out_cap, size_t *out_len,
+	uint8_t **heap_out, tikv_embed_sync_meta_t *meta_out);
+
 int32_t tikv_embed_health_feedback(uint8_t **out, size_t *out_len, uint64_t *interval_ms);
 void tikv_embed_free(uint8_t *ptr, size_t len);
 int32_t tikv_embed_stop(bool graceful, uint64_t timeout_ms);
-
-// Implemented in Go (callback.go).
-void tidbOneEmbedDone(uint64_t token, int32_t code, uint8_t *resp, size_t resp_len);
-static void tidbOneEmbedDoneBridge(uint64_t token, int32_t code, const uint8_t *resp, size_t resp_len) {
-	tidbOneEmbedDone(token, code, (uint8_t *)resp, resp_len);
-}
-static void tidbOneEmbedRegisterDone(void) {
-	tikv_embed_set_done_v2(tidbOneEmbedDoneBridge);
-}
 */
 import "C"
 
@@ -178,28 +190,14 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
+	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 )
 
-// Result codes of the C ABI, see tikv/cmd/tikv-embed/include/tikv_embed.h.
 const (
-	expectedABIVersion = 2
-
-	codeOK             = 0
-	codeUnavailable    = 1
-	codeBadRequest     = 2
-	codeError          = 3
-	codeTimeout        = 4
-	codeExited         = 5
-	codeAlreadyStarted = 6
-	codePending        = 7
-	codeWouldBlock     = 8
-)
-
-const (
-	syncScratchBufSize  = 16 * 1024
-	syncScratchKeysSize = 16 * 1024
+	syncScratchBufSize     = 16 * 1024
+	syncScratchKeysSize    = 16 * 1024
 )
 
 type syncCallScratch struct {
@@ -207,6 +205,8 @@ type syncCallScratch struct {
 	keysBuf [syncScratchKeysSize]byte
 	cCtx    C.tikv_embed_ctx_t
 	meta    C.tikv_embed_sync_meta_t
+	outLen  C.size_t
+	heapOut *C.uint8_t
 }
 
 var syncBufPool = sync.Pool{
@@ -262,6 +262,30 @@ const DefaultMaxInFlight = 8192
 // wait or Go OS thread pinning).
 const DefaultSyncWait = time.Duration(0)
 
+// defaultPrewriteSyncWaitUs bounds how long tikv_embed_prewrite_submit waits
+// synchronously on a Condvar for 1PC Raft commit before detaching to the async
+// callback. Default to 0 (non-blocking submit + direct completion callback) so
+// Go OS threads/Ps are never pinned in _Psyscall during Raft replication waits,
+// avoiding Go scheduler starvation on TSO dispatch and concurrent reads.
+const defaultPrewriteSyncWaitUs = 0
+
+func prewriteSyncWaitUs(ctx context.Context) uint64 {
+	waitUs := uint64(defaultPrewriteSyncWaitUs)
+	if waitUs == 0 {
+		return 0
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return 0
+		}
+		if us := uint64(rem.Microseconds()); us < waitUs {
+			waitUs = us
+		}
+	}
+	return waitUs
+}
+
 // Store is the in-process TiKV. It implements tikv.LocalStore.
 type Store struct {
 	addr         string
@@ -274,6 +298,8 @@ type Store struct {
 }
 
 var _ tikv.LocalStore = (*Store)(nil)
+var _ tikv.LocalDirectGetStore = (*Store)(nil)
+var _ tikv.LocalDirectPrewriteStore = (*Store)(nil)
 
 // Start launches TiKV and blocks until it serves requests or readyTimeout
 // passes.
@@ -311,6 +337,10 @@ func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 	if addr == "" {
 		addr = cfg.Addr
 	}
+	// Use direct completion callback for async calls (Prewrite only; point Get
+	// runs synchronously on the calling goroutine via tikv_embed_get_sync).
+	// Direct callback avoids the extra poller thread hop (~100-145us on 1PC
+	// prewrites) while keeping callback rate low (~4.5k/s/pod, zero Get storm).
 	C.tidbOneEmbedRegisterDone()
 	s := &Store{addr: addr, storeID: uint64(C.tikv_embed_store_id()), calls: pending}
 	s.maxCalls.Store(DefaultMaxInFlight)
@@ -433,10 +463,18 @@ func fillFastContext(ctx context.Context, c *kvrpcpb.Context, out *C.tikv_embed_
 	if !ok {
 		return "", "", false
 	}
-	var overridePriority uint64
+	var (
+		overridePriority      uint64
+		penaltyTotalCpuTimeMs float64
+		penaltyWriteBytes     float64
+	)
 	if rc := c.ResourceControlContext; rc != nil {
 		rgName = rc.ResourceGroupName
 		overridePriority = rc.OverridePriority
+		if p := rc.Penalty; p != nil {
+			penaltyTotalCpuTimeMs = p.TotalCpuTimeMs
+			penaltyWriteBytes = p.WriteBytes
+		}
 	}
 	var resolvedLocks [4]C.uint64_t
 	for i, ts := range c.ResolvedLocks {
@@ -456,6 +494,8 @@ func fillFastContext(ctx context.Context, c *kvrpcpb.Context, out *C.tikv_embed_
 		buckets_version:           C.uint64_t(c.BucketsVersion),
 		task_id:                   C.uint64_t(c.TaskId),
 		resolved_locks:            resolvedLocks,
+		penalty_total_cpu_time_ms: C.double(penaltyTotalCpuTimeMs),
+		penalty_write_bytes:       C.double(penaltyWriteBytes),
 		priority:                  C.int32_t(c.Priority),
 		isolation_level:           C.int32_t(c.IsolationLevel),
 		api_version:               C.int32_t(c.ApiVersion),
@@ -470,7 +510,8 @@ func fillFastContext(ctx context.Context, c *kvrpcpb.Context, out *C.tikv_embed_
 	return c.RequestSource, rgName, true
 }
 
-// CallGetSync executes a point Get synchronously over the zero-protobuf C ABI.
+// CallGetSync executes a point Get synchronously over the zero-protobuf C ABI
+// directly on the calling OS thread (zero thread hops, single RocksDB lookup).
 // When handled is false, the caller falls back to the protobuf local path.
 func (s *Store) CallGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.GetRequest) (*kvrpcpb.GetResponse, bool, error) {
 	if req == nil || !canUseFastContext(reqCtx) {
@@ -532,36 +573,23 @@ func (s *Store) CallGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *k
 		} else {
 			syncBufPool.Put(sc)
 		}
-		b := &fastGetRespBundle{}
-		b.resp.Value = val
-		b.resp.NotFound = meta.not_found != 0
-		b.resp.CommitTs = uint64(meta.commit_ts)
-		totalNs := uint64(meta.total_rpc_wall_time_ns)
-		procNs := uint64(meta.process_wall_time_ns)
-		waitNs := uint64(meta.wait_wall_time_ns)
-		b.td.ProcessWallTimeMs = procNs / 1_000_000
-		b.td.WaitWallTimeMs = waitNs / 1_000_000
-		b.td.KvReadWallTimeMs = totalNs / 1_000_000
-		b.td.TotalRpcWallTimeNs = totalNs
-		b.tdv2.ProcessWallTimeNs = procNs
-		b.tdv2.WaitWallTimeNs = waitNs
-		b.tdv2.KvReadWallTimeNs = totalNs
-		b.tdv2.TotalRpcWallTimeNs = totalNs
-		b.sd.TotalVersions = uint64(meta.total_versions)
-		b.sd.ProcessedVersions = uint64(meta.processed_versions)
-		b.sd.ProcessedVersionsSize = uint64(meta.processed_versions_size)
-		b.sd.GetSnapshotNanos = uint64(meta.get_snapshot_nanos)
-		b.ruv2.StorageProcessedKeysGet = 1
-		b.det.TimeDetail = &b.td
-		b.det.TimeDetailV2 = &b.tdv2
-		b.det.ScanDetailV2 = &b.sd
-		b.det.RuV2 = &b.ruv2
-		b.resp.ExecDetailsV2 = &b.det
-		return &b.resp, true, nil
+		return buildFastGetResponse(
+			val, meta.not_found != 0, uint64(meta.commit_ts),
+			uint64(meta.total_rpc_wall_time_ns), uint64(meta.process_wall_time_ns),
+			uint64(meta.wait_wall_time_ns), uint64(meta.get_snapshot_nanos),
+			uint64(meta.total_versions), uint64(meta.processed_versions),
+			uint64(meta.processed_versions_size),
+		), true, nil
 	case codeWouldBlock:
+		if heapOut != nil {
+			C.tikv_embed_free(heapOut, outLen)
+		}
 		syncBufPool.Put(sc)
 		return nil, false, nil
 	case codeUnavailable:
+		if heapOut != nil {
+			C.tikv_embed_free(heapOut, outLen)
+		}
 		syncBufPool.Put(sc)
 		return nil, true, tikv.ErrLocalStoreUnavailable
 	case codeError:
@@ -574,6 +602,166 @@ func (s *Store) CallGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *k
 		}
 		syncBufPool.Put(sc)
 		return nil, true, errors.Errorf("embedded TiKV rejected the request (code %d)", int(rc))
+	}
+}
+
+func buildFastGetResponse(
+	val []byte, notFound bool, commitTS,
+	totalNs, procNs, waitNs, getSnapNs,
+	totalVersions, processedVersions, processedVersionsSize uint64,
+) *kvrpcpb.GetResponse {
+	b := &fastGetRespBundle{}
+	b.resp.Value = val
+	b.resp.NotFound = notFound
+	b.resp.CommitTs = commitTS
+	b.td.ProcessWallTimeMs = procNs / 1_000_000
+	b.td.WaitWallTimeMs = waitNs / 1_000_000
+	b.td.KvReadWallTimeMs = totalNs / 1_000_000
+	b.td.TotalRpcWallTimeNs = totalNs
+	b.tdv2.ProcessWallTimeNs = procNs
+	b.tdv2.WaitWallTimeNs = waitNs
+	b.tdv2.KvReadWallTimeNs = totalNs
+	b.tdv2.TotalRpcWallTimeNs = totalNs
+	b.sd.TotalVersions = totalVersions
+	b.sd.ProcessedVersions = processedVersions
+	b.sd.ProcessedVersionsSize = processedVersionsSize
+	b.sd.GetSnapshotNanos = getSnapNs
+	b.ruv2.StorageProcessedKeysGet = 1
+	b.det.TimeDetail = &b.td
+	b.det.TimeDetailV2 = &b.tdv2
+	b.det.ScanDetailV2 = &b.sd
+	b.det.RuV2 = &b.ruv2
+	b.resp.ExecDetailsV2 = &b.det
+	return &b.resp
+}
+
+// CallGetDirectSync executes a point Get synchronously over the zero-protobuf
+// C ABI directly from flat stack structs on the calling OS thread.
+func (s *Store) CallGetDirectSync(ctx context.Context, req *tikv.LocalDirectGetReq, resp *tikv.LocalDirectGetResp) (bool, error) {
+	if req == nil || resp == nil || topsqlstate.TopSQLEnabled() {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return true, errors.WithStack(err)
+	}
+	if s.stopped.Load() {
+		return true, tikv.ErrLocalStoreUnavailable
+	}
+	if !s.tryEnterSync() {
+		return false, nil
+	}
+	defer s.leaveSync()
+	sc := syncBufPool.Get().(*syncCallScratch)
+	maxExecMs, ok := effectiveMaxExecutionDurationMs(ctx, req.MaxExecutionDurationMs)
+	if !ok {
+		syncBufPool.Put(sc)
+		return true, errors.WithStack(context.DeadlineExceeded)
+	}
+	c := &sc.cCtx
+	*c = C.tikv_embed_ctx_t{
+		region_id:                 C.uint64_t(req.RegionID),
+		epoch_conf_ver:            C.uint64_t(req.EpochConfVer),
+		epoch_version:             C.uint64_t(req.EpochVersion),
+		peer_id:                   C.uint64_t(req.PeerID),
+		peer_store_id:             C.uint64_t(req.PeerStoreID),
+		peer_role:                 C.int32_t(req.PeerRole),
+		cluster_id:                C.uint64_t(req.ClusterID),
+		max_execution_duration_ms: C.uint64_t(maxExecMs),
+		override_priority:         C.uint64_t(req.OverridePriority),
+		task_id:                   C.uint64_t(req.TaskID),
+		penalty_total_cpu_time_ms: C.double(req.PenaltyTotalCpuTimeMs),
+		penalty_write_bytes:       C.double(req.PenaltyWriteBytes),
+		priority:                  C.int32_t(req.Priority),
+		isolation_level:           C.int32_t(req.IsolationLevel),
+		api_version:               0,
+		request_origin:            C.int32_t(req.RequestOrigin),
+		busy_threshold_ms:         C.uint32_t(req.BusyThresholdMs),
+		not_fill_cache:            boolToU8(req.NotFillCache),
+		record_time_stat:          boolToU8(req.RecordTimeStat),
+		record_scan_stat:          boolToU8(req.RecordScanStat),
+		resolved_locks_len:        C.uint8_t(req.ResolvedLocksLen),
+	}
+	for i := uint8(0); i < req.ResolvedLocksLen && i < 4; i++ {
+		c.resolved_locks[i] = C.uint64_t(req.ResolvedLocks[i])
+	}
+	sc.outLen = 0
+	sc.heapOut = nil
+	rc := C.tikv_embed_get_sync(
+		c,
+		stringDataPtr(req.RequestSource), C.size_t(len(req.RequestSource)),
+		stringDataPtr(req.ResourceGroupName), C.size_t(len(req.ResourceGroupName)),
+		bytesDataPtr(req.Key), C.size_t(len(req.Key)),
+		C.uint64_t(req.Version),
+		boolToU8(req.NeedCommitTS),
+		(*C.uint8_t)(unsafe.Pointer(&sc.buf[0])), C.size_t(syncScratchBufSize),
+		&sc.outLen, &sc.heapOut, &sc.meta,
+	)
+	outLen, heapOut := sc.outLen, sc.heapOut
+	sc.heapOut = nil
+	sc.outLen = 0
+	switch rc {
+	case codeOK:
+		meta := sc.meta
+		var val []byte
+		if heapOut != nil {
+			syncBufPool.Put(sc)
+			val = copyAndFreeHeapOut(heapOut, outLen)
+			if val == nil && meta.not_found == 0 {
+				val = []byte{}
+			}
+		} else if meta.not_found == 0 {
+			if outLen > 0 {
+				src, ok := scratchSlice(sc, outLen)
+				if !ok {
+					syncBufPool.Put(sc)
+					return true, errors.Errorf("embedded TiKV returned out-of-bounds get value length %d", uint64(outLen))
+				}
+				if cap(resp.ValueBuf) >= len(src) {
+					val = resp.ValueBuf[:len(src)]
+				} else {
+					val = make([]byte, len(src))
+				}
+				copy(val, src)
+			} else {
+				val = []byte{}
+			}
+			syncBufPool.Put(sc)
+		} else {
+			syncBufPool.Put(sc)
+		}
+		resp.Value = val
+		resp.CommitTS = uint64(meta.commit_ts)
+		resp.NotFound = meta.not_found != 0
+		resp.TotalRPCWallTimeNs = uint64(meta.total_rpc_wall_time_ns)
+		resp.ProcessWallTimeNs = uint64(meta.process_wall_time_ns)
+		resp.WaitWallTimeNs = uint64(meta.wait_wall_time_ns)
+		resp.GetSnapshotNanos = uint64(meta.get_snapshot_nanos)
+		resp.TotalVersions = uint64(meta.total_versions)
+		resp.ProcessedVersions = uint64(meta.processed_versions)
+		resp.ProcessedVersionsSize = uint64(meta.processed_versions_size)
+		return true, nil
+	case codeWouldBlock:
+		if heapOut != nil {
+			C.tikv_embed_free(heapOut, outLen)
+		}
+		syncBufPool.Put(sc)
+		return false, nil
+	case codeUnavailable:
+		if heapOut != nil {
+			C.tikv_embed_free(heapOut, outLen)
+		}
+		syncBufPool.Put(sc)
+		return true, tikv.ErrLocalStoreUnavailable
+	case codeError:
+		msg := syncErrMessage(sc, heapOut, outLen)
+		syncBufPool.Put(sc)
+		return true, errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), msg)
+	default:
+		if heapOut != nil {
+			C.tikv_embed_free(heapOut, outLen)
+		}
+		syncBufPool.Put(sc)
+		return true, errors.Errorf("embedded TiKV rejected the request (code %d)", int(rc))
 	}
 }
 
@@ -1039,6 +1227,202 @@ func (s *Store) CallCopSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *c
 		}
 		syncBufPool.Put(sc)
 		return nil, true, errors.Errorf("embedded TiKV rejected the request (code %d)", int(rc))
+	}
+}
+
+// CallPrewriteDirectSync executes an optimistic 1PC Prewrite over the
+// zero-protobuf C ABI directly from flat stack structs, submitting
+// synchronously without blocking the Go OS thread on Raft commit/apply.
+func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirectPrewriteReq, resp *tikv.LocalDirectPrewriteResp) (bool, error) {
+	if req == nil || resp == nil || req.MutationsLen <= 0 || req.MutationsLen > len(req.Mutations) || topsqlstate.TopSQLEnabled() {
+		return false, nil
+	}
+	if req.ExpectedPrevCommitTS != 0 && req.MutationsLen != 1 {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return true, errors.WithStack(err)
+	}
+	if s.stopped.Load() {
+		return true, tikv.ErrLocalStoreUnavailable
+	}
+	if maxCalls := s.maxCalls.Load(); maxCalls > 0 && s.InFlight() >= maxCalls {
+		return false, nil
+	}
+	if !s.tryEnterSync() {
+		return false, nil
+	}
+	sc := syncBufPool.Get().(*syncCallScratch)
+	packedMuts, ok := packDirectPrewriteMutations(req.Mutations[:req.MutationsLen], sc.keysBuf[:])
+	if !ok {
+		syncBufPool.Put(sc)
+		s.leaveSync()
+		return false, nil
+	}
+	maxExecMs, ok := effectiveMaxExecutionDurationMs(ctx, req.MaxExecutionDurationMs)
+	if !ok {
+		syncBufPool.Put(sc)
+		s.leaveSync()
+		return true, errors.WithStack(context.DeadlineExceeded)
+	}
+	c := &sc.cCtx
+	*c = C.tikv_embed_ctx_t{
+		region_id:                 C.uint64_t(req.RegionID),
+		epoch_conf_ver:            C.uint64_t(req.EpochConfVer),
+		epoch_version:             C.uint64_t(req.EpochVersion),
+		peer_id:                   C.uint64_t(req.PeerID),
+		peer_store_id:             C.uint64_t(req.PeerStoreID),
+		peer_role:                 C.int32_t(req.PeerRole),
+		cluster_id:                C.uint64_t(req.ClusterID),
+		max_execution_duration_ms: C.uint64_t(maxExecMs),
+		override_priority:         C.uint64_t(req.OverridePriority),
+		penalty_total_cpu_time_ms: C.double(req.PenaltyTotalCpuTimeMs),
+		penalty_write_bytes:       C.double(req.PenaltyWriteBytes),
+		priority:                  C.int32_t(req.Priority),
+		request_origin:            C.int32_t(req.RequestOrigin),
+		sync_log:                  boolToU8(req.SyncLog),
+	}
+	token, ch := s.calls.Add()
+	waitUs := prewriteSyncWaitUs(ctx)
+	var (
+		outLen  C.size_t
+		heapOut *C.uint8_t
+	)
+	rc := C.tikv_embed_prewrite_submit(
+		C.uint64_t(token),
+		C.uint64_t(waitUs),
+		c,
+		stringDataPtr(req.RequestSource), C.size_t(len(req.RequestSource)),
+		stringDataPtr(req.ResourceGroupName), C.size_t(len(req.ResourceGroupName)),
+		bytesDataPtr(packedMuts), C.size_t(len(packedMuts)), C.size_t(req.MutationsLen),
+		bytesDataPtr(req.PrimaryLock), C.size_t(len(req.PrimaryLock)),
+		C.uint64_t(req.StartVersion),
+		C.uint64_t(req.LockTTL),
+		C.uint64_t(req.TxnSize),
+		C.uint64_t(req.MinCommitTS),
+		C.uint64_t(req.MaxCommitTS),
+		C.uint64_t(req.ExpectedPrevCommitTS),
+		C.int32_t(req.AssertionLevel),
+		boolToU8(req.SkipConstraintCheck),
+		(*C.uint8_t)(unsafe.Pointer(&sc.buf[0])), C.size_t(syncScratchBufSize),
+		&outLen, &heapOut, &sc.meta,
+	)
+	s.leaveSync()
+	switch rc {
+	case codePending:
+		if heapOut != nil {
+			C.tikv_embed_free(heapOut, outLen)
+		}
+		syncBufPool.Put(sc)
+		select {
+		case r := <-ch:
+			calls.Release(ch)
+			switch r.Code {
+			case codePrewriteOK:
+				if r.Meta[0] == 0 {
+					return true, errors.Errorf("embedded TiKV async prewrite returned zero commit_ts")
+				}
+				*resp = tikv.LocalDirectPrewriteResp{
+					OnePcCommitTS:         r.Meta[0],
+					TotalRPCWallTimeNs:    r.Meta[1],
+					ProcessWallTimeNs:     r.Meta[2],
+					WaitWallTimeNs:        r.Meta[3],
+					GetSnapshotNanos:      r.Meta[4],
+					TotalVersions:         r.Meta[5],
+					ProcessedVersions:     r.Meta[6],
+					ProcessedVersionsSize: r.Meta[7],
+				}
+				return true, nil
+			case codeWouldBlock:
+				return false, nil
+			case codeUnavailable:
+				return true, tikv.ErrLocalStoreUnavailable
+			default:
+				return true, errors.Errorf("embedded TiKV async prewrite failed (code %d): %s", int(r.Code), r.Data)
+			}
+		case <-ctx.Done():
+			s.calls.Abandon(token)
+			return true, errors.WithStack(ctx.Err())
+		}
+	case codeOK:
+		s.calls.NoCallback(token)
+		meta := sc.meta
+		if heapOut != nil {
+			C.tikv_embed_free(heapOut, outLen)
+		}
+		syncBufPool.Put(sc)
+		if meta.commit_ts == 0 {
+			return true, errors.Errorf("embedded TiKV sync prewrite returned zero commit_ts")
+		}
+		*resp = tikv.LocalDirectPrewriteResp{
+			OnePcCommitTS:         uint64(meta.commit_ts),
+			TotalRPCWallTimeNs:    uint64(meta.total_rpc_wall_time_ns),
+			ProcessWallTimeNs:     uint64(meta.process_wall_time_ns),
+			WaitWallTimeNs:        uint64(meta.wait_wall_time_ns),
+			GetSnapshotNanos:      uint64(meta.get_snapshot_nanos),
+			TotalVersions:         uint64(meta.total_versions),
+			ProcessedVersions:     uint64(meta.processed_versions),
+			ProcessedVersionsSize: uint64(meta.processed_versions_size),
+		}
+		return true, nil
+	case codeWriteConflict:
+		s.calls.NoCallback(token)
+		meta := sc.meta
+		var raw []byte
+		if heapOut != nil {
+			syncBufPool.Put(sc)
+			raw = copyAndFreeHeapOut(heapOut, outLen)
+		} else {
+			src, ok := scratchSlice(sc, outLen)
+			if !ok {
+				syncBufPool.Put(sc)
+				return true, errors.Errorf("embedded TiKV returned out-of-bounds prewrite conflict length %d", uint64(outLen))
+			}
+			raw = src
+		}
+		*resp = tikv.LocalDirectPrewriteResp{
+			TotalRPCWallTimeNs:    uint64(meta.total_rpc_wall_time_ns),
+			ProcessWallTimeNs:     uint64(meta.process_wall_time_ns),
+			WaitWallTimeNs:        uint64(meta.wait_wall_time_ns),
+			GetSnapshotNanos:      uint64(meta.get_snapshot_nanos),
+			TotalVersions:         uint64(meta.total_versions),
+			ProcessedVersions:     uint64(meta.processed_versions),
+			ProcessedVersionsSize: uint64(meta.processed_versions_size),
+		}
+		decErr := decodePrewriteWriteConflictDirect(raw, resp)
+		if heapOut == nil {
+			syncBufPool.Put(sc)
+		}
+		if decErr != nil {
+			return true, decErr
+		}
+		return true, nil
+	case codeWouldBlock:
+		s.calls.NoCallback(token)
+		if heapOut != nil {
+			C.tikv_embed_free(heapOut, outLen)
+		}
+		syncBufPool.Put(sc)
+		return false, nil
+	case codeUnavailable:
+		s.calls.NoCallback(token)
+		if heapOut != nil {
+			C.tikv_embed_free(heapOut, outLen)
+		}
+		syncBufPool.Put(sc)
+		return true, tikv.ErrLocalStoreUnavailable
+	case codeError:
+		s.calls.NoCallback(token)
+		msg := syncErrMessage(sc, heapOut, outLen)
+		syncBufPool.Put(sc)
+		return true, errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), msg)
+	default:
+		s.calls.NoCallback(token)
+		if heapOut != nil {
+			C.tikv_embed_free(heapOut, outLen)
+		}
+		syncBufPool.Put(sc)
+		return true, errors.Errorf("embedded TiKV rejected the request (code %d)", int(rc))
 	}
 }
 

@@ -22,7 +22,9 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/tikv/client-go/v2/tikv"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/stretchr/testify/require"
 )
@@ -189,4 +191,70 @@ func TestClampNonNegativeDuration(t *testing.T) {
 	require.Equal(t, time.Duration(0), clampNonNegativeDuration(-time.Hour))
 	require.Equal(t, time.Duration(0), clampNonNegativeDuration(0))
 	require.Equal(t, 250*time.Millisecond, clampNonNegativeDuration(250*time.Millisecond))
+}
+
+func TestPackDirectPrewriteMutationsAndDecodeConflict(t *testing.T) {
+	muts := []tikv.LocalDirectPrewriteMutation{
+		{Op: int32(kvrpcpb.Op_Put), Key: []byte("k1"), Value: []byte("val1"), Assertion: int32(kvrpcpb.Assertion_Exist)},
+		{Op: int32(kvrpcpb.Op_Del), Key: []byte("k2"), Assertion: int32(kvrpcpb.Assertion_None)},
+	}
+	var scratch [256]byte
+	packed, ok := packDirectPrewriteMutations(muts, scratch[:])
+	require.True(t, ok)
+	require.Equal(t, 16+2+4+16+2+0, len(packed))
+	require.Equal(t, int32(kvrpcpb.Op_Put), int32(binary.LittleEndian.Uint32(packed[0:4])))
+	require.Equal(t, int32(kvrpcpb.Assertion_Exist), int32(binary.LittleEndian.Uint32(packed[4:8])))
+	require.Equal(t, uint32(2), binary.LittleEndian.Uint32(packed[8:12]))
+	require.Equal(t, uint32(4), binary.LittleEndian.Uint32(packed[12:16]))
+	require.Equal(t, []byte("k1val1"), packed[16:22])
+
+	// Unsupported op must be rejected.
+	_, ok = packDirectPrewriteMutations([]tikv.LocalDirectPrewriteMutation{{Op: int32(kvrpcpb.Op_PessimisticLock), Key: []byte("k")}}, scratch[:])
+	require.False(t, ok)
+
+	// Valid conflict round-trip.
+	var raw []byte
+	raw = binary.LittleEndian.AppendUint64(raw, 100)
+	raw = binary.LittleEndian.AppendUint64(raw, 90)
+	raw = binary.LittleEndian.AppendUint64(raw, 95)
+	raw = binary.LittleEndian.AppendUint32(raw, uint32(kvrpcpb.WriteConflict_Optimistic))
+	raw = binary.LittleEndian.AppendUint32(raw, 3)
+	raw = binary.LittleEndian.AppendUint32(raw, 2)
+	raw = append(raw, "key"...)
+	raw = append(raw, "pk"...)
+
+	var resp tikv.LocalDirectPrewriteResp
+	require.NoError(t, decodePrewriteWriteConflictDirect(raw, &resp))
+	require.True(t, resp.HasConflict)
+	require.EqualValues(t, 100, resp.ConflictStartTS)
+	require.EqualValues(t, 90, resp.ConflictTS)
+	require.EqualValues(t, 95, resp.ConflictCommitTS)
+	require.Equal(t, int32(kvrpcpb.WriteConflict_Optimistic), resp.ConflictReason)
+	require.Equal(t, []byte("key"), resp.ConflictKey)
+	require.Equal(t, []byte("pk"), resp.ConflictPrimary)
+
+	// Truncated & trailing bytes must error.
+	require.Error(t, decodePrewriteWriteConflictDirect(raw[:len(raw)-1], &tikv.LocalDirectPrewriteResp{}))
+	require.Error(t, decodePrewriteWriteConflictDirect(append(raw, 0x00), &tikv.LocalDirectPrewriteResp{}))
+}
+
+func TestDispatchCompletionMalformedPrewriteOK(t *testing.T) {
+	p := &calls.Pending{}
+	tok, ch := p.Add()
+	dispatchCompletion(p, tok, codePrewriteOK, []byte{1, 2, 3})
+	res := <-ch
+	calls.Release(ch)
+	require.Equal(t, int32(codeError), res.Code)
+	require.Contains(t, string(res.Data), "malformed prewrite ok payload")
+
+	tok2, ch2 := p.Add()
+	payload := make([]byte, 64)
+	binary.LittleEndian.PutUint64(payload[0:8], 4242)
+	binary.LittleEndian.PutUint64(payload[56:64], 999)
+	dispatchCompletion(p, tok2, codePrewriteOK, payload)
+	res2 := <-ch2
+	calls.Release(ch2)
+	require.Equal(t, int32(codePrewriteOK), res2.Code)
+	require.EqualValues(t, 4242, res2.Meta[0])
+	require.EqualValues(t, 999, res2.Meta[7])
 }
