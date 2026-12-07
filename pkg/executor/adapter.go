@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/opentracing/opentracing-go"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
@@ -228,6 +229,104 @@ func (a *recordSet) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 		a.stmt.Ctx.GetSessionVars().StmtCtx.AddFoundRows(uint64(numRows))
 	}
 	return nil
+}
+
+// CompleteIfSingleRowDone finishes a PointGet recordSet after its single row
+// has been fetched, avoiding a redundant second Next call from the server layer.
+func (a *recordSet) CompleteIfSingleRowDone() bool {
+	pg, ok := a.executor.(*PointGetExecutor)
+	if !ok || !pg.done {
+		return false
+	}
+	if a.stmt != nil {
+		if a.stmt.Ctx.GetSessionVars().SQLKiller.GetKillSignal() != 0 {
+			return false
+		}
+		a.stmt.recordStatementRURootEOF()
+		a.stmt.Ctx.GetSessionVars().LastFoundRows = a.stmt.Ctx.GetSessionVars().StmtCtx.FoundRows()
+	}
+	return true
+}
+
+// TryNextDirectBinaryRow executes an eligible PointGet directly into a MySQL
+// binary protocol row packet appended to dst without allocating a Chunk.
+func (a *recordSet) TryNextDirectBinaryRow(ctx context.Context, dst []byte) (out []byte, found bool, fallback bool, err error) {
+	pg, ok := a.executor.(*PointGetExecutor)
+	if !ok || pg.directBinaryMeta == nil || !pg.directBinaryMeta.Eligible || len(pg.virtualColumnIndex) > 0 ||
+		trace.IsEnabled() || tracing.IsEnabled(tracing.General) || opentracing.SpanFromContext(ctx) != nil {
+		return dst, false, true, nil
+	}
+
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		err = util2.GetRecoverError(r)
+		var sqlText string
+		if a.stmt != nil {
+			a.stmt.abortStatementRU()
+			sqlText = a.stmt.GetTextToLog(false)
+		}
+		logutil.Logger(ctx).Warn("execute sql panic", zap.String("sql", sqlText), zap.Stack("stack"))
+	}()
+	if a.stmt != nil {
+		if err = a.stmt.Ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
+			a.stmt.abortStatementRU()
+			return dst, false, false, err
+		}
+	}
+
+	if len(a.traceID) > 0 {
+		ctx = tikvtrace.ContextWithTraceID(ctx, a.traceID)
+	}
+	ctx = inheritStmtRUV2Context(ctx, a.stmt)
+
+	if err = pg.HandleSQLKillerSignal(); err != nil {
+		a.lastErrs = append(a.lastErrs, err)
+		return dst, false, false, err
+	}
+
+	start := time.Now()
+	pg.RegisterSQLAndPlanInExecForTopProfiling()
+	out, found, fallback, err = pg.TryNextDirectBinaryRow(ctx, dst)
+	dur := time.Since(start)
+	if a.stmt != nil {
+		a.stmt.phaseNextDurations[0] += dur
+	}
+	if fallback {
+		if pg.pendingFallbackVal != nil && pg.RuntimeStats() != nil {
+			pg.RuntimeStats().Record(dur, 0)
+		}
+		return dst, false, true, nil
+	}
+	numRows := 0
+	if found {
+		numRows = 1
+	}
+	if pg.RuntimeStats() != nil {
+		pg.RuntimeStats().Record(dur, numRows)
+	}
+	if err == nil {
+		err = pg.HandleSQLKillerSignal()
+	}
+	if err != nil {
+		if a.stmt != nil && errors.Cause(err) == context.DeadlineExceeded {
+			if maxExecErr := checkMaxExecutionTimeExceeded(a.stmt.Ctx); maxExecErr != nil {
+				err = maxExecErr
+			}
+		}
+		a.lastErrs = append(a.lastErrs, err)
+		return dst, false, false, err
+	}
+	if a.stmt != nil {
+		if numRows > 0 {
+			a.stmt.Ctx.GetSessionVars().StmtCtx.AddFoundRows(uint64(numRows))
+		}
+		a.stmt.recordStatementRURootEOF()
+		a.stmt.Ctx.GetSessionVars().LastFoundRows = a.stmt.Ctx.GetSessionVars().StmtCtx.FoundRows()
+	}
+	return out, found, false, nil
 }
 
 func inheritStmtRUV2Context(ctx context.Context, stmt *ExecStmt) context.Context {
@@ -467,21 +566,44 @@ func (a *ExecStmt) PointGet(ctx context.Context) (*recordSet, error) {
 	// try to reuse point get executor
 	// We should only use the cached the executor when the startTS is MaxUint64
 	if a.PsStmt.PointGet.Executor != nil && useMaxTS {
-		exec, ok := a.PsStmt.PointGet.Executor.(*PointGetExecutor)
+		pgExec, ok := a.PsStmt.PointGet.Executor.(*PointGetExecutor)
 		if !ok {
 			logutil.Logger(ctx).Error("invalid executor type, not PointGetExecutor for point get path")
 			a.PsStmt.PointGet.Executor = nil
 		} else {
 			// CachedPlan type is already checked in last step
 			pointGetPlan := a.Plan.(*physicalop.PointGetPlan)
-			exec.Recreated(pointGetPlan, a.Ctx)
-			a.PsStmt.PointGet.Executor = exec
-			executor = exec
-			// If reuses the executor, the executor build phase is skipped, and the txn will not be activated that
-			// caused `TxnCtx.StartTS` to be 0.
-			// So we should set the `TxnCtx.StartTS` manually here to make sure it is not 0
-			// to provide the right value for `@@tidb_last_txn_info` or other variables.
-			a.Ctx.GetSessionVars().TxnCtx.StartTS = startTs
+			reuseOK := true
+			if pointGetPlan.TblInfo.GetPartitionInfo() != nil {
+				if len(pointGetPlan.PartitionNames) > 0 ||
+					pointGetPlan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable ||
+					(pointGetPlan.IndexInfo != nil && pointGetPlan.IndexInfo.Global) {
+					reuseOK = false
+				} else {
+					isTableDual, pruneErr := pointGetPlan.PrunePartitions(a.Ctx)
+					if pruneErr != nil {
+						return nil, pruneErr
+					}
+					if isTableDual {
+						reuseOK = false
+						executor = &TableDualExec{
+							BaseExecutorV2: exec.NewBaseExecutorV2(a.Ctx.GetSessionVars(), pointGetPlan.Schema(), pointGetPlan.ID()),
+							numDualRows:    0,
+							numReturned:    0,
+						}
+					}
+				}
+			}
+			if reuseOK {
+				pgExec.Recreated(pointGetPlan, a.Ctx)
+				a.PsStmt.PointGet.Executor = pgExec
+				executor = pgExec
+				// If reuses the executor, the executor build phase is skipped, and the txn will not be activated that
+				// caused `TxnCtx.StartTS` to be 0.
+				// So we should set the `TxnCtx.StartTS` manually here to make sure it is not 0
+				// to provide the right value for `@@tidb_last_txn_info` or other variables.
+				a.Ctx.GetSessionVars().TxnCtx.StartTS = startTs
+			}
 		}
 	}
 
@@ -493,8 +615,12 @@ func (a *ExecStmt) PointGet(ctx context.Context) (*recordSet, error) {
 		}
 		pointExecutor, ok := executor.(*PointGetExecutor)
 
-		// Don't cache the executor for non point-get (table dual) or partitioned tables
-		if ok && useMaxTS && pointExecutor.partitionDefIdx == nil {
+		// Cache PointGetExecutor for non-partitioned and simple partitioned point-gets.
+		if ok && useMaxTS &&
+			(pointExecutor.tblInfo.GetPartitionInfo() == nil ||
+				(len(pointExecutor.partitionNames) == 0 &&
+					pointExecutor.tblInfo.TableCacheStatusType != model.TableCacheStatusEnable &&
+					(pointExecutor.idxInfo == nil || !pointExecutor.idxInfo.Global))) {
 			a.PsStmt.PointGet.Executor = pointExecutor
 		}
 	}

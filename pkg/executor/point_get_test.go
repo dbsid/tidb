@@ -377,3 +377,115 @@ func TestWithTiDBSnapshot(t *testing.T) {
 
 	tk.MustQuery("select * from xx").Check(testkit.Rows("1", "7"))
 }
+
+func TestPointGetTempTableValBufNoAliasing(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create temporary table tmp_valbuf (id int primary key, v varchar(5000))")
+	tk.MustExec("create table norm_valbuf (id int primary key, v varchar(5000))")
+	valA := strings.Repeat("A", 3000)
+	valB := strings.Repeat("B", 3000)
+	tk.MustExec(fmt.Sprintf("insert into tmp_valbuf values (1, '%s')", valA))
+	tk.MustExec(fmt.Sprintf("insert into norm_valbuf values (1, '%s')", valB))
+
+	tk.MustQuery("select v from tmp_valbuf where id = 1").Check(testkit.Rows(valA))
+	tk.MustQuery("select v from norm_valbuf where id = 1").Check(testkit.Rows(valB))
+	// Temporary table's in-memory arena must not be overwritten by subsequent normal table reads.
+	tk.MustQuery("select v from tmp_valbuf where id = 1").Check(testkit.Rows(valA))
+}
+
+func TestPointGetUnionAllParallelRace(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_pg_union (id int primary key, v varchar(4096))")
+	val1 := strings.Repeat("1", 2500)
+	val2 := strings.Repeat("2", 2500)
+	tk.MustExec(fmt.Sprintf("insert into t_pg_union values (1, '%s'), (2, '%s')", val1, val2))
+
+	for range 20 {
+		tk.MustQuery("select id, v from t_pg_union where id = 1 union all select id, v from t_pg_union where id = 2").
+			Sort().Check(testkit.Rows(
+			fmt.Sprintf("1 %s", val1),
+			fmt.Sprintf("2 %s", val2),
+		))
+	}
+}
+
+func TestPointGetPartitionedReuseAndTableDualPlanCacheOff(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t_pg_part (id int primary key, v int) partition by range (id) (
+		partition p0 values less than (10),
+		partition p1 values less than (20)
+	)`)
+	tk.MustExec("insert into t_pg_part values (5, 50), (15, 150)")
+	tk.MustExec("prepare s from 'select id, v from t_pg_part where id = ?'")
+
+	tk.MustExec("set @a = 5")
+	tk.MustQuery("execute s using @a").Check(testkit.Rows("5 50"))
+	tk.MustExec("set @a = 15")
+	tk.MustQuery("execute s using @a").Check(testkit.Rows("15 150"))
+
+	// Out-of-range partition pruning with prepared plan cache disabled must cleanly return 0 rows.
+	tk.MustExec("set @@tidb_enable_prepared_plan_cache = OFF")
+	tk.MustExec("set @a = 999")
+	tk.MustQuery("execute s using @a").Check(testkit.Rows())
+	tk.MustExec("set @a = 5")
+	tk.MustQuery("execute s using @a").Check(testkit.Rows("5 50"))
+}
+
+func TestPointGetCachedStatsExplainForConnectionRace(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_pg_stats (id int primary key, v int)")
+	tk.MustExec("insert into t_pg_stats values (1, 10), (2, 20)")
+	tk.MustExec("prepare s from 'select id, v from t_pg_stats where id = ?'")
+	tk.MustExec("set @a = 1")
+	tk.MustQuery("execute s using @a").Check(testkit.Rows("1 10"))
+
+	// Capture the completed statement's registered RootRuntimeStats (as EXPLAIN
+	// FOR CONNECTION retains them) and read them concurrently while the cached
+	// PointGetExecutor is reused across subsequent executions.
+	prevPI := tk.Session().ShowProcess()
+	require.NotNil(t, prevPI)
+	prevColl := prevPI.RuntimeStatsColl
+	require.NotNil(t, prevColl)
+	var captured []fmt.Stringer
+	for id := range 8 {
+		if rs, ok := prevColl.GetRootStatsIfExists(id); ok {
+			captured = append(captured, rs)
+		}
+	}
+	require.NotEmpty(t, captured)
+
+	done := make(chan struct{})
+	var wg util.WaitGroupWrapper
+	wg.Run(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				for _, rs := range captured {
+					_ = rs.String()
+				}
+			}
+		}
+	})
+
+	for i := range 50 {
+		if i%2 == 0 {
+			tk.MustExec("set @a = 1")
+			tk.MustQuery("execute s using @a").Check(testkit.Rows("1 10"))
+		} else {
+			tk.MustExec("set @a = 2")
+			tk.MustQuery("execute s using @a").Check(testkit.Rows("2 20"))
+		}
+	}
+	close(done)
+	wg.Wait()
+}
