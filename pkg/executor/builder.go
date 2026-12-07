@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/diagnosticspb"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
@@ -94,6 +95,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
 	"github.com/pingcap/tidb/pkg/util/tiflash"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
+	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/pingcap/tipb/go-tipb"
 	clientkv "github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/tikv"
@@ -122,6 +124,7 @@ type executorBuilder struct {
 	inSelectLockStmt              bool
 	inMViewDeltaMergeStmt         bool
 	inMViewCompleteDeltaApplyStmt bool
+	deferUpdateSpecPointGet       bool
 
 	// forDataReaderBuilder indicates whether the builder is used by a dataReaderBuilder.
 	// When forDataReader is true, the builder should use the dataReaderTS as the executor read ts. This is because
@@ -3309,16 +3312,37 @@ func (b *executorBuilder) buildUpdate(v *physicalop.Update) exec.Executor {
 		}
 		tblID2table[info.TblID] = tbl
 	}
-	if b.err = b.updateForUpdateTS(); b.err != nil {
-		return nil
+	deferSpec := false
+	if len(tblID2table) == 1 && len(v.TblColPosInfos) == 1 {
+		for _, tbl := range tblID2table {
+			deferSpec = canDeferUpdateTxnActivation(b.sctx, v, tbl)
+		}
+	}
+	if !deferSpec {
+		b.sctx.GetSessionVars().LastPointGetSpec.Valid = false
+		if b.err = b.updateForUpdateTS(); b.err != nil {
+			return nil
+		}
 	}
 
+	b.deferUpdateSpecPointGet = deferSpec
 	selExec := b.build(v.SelectPlan)
+	b.deferUpdateSpecPointGet = false
 	if b.err != nil {
 		return nil
 	}
 	base := exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID(), selExec)
 	base.SetInitCap(chunk.ZeroCapacity)
+	var specPG *PointGetExecutor
+	if deferSpec {
+		if pg, ok := selExec.(*PointGetExecutor); ok && pg.speculativeMaxTS {
+			specPG = pg
+		} else {
+			if b.err = b.updateForUpdateTS(); b.err != nil {
+				return nil
+			}
+		}
+	}
 	var assignFlag []int
 	assignFlag, b.err = getAssignFlag(b.sctx, v, selExec.Schema().Len())
 	if b.err != nil {
@@ -3340,6 +3364,7 @@ func (b *executorBuilder) buildUpdate(v *physicalop.Update) exec.Executor {
 		tblColPosInfos:            v.TblColPosInfos,
 		assignFlag:                assignFlag,
 		IgnoreError:               v.IgnoreError,
+		specPointGet:              specPG,
 	}
 	updateExec.fkChecks, b.err = buildTblID2FKCheckExecs(b.sctx, tblID2table, v.FKChecks)
 	if b.err != nil {
@@ -3452,6 +3477,130 @@ func (b *executorBuilder) updateForUpdateTS() error {
 	// GetStmtForUpdateTS will auto update the for update ts if it is necessary
 	_, err := sessiontxn.GetTxnManager(b.sctx).GetStmtForUpdateTS()
 	return err
+}
+
+// isPureSpecExpr reports whether expr is a constant or a deterministic cast of
+// a pure expression, so it can safely be evaluated before activating a txn.
+func isPureSpecExpr(expr expression.Expression) bool {
+	switch x := expr.(type) {
+	case *expression.Constant:
+		return x.DeferredExpr == nil || isPureSpecExpr(x.DeferredExpr)
+	case *expression.ScalarFunction:
+		if x.FuncName.L != ast.Cast {
+			return false
+		}
+		args := x.GetArgs()
+		if len(args) == 0 {
+			return false
+		}
+		for _, a := range args {
+			if !isPureSpecExpr(a) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func allUpdateAssignmentsPure(list []*expression.Assignment) bool {
+	if len(list) == 0 {
+		return false
+	}
+	for _, assign := range list {
+		if assign == nil || !isPureSpecExpr(assign.Expr) {
+			return false
+		}
+	}
+	return true
+}
+
+// canDeferUpdateTxnActivation reports whether an autocommit optimistic
+// single-row clustered-PK PointGet UPDATE can overlap its speculative local
+// PointGet(MaxUint64, NeedCommitTS=true) with the already-in-flight PD TSO RPC
+// from AdviseWarmup, then validate commit_ts in local 1PC Prewrite.
+func canDeferUpdateTxnActivation(sctx sessionctx.Context, v *physicalop.Update, tbl table.Table) bool {
+	if !tikv.HasDefaultLocalStore() || tbl == nil || tbl.Meta() == nil {
+		return false
+	}
+	sv := sctx.GetSessionVars()
+	if !sv.IsAutocommit() || sv.InTxn() || sv.TxnCtx.IsPessimistic ||
+		!sv.Enable1PC || sv.SnapshotTS != 0 || sv.StmtCtx.IsStaleness ||
+		sv.StmtCtx.WeakConsistency || sv.RetryInfo.Retrying || sv.InRestrictedSQL ||
+		sv.RetryLimit == 0 || sv.GetReplicaRead().IsFollowerRead() ||
+		sv.BatchInsert || sv.BulkDMLEnabled || sv.StmtCtx.InExplainAnalyzeStmt ||
+		topsqlstate.TopSQLEnabled() || sv.StmtCtx.KvExecCounter != nil ||
+		sv.DiskFullOpt != kvrpcpb.DiskFullOpt_NotAllowedOnFull || sv.CDCWriteSource != 0 {
+		return false
+	}
+	if sctx.GetPreparedTxnFuture() == nil {
+		return false
+	}
+	if txn, err := sctx.Txn(false); err != nil || txn.Valid() {
+		return false
+	}
+	if v.IsMultiTable || v.IgnoreError || len(v.TblColPosInfos) != 1 ||
+		len(v.FKChecks) != 0 || len(v.FKCascades) != 0 ||
+		v.VirtualAssignmentsOffset != len(v.OrderedList) ||
+		!allUpdateAssignmentsPure(v.OrderedList) {
+		return false
+	}
+	ptPlan, ok := v.SelectPlan.(*physicalop.PointGetPlan)
+	if !ok || ptPlan.Lock || ptPlan.TblInfo == nil {
+		return false
+	}
+	if ptPlan.IndexInfo != nil && !isCommonHandleRead(ptPlan.TblInfo, ptPlan.IndexInfo) {
+		return false
+	}
+	meta := tbl.Meta()
+	if !meta.HasClusteredIndex() ||
+		meta.MaterializedViewBase != nil ||
+		meta.TempTableType != model.TempTableNone ||
+		meta.TableCacheStatusType != model.TableCacheStatusDisable ||
+		meta.Lock != nil ||
+		len(meta.Constraints) > 0 ||
+		meta.ExchangePartitionInfo != nil {
+		return false
+	}
+	// Require all table columns to be public, non-generated, and non-OnUpdateNow
+	// so online DDL, hidden write-only columns, or auto-updated timestamps never
+	// take the speculative single-row path.
+	for _, col := range meta.Columns {
+		if col.State != model.StatePublic || col.IsGenerated() || mysql.HasOnUpdateNowFlag(col.GetFlag()) {
+			return false
+		}
+	}
+	var partColNames []ast.CIStr
+	if meta.Partition != nil {
+		pt, ok := tbl.(table.PartitionedTable)
+		if !ok {
+			return false
+		}
+		partColNames = pt.GetPartitionColumnNames()
+	}
+	for _, assign := range v.OrderedList {
+		if assign.Col.Index < 0 || assign.Col.Index >= len(tbl.Cols()) {
+			return false
+		}
+		colInfo := tbl.Cols()[assign.Col.Index].ColumnInfo
+		if colInfo.IsGenerated() || mysql.HasPriKeyFlag(colInfo.GetFlag()) || mysql.HasAutoIncrementFlag(colInfo.GetFlag()) {
+			return false
+		}
+		for _, idx := range meta.Indices {
+			for _, ic := range idx.Columns {
+				if ic.Offset == colInfo.Offset {
+					return false
+				}
+			}
+		}
+		for _, pc := range partColNames {
+			if pc.L == colInfo.Name.L {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (b *executorBuilder) buildAnalyzeIndexPushdown(task plannercore.AnalyzeIndexTask, opts map[ast.AnalyzeOptionType]uint64, autoAnalyze string, planID int) *analyzeTask {

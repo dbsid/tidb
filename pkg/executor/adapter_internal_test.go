@@ -24,12 +24,16 @@ import (
 	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
+	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
@@ -491,3 +495,115 @@ func (m *mockResourceGroupProvider) Get(ctx context.Context, key []byte, opts ..
 }
 
 var _ rmclient.ResourceGroupProvider = (*mockResourceGroupProvider)(nil)
+
+func TestLastPointGetSpecAndPriorityToKV(t *testing.T) {
+	require.Equal(t, kv.PriorityNormal, mysqlPriorityToKV(mysql.NoPriority))
+	require.Equal(t, kv.PriorityNormal, mysqlPriorityToKV(mysql.DelayedPriority))
+	require.Equal(t, kv.PriorityLow, mysqlPriorityToKV(mysql.LowPriority))
+	require.Equal(t, kv.PriorityHigh, mysqlPriorityToKV(mysql.HighPriority))
+
+	sctx := mock.NewContext()
+	sv := sctx.GetSessionVars()
+	ft := types.NewFieldType(mysql.TypeLonglong)
+	colInfo := &model.ColumnInfo{ID: 1, Name: ast.NewCIStr("id"), FieldType: *ft, State: model.StatePublic}
+	tblInfo := &model.TableInfo{
+		ID:         42,
+		UpdateTS:   100,
+		Revision:   3,
+		Name:       ast.NewCIStr("t"),
+		Columns:    []*model.ColumnInfo{colInfo},
+		PKIsHandle: true,
+	}
+	schema := expression.NewSchema(&expression.Column{ID: 1, RetType: ft})
+	key := kv.Key([]byte("t_row_key_1"))
+	rawVal := []byte("row-payload-v1")
+
+	txn, err := sctx.Txn(false)
+	require.NoError(t, err)
+	e := &PointGetExecutor{
+		BaseExecutor:     exec.NewBaseExecutor(sctx, schema, 1),
+		tblInfo:          tblInfo,
+		txn:              txn,
+		speculativeMaxTS: true,
+	}
+
+	// 1. Matching LastPointGetSpec hits once, copies specKey (no buffer aliasing),
+	// and invalidates itself (one-shot).
+	sv.LastPointGetSpec.Valid = true
+	sv.LastPointGetSpec.TblID = 42
+	sv.LastPointGetSpec.TblUpdateTS = 100
+	sv.LastPointGetSpec.TblRevision = 3
+	sv.LastPointGetSpec.CommitTS = 777
+	sv.LastPointGetSpec.KeyBuf = append(sv.LastPointGetSpec.KeyBuf[:0], key...)
+	sv.LastPointGetSpec.ValBuf = append(sv.LastPointGetSpec.ValBuf[:0], rawVal...)
+
+	got, err := e.get(context.Background(), key)
+	require.NoError(t, err)
+	require.Equal(t, rawVal, got)
+	require.Equal(t, uint64(777), e.specCommitTS)
+	require.Equal(t, kv.Key("t_row_key_1"), e.specKey)
+	require.False(t, sv.LastPointGetSpec.Valid)
+
+	// Mutating caller key buffer must not corrupt e.specKey.
+	key[0] = 'X'
+	require.Equal(t, kv.Key("t_row_key_1"), e.specKey)
+
+	// 2. SetInTxn(true) invalidates LastPointGetSpec.
+	sv.LastPointGetSpec.Valid = true
+	sv.SetInTxn(true)
+	require.False(t, sv.LastPointGetSpec.Valid)
+
+	// 3. ResetContextOfStmt preserves LastPointGetSpec for UPDATE, clears for non-UPDATE.
+	sv.LastPointGetSpec.Valid = true
+	require.NoError(t, ResetContextOfStmt(sctx, &ast.UpdateStmt{}))
+	require.True(t, sv.LastPointGetSpec.Valid)
+	require.NoError(t, ResetContextOfStmt(sctx, &ast.DeleteStmt{}))
+	require.False(t, sv.LastPointGetSpec.Valid)
+	sv.LastPointGetSpec.Valid = true
+	require.NoError(t, ResetContextOfStmt(sctx, &ast.SelectStmt{}))
+	require.False(t, sv.LastPointGetSpec.Valid)
+}
+
+func TestSpecUpdateChangedCheckAndPureExpr(t *testing.T) {
+	sctx := mock.NewContext()
+	ftVarBin := types.NewFieldType(mysql.TypeVarchar)
+	ftVarBin.SetFlag(mysql.NotNullFlag)
+	col0 := &table.Column{ColumnInfo: &model.ColumnInfo{ID: 1, Name: ast.NewCIStr("id"), FieldType: *types.NewFieldType(mysql.TypeLonglong)}}
+	col1 := &table.Column{ColumnInfo: &model.ColumnInfo{ID: 2, Name: ast.NewCIStr("b"), FieldType: *ftVarBin}}
+	cols := []*table.Column{col0, col1}
+
+	u := &UpdateExec{
+		BaseExecutor: exec.NewBaseExecutor(sctx, expression.NewSchema(), 1),
+		assignFlag:   []int{-1, 0},
+	}
+
+	// KindString (decoded from chunk) vs KindBytes (cast for VARBINARY/BINARY) with identical bytes is a no-op.
+	oldRow := []types.Datum{types.NewIntDatum(1), types.NewStringDatum("hello")}
+	sameNewRow := []types.Datum{types.NewIntDatum(1), types.NewBytesDatum([]byte("hello"))}
+	require.False(t, u.anyAssignedColumnDefinitelyChanged(oldRow, sameNewRow, cols))
+
+	// Distinct bytes with KindString vs KindBytes is definitely changed.
+	diffNewRow := []types.Datum{types.NewIntDatum(1), types.NewBytesDatum([]byte("world"))}
+	require.True(t, u.anyAssignedColumnDefinitelyChanged(oldRow, diffNewRow, cols))
+
+	// Setting a NOT NULL column to NULL must return false so HandleBadNull runs against real txn.StartTS().
+	nullNewRow := []types.Datum{types.NewIntDatum(1), types.NewDatum(nil)}
+	require.False(t, u.anyAssignedColumnDefinitelyChanged(oldRow, nullNewRow, cols))
+
+	// isPureSpecExpr / allUpdateAssignmentsPure: deferred NOW() is rejected, pure constant and CAST(constant) accepted.
+	plainConst := &expression.Constant{Value: types.NewIntDatum(1), RetType: types.NewFieldType(mysql.TypeLonglong)}
+	nowFn, err := expression.NewFunctionBase(sctx.GetExprCtx(), ast.Now, types.NewFieldType(mysql.TypeDatetime))
+	require.NoError(t, err)
+	deferredNow := &expression.Constant{Value: types.NewIntDatum(1), RetType: types.NewFieldType(mysql.TypeDatetime), DeferredExpr: nowFn}
+	castConst := expression.BuildCastFunction(sctx.GetExprCtx(), plainConst, types.NewFieldType(mysql.TypeVarchar))
+	deferredCastConst := &expression.Constant{Value: types.NewStringDatum("1"), RetType: types.NewFieldType(mysql.TypeVarchar), DeferredExpr: castConst}
+	castNow := expression.BuildCastFunction(sctx.GetExprCtx(), deferredNow, types.NewFieldType(mysql.TypeVarchar))
+
+	require.True(t, isPureSpecExpr(plainConst))
+	require.False(t, isPureSpecExpr(deferredNow))
+	require.True(t, isPureSpecExpr(castConst))
+	require.True(t, isPureSpecExpr(deferredCastConst))
+	require.False(t, isPureSpecExpr(castNow))
+	require.False(t, allUpdateAssignmentsPure([]*expression.Assignment{{Expr: deferredNow}}))
+	require.True(t, allUpdateAssignmentsPure([]*expression.Assignment{{Expr: deferredCastConst}}))
+}
