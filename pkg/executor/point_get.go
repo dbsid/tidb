@@ -179,6 +179,13 @@ type PointGetExecutor struct {
 	allowSpecReadCache bool
 	specKey            kv.Key
 	specCommitTS       uint64
+
+	// Reusable scratch buffers to eliminate per-statement allocations for common
+	// handle encoding and row key encoding.
+	reusableCommonHandle kv.CommonHandle
+	reusableColEndOff    [2]uint16
+	reusableHandleBuf    [64]byte
+	reusableRowKeyBuf    [96]byte
 }
 
 // GetPhysID returns the physical id used, either the table's id or a partition's ID
@@ -357,18 +364,30 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 	if e.lock {
 		e.UpdateDeltaForTableID(tblID)
 	}
+	canReuseKeyBuf := !e.lock && e.tblInfo.TableCacheStatusType != model.TableCacheStatusEnable
 	if e.idxInfo != nil {
 		if isCommonHandleRead(e.tblInfo, e.idxInfo) {
-			handleBytes, err := physicalop.EncodeUniqueIndexValuesForKey(e.Ctx(), e.tblInfo, e.idxInfo, e.idxVals)
+			var dst []byte
+			if canReuseKeyBuf {
+				dst = e.reusableHandleBuf[:0]
+			}
+			handleBytes, err := physicalop.AppendUniqueIndexValuesForKey(e.Ctx(), e.tblInfo, e.idxInfo, e.idxVals, dst)
 			if err != nil {
 				if kv.ErrNotExist.Equal(err) {
 					return nil
 				}
 				return err
 			}
-			e.handle, err = kv.NewCommonHandle(handleBytes)
-			if err != nil {
-				return err
+			if canReuseKeyBuf {
+				if err := kv.InitCommonHandle(&e.reusableCommonHandle, handleBytes, e.reusableColEndOff[:0]); err != nil {
+					return err
+				}
+				e.handle = &e.reusableCommonHandle
+			} else {
+				e.handle, err = kv.NewCommonHandle(handleBytes)
+				if err != nil {
+					return err
+				}
 			}
 		} else {
 			e.idxKey, err = physicalop.EncodeUniqueIndexKey(e.Ctx(), e.tblInfo, e.idxInfo, e.idxVals, tblID)
@@ -448,7 +467,12 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 		}
 	}
 
-	key := tablecodec.EncodeRowKeyWithHandle(tblID, e.handle)
+	var key kv.Key
+	if canReuseKeyBuf {
+		key = tablecodec.AppendRowKeyWithHandle(e.reusableRowKeyBuf[:0], tblID, e.handle)
+	} else {
+		key = tablecodec.EncodeRowKeyWithHandle(tblID, e.handle)
+	}
 	val, err := e.getAndLock(ctx, key)
 	if err != nil {
 		return err
