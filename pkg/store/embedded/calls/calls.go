@@ -25,6 +25,7 @@ import (
 type Result struct {
 	Code int32
 	Data []byte
+	Meta [8]uint64
 }
 
 const shards = 64

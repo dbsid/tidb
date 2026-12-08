@@ -17,13 +17,33 @@ package embedded
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
+	"github.com/tikv/client-go/v2/tikv"
+)
+
+// Result codes of the C ABI, see tikv/cmd/tikv-embed/include/tikv_embed.h.
+const (
+	expectedABIVersion = 3
+
+	codeOK             = 0
+	codeUnavailable    = 1
+	codeBadRequest     = 2
+	codeError          = 3
+	codeTimeout        = 4
+	codeExited         = 5
+	codeAlreadyStarted = 6
+	codePending        = 7
+	codeWouldBlock     = 8
+	codeWriteConflict  = 9
+	codePrewriteOK     = 10
 )
 
 const (
@@ -109,7 +129,6 @@ func canUseFastContext(c *kvrpcpb.Context) bool {
 		(len(c.ResourceGroupTag) != 0 && topsqlstate.TopSQLEnabled()) ||
 		len(c.TraceId) != 0 || c.TraceControlFlags != 0 ||
 		c.TxnProtocolVersion != 0 ||
-		(c.ResourceControlContext != nil && c.ResourceControlContext.Penalty != nil) ||
 		len(c.ResolvedLocks) > 4 || len(c.CommittedLocks) != 0 ||
 		c.AppliedIndex != 0 ||
 		c.TxnSource != 0 {
@@ -432,9 +451,117 @@ func packCopRanges(ranges []*coprocessor.KeyRange, scratch []byte) ([]byte, bool
 	return out, true
 }
 
+func packDirectPrewriteMutations(mutations []tikv.LocalDirectPrewriteMutation, scratch []byte) ([]byte, bool) {
+	total := 0
+	for i := range mutations {
+		m := &mutations[i]
+		switch kvrpcpb.Op(m.Op) {
+		case kvrpcpb.Op_Put, kvrpcpb.Op_Del, kvrpcpb.Op_Lock, kvrpcpb.Op_Insert, kvrpcpb.Op_CheckNotExists:
+		default:
+			return nil, false
+		}
+		if len(m.Key) > math.MaxUint32 || len(m.Value) > math.MaxUint32 {
+			return nil, false
+		}
+		if total > math.MaxInt-16-len(m.Key) || total+16+len(m.Key) > math.MaxInt-len(m.Value) {
+			return nil, false
+		}
+		total += 16 + len(m.Key) + len(m.Value)
+	}
+	var out []byte
+	if total <= len(scratch) {
+		out = scratch[:total]
+	} else {
+		out = make([]byte, total)
+	}
+	off := 0
+	for i := range mutations {
+		m := &mutations[i]
+		binary.LittleEndian.PutUint32(out[off:off+4], uint32(m.Op))
+		binary.LittleEndian.PutUint32(out[off+4:off+8], uint32(m.Assertion))
+		binary.LittleEndian.PutUint32(out[off+8:off+12], uint32(len(m.Key)))
+		binary.LittleEndian.PutUint32(out[off+12:off+16], uint32(len(m.Value)))
+		off += 16
+		copy(out[off:off+len(m.Key)], m.Key)
+		off += len(m.Key)
+		copy(out[off:off+len(m.Value)], m.Value)
+		off += len(m.Value)
+	}
+	return out, true
+}
+
+func decodePrewriteWriteConflictDirect(raw []byte, resp *tikv.LocalDirectPrewriteResp) error {
+	if len(raw) < 36 {
+		return errors.Errorf("malformed embedded prewrite conflict response (len=%d)", len(raw))
+	}
+	startTS := binary.LittleEndian.Uint64(raw[0:8])
+	conflictTS := binary.LittleEndian.Uint64(raw[8:16])
+	conflictCommitTS := binary.LittleEndian.Uint64(raw[16:24])
+	reason := int32(binary.LittleEndian.Uint32(raw[24:28]))
+	kLenU32 := binary.LittleEndian.Uint32(raw[28:32])
+	pLenU32 := binary.LittleEndian.Uint32(raw[32:36])
+	pos := 36
+	if uint64(kLenU32) > uint64(len(raw)-pos) {
+		return errors.Errorf("malformed embedded prewrite conflict key (len=%d)", len(raw))
+	}
+	kLen := int(kLenU32)
+	key := make([]byte, kLen)
+	copy(key, raw[pos:pos+kLen])
+	pos += kLen
+	if uint64(pLenU32) > uint64(len(raw)-pos) {
+		return errors.Errorf("malformed embedded prewrite conflict primary (len=%d)", len(raw))
+	}
+	pLen := int(pLenU32)
+	primary := make([]byte, pLen)
+	copy(primary, raw[pos:pos+pLen])
+	pos += pLen
+	if pos != len(raw) {
+		return errors.Errorf("malformed embedded prewrite conflict trailing bytes (%d != %d)", pos, len(raw))
+	}
+	resp.HasConflict = true
+	resp.ConflictStartTS = startTS
+	resp.ConflictTS = conflictTS
+	resp.ConflictCommitTS = conflictCommitTS
+	resp.ConflictReason = reason
+	resp.ConflictKey = key
+	resp.ConflictPrimary = primary
+	return nil
+}
+
 func clampNonNegativeDuration(d time.Duration) time.Duration {
 	if d <= 0 {
 		return 0
 	}
 	return d
 }
+
+// dispatchCompletion delivers one async completion to the waiting caller in p.
+// payload is borrowed and must not be retained after dispatchCompletion returns.
+func dispatchCompletion(p *calls.Pending, token uint64, code int32, payload []byte) {
+	ch := p.Take(token)
+	if ch == nil {
+		return
+	}
+	if code == codePrewriteOK {
+		if len(payload) != 64 {
+			ch <- calls.Result{
+				Code: codeError,
+				Data: []byte(fmt.Sprintf("embedded: malformed prewrite ok payload len=%d", len(payload))),
+			}
+			return
+		}
+		var meta [8]uint64
+		for i := 0; i < 8; i++ {
+			meta[i] = binary.LittleEndian.Uint64(payload[i*8 : i*8+8])
+		}
+		ch <- calls.Result{Code: code, Meta: meta}
+		return
+	}
+	var data []byte
+	if len(payload) > 0 {
+		data = make([]byte, len(payload))
+		copy(data, payload)
+	}
+	ch <- calls.Result{Code: code, Data: data}
+}
+

@@ -31,23 +31,17 @@ import (
 // pending holds the local calls of the process; there is one embedded TiKV.
 var pending = &calls.Pending{}
 
-// tidbOneEmbedDone is the completion callback of tikv_embed_submit. It runs on
-// a TiKV thread (or synchronously on the calling thread when wait_us == 0 and
-// the future finishes immediately on its first poll): it copies the response
-// into Go memory and hands the copy to the waiting caller without blocking.
-// Rust releases resp once this callback returns, avoiding a second cgo
-// round-trip to tikv_embed_free.
+// tidbOneEmbedDone is the completion callback of tikv_embed_submit and
+// tikv_embed_prewrite_submit. It runs on a TiKV thread (or synchronously on
+// the calling thread when wait_us == 0 and the future resolves on its first
+// poll): it copies any payload bytes needed into Go memory and hands the
+// result to the waiting caller without blocking.
 //
 //export tidbOneEmbedDone
 func tidbOneEmbedDone(token C.uint64_t, code C.int32_t, resp *C.uint8_t, respLen C.size_t) {
-	ch := pending.Take(uint64(token))
-	if ch != nil {
-		var data []byte
-		if resp != nil && respLen > 0 {
-			src := unsafe.Slice((*byte)(unsafe.Pointer(resp)), int(respLen))
-			data = make([]byte, len(src))
-			copy(data, src)
-		}
-		ch <- calls.Result{Code: int32(code), Data: data}
+	var payload []byte
+	if resp != nil && respLen > 0 {
+		payload = unsafe.Slice((*byte)(unsafe.Pointer(resp)), int(respLen))
 	}
+	dispatchCompletion(pending, uint64(token), int32(code), payload)
 }
