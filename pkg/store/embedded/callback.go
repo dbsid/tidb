@@ -19,8 +19,6 @@ package embedded
 /*
 #include <stddef.h>
 #include <stdint.h>
-
-void tikv_embed_free(uint8_t *ptr, size_t len);
 */
 import "C"
 
@@ -30,12 +28,13 @@ import (
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 )
 
-// pending holds the local calls of the process; there is one embedded TiKV.
+// pending holds the local calls of the process; there is one embedded CSE TiKV.
 var pending = &calls.Pending{}
 
-// tidbOneEmbedDone is the completion callback of tikv_embed_submit. It runs on
-// a TiKV thread: it copies the response into Go memory, frees TiKV's buffer
-// and hands the copy to the waiting caller without blocking.
+// tidbOneEmbedDone is the borrowed-buffer completion callback of
+// tikv_embed_submit (installed via tikv_embed_set_done_v2). It runs on a TiKV
+// thread: it copies the response into Go memory and hands the copy to the
+// waiting caller without blocking. Rust owns and drops resp after this returns.
 //
 //export tidbOneEmbedDone
 func tidbOneEmbedDone(token C.uint64_t, code C.int32_t, resp *C.uint8_t, respLen C.size_t) {
@@ -46,8 +45,5 @@ func tidbOneEmbedDone(token C.uint64_t, code C.int32_t, resp *C.uint8_t, respLen
 			data = C.GoBytes(unsafe.Pointer(resp), C.int(respLen))
 		}
 		ch <- calls.Result{Code: int32(code), Data: data}
-	}
-	if resp != nil {
-		C.tikv_embed_free(resp, respLen)
 	}
 }
