@@ -31,11 +31,11 @@ import (
 // pending holds the local calls of the process; there is one embedded TiKV.
 var pending = &calls.Pending{}
 
-// tidbOneEmbedDone is the legacy per-request completion callback of
-// tikv_embed_submit / tikv_embed_prewrite_submit.
-// Normal embedded operation uses the batched completion queue
-// (tikv_embed_drain_completions) instead to avoid cgo callback scheduling
-// overhead across TiKV worker threads.
+// tidbOneEmbedDone is the completion callback of tikv_embed_submit and
+// tikv_embed_prewrite_submit. It runs on a TiKV thread (or synchronously on
+// the calling thread when wait_us == 0 and the future resolves on its first
+// poll): it copies any payload bytes needed into Go memory and hands the
+// result to the waiting caller without blocking.
 //
 //export tidbOneEmbedDone
 func tidbOneEmbedDone(token C.uint64_t, code C.int32_t, resp *C.uint8_t, respLen C.size_t) {
