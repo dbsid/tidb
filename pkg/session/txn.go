@@ -300,7 +300,7 @@ func (txn *LazyTxn) changePendingToValid(ctx context.Context, sctx sessionctx.Co
 	txn.txnFuture = nil
 
 	defer trace.StartRegion(ctx, "WaitTsoFuture").End()
-	t, err := future.wait()
+	t, err := future.wait(ctx)
 	if err != nil {
 		txn.Transaction = nil
 		return err
@@ -702,16 +702,13 @@ func (txnFailFuture) Wait() (uint64, error) {
 
 // txnFuture is a promise, which promises to return a txn in future.
 type txnFuture struct {
-	future                          oracle.Future
-	store                           kv.Storage
-	txnScope                        string
-	pipelined                       bool
-	pipelinedFlushConcurrency       int
-	pipelinedResolveLockConcurrency int
-	pipelinedWriteThrottleRatio     float64
+	future   oracle.Future
+	store    kv.Storage
+	txnScope string
+	sess     *session
 }
 
-func (tf *txnFuture) wait() (kv.Transaction, error) {
+func (tf *txnFuture) wait(ctx context.Context) (kv.Transaction, error) {
 	options := []tikv.TxnOption{tikv.WithTxnScope(tf.txnScope)}
 	startTS, err := tf.future.Wait()
 	failpoint.Inject("txnFutureWait", func() {})
@@ -724,13 +721,17 @@ func (tf *txnFuture) wait() (kv.Transaction, error) {
 		logutil.BgLogger().Warn("wait tso failed", zap.Error(err))
 	}
 
-	if tf.pipelined {
+	// Evaluate pipelined DML eligibility at transaction activation time so
+	// SET_VAR hints, SQL bindings, and compiled statement metadata have already
+	// been applied even when AdviseWarmup prepared the TSO future before Compile.
+	if tf.sess != nil && tf.sess.usePipelinedDmlOrWarn(ctx) {
+		sv := tf.sess.GetSessionVars()
 		options = append(
 			options,
 			tikv.WithPipelinedTxn(
-				tf.pipelinedFlushConcurrency,
-				tf.pipelinedResolveLockConcurrency,
-				tf.pipelinedWriteThrottleRatio,
+				sv.PipelinedFlushConcurrency,
+				sv.PipelinedResolveLockConcurrency,
+				sv.PipelinedWriteThrottleRatio,
 			),
 		)
 	}

@@ -1023,15 +1023,22 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	vars.ResetRelevantOptVarsAndFixes(false)
 
 	isAnalyze := false
+	isUpdate := false
 	if execStmt, ok := s.(*ast.ExecuteStmt); ok {
 		prepareStmt, err := plannercore.GetPreparedStmt(execStmt, vars)
 		if err != nil {
+			vars.LastPointGetSpec.Valid = false
 			return err
 		}
 		sc.MemSensitive = true
 		_, isAnalyze = prepareStmt.PreparedAst.Stmt.(*ast.AnalyzeTableStmt)
-	} else if _, ok := s.(*ast.AnalyzeTableStmt); ok {
-		isAnalyze = true
+		_, isUpdate = prepareStmt.PreparedAst.Stmt.(*ast.UpdateStmt)
+	} else {
+		_, isAnalyze = s.(*ast.AnalyzeTableStmt)
+		_, isUpdate = s.(*ast.UpdateStmt)
+	}
+	if !isUpdate {
+		vars.LastPointGetSpec.Valid = false
 	}
 	if isAnalyze {
 		sc.InitMemTracker(memory.LabelForAnalyzeMemory, -1)

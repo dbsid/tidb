@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"runtime/trace"
 	"slices"
+	"strconv"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
@@ -34,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
@@ -82,7 +84,8 @@ type UpdateExec struct {
 	// fkCascades contains the foreign key cascade. the map is tableID -> []*FKCascadeExec
 	fkCascades map[int64][]*FKCascadeExec
 
-	IgnoreError bool
+	IgnoreError  bool
+	specPointGet *PointGetExecutor
 }
 
 // prepare `handles`, `tableUpdatable`, `changed` to avoid re-computations.
@@ -422,9 +425,17 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 	memUsageOfChk := int64(0)
 	totalNumRows := 0
 
-	txn, err := e.Ctx().Txn(true)
-	if err != nil {
-		return 0, err
+	var (
+		txn         kv.Transaction
+		err         error
+		dupKeyCheck table.DupKeyCheckMode
+	)
+	if e.specPointGet == nil {
+		txn, err = e.Ctx().Txn(true)
+		if err != nil {
+			return 0, err
+		}
+		dupKeyCheck = optimizeDupKeyCheckForUpdate(txn, e.IgnoreError)
 	}
 
 	if e.virtualAssignmentsOffset < len(e.OrderedList) {
@@ -441,8 +452,11 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 		}
 	}
 
-	dupKeyCheck := optimizeDupKeyCheckForUpdate(txn, e.IgnoreError)
 	for {
+		warnCountBeforeSpec := 0
+		if txn == nil && e.specPointGet != nil && e.specPointGet.speculativeMaxTS {
+			warnCountBeforeSpec = int(e.Ctx().GetSessionVars().StmtCtx.WarningCount())
+		}
 		e.memTracker.Consume(-memUsageOfChk)
 		err := exec.Next(ctx, e.Children(0), chk)
 		if err != nil {
@@ -450,35 +464,96 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 		}
 
 		if chk.NumRows() == 0 {
+			if txn == nil {
+				txn, err = e.Ctx().Txn(true)
+				if err != nil {
+					return 0, err
+				}
+			}
 			break
 		}
 		memUsageOfChk = chk.MemoryUsage()
 		e.memTracker.Consume(memUsageOfChk)
-		if e.collectRuntimeStatsEnabled() {
-			if snap := txn.GetSnapshot(); snap != nil {
-				snap.SetOption(kv.CollectRuntimeStats, e.stats.SnapshotRuntimeStats)
+		if txn != nil {
+			if e.collectRuntimeStatsEnabled() {
+				if snap := txn.GetSnapshot(); snap != nil {
+					snap.SetOption(kv.CollectRuntimeStats, e.stats.SnapshotRuntimeStats)
+				}
+			}
+			// pipelined dml may already flush in background, don't touch it to avoid race.
+			if !txn.IsPipelined() {
+				sc := e.Ctx().GetSessionVars().StmtCtx
+				txn.SetOption(kv.ResourceGroupTagger, sc.GetResourceGroupTagger())
+				if sc.KvExecCounter != nil {
+					// Bind an interceptor for client-go to count the number of SQL executions of each TiKV.
+					txn.SetOption(kv.RPCInterceptor, sc.KvExecCounter.RPCInterceptor())
+				}
 			}
 		}
-		// pipelined dml may already flush in background, don't touch it to avoid race.
-		if !txn.IsPipelined() {
-			sc := e.Ctx().GetSessionVars().StmtCtx
-			txn.SetOption(kv.ResourceGroupTagger, sc.GetResourceGroupTagger())
-			if sc.KvExecCounter != nil {
-				// Bind an interceptor for client-go to count the number of SQL executions of each TiKV.
-				txn.SetOption(kv.RPCInterceptor, sc.KvExecCounter.RPCInterceptor())
-			}
-		}
+		retrySpec := false
 		for rowIdx := range chk.NumRows() {
 			chunkRow := chk.GetRow(rowIdx)
 			datumRow := chunkRow.GetDatumRow(fields)
 			// precomputes handles
 			if err := e.prepare(datumRow); err != nil {
+				if txn == nil && e.specPointGet != nil && e.specPointGet.speculativeMaxTS {
+					e.Ctx().GetSessionVars().StmtCtx.TruncateWarnings(warnCountBeforeSpec)
+					if fbErr := e.specPointGet.fallbackToRealTxnSnapshot(); fbErr != nil {
+						return 0, fbErr
+					}
+					retrySpec = true
+					break
+				}
 				return 0, err
 			}
 			// compose non-generated columns
 			newRow, err := composeFunc(globalRowIdx, datumRow, colsInfo)
 			if err != nil {
+				if txn == nil && e.specPointGet != nil && e.specPointGet.speculativeMaxTS {
+					e.Ctx().GetSessionVars().StmtCtx.TruncateWarnings(warnCountBeforeSpec)
+					if fbErr := e.specPointGet.fallbackToRealTxnSnapshot(); fbErr != nil {
+						return 0, fbErr
+					}
+					retrySpec = true
+					break
+				}
 				return 0, err
+			}
+			if txn == nil {
+				txn, err = e.Ctx().Txn(true)
+				if err != nil {
+					return 0, err
+				}
+				if e.collectRuntimeStatsEnabled() {
+					if snap := txn.GetSnapshot(); snap != nil {
+						snap.SetOption(kv.CollectRuntimeStats, e.stats.SnapshotRuntimeStats)
+					}
+				}
+				if !txn.IsPipelined() {
+					sc := e.Ctx().GetSessionVars().StmtCtx
+					txn.SetOption(kv.ResourceGroupTagger, sc.GetResourceGroupTagger())
+					if sc.KvExecCounter != nil {
+						txn.SetOption(kv.RPCInterceptor, sc.KvExecCounter.RPCInterceptor())
+					}
+				}
+				dupKeyCheck = optimizeDupKeyCheckForUpdate(txn, e.IgnoreError)
+				if e.specPointGet != nil && e.specPointGet.speculativeMaxTS {
+					// Validate speculative MaxTS read against startTS and ensure
+					// at least one assigned column differs (if no-op UPDATE,
+					// re-read cleanly at txn.StartTS() before touching state).
+					if e.specPointGet.specCommitTS == 0 ||
+						e.specPointGet.specCommitTS >= txn.StartTS() ||
+						!e.anyAssignedColumnDefinitelyChanged(datumRow, newRow, colsInfo) {
+						e.Ctx().GetSessionVars().StmtCtx.TruncateWarnings(warnCountBeforeSpec)
+						e.specPointGet.resetToTxnSnapshot(txn)
+						retrySpec = true
+						break
+					}
+					txn.SetOption(kv.ExpectedPrevCommitTS, kv.ExpectedPrevCommitTSOpt{
+						Key:      e.specPointGet.specKey,
+						CommitTS: e.specPointGet.specCommitTS,
+					})
+				}
 			}
 			// merge non-generated columns
 			if err := e.mergeNonGenerated(datumRow, newRow); err != nil {
@@ -496,7 +571,14 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 			}
 			globalRowIdx++
 		}
+		if retrySpec {
+			chk.Reset()
+			continue
+		}
 		totalNumRows += chk.NumRows()
+		if e.specPointGet != nil {
+			break
+		}
 		chk = chunk.Renew(chk, e.MaxChunkSize())
 	}
 	return totalNumRows, nil
@@ -520,6 +602,34 @@ func handleUpdateError(sctx sessionctx.Context, colName ast.CIStr, colInfo *mmod
 		return errors.AddStack(ec.HandleErrorWithAlias(kv.ErrKeyExists, err, err))
 	}
 	return err
+}
+
+// anyAssignedColumnDefinitelyChanged reports whether at least one assigned
+// column differs under updateRecord's exact binary-collation comparison and no
+// NOT NULL column evaluates to NULL (which requires HandleBadNull against the
+// real txn.StartTS snapshot). Returning false triggers a safe in-place re-read
+// at txn.StartTS().
+func (e *UpdateExec) anyAssignedColumnDefinitelyChanged(oldRow, newRow []types.Datum, colsInfo []*table.Column) bool {
+	for i, col := range colsInfo {
+		if col != nil && mysql.HasNotNullFlag(col.GetFlag()) && i < len(newRow) && newRow[i].IsNull() {
+			return false
+		}
+	}
+	sc := e.Ctx().GetSessionVars().StmtCtx
+	changed := false
+	for i, flag := range e.assignFlag {
+		if flag < 0 || i >= len(oldRow) || i >= len(newRow) {
+			continue
+		}
+		cmp, err := newRow[i].Compare(sc.TypeCtx(), &oldRow[i], collate.GetBinaryCollator())
+		if err != nil {
+			return false
+		}
+		if cmp != 0 {
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (e *UpdateExec) fastComposeNewRow(rowIdx int, oldRow []types.Datum, cols []*table.Column) ([]types.Datum, error) {
@@ -599,7 +709,9 @@ func (e *UpdateExec) Close() error {
 		}
 		defer e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), e.stats)
 	}
-	return exec.Close(e.Children(0))
+	err := exec.Close(e.Children(0))
+	e.Ctx().GetSessionVars().LastPointGetSpec.Valid = false
+	return err
 }
 
 // Open implements the Executor Open interface.
@@ -616,12 +728,44 @@ func (e *UpdateExec) Open(ctx context.Context) error {
 	return exec.Open(ctx, e.Children(0))
 }
 
+const (
+	defaultUpdateInfoFmt = "Rows matched: %d  Changed: %d  Warnings: %d"
+	updateInfo110        = "Rows matched: 1  Changed: 1  Warnings: 0"
+	updateInfo100        = "Rows matched: 1  Changed: 0  Warnings: 0"
+	updateInfo000        = "Rows matched: 0  Changed: 0  Warnings: 0"
+)
+
 // setMessage sets info message(ERR_UPDATE_INFO) generated by UPDATE statement
 func (e *UpdateExec) setMessage() {
 	stmtCtx := e.Ctx().GetSessionVars().StmtCtx
 	numMatched := e.matched
 	numChanged := stmtCtx.UpdatedRows()
 	numWarnings := stmtCtx.WarningCount()
+	if mysql.MySQLErrName[mysql.ErrUpdateInfo].Raw == defaultUpdateInfoFmt {
+		if numWarnings == 0 {
+			if numMatched == 1 && numChanged == 1 {
+				stmtCtx.SetMessage(updateInfo110)
+				return
+			}
+			if numMatched == 1 && numChanged == 0 {
+				stmtCtx.SetMessage(updateInfo100)
+				return
+			}
+			if numMatched == 0 && numChanged == 0 {
+				stmtCtx.SetMessage(updateInfo000)
+				return
+			}
+		}
+		var buf [96]byte
+		b := append(buf[:0], "Rows matched: "...)
+		b = strconv.AppendUint(b, numMatched, 10)
+		b = append(b, "  Changed: "...)
+		b = strconv.AppendUint(b, numChanged, 10)
+		b = append(b, "  Warnings: "...)
+		b = strconv.AppendUint(b, uint64(numWarnings), 10)
+		stmtCtx.SetMessage(string(b))
+		return
+	}
 	msg := fmt.Sprintf(mysql.MySQLErrName[mysql.ErrUpdateInfo].Raw, numMatched, numChanged, numWarnings)
 	stmtCtx.SetMessage(msg)
 }

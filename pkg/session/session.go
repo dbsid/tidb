@@ -2612,6 +2612,14 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	var stmtLabel string
 	if resolvedStmt, err := resolvePreparedStmt(stmtNode, s.sessionVars); err == nil && resolvedStmt != nil {
 		stmtLabel = stmtctx.GetStmtLabel(ctx, resolvedStmt)
+		if !sessVars.InTxn() && sessVars.IsAutocommit() && !sessVars.TxnCtx.IsPessimistic &&
+			!sessVars.TxnCtx.IsStaleness && sessVars.SnapshotTS == 0 &&
+			sessVars.TxnReadTS.PeakTxnReadTS() == 0 && !sessVars.RetryInfo.Retrying {
+			switch resolvedStmt.(type) {
+			case *ast.UpdateStmt, *ast.DeleteStmt, *ast.InsertStmt:
+				_ = sessiontxn.GetTxnManager(s).AdviseWarmup()
+			}
+		}
 	}
 	if stmtLabel == "" {
 		stmtLabel = stmtctx.GetStmtLabel(ctx, stmtNode)
@@ -4204,6 +4212,7 @@ func (s *session) AuthWithoutVerification(ctx context.Context, user *auth.UserId
 		user.AuthHostname = authUser.Hostname
 		s.sessionVars.User = user
 		s.sessionVars.ActiveRoles = pm.GetDefaultRoles(ctx, user.AuthUsername, user.AuthHostname)
+		s.sessionVars.LastPointGetSpec.Valid = false
 		return true
 	}
 	return false
@@ -5455,13 +5464,10 @@ func (s *session) PrepareTSFuture(ctx context.Context, future oracle.Future, sco
 	})
 
 	s.txn.changeToPending(&txnFuture{
-		future:                          future,
-		store:                           s.store,
-		txnScope:                        scope,
-		pipelined:                       s.usePipelinedDmlOrWarn(ctx),
-		pipelinedFlushConcurrency:       s.GetSessionVars().PipelinedFlushConcurrency,
-		pipelinedResolveLockConcurrency: s.GetSessionVars().PipelinedResolveLockConcurrency,
-		pipelinedWriteThrottleRatio:     s.GetSessionVars().PipelinedWriteThrottleRatio,
+		future:   future,
+		store:    s.store,
+		txnScope: scope,
+		sess:     s,
 	})
 	return nil
 }
