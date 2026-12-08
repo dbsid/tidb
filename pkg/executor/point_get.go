@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"time"
+	"unsafe"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -170,7 +171,9 @@ type PointGetExecutor struct {
 	// virtualColumnRetFieldTypes records the RetFieldTypes of virtual columns.
 	virtualColumnRetFieldTypes []*types.FieldType
 
-	stats *runtimeStatsWithSnapshot
+	stats             *runtimeStatsWithSnapshot
+	reusableStats     runtimeStatsWithSnapshot
+	reusableSnapStats txnsnapshot.SnapshotRuntimeStats
 
 	// Speculative MaxTS read state used when overlapping autocommit UPDATE's
 	// PointGet with the in-flight PD TSO RPC, and flag enabling standalone
@@ -258,7 +261,24 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	e.rowDecoder = decoder
 	e.partitionDefIdx = p.PartitionIdx
 	e.columns = p.Columns
-	e.buildVirtualColumnInfo()
+	var vmeta *physicalop.PointGetVirtualColMeta
+	if p.CachedMeta != nil {
+		vmeta = p.CachedMeta.VirtualColMeta.Load()
+	}
+	if vmeta != nil && vmeta.SchemaPtr == unsafe.Pointer(e.Schema()) && vmeta.ColsLen == len(e.columns) {
+		e.virtualColumnIndex = vmeta.Index
+		e.virtualColumnRetFieldTypes = vmeta.RetFieldTypes
+	} else {
+		e.buildVirtualColumnInfo()
+		if p.CachedMeta != nil {
+			p.CachedMeta.VirtualColMeta.Store(&physicalop.PointGetVirtualColMeta{
+				SchemaPtr:     unsafe.Pointer(e.Schema()),
+				ColsLen:       len(e.columns),
+				Index:         e.virtualColumnIndex,
+				RetFieldTypes: e.virtualColumnRetFieldTypes,
+			})
+		}
+	}
 
 	sessVars := e.Ctx().GetSessionVars()
 	if sessVars.IsReplicaReadClosestAdaptive() {
@@ -272,13 +292,15 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	})
 
 	if e.RuntimeStats() != nil {
-		snapshotStats := &txnsnapshot.SnapshotRuntimeStats{}
-		e.stats = &runtimeStatsWithSnapshot{
-			SnapshotRuntimeStats: snapshotStats,
-		}
-		e.snapshot.SetOption(kv.CollectRuntimeStats, snapshotStats)
+		e.reusableSnapStats = txnsnapshot.SnapshotRuntimeStats{}
+		e.reusableStats.SnapshotRuntimeStats = &e.reusableSnapStats
+		e.stats = &e.reusableStats
+		e.snapshot.SetOption(kv.CollectRuntimeStats, &e.reusableSnapStats)
 	} else {
 		e.stats = nil
+		if e.snapshot != nil {
+			e.snapshot.SetOption(kv.CollectRuntimeStats, nil)
+		}
 	}
 
 	if p.IndexInfo != nil {
@@ -314,18 +336,6 @@ func (e *PointGetExecutor) Open(context.Context) error {
 
 // Close implements the Executor interface.
 func (e *PointGetExecutor) Close() error {
-	if e.stats != nil {
-		defer func() {
-			sc := e.Ctx().GetSessionVars().StmtCtx
-			sc.MergeScanDetail(e.stats.SnapshotRuntimeStats.GetScanDetail())
-			sc.MergeReadPoolTaskDetails(e.stats.SnapshotRuntimeStats.GetReadPoolTaskDetails())
-			sc.RuntimeStatsColl.RegisterStats(e.ID(), e.stats)
-			timeDetail := e.stats.SnapshotRuntimeStats.GetTimeDetail()
-			if timeDetail != nil {
-				e.Ctx().GetSessionVars().SQLCPUUsages.MergeTikvCPUTime(timeDetail.ProcessTime)
-			}
-		}()
-	}
 	if e.RuntimeStats() != nil && e.snapshot != nil {
 		e.snapshot.SetOption(kv.CollectRuntimeStats, nil)
 	}
@@ -341,6 +351,16 @@ func (e *PointGetExecutor) Close() error {
 		}
 	}
 	e.done = false
+	if e.stats != nil {
+		sc := e.Ctx().GetSessionVars().StmtCtx
+		sc.MergeScanDetail(e.stats.SnapshotRuntimeStats.GetScanDetail())
+		sc.MergeReadPoolTaskDetails(e.stats.SnapshotRuntimeStats.GetReadPoolTaskDetails())
+		sc.RuntimeStatsColl.RegisterStats(e.ID(), e.stats.Clone())
+		timeDetail := e.stats.SnapshotRuntimeStats.GetTimeDetail()
+		if timeDetail != nil {
+			e.Ctx().GetSessionVars().SQLCPUUsages.MergeTikvCPUTime(timeDetail.ProcessTime)
+		}
+	}
 	return nil
 }
 
