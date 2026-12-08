@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"time"
+	"unsafe"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -161,6 +162,7 @@ type PointGetExecutor struct {
 	lock             bool
 	lockWaitTime     int64
 	rowDecoder       *rowcodec.ChunkDecoder
+	directBinaryMeta *rowcodec.DirectBinaryMeta
 
 	columns []*model.ColumnInfo
 	// virtualColumnIndex records all the indices of virtual columns and sort them in definition
@@ -179,6 +181,15 @@ type PointGetExecutor struct {
 	allowSpecReadCache bool
 	specKey            kv.Key
 	specCommitTS       uint64
+
+	// Reusable scratch buffer for direct binary row serialization.
+	decodeScratch []byte
+
+	// If TryNextDirectBinaryRow fetched a row value from storage but had to fall
+	// back to ChunkDecoder (e.g. old row format or missing default column), keep
+	// the fetched value here so the subsequent Next call does not re-fetch KV.
+	pendingFallbackVal   []byte
+	pendingFallbackTblID int64
 }
 
 // GetPhysID returns the physical id used, either the table's id or a partition's ID
@@ -237,11 +248,39 @@ func mysqlPriorityToKV(p mysql.PriorityEnum) int {
 	}
 }
 
+func buildDirectBinaryMetaForPointGet(schema *expression.Schema, tbl *model.TableInfo) *rowcodec.DirectBinaryMeta {
+	var pkCols []int64
+	reqCols := make([]rowcodec.ColInfo, len(schema.Columns))
+	for i, col := range schema.Columns {
+		isPK := (tbl.PKIsHandle && mysql.HasPriKeyFlag(col.RetType.GetFlag())) || col.ID == model.ExtraHandleID
+		if isPK {
+			pkCols = append(pkCols, col.ID)
+		}
+		reqCols[i] = rowcodec.ColInfo{
+			ID:            col.ID,
+			VirtualGenCol: col.VirtualExpr != nil,
+			Ft:            col.RetType,
+		}
+	}
+	if len(pkCols) == 0 {
+		pkCols = tables.TryGetCommonPkColumnIds(tbl)
+		if len(pkCols) == 0 {
+			pkCols = []int64{-1}
+		}
+	}
+	return rowcodec.BuildDirectBinaryMeta(unsafe.Pointer(schema), unsafe.Pointer(tbl), reqCols, pkCols)
+}
+
+func (e *PointGetExecutor) ensureRowDecoder() {
+	if e.rowDecoder == nil {
+		e.rowDecoder = NewRowDecoder(e.Ctx(), e.Schema(), e.tblInfo)
+	}
+}
+
 // Init set fields needed for PointGetExecutor reuse, this does NOT change baseExecutor field
 // Note: since this function is also used by Recreated function, thus we can't rely on member field's default value
 // for example: we need to explicitly set e.stats to nil when e.RuntimeStats() is nil
 func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
-	decoder := NewRowDecoder(e.Ctx(), p.Schema(), p.TblInfo)
 	e.tblInfo = p.TblInfo
 	e.handle = p.Handle
 	e.idxInfo = p.IndexInfo
@@ -255,7 +294,22 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 		e.lock = false
 		e.lockWaitTime = 0
 	}
-	e.rowDecoder = decoder
+	dbMeta := e.directBinaryMeta
+	if dbMeta == nil || dbMeta.SchemaPtr != unsafe.Pointer(p.Schema()) || dbMeta.TblInfoPtr != unsafe.Pointer(p.TblInfo) {
+		if p.DirectBinaryMeta != nil {
+			dbMeta = p.DirectBinaryMeta.Load()
+		}
+		if dbMeta == nil || dbMeta.SchemaPtr != unsafe.Pointer(p.Schema()) || dbMeta.TblInfoPtr != unsafe.Pointer(p.TblInfo) {
+			dbMeta = buildDirectBinaryMetaForPointGet(p.Schema(), p.TblInfo)
+			if p.DirectBinaryMeta != nil {
+				p.DirectBinaryMeta.Store(dbMeta)
+			}
+		}
+		e.directBinaryMeta = dbMeta
+	}
+	e.rowDecoder = nil
+	e.pendingFallbackVal = nil
+	e.pendingFallbackTblID = 0
 	e.partitionDefIdx = p.PartitionIdx
 	e.columns = p.Columns
 	e.buildVirtualColumnInfo()
@@ -340,20 +394,14 @@ func (e *PointGetExecutor) Close() error {
 			e.indexUsageReporter.ReportPointGetIndexUsageForHandle(e.tblInfo, physicalTableID, kvReqTotal, rows)
 		}
 	}
+	e.pendingFallbackVal = nil
+	e.pendingFallbackTblID = 0
 	e.done = false
 	return nil
 }
 
-// Next implements the Executor interface.
-func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
-	req.Reset()
-	if e.done {
-		return nil
-	}
-	e.done = true
-
-	var err error
-	tblID := GetPhysID(e.tblInfo, e.partitionDefIdx)
+func (e *PointGetExecutor) fetchRow(ctx context.Context) (tblID int64, val []byte, err error) {
+	tblID = GetPhysID(e.tblInfo, e.partitionDefIdx)
 	if e.lock {
 		e.UpdateDeltaForTableID(tblID)
 	}
@@ -362,18 +410,18 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 			handleBytes, err := physicalop.EncodeUniqueIndexValuesForKey(e.Ctx(), e.tblInfo, e.idxInfo, e.idxVals)
 			if err != nil {
 				if kv.ErrNotExist.Equal(err) {
-					return nil
+					return tblID, nil, nil
 				}
-				return err
+				return 0, nil, err
 			}
 			e.handle, err = kv.NewCommonHandle(handleBytes)
 			if err != nil {
-				return err
+				return 0, nil, err
 			}
 		} else {
 			e.idxKey, err = physicalop.EncodeUniqueIndexKey(e.Ctx(), e.tblInfo, e.idxInfo, e.idxVals, tblID)
 			if err != nil && !kv.ErrNotExist.Equal(err) {
-				return err
+				return 0, nil, err
 			}
 
 			// lockNonExistIdxKey indicates the key will be locked regardless of its existence.
@@ -383,38 +431,38 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 			if lockNonExistIdxKey {
 				err = e.lockKeyIfNeeded(ctx, e.idxKey)
 				if err != nil {
-					return err
+					return 0, nil, err
 				}
 				e.handleVal, err = e.get(ctx, e.idxKey)
 				if err != nil {
 					if !kv.ErrNotExist.Equal(err) {
-						return err
+						return 0, nil, err
 					}
 				}
 			} else {
 				if e.lock {
 					e.handleVal, err = e.lockKeyIfExists(ctx, e.idxKey)
 					if err != nil {
-						return err
+						return 0, nil, err
 					}
 				} else {
 					e.handleVal, err = e.get(ctx, e.idxKey)
 					if err != nil {
 						if !kv.ErrNotExist.Equal(err) {
-							return err
+							return 0, nil, err
 						}
 					}
 				}
 			}
 
 			if len(e.handleVal) == 0 {
-				return nil
+				return tblID, nil, nil
 			}
 
 			var iv kv.Handle
 			iv, err = tablecodec.DecodeHandleInIndexValue(e.handleVal)
 			if err != nil {
-				return err
+				return 0, nil, err
 			}
 			e.handle = iv
 
@@ -434,29 +482,29 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 			if e.idxInfo.Global {
 				_, pid, err := codec.DecodeInt(tablecodec.SplitIndexValue(e.handleVal).PartitionID)
 				if err != nil {
-					return err
+					return 0, nil, err
 				}
 				tblID = pid
 				pi := e.tblInfo.GetPartitionInfo()
 				if !matchPartitionNames(tblID, e.partitionNames, pi) {
-					return nil
+					return tblID, nil, nil
 				}
 				if slices.Contains(pi.IDsInDDLToIgnore(), pid) {
-					return nil
+					return tblID, nil, nil
 				}
 			}
 		}
 	}
 
 	key := tablecodec.EncodeRowKeyWithHandle(tblID, e.handle)
-	val, err := e.getAndLock(ctx, key)
+	val, err = e.getAndLock(ctx, key)
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	if len(val) == 0 {
 		if e.idxInfo != nil && !isCommonHandleRead(e.tblInfo, e.idxInfo) &&
 			!e.Ctx().GetSessionVars().StmtCtx.WeakConsistency {
-			return (&consistency.Reporter{
+			return 0, nil, (&consistency.Reporter{
 				HandleEncode: func(kv.Handle) kv.Key {
 					return key
 				},
@@ -474,11 +522,75 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 				[]consistency.RecordData{{}},
 			)
 		}
+		return tblID, nil, nil
+	}
+	return tblID, val, nil
+}
+
+// TryNextDirectBinaryRow fetches the single row and serializes it directly into
+// a MySQL binary protocol row packet appended to dst, bypassing chunk allocation
+// and intermediate column decoding. When fallback is true, the caller should
+// proceed with the standard chunk path (any already-fetched row value is cached
+// on the executor so KV storage is not queried twice).
+func (e *PointGetExecutor) TryNextDirectBinaryRow(ctx context.Context, dst []byte) (out []byte, found bool, fallback bool, err error) {
+	if e.done {
+		return dst, false, false, nil
+	}
+	if e.directBinaryMeta == nil || !e.directBinaryMeta.Eligible || len(e.virtualColumnIndex) > 0 {
+		return dst, false, true, nil
+	}
+	e.done = true
+	tblID, val, err := e.fetchRow(ctx)
+	if err != nil {
+		return dst, false, false, err
+	}
+	if len(val) == 0 {
+		return dst, false, false, nil
+	}
+	out, ok, err := rowcodec.EncodeRowToBinaryPacket(dst, val, e.handle, e.directBinaryMeta, &e.decodeScratch)
+	if err != nil {
+		return dst, false, false, err
+	}
+	if !ok {
+		e.pendingFallbackVal = val
+		e.pendingFallbackTblID = tblID
+		e.done = false
+		return dst, false, true, nil
+	}
+	return out, true, false, nil
+}
+
+// Next implements the Executor interface.
+func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
+	req.Reset()
+	if e.done {
 		return nil
+	}
+	e.done = true
+
+	var (
+		tblID int64
+		val   []byte
+		err   error
+	)
+	if e.pendingFallbackVal != nil {
+		tblID = e.pendingFallbackTblID
+		val = e.pendingFallbackVal
+		e.pendingFallbackVal = nil
+		e.pendingFallbackTblID = 0
+	} else {
+		tblID, val, err = e.fetchRow(ctx)
+		if err != nil {
+			return err
+		}
+		if len(val) == 0 {
+			return nil
+		}
 	}
 
 	sctx := e.BaseExecutor.Ctx()
 	schema := e.Schema()
+	e.ensureRowDecoder()
 	err = DecodeRowValToChunk(sctx, schema, e.tblInfo, e.handle, val, req, e.rowDecoder)
 	if err != nil {
 		return err
@@ -492,9 +604,11 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 		}
 	}
 
-	err = fillRowChecksum(sctx, 0, 1, schema, e.tblInfo, [][]byte{val}, []kv.Handle{e.handle}, req, nil)
-	if err != nil {
-		return err
+	if _, ok := shouldFillRowChecksum(schema); ok {
+		err = fillRowChecksum(sctx, 0, 1, schema, e.tblInfo, [][]byte{val}, []kv.Handle{e.handle}, req, nil)
+		if err != nil {
+			return err
+		}
 	}
 
 	err = table.FillVirtualColumnValue(e.virtualColumnRetFieldTypes, e.virtualColumnIndex,

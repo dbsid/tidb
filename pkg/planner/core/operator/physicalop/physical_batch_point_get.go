@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/pingcap/errors"
@@ -45,9 +46,16 @@ import (
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/redact"
+	"github.com/pingcap/tidb/pkg/util/rowcodec"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tipb/go-tipb"
 )
+
+// DirectBinaryMetaCache holds lazily-initialized, immutable DirectBinaryMeta
+// shared safely across PointGetPlan clones (including Instance Plan Cache).
+type DirectBinaryMetaCache struct {
+	atomic.Pointer[rowcodec.DirectBinaryMeta]
+}
 
 // PointGetPlan is a fast plan for simple point get.
 // When we detect that the statement has a unique equal access condition, this plan is used.
@@ -81,7 +89,8 @@ type PointGetPlan struct {
 	Lock             bool
 	outputNames      []*types.FieldName `plan-cache-clone:"shallow"`
 	LockWaitTime     int64
-	Columns          []*model.ColumnInfo `plan-cache-clone:"shallow"`
+	Columns          []*model.ColumnInfo    `plan-cache-clone:"shallow"`
+	DirectBinaryMeta *DirectBinaryMetaCache `plan-cache-clone:"shallow"`
 
 	// required by cost model
 	cost         float64
@@ -99,6 +108,9 @@ func (p PointGetPlan) Init(ctx base.PlanContext, stats *property.StatsInfo, offs
 	p.Plan = baseimpl.NewBasePlan(ctx, plancodec.TypePointGet, offset)
 	p.SetStats(stats)
 	p.Columns = ExpandVirtualColumn(p.Columns, p.schema, p.TblInfo.Columns)
+	if p.DirectBinaryMeta == nil {
+		p.DirectBinaryMeta = &DirectBinaryMetaCache{}
+	}
 	return &p
 }
 
