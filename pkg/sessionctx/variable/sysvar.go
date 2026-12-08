@@ -4451,11 +4451,8 @@ func GlobalSystemVariableInitialValue(varName, varVal string) string {
 		// New clusters sample NDV for tables and partitions above 100 million rows.
 		varVal = "100000000"
 	case vardef.TiDBPessimisticTransactionFairLocking:
-		if kerneltype.IsNextGen() {
-			varVal = vardef.Off
-		} else {
-			varVal = vardef.On
-		}
+		// CSE (cloud-storage-engine) rejects allow_lock_with_conflict (fair locking).
+		varVal = vardef.Off
 	}
 	return varVal
 }

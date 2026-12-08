@@ -1761,12 +1761,7 @@ func TestGlobalSystemVariableInitialValue(t *testing.T) {
 		{
 			vardef.TiDBPessimisticTransactionFairLocking,
 			BoolToOnOff(vardef.DefTiDBPessimisticTransactionFairLocking),
-			func() string {
-				if kerneltype.IsNextGen() {
-					return vardef.Off
-				}
-				return vardef.On
-			}(),
+			vardef.Off,
 		},
 	}
 	for _, v := range vars {
