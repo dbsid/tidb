@@ -2300,7 +2300,7 @@ impl SessionExtendedInfoSchema {
         });
         local.or_else(|| {
             if let Some(v2) = self.v2() {
-                let Some(item) = v2.table_item_by_partition_id(physical_id).or_else(|| v2.table_item_by_id(physical_id)) else {
+                let Some(item) = v2.table_item_by_id(physical_id).or_else(|| v2.table_item_by_partition_id(physical_id)) else {
                     // Go `SessionExtendedInfoSchema.TableByID` reads `MdlTables`
                     // first: a table the transaction pinned that its snapshot
                     // lacks (an MLog created since it began) is only there.

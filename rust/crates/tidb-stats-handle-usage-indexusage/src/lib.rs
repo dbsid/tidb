@@ -169,12 +169,16 @@ impl Collector {
         // Match Go's bounded, nonblocking SendDelta channel. In particular,
         // do not merge inline when the queue is full: Go returns false and
         // keeps the current session delta for its next report attempt.
-        let collector = GlobalCollector::new(move |delta: Arc<IndexUsage>| {
-            merge(
-                &mut target.write().expect("index usage lock poisoned"),
-                &delta,
-            );
-            recycle_index_usage(delta);
+        let collector = GlobalCollector::new_batched(move |batch: &mut Vec<Arc<IndexUsage>>| {
+            {
+                let mut usage = target.write().expect("index usage lock poisoned");
+                for delta in batch.iter() {
+                    merge(&mut usage, delta);
+                }
+            }
+            for delta in batch.drain(..) {
+                recycle_index_usage(delta);
+            }
         });
         Self {
             collector,
@@ -184,6 +188,7 @@ impl Collector {
 
     /// Go `Collector.GetIndexUsage`.
     pub fn get_index_usage(&self, table_id: i64, index_id: i64) -> Sample {
+        self.collector.drain_pending();
         self.index_usage
             .read()
             .expect("index usage lock poisoned")
@@ -212,6 +217,7 @@ impl Collector {
 
     /// Go `Collector.GCIndexUsage`.
     pub fn gc_index_usage(&self, table_meta_lookup: impl Fn(i64) -> Option<Arc<TableInfo>>) {
+        self.collector.drain_pending();
         self.index_usage
             .write()
             .expect("index usage lock poisoned")
@@ -264,9 +270,37 @@ impl SessionIndexUsageCollector {
     }
 }
 
+#[derive(Default)]
+struct RecordedIndexSet {
+    first: Option<GlobalIndexId>,
+    overflow: Option<HashSet<GlobalIndexId>>,
+}
+
+impl RecordedIndexSet {
+    fn insert(&mut self, id: GlobalIndexId) -> bool {
+        if let Some(overflow) = self.overflow.as_mut() {
+            return overflow.insert(id);
+        }
+        match self.first {
+            None => {
+                self.first = Some(id);
+                true
+            }
+            Some(first) if first == id => false,
+            Some(first) => {
+                let mut set = HashSet::with_capacity(4);
+                set.insert(first);
+                set.insert(id);
+                self.overflow = Some(set);
+                true
+            }
+        }
+    }
+}
+
 /// Go `StmtIndexUsageCollector`.
 pub struct StmtIndexUsageCollector {
-    recorded_index: Mutex<HashSet<GlobalIndexId>>,
+    recorded_index: Mutex<RecordedIndexSet>,
     session_collector: Arc<Mutex<SessionIndexUsageCollector>>,
 }
 
@@ -274,7 +308,7 @@ impl StmtIndexUsageCollector {
     /// Go `NewStmtIndexUsageCollector`.
     pub fn new(session_collector: Arc<Mutex<SessionIndexUsageCollector>>) -> Self {
         Self {
-            recorded_index: Mutex::new(HashSet::new()),
+            recorded_index: Mutex::new(RecordedIndexSet::default()),
             session_collector,
         }
     }
@@ -290,14 +324,6 @@ impl StmtIndexUsageCollector {
             .lock()
             .expect("session index usage lock poisoned")
             .update(table_id, index_id, sample);
-    }
-
-    /// Go `StmtIndexUsageCollector.Reset`.
-    pub fn reset(&self) {
-        self.recorded_index
-            .lock()
-            .expect("statement index usage lock poisoned")
-            .clear();
     }
 }
 

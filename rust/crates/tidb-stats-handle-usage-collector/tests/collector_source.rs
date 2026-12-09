@@ -106,3 +106,43 @@ fn synchronous_send_after_close_matches_the_spawned_go_session() {
 
     assert!(session.send_delta_sync(1));
 }
+
+#[test]
+fn drain_pending_waits_for_inflight_worker_merge_and_caps_post_close_queue() {
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    let entered = Arc::new(Barrier::new(2));
+    let entered_worker = Arc::clone(&entered);
+    let merged = Arc::new(AtomicI64::new(0));
+    let merged_worker = Arc::clone(&merged);
+
+    let collector = Arc::new(GlobalCollector::new(move |delta: i64| {
+        if delta == 1 {
+            entered_worker.wait();
+            thread::sleep(Duration::from_millis(30));
+        }
+        merged_worker.fetch_add(delta, Ordering::SeqCst);
+    }));
+    collector.start_worker();
+    let mut session = collector.spawn_session();
+    assert!(session.send_delta_sync(1));
+    // Wait until worker has popped the queue and entered unlocked merge_batch.
+    entered.wait();
+    // drain_pending must wait for the in-flight worker merge before returning.
+    collector.drain_pending();
+    assert_eq!(merged.load(Ordering::SeqCst), 1);
+
+    collector.close();
+    // After close, drain_pending must not merge post-close sends, and post-close
+    // high-priority buffering is bounded to DEFAULT_CHANNEL_SIZE (10).
+    let mut accepted = 0;
+    for _ in 0..32 {
+        if session.send_delta_sync(2) {
+            accepted += 1;
+        }
+    }
+    assert_eq!(accepted, 10);
+    collector.drain_pending();
+    assert_eq!(merged.load(Ordering::SeqCst), 1);
+}

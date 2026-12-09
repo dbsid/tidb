@@ -55,7 +55,7 @@
 //! tick-only, matching Go's real mechanism rather than inventing a watch Go
 //! does not have.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -138,10 +138,61 @@ pub fn receipt_of(snapshot: &StatsSnapshot) -> StatsReceipt {
     receipt
 }
 
+struct PublishedSnapshot {
+    snapshot: Arc<StatsSnapshot>,
+    /// Precomputed `(normal_version, determinate_version)` per loaded table for
+    /// `getLatestVersionFromStatsTable`, avoiding per-query column/index locks.
+    latest_versions: HashMap<i64, (u64, u64)>,
+}
+
+impl PublishedSnapshot {
+    fn new(snapshot: StatsSnapshot) -> Self {
+        let latest_versions = compute_latest_versions(&snapshot);
+        Self {
+            snapshot: Arc::new(snapshot),
+            latest_versions,
+        }
+    }
+}
+
+fn compute_table_latest_versions(table: &Table) -> (u64, u64) {
+    let mut max_ver = 0u64;
+    table.hist_coll.for_each_column(|_, column| {
+        max_ver = max_ver.max(column.histogram.last_update_version);
+        false
+    });
+    table.hist_coll.for_each_index(|_, index| {
+        max_ver = max_ver.max(index.histogram.last_update_version);
+        false
+    });
+    let normal = if table.hist_coll.realtime_count == 0 {
+        0
+    } else {
+        max_ver
+    };
+    let determinate = if table.hist_coll.analyze_row_count().max(0.0) as i64 == 0 {
+        0
+    } else {
+        max_ver
+    };
+    (normal, determinate)
+}
+
+fn compute_latest_versions(snapshot: &StatsSnapshot) -> HashMap<i64, (u64, u64)> {
+    let mut versions = HashMap::with_capacity(snapshot.len());
+    for (&table_id, state) in snapshot {
+        if let TableStatsState::Loaded(table) = state {
+            versions.insert(table_id, compute_table_latest_versions(table));
+        }
+    }
+    versions
+}
+
 /// Go's statistics cache plus a statement-facing index of its table objects.
 pub struct SharedStats {
     cache: StatsCacheImpl,
-    published: RwLock<Arc<StatsSnapshot>>,
+    published: RwLock<PublishedSnapshot>,
+    published_generation: AtomicU64,
 }
 
 impl std::fmt::Debug for SharedStats {
@@ -169,7 +220,8 @@ impl SharedStats {
         });
         let result = Self {
             cache,
-            published: RwLock::new(Arc::new(snapshot)),
+            published: RwLock::new(PublishedSnapshot::new(snapshot)),
+            published_generation: AtomicU64::new(1),
         };
         result.publish_cache_objects();
         Ok(result)
@@ -180,9 +232,47 @@ impl SharedStats {
     #[must_use]
     pub fn load(&self) -> Arc<StatsSnapshot> {
         match self.published.read() {
-            Ok(guard) => Arc::clone(&guard),
-            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+            Ok(guard) => Arc::clone(&guard.snapshot),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner().snapshot),
         }
+    }
+
+    /// Monotonic generation bumped whenever the published snapshot changes.
+    /// Read-only atomic load so sessions can validate cached stats versions
+    /// without touching shared locks or global Arc refcounts.
+    #[inline]
+    #[must_use]
+    pub fn published_generation(&self) -> u64 {
+        self.published_generation.load(Ordering::Acquire)
+    }
+
+    /// Fast lookup of `(generation, latest_version)` for a loaded or already
+    /// cached pseudo table; returns `None` on a cache miss that still needs
+    /// `get_physical_table_stats` to populate Go's cached `PseudoTable`.
+    #[must_use]
+    pub fn cached_latest_table_stats_version(
+        &self,
+        physical_id: i64,
+        opt_objective_determinate: bool,
+    ) -> Option<(u64, u64)> {
+        let guard = match self.published.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let gen = self.published_generation.load(Ordering::Acquire);
+        if let Some(&(normal, determinate)) = guard.latest_versions.get(&physical_id) {
+            return Some((gen, if opt_objective_determinate { determinate } else { normal }));
+        }
+        drop(guard);
+        if self.cache.contains_table(physical_id) {
+            return Some((gen, 0));
+        }
+        None
+    }
+
+    fn set_published(&self, guard: &mut PublishedSnapshot, next: StatsSnapshot) {
+        *guard = PublishedSnapshot::new(next);
+        self.published_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Go `StatsCache.Get`: the canonical cache object, which may be the
@@ -207,6 +297,23 @@ impl SharedStats {
     /// an ANALYZE then turns them into evicted metadata items. Without it,
     /// a stats pass that read the table before any histogram row existed
     /// cached a table holding none, and every later pass kept them out.
+    /// Fast cache lookup returning `Some(Some(tbl))` for loaded stats,
+    /// `Some(None)` if a pseudo table is already cached, or `None` on miss.
+    #[must_use]
+    pub fn cached_physical_table_stats(&self, physical_id: i64) -> Option<Option<Arc<Table>>> {
+        if let Some(table) = self
+            .load()
+            .get(&physical_id)
+            .and_then(TableStatsState::loaded)
+        {
+            return Some(Some(Arc::clone(table)));
+        }
+        if self.cache.contains_table(physical_id) {
+            return Some(None);
+        }
+        None
+    }
+
     pub fn get_physical_table_stats(
         &self,
         physical_id: i64,
@@ -280,14 +387,14 @@ impl SharedStats {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = guard.as_ref().clone();
+        let mut next = guard.snapshot.as_ref().clone();
         next.retain(|table_id, state| tracked.contains(table_id) || state.loaded().is_some());
         for table_id in tracked_ids {
             next.insert(*table_id, published_state(self.cache.get(*table_id)));
         }
-        let changed = snapshots_differ_by_object(guard.as_ref(), &next);
+        let changed = snapshots_differ_by_object(guard.snapshot.as_ref(), &next);
         if changed {
-            *guard = Arc::new(next);
+            self.set_published(&mut guard, next);
         }
         Ok(changed)
     }
@@ -298,6 +405,7 @@ impl SharedStats {
             Err(poisoned) => poisoned.into_inner(),
         };
         let deleted = guard
+            .snapshot
             .iter()
             .filter_map(|(table_id, state)| {
                 matches!(state, TableStatsState::Loaded(_))
@@ -312,6 +420,7 @@ impl SharedStats {
             .filter_map(|(table_id, state)| {
                 let next = state.loaded()?;
                 let unchanged = guard
+                    .snapshot
                     .get(table_id)
                     .and_then(TableStatsState::loaded)
                     .is_some_and(|current| Arc::ptr_eq(current, next));
@@ -323,7 +432,8 @@ impl SharedStats {
             deleted,
             options: UpdateOptions { skip_move_forward },
         });
-        *guard = Arc::new(self.snapshot_with_cache_objects(snapshot));
+        let next = self.snapshot_with_cache_objects(snapshot);
+        self.set_published(&mut guard, next);
     }
 
     /// Publishes one table's freshly analyzed statistics (an explicit
@@ -345,9 +455,10 @@ impl SharedStats {
                 skip_move_forward: true,
             },
         });
-        let mut next = guard.as_ref().clone();
+        let mut next = guard.snapshot.as_ref().clone();
         next.insert(table_id, TableStatsState::Loaded(table));
-        *guard = Arc::new(self.snapshot_with_cache_objects(next));
+        let next = self.snapshot_with_cache_objects(next);
+        self.set_published(&mut guard, next);
     }
 
     /// Go sync-load's `updateCachedItem`: copy the cached table, replace only
@@ -480,9 +591,9 @@ impl SharedStats {
             deleted: Vec::new(),
             options: UpdateOptions::default(),
         });
-        let mut snapshot = guard.as_ref().clone();
+        let mut snapshot = guard.snapshot.as_ref().clone();
         snapshot.insert(table_id, published_state(Some(table)));
-        *guard = Arc::new(snapshot);
+        self.set_published(&mut guard, snapshot);
         true
     }
 
@@ -504,8 +615,9 @@ impl SharedStats {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let snapshot = guard.as_ref().clone();
-        *guard = Arc::new(self.snapshot_with_cache_objects(snapshot));
+        let snapshot = guard.snapshot.as_ref().clone();
+        let next = self.snapshot_with_cache_objects(snapshot);
+        self.set_published(&mut guard, next);
     }
 
     /// The receipt for the snapshot in force now.
@@ -537,14 +649,14 @@ impl SharedStats {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = guard.as_ref().clone();
+        let mut next = guard.snapshot.as_ref().clone();
         for (table_id, state) in &mut next {
             if matches!(state, TableStatsState::Loaded(_)) {
                 *state = published_state(self.cache.get(*table_id));
             }
         }
-        if snapshots_differ_by_object(guard.as_ref(), &next) {
-            *guard = Arc::new(next);
+        if snapshots_differ_by_object(guard.snapshot.as_ref(), &next) {
+            self.set_published(&mut guard, next);
         }
     }
 }

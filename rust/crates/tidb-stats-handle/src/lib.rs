@@ -35,6 +35,12 @@ pub use source::{StatisticsSource, StatisticsView};
 
 
 #[derive(Default)]
+struct LatestVersionCache {
+    generation: u64,
+    entries: Vec<(i64, bool, u64)>,
+}
+
+#[derive(Default)]
 pub struct StatsHandle {
     /// Go `Handle`'s statistics view over the domain's canonical cache, when
     /// a cluster node installed one; it answers instead of `values`.
@@ -42,6 +48,7 @@ pub struct StatsHandle {
     pub values: std::sync::RwLock<HashMap<i64, Arc<tidb_stats::Table>>>,
     pub loader: std::sync::RwLock<Option<Arc<dyn StatisticsItemLoader>>>,
     pub sync_load: std::sync::RwLock<Option<Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService>>>,
+    latest_version_cache: std::sync::RwLock<LatestVersionCache>,
 }
 
 impl std::fmt::Debug for StatsHandle {
@@ -89,6 +96,12 @@ impl StatsHandle {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(table_id, statistics);
+        let mut cache = self
+            .latest_version_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.generation = 0;
+        cache.entries.clear();
     }
 
     /// Installs the domain statistics worker used by logical optimization.
@@ -131,6 +144,12 @@ impl StatsHandle {
             .view
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(view);
+        let mut cache = self
+            .latest_version_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.generation = 0;
+        cache.entries.clear();
     }
 
     /// Go `Handle.GetPhysicalTableStats`: one table's cached statistics;
@@ -142,19 +161,106 @@ impl StatsHandle {
         table_id: i64,
         schema: impl FnOnce() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
     ) -> Option<Arc<tidb_stats::Table>> {
-        let view = self
+        let view_guard = self
             .view
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(view) = view {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(view) = view_guard.as_deref() {
+            if let Some(cached) = view.cached_table_stats(table_id) {
+                return cached;
+            }
+            let view = Arc::clone(view_guard.as_ref().unwrap());
+            drop(view_guard);
             return view.table(table_id, schema()?.as_ref());
         }
+        drop(view_guard);
         self.values
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&table_id)
             .cloned()
+    }
+
+    /// Go `getLatestVersionFromStatsTable`: returns the largest column/index
+    /// `last_update_version` for `table_id` (0 for pseudo/empty tables), using
+    /// a session-local generation-checked cache to avoid cross-core lock and
+    /// `Arc` refcount contention on every prepared statement execution.
+    #[must_use]
+    pub fn latest_table_stats_version(
+        &self,
+        table_id: i64,
+        opt_objective_determinate: bool,
+        schema: impl FnOnce() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
+    ) -> u64 {
+        let view_guard = self
+            .view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(view) = view_guard.as_deref() {
+            if let Some(gen) = view.published_generation() {
+                if gen != 0 {
+                    let cache = self
+                        .latest_version_cache
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.generation == gen {
+                        for &(id, det, ver) in &cache.entries {
+                            if id == table_id && det == opt_objective_determinate {
+                                return ver;
+                            }
+                        }
+                    }
+                    drop(cache);
+                }
+                if let Some((cached_gen, ver)) =
+                    view.cached_latest_table_stats_version(table_id, opt_objective_determinate)
+                {
+                    if cached_gen != 0 {
+                        let mut cache = self
+                            .latest_version_cache
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if cached_gen > cache.generation {
+                            cache.generation = cached_gen;
+                            cache.entries.clear();
+                        }
+                        if cache.generation == cached_gen
+                            && !cache.entries.iter().any(|&(id, det, _)| {
+                                id == table_id && det == opt_objective_determinate
+                            })
+                        {
+                            if cache.entries.len() >= 64 {
+                                cache.entries.clear();
+                            }
+                            cache.entries.push((table_id, opt_objective_determinate, ver));
+                        }
+                    }
+                    return ver;
+                }
+            }
+        }
+        drop(view_guard);
+        let Some(statistics) = self.table_statistics(table_id, schema) else {
+            return 0;
+        };
+        let realtime_row_count = if opt_objective_determinate {
+            statistics.hist_coll.analyze_row_count().max(0.0) as i64
+        } else {
+            statistics.hist_coll.realtime_count
+        };
+        if realtime_row_count == 0 {
+            return 0;
+        }
+        let mut version = 0;
+        statistics.hist_coll.for_each_column(|_, column| {
+            version = version.max(column.histogram.last_update_version);
+            false
+        });
+        statistics.hist_coll.for_each_index(|_, index| {
+            version = version.max(index.histogram.last_update_version);
+            false
+        });
+        version
     }
 }
 

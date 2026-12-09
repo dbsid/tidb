@@ -115,6 +115,23 @@ impl tidb_stats_handle::StatisticsSource for ClusterStatisticsSource {
             .cloned()
     }
 
+    fn cached_table_stats(&self, physical_id: i64) -> Option<Option<Arc<tidb_stats::Table>>> {
+        self.0.cached_physical_table_stats(physical_id)
+    }
+
+    fn published_generation(&self) -> Option<u64> {
+        Some(self.0.published_generation())
+    }
+
+    fn cached_latest_table_stats_version(
+        &self,
+        physical_id: i64,
+        opt_objective_determinate: bool,
+    ) -> Option<(u64, u64)> {
+        self.0
+            .cached_latest_table_stats_version(physical_id, opt_objective_determinate)
+    }
+
     fn get_physical_table_stats(
         &self,
         physical_id: i64,

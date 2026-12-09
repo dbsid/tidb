@@ -25,61 +25,123 @@ impl SessionExtendedInfoSchema {
     /// statistics cache miss, for a table or partition id of this image.
     #[must_use]
     pub fn statistics_schema(&self, table_id: i64) -> Option<Arc<tidb_stats::PseudoStatsTable>> {
-        let schemas = self.statistics_schemas.get_or_init(|| {
-                let mut schemas = HashMap::new();
-                // The shared schema's tables and the session's LOCAL
-                // temporary ones, which Go's `TableByID` finds too.
-                let entries = self
-                    .schema.databases
-                    .values()
-                    .flat_map(|database| {
+        // Resolve `table_id` directly in O(1) without materializing a full-catalog
+        // HashMap over every system database on the first lookup.
+        if let Some((db_lower, table)) = self.local_temporary.iter().find_map(|(key, entry)| {
+            let TableEntry::Kv(table) = entry.as_ref() else {
+                return None;
+            };
+            if table.table_id() == table_id
+                || table.meta().read().get_partition_info().is_some_and(|pi| {
+                    pi.read().definitions.map_visible(|d| d.id).contains(&table_id)
+                })
+            {
+                Some((key.database.as_str(), table))
+            } else {
+                None
+            }
+        }) {
+            let system_schema =
+                !skip_system_table_check() && tidb_filter::is_system_schema(db_lower);
+            return Some(Arc::new(tidb_stats::PseudoStatsTable {
+                info: table.meta(),
+                partitioned: table.partition().is_some(),
+                cacheable: table.temp_table_type() == tidb_model::TempTableType::NONE
+                    && !system_schema,
+            }));
+        }
+        if let Some(v2) = self.v2() {
+            if !self.schema.databases.is_empty() {
+                // Check MDL-pinned overlay entries in `self.schema.databases` first
+                // (matching `SessionExtendedInfoSchema::table_by_id`).
+                let schemas = self.statistics_schemas.get_or_init(|| {
+                    let mut schemas = HashMap::new();
+                    for database in self.schema.databases.values() {
                         let database_name = database.name().go_to_lower();
-                        database
-                            .tables
-                            .values()
-                            .map(move |entry| (database_name.clone(), entry))
-                    })
-                    .chain(
-                        self.local_temporary
-                            .iter()
-                            .map(|(key, entry)| (key.database.clone(), entry)),
-                    );
-                for (database_name, entry) in entries {
-                    // Go `Handle.isSystemTable`: `filter.IsSystemSchema(db.Name.L)`,
-                    // which `SkipSystemTableCheck` skips in tests.
-                    let system_schema = !skip_system_table_check() && tidb_filter::is_system_schema(&database_name);
-                    {
-                        let TableEntry::Kv(table) = entry.as_ref() else {
-                            continue;
-                        };
-                        let schema = Arc::new(tidb_stats::PseudoStatsTable {
-                            info: table.meta(),
-                            partitioned: table.partition().is_some(),
-                            cacheable: table.temp_table_type() == tidb_model::TempTableType::NONE
-                                && !system_schema,
-                        });
-                        if let Some(pi) = table.meta().read().get_partition_info() {
-                            for id in pi.read().definitions.map_visible(|definition| definition.id) {
-                                schemas.insert(id, Arc::clone(&schema));
+                        let system_schema = !skip_system_table_check()
+                            && tidb_filter::is_system_schema(&database_name);
+                        for entry in database.tables.values() {
+                            let TableEntry::Kv(table) = entry.as_ref() else {
+                                continue;
+                            };
+                            let schema = Arc::new(tidb_stats::PseudoStatsTable {
+                                info: table.meta(),
+                                partitioned: table.partition().is_some(),
+                                cacheable: table.temp_table_type()
+                                    == tidb_model::TempTableType::NONE
+                                    && !system_schema,
+                            });
+                            if let Some(pi) = table.meta().read().get_partition_info() {
+                                for id in
+                                    pi.read().definitions.map_visible(|definition| definition.id)
+                                {
+                                    schemas.insert(id, Arc::clone(&schema));
+                                }
                             }
+                            schemas.insert(table.table_id(), schema);
                         }
-                        schemas.insert(table.table_id(), schema);
                     }
+                    schemas
+                });
+                if let Some(pinned) = schemas.get(&table_id) {
+                    return Some(Arc::clone(pinned));
                 }
-                schemas
-            });
-        schemas.get(&table_id).cloned().or_else(|| {
-            let v2 = self.v2()?;
-            let id = v2.table_id_by_partition_id(table_id).unwrap_or(table_id);
-            let table = v2.table_by_id(id, None)?;
-            let item = v2.table_item_by_id(id)?;
-            let meta = table.info.read();
-            Some(Arc::new(tidb_stats::PseudoStatsTable {
-                info: table.info.clone(), partitioned: meta.get_partition_info().is_some(),
-                cacheable: meta.temp_table_type == tidb_model::TempTableType::NONE
-                    && (skip_system_table_check() || !tidb_filter::is_system_schema(item.db_name.lowercase())),
-            }))
-        })
+            }
+            let item = v2
+                .table_item_by_id(table_id)
+                .or_else(|| v2.table_item_by_partition_id(table_id));
+            if let Some(item) = item {
+                if let Some(table) = v2.table_by_id(item.table_id, None) {
+                    let meta = table.info.read();
+                    return Some(Arc::new(tidb_stats::PseudoStatsTable {
+                        info: table.info.clone(),
+                        partitioned: meta.get_partition_info().is_some(),
+                        cacheable: meta.temp_table_type == tidb_model::TempTableType::NONE
+                            && (skip_system_table_check()
+                                || !tidb_filter::is_system_schema(item.db_name.lowercase())),
+                    }));
+                }
+            }
+            return None;
+        }
+        if let Some((db_lower, _, TableEntry::Kv(table))) = self.v1_table_entry_by_id(table_id) {
+            let system_schema =
+                !skip_system_table_check() && tidb_filter::is_system_schema(db_lower);
+            return Some(Arc::new(tidb_stats::PseudoStatsTable {
+                info: table.meta(),
+                partitioned: table.partition().is_some(),
+                cacheable: table.temp_table_type() == tidb_model::TempTableType::NONE
+                    && !system_schema,
+            }));
+        }
+        // Fallback for v1 partition IDs or MDL-pinned tables present only in `self.schema`.
+        let schemas = self.statistics_schemas.get_or_init(|| {
+            let mut schemas = HashMap::new();
+            for database in self.schema.databases.values() {
+                let database_name = database.name().go_to_lower();
+                let system_schema =
+                    !skip_system_table_check() && tidb_filter::is_system_schema(&database_name);
+                for entry in database.tables.values() {
+                    let TableEntry::Kv(table) = entry.as_ref() else {
+                        continue;
+                    };
+                    let schema = Arc::new(tidb_stats::PseudoStatsTable {
+                        info: table.meta(),
+                        partitioned: table.partition().is_some(),
+                        cacheable: table.temp_table_type() == tidb_model::TempTableType::NONE
+                            && !system_schema,
+                    });
+                    if let Some(pi) = table.meta().read().get_partition_info() {
+                        for id in pi.read().definitions.map_visible(|definition| definition.id) {
+                            schemas.insert(id, Arc::clone(&schema));
+                        }
+                    }
+                    schemas.insert(table.table_id(), schema);
+                }
+            }
+            schemas
+        });
+        schemas.get(&table_id).cloned()
     }
 
 
