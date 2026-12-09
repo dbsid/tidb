@@ -60,6 +60,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -139,6 +140,49 @@ func clampNonNegativeDuration(d time.Duration) time.Duration {
 	return d
 }
 
+// durationMillis converts d to milliseconds, clamping negatives to 0 and
+// rounding positive sub-millisecond durations up to 1ms so callers do not
+// observe an accidental 0ms immediate timeout.
+func durationMillis(d time.Duration) uint64 {
+	d = clampNonNegativeDuration(d)
+	if d == 0 {
+		return 0
+	}
+	ms := d.Milliseconds()
+	if ms == 0 {
+		return 1
+	}
+	return uint64(ms)
+}
+
+// effectiveSyncWaitUS bounds the synchronous wait by ctx deadline and timeout.
+func effectiveSyncWaitUS(ctx context.Context, syncWaitUS int64, timeout time.Duration, now time.Time) (waitUS uint64, deadline time.Time, hasDeadline bool, expired bool) {
+	if timeout > 0 {
+		deadline = now.Add(timeout)
+		hasDeadline = true
+	}
+	if ctxDeadline, ok := ctx.Deadline(); ok {
+		if !hasDeadline || ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+			hasDeadline = true
+		}
+	}
+	if syncWaitUS <= 0 {
+		syncWaitUS = 0
+	}
+	if hasDeadline {
+		rem := deadline.Sub(now)
+		if rem <= 0 {
+			return 0, deadline, true, true
+		}
+		remUS := rem.Microseconds()
+		if remUS < syncWaitUS {
+			syncWaitUS = remUS
+		}
+	}
+	return uint64(syncWaitUS), deadline, hasDeadline, false
+}
+
 // Store is a handle to the in-process CSE TiKV. It implements tikv.LocalStore
 // and tikv.LocalHealthReporter.
 type Store struct {
@@ -148,6 +192,8 @@ type Store struct {
 	maxCalls atomic.Int64
 	syncWait atomic.Int64 // microseconds
 	stopped  atomic.Bool
+	stopOnce sync.Once
+	stopCh   chan struct{}
 }
 
 // Start launches the embedded CSE TiKV and waits up to readyTimeout for it to
@@ -173,13 +219,15 @@ func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 	if rc := C.tikv_embed_start(argv, C.int32_t(len(cArgs))); rc != codeOK {
 		return nil, errors.Errorf("start embedded TiKV: code %d", int(rc))
 	}
-	switch rc := C.tikv_embed_wait_ready(C.uint64_t(clampNonNegativeDuration(readyTimeout).Milliseconds())); rc {
+	switch rc := C.tikv_embed_wait_ready(C.uint64_t(durationMillis(readyTimeout))); rc {
 	case codeOK:
 	case codeTimeout:
+		_ = C.tikv_embed_stop(C.bool(false), C.uint64_t(5000))
 		return nil, errors.Errorf("embedded TiKV is not ready after %s", readyTimeout)
 	case codeExited:
 		return nil, errors.New("embedded TiKV exited before becoming ready")
 	default:
+		_ = C.tikv_embed_stop(C.bool(false), C.uint64_t(5000))
 		return nil, errors.Errorf("wait for embedded TiKV: code %d", int(rc))
 	}
 	addr := cfg.AdvertiseAddr
@@ -187,7 +235,7 @@ func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 		addr = cfg.Addr
 	}
 	C.tidbOneEmbedRegisterDone()
-	s := &Store{addr: addr, storeID: uint64(C.tikv_embed_store_id()), calls: pending}
+	s := &Store{addr: addr, storeID: uint64(C.tikv_embed_store_id()), calls: pending, stopCh: make(chan struct{})}
 	s.maxCalls.Store(DefaultMaxInFlight)
 	s.SetSyncWait(DefaultSyncWait)
 	return s, nil
@@ -232,10 +280,17 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
-	if maxInFlight := s.maxCalls.Load(); maxInFlight > 0 && s.calls.InFlight() >= maxInFlight {
+	if timeout < 0 {
+		return errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV")
+	}
+	waitUS, deadline, hasDeadline, expired := effectiveSyncWaitUS(ctx, s.syncWait.Load(), timeout, time.Now())
+	if expired {
+		return errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV")
+	}
+	token, ch, ok := s.calls.AddIfBelow(s.maxCalls.Load())
+	if !ok {
 		return tikv.ErrLocalStoreUnavailable
 	}
-	token, ch := s.calls.Add()
 	var reqPtr *C.uint8_t
 	if len(req) > 0 {
 		reqPtr = (*C.uint8_t)(unsafe.Pointer(&req[0]))
@@ -244,19 +299,18 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 		out    *C.uint8_t
 		outLen C.size_t
 	)
-	waitUS := max(s.syncWait.Load(), 0)
 	rc := C.tikv_embed_submit(reqPtr, C.size_t(len(req)), C.uint64_t(token), C.uint64_t(waitUS), &out, &outLen)
+	if out != nil {
+		defer C.tikv_embed_free(out, outLen)
+	}
 	switch rc {
 	case codePending:
 	case codeOK, codeError:
 		// Answered within the synchronous wait; no callback follows.
 		s.calls.NoCallback(token)
-		var data []byte
-		if out != nil {
-			// Copy into Go memory: kvproto decodes some byte fields
-			// (sharedbytes.SharedBytes) without copying.
-			data = C.GoBytes(unsafe.Pointer(out), C.int(outLen))
-			C.tikv_embed_free(out, outLen)
+		data, copyOK := copyCBytes(out, outLen)
+		if !copyOK {
+			return errors.New("embedded TiKV response exceeds maximum slice length")
 		}
 		if rc != codeOK {
 			return errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), data)
@@ -270,8 +324,13 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 		return errors.Errorf("embedded TiKV rejected the request (code %d)", int(rc))
 	}
 	var timer <-chan time.Time
-	if timeout > 0 {
-		t := time.NewTimer(timeout)
+	if hasDeadline {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			s.calls.Abandon(token)
+			return errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV")
+		}
+		t := time.NewTimer(rem)
 		defer t.Stop()
 		timer = t.C
 	}
@@ -289,6 +348,9 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 	case <-timer:
 		s.calls.Abandon(token)
 		return errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV")
+	case <-s.stopCh:
+		s.calls.Abandon(token)
+		return tikv.ErrLocalStoreUnavailable
 	}
 }
 
@@ -312,7 +374,11 @@ func (s *Store) HealthFeedback() (*kvrpcpb.HealthFeedback, time.Duration, error)
 	}
 	fb := &kvrpcpb.HealthFeedback{}
 	if out != nil && outLen > 0 {
-		if err := fb.Unmarshal(C.GoBytes(unsafe.Pointer(out), C.int(outLen))); err != nil {
+		data, ok := copyCBytes(out, outLen)
+		if !ok {
+			return nil, 0, errors.New("embedded TiKV health feedback exceeds maximum slice length")
+		}
+		if err := fb.Unmarshal(data); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -322,7 +388,10 @@ func (s *Store) HealthFeedback() (*kvrpcpb.HealthFeedback, time.Duration, error)
 // Stop shuts CSE TiKV down. Requests sent afterwards fall back to gRPC.
 func (s *Store) Stop(graceful bool, timeout time.Duration) error {
 	s.stopped.Store(true)
-	if rc := C.tikv_embed_stop(C.bool(graceful), C.uint64_t(clampNonNegativeDuration(timeout).Milliseconds())); rc != codeOK {
+	if s.stopCh != nil {
+		s.stopOnce.Do(func() { close(s.stopCh) })
+	}
+	if rc := C.tikv_embed_stop(C.bool(graceful), C.uint64_t(durationMillis(timeout))); rc != codeOK {
 		return errors.Errorf("stop embedded TiKV: code %d", int(rc))
 	}
 	return nil

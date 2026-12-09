@@ -23,6 +23,7 @@ package embedded
 import "C"
 
 import (
+	"math"
 	"unsafe"
 
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
@@ -30,6 +31,22 @@ import (
 
 // pending holds the local calls of the process; there is one embedded CSE TiKV.
 var pending = &calls.Pending{}
+
+// copyCBytes copies n bytes from a C/Rust buffer into Go-owned memory without
+// truncating size_t through C.int (32-bit signed). Returns ok=false if n
+// exceeds Go slice bounds.
+func copyCBytes(ptr *C.uint8_t, n C.size_t) ([]byte, bool) {
+	if ptr == nil || n == 0 {
+		return nil, true
+	}
+	if uint64(n) > uint64(math.MaxInt) {
+		return nil, false
+	}
+	src := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(n))
+	dst := make([]byte, len(src))
+	copy(dst, src)
+	return dst, true
+}
 
 // tidbOneEmbedDone is the borrowed-buffer completion callback of
 // tikv_embed_submit (installed via tikv_embed_set_done_v2). It runs on a TiKV
@@ -40,9 +57,10 @@ var pending = &calls.Pending{}
 func tidbOneEmbedDone(token C.uint64_t, code C.int32_t, resp *C.uint8_t, respLen C.size_t) {
 	ch := pending.Take(uint64(token))
 	if ch != nil {
-		var data []byte
-		if resp != nil && respLen > 0 {
-			data = C.GoBytes(unsafe.Pointer(resp), C.int(respLen))
+		data, ok := copyCBytes(resp, respLen)
+		if !ok {
+			ch <- calls.Result{Code: codeError, Data: []byte("embedded TiKV response exceeds maximum slice length")}
+			return
 		}
 		ch <- calls.Result{Code: int32(code), Data: data}
 	}
