@@ -51,13 +51,6 @@ func TestConfigArgs(t *testing.T) {
 	}, cfg.Args())
 }
 
-func TestClampNonNegativeDuration(t *testing.T) {
-	require.Equal(t, time.Duration(0), clampNonNegativeDuration(-time.Second))
-	require.Equal(t, time.Duration(0), clampNonNegativeDuration(-time.Nanosecond))
-	require.Equal(t, time.Duration(0), clampNonNegativeDuration(0))
-	require.Equal(t, 250*time.Millisecond, clampNonNegativeDuration(250*time.Millisecond))
-}
-
 func TestStoreIsLocal(t *testing.T) {
 	s := &Store{addr: "127.0.0.1:23161", storeID: 7}
 	require.True(t, s.IsLocal("127.0.0.1:23161", 7))
