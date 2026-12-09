@@ -3727,13 +3727,14 @@ var defaultSysVars = []*SysVar{
 	}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBPessimisticTransactionFairLocking, Value: BoolToOnOff(vardef.DefTiDBPessimisticTransactionFairLocking), Type: vardef.TypeBool,
 		Validation: func(_ *SessionVars, val string, _ string, _ vardef.ScopeFlag) (string, error) {
-			if kerneltype.IsNextGen() && TiDBOptOn(val) {
-				return vardef.Off, ErrNotSupportedInNextGen.FastGenByArgs(vardef.TiDBPessimisticTransactionFairLocking)
+			if TiDBOptOn(val) {
+				return vardef.Off, ErrNotSupportedInCSE.FastGenByArgs(vardef.TiDBPessimisticTransactionFairLocking)
 			}
 			return val, nil
 		},
-		SetSession: func(s *SessionVars, val string) error {
-			s.PessimisticTransactionFairLocking = TiDBOptOn(val)
+		SetSession: func(s *SessionVars, _ string) error {
+			// CSE rejects allow_lock_with_conflict; keep fair locking disabled even on migrated clusters.
+			s.PessimisticTransactionFairLocking = false
 			return nil
 		},
 	},
@@ -4172,8 +4173,8 @@ var defaultSysVars = []*SysVar{
 		}},
 	{Scope: vardef.ScopeSession, Name: vardef.TiDBDMLType, Value: vardef.DefTiDBDMLType, Type: vardef.TypeStr,
 		Validation: func(_ *SessionVars, val string, _ string, _ vardef.ScopeFlag) (string, error) {
-			if kerneltype.IsNextGen() && strings.EqualFold(val, "bulk") {
-				return vardef.DefTiDBDMLType, ErrNotSupportedInNextGen.FastGenByArgs(vardef.TiDBDMLType)
+			if strings.EqualFold(val, "bulk") {
+				return vardef.DefTiDBDMLType, ErrNotSupportedInCSE.FastGenByArgs("tidb_dml_type=bulk")
 			}
 			return val, nil
 		},

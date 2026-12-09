@@ -47,6 +47,26 @@ func (p *Pending) shard(token uint64) *shard { return &p.shards[token%shards] }
 // Add registers a call before it is submitted and returns its token and the
 // channel that receives its result.
 func (p *Pending) Add() (uint64, <-chan Result) {
+	token, ch, _ := p.AddIfBelow(0)
+	return token, ch
+}
+
+// AddIfBelow atomically reserves an in-flight slot if max <= 0 or InFlight() < max.
+// Returns (0, nil, false) when the cap is reached.
+func (p *Pending) AddIfBelow(maxInFlight int64) (uint64, <-chan Result, bool) {
+	if maxInFlight > 0 {
+		for {
+			cur := p.inFlight.Load()
+			if cur >= maxInFlight {
+				return 0, nil, false
+			}
+			if p.inFlight.CompareAndSwap(cur, cur+1) {
+				break
+			}
+		}
+	} else {
+		p.inFlight.Add(1)
+	}
 	token := p.next.Add(1)
 	ch := make(chan Result, 1)
 	s := p.shard(token)
@@ -56,8 +76,7 @@ func (p *Pending) Add() (uint64, <-chan Result) {
 	}
 	s.waiters[token] = ch
 	s.mu.Unlock()
-	p.inFlight.Add(1)
-	return token, ch
+	return token, ch, true
 }
 
 func (p *Pending) remove(token uint64) chan Result {
@@ -87,7 +106,15 @@ func (p *Pending) Abandon(token uint64) { p.remove(token) }
 // ends the call and returns the waiting channel, or nil if the caller gave
 // up; the callback then skips copying the response.
 func (p *Pending) Take(token uint64) chan<- Result {
-	p.inFlight.Add(-1)
+	for {
+		cur := p.inFlight.Load()
+		if cur <= 0 {
+			break
+		}
+		if p.inFlight.CompareAndSwap(cur, cur-1) {
+			break
+		}
+	}
 	if ch := p.remove(token); ch != nil {
 		return ch
 	}

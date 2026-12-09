@@ -102,6 +102,7 @@ go_test(
     name = "variable_test",
     timeout = "short",
     srcs = [
+        "cse_test.go",
         "embedding_vars_test.go",
         "main_test.go",
         "mock_globalaccessor_test.go",

@@ -538,7 +538,10 @@ func main() {
 	resourcemanager.InstanceResourceManager.Start()
 	startEmbeddedTiKV()
 	storage, dom, externalWorkloadManager, err := createStoreDDLOwnerMgrAndDomain(keyspaceName)
-	terror.MustNil(err)
+	if err != nil {
+		stopEmbeddedTiKV()
+		terror.MustNil(err)
+	}
 	repository.SetupRepository(dom)
 	if externalWorkloadManager != nil {
 		defer closeExternalWorkloadManager(storage, externalWorkloadManager)
@@ -567,7 +570,10 @@ func main() {
 		close(exited)
 	})
 	topsql.SetupTopProfiling(keyspace.GetKeyspaceNameBytesBySettings(), svr, dom)
-	terror.MustNil(svr.Run(dom))
+	if err := svr.Run(dom); err != nil {
+		stopEmbeddedTiKV()
+		terror.MustNil(err)
+	}
 	<-exited
 	if err := syncLog(); err != nil {
 		// Log sync failure means shutdown did not finish cleanly, so keep

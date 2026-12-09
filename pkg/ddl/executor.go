@@ -80,7 +80,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"github.com/pingcap/tidb/pkg/util/tracing"
-	"github.com/tikv/client-go/v2/oracle"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 )
@@ -1526,38 +1525,10 @@ func preSplitAndScatterTable(ctx sessionctx.Context, store kv.Storage, tbInfo *m
 }
 
 func (e *executor) FlashbackCluster(ctx sessionctx.Context, flashbackTS uint64) error {
-	logutil.DDLLogger().Info("get flashback cluster job", zap.Stringer("flashbackTS", oracle.GetTimeFromTS(flashbackTS)))
-	nowTS, err := ctx.GetStore().GetOracle().GetTimestamp(e.ctx, &oracle.Option{})
-	if err != nil {
-		return errors.Trace(err)
-	}
-	gap := time.Until(oracle.GetTimeFromTS(nowTS)).Abs()
-	if gap > 1*time.Second {
-		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("Gap between local time and PD TSO is %s, please check PD/system time", gap))
-	}
-	job := &model.Job{
-		Version:    model.GetJobVerInUse(),
-		Type:       model.ActionFlashbackCluster,
-		BinlogInfo: &model.HistoryInfo{},
-		// The value for global variables is meaningless, it will cover during flashback cluster.
-		CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
-		// FLASHBACK CLUSTER affects all schemas and tables.
-		InvolvingSchemaInfo: []model.InvolvingSchemaInfo{{
-			Database: model.InvolvingAll,
-			Table:    model.InvolvingAll,
-		}},
-		SQLMode: ctx.GetSessionVars().SQLMode,
-	}
-
-	args := &model.FlashbackClusterArgs{
-		FlashbackTS:       flashbackTS,
-		PDScheduleValue:   map[string]any{},
-		EnableGC:          true,
-		EnableAutoAnalyze: true,
-		EnableTTLJob:      true,
-	}
-	err = e.doDDLJob2(ctx, job, args)
-	return errors.Trace(err)
+	// CSE does not implement PrepareFlashbackToVersion / FlashbackToVersion; fail fast
+	// instead of leaving a flashback cluster DDL job stuck in delete-only state.
+	_ = flashbackTS
+	return dbterror.ErrNotSupportedYet.GenWithStackByArgs("FLASHBACK CLUSTER on CSE")
 }
 
 func (e *executor) RecoverTable(ctx sessionctx.Context, recoverTableInfo *model.RecoverTableInfo) (err error) {
