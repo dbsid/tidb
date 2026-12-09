@@ -61,6 +61,16 @@ func (s *tikvSnapshot) Get(ctx context.Context, k kv.Key, options ...kv.GetOptio
 	return data, extractKeyErr(err)
 }
 
+// GetInto gets the value for key k from snapshot, copying into dst when safe.
+func (s *tikvSnapshot) GetInto(ctx context.Context, k kv.Key, dst []byte, options ...kv.GetOption) (kv.ValueEntry, error) {
+	if s.interceptor != nil {
+		return s.interceptor.OnGet(ctx, NewSnapshot(s.KVSnapshot), k, options...)
+	}
+
+	data, err := s.KVSnapshot.GetInto(ctx, k, dst, options...)
+	return data, extractKeyErr(err)
+}
+
 // Iter return a list of key-value pair after `k`.
 func (s *tikvSnapshot) Iter(k kv.Key, upperBound kv.Key) (kv.Iterator, error) {
 	if s.interceptor != nil {

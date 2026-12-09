@@ -777,6 +777,20 @@ type SessionVarsProvider interface {
 // SessionVars should implement `SessionVarsProvider`
 var _ SessionVarsProvider = &SessionVars{}
 
+// LastPointGetSpec caches the raw row value and commit_ts of the single most
+// recent autocommit record PointGet on this session. It is only consulted as a
+// speculative read candidate by a single-table autocommit UPDATE that verifies
+// ExpectedPrevCommitTS atomically under TiKV's key latch during 1PC Prewrite.
+type LastPointGetSpec struct {
+	Valid       bool
+	TblID       int64
+	TblUpdateTS uint64
+	TblRevision uint64
+	CommitTS    uint64
+	KeyBuf      []byte
+	ValBuf      []byte
+}
+
 // SessionVars is to handle user-defined or global variables in the current session.
 type SessionVars struct {
 	Concurrency
@@ -1148,6 +1162,10 @@ type SessionVars struct {
 	// Per-connection time zones. Each client that connects has its own time zone setting, given by the session time_zone variable.
 	// See https://dev.mysql.com/doc/refman/5.7/en/time-zone-support.html
 	TimeZone *time.Location
+
+	// Speculative last-read record buffer for single-table autocommit UPDATEs
+	// that atomically verify ExpectedPrevCommitTS under TiKV's key latch in 1PC Prewrite.
+	LastPointGetSpec LastPointGetSpec
 
 	SQLMode mysql.SQLMode
 
@@ -2820,6 +2838,7 @@ func (s *SessionVars) SetInTxn(val bool) {
 	s.SetStatusFlag(mysql.ServerStatusInTrans, val)
 	if val {
 		s.TxnCtx.IsExplicit = val
+		s.LastPointGetSpec.Valid = false
 	}
 }
 

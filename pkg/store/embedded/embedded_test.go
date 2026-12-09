@@ -68,7 +68,7 @@ func TestStoreIsLocal(t *testing.T) {
 }
 
 func TestABIVersionMatchesStaticLib(t *testing.T) {
-	require.Equal(t, uint32(abiVersion), compiledABIVersion())
+	require.Equal(t, uint32(expectedABIVersion), compiledABIVersion())
 }
 
 func TestDurationMillisSubMsClamping(t *testing.T) {

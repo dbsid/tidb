@@ -475,6 +475,7 @@ func (a *ExecStmt) PointGet(ctx context.Context) (*recordSet, error) {
 			// CachedPlan type is already checked in last step
 			pointGetPlan := a.Plan.(*physicalop.PointGetPlan)
 			exec.Recreated(pointGetPlan, a.Ctx)
+			exec.allowSpecReadCache = true
 			a.PsStmt.PointGet.Executor = exec
 			executor = exec
 			// If reuses the executor, the executor build phase is skipped, and the txn will not be activated that
@@ -492,6 +493,9 @@ func (a *ExecStmt) PointGet(ctx context.Context) (*recordSet, error) {
 			return nil, b.err
 		}
 		pointExecutor, ok := executor.(*PointGetExecutor)
+		if ok {
+			pointExecutor.allowSpecReadCache = true
+		}
 
 		// Don't cache the executor for non point-get (table dual) or partitioned tables
 		if ok && useMaxTS && pointExecutor.partitionDefIdx == nil {
@@ -1623,6 +1627,9 @@ func (a *ExecStmt) buildExecutor(ctx context.Context) (exec.Executor, error) {
 			sctx.GetSessionVars().StmtCtx.Priority = kv.PriorityLow
 		}
 		e = executorExec.stmtExec
+	}
+	if pg, ok := e.(*PointGetExecutor); ok {
+		pg.allowSpecReadCache = true
 	}
 	a.isSelectForUpdate = b.hasLock && (!stmtCtx.InDeleteStmt && !stmtCtx.InUpdateStmt && !stmtCtx.InInsertStmt)
 	return e, nil

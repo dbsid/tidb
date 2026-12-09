@@ -261,6 +261,9 @@ func (txn *tikvTxn) SetOption(opt int, val any) {
 		txn.SetEnableAsyncCommit(val.(bool))
 	case kv.Enable1PC:
 		txn.SetEnable1PC(val.(bool))
+	case kv.ExpectedPrevCommitTS:
+		opt := val.(kv.ExpectedPrevCommitTSOpt)
+		txn.SetExpectedPrevCommitTS(opt.Key, opt.CommitTS)
 	case kv.GuaranteeLinearizability:
 		txn.SetCausalConsistency(!val.(bool))
 	case kv.TxnScope:

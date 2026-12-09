@@ -118,7 +118,15 @@ const (
 	BackgroundGoroutineLifecycleHooks
 	// PrewriteEncounterLockPolicy is the policy to handle lock conflict during prewrite
 	PrewriteEncounterLockPolicy
+	// ExpectedPrevCommitTS enforces speculative-read commit_ts validation on local 1PC prewrite.
+	ExpectedPrevCommitTS
 )
+
+// ExpectedPrevCommitTSOpt is the argument type for ExpectedPrevCommitTS.
+type ExpectedPrevCommitTSOpt struct {
+	Key      []byte
+	CommitTS uint64
+}
 
 // TxnSizeLimits is the argument type for `SizeLimits` option
 type TxnSizeLimits struct {

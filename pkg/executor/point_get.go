@@ -15,6 +15,7 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -45,6 +46,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
+	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
 )
@@ -85,6 +87,29 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 		readReplicaScope:   b.readReplicaScope,
 		isStaleness:        b.isStaleness,
 		partitionNames:     p.PartitionNames,
+	}
+
+	if b.deferUpdateSpecPointGet {
+		e.speculativeMaxTS = true
+		e.snapshot = b.sctx.GetStore().GetSnapshot(kv.MaxVersion)
+		sv := b.sctx.GetSessionVars()
+		if sv.InRestrictedSQL {
+			e.snapshot.SetOption(kv.RequestSourceInternal, true)
+		}
+		if sv.RequestSourceType != "" {
+			e.snapshot.SetOption(kv.RequestSourceType, sv.RequestSourceType)
+		}
+		if sv.StmtCtx.Priority != mysql.NoPriority {
+			e.snapshot.SetOption(kv.Priority, mysqlPriorityToKV(sv.StmtCtx.Priority))
+		}
+		if sv.StmtCtx.NotFillCache {
+			e.snapshot.SetOption(kv.NotFillCache, true)
+		}
+		InitSnapshotWithSessCtx(e.snapshot, b.sctx, &b.readReplicaScope)
+		e.SetInitCap(1)
+		e.SetMaxChunkSize(1)
+		e.Init(p)
+		return e
 	}
 
 	e.snapshot, err = b.getSnapshot()
@@ -146,6 +171,14 @@ type PointGetExecutor struct {
 	virtualColumnRetFieldTypes []*types.FieldType
 
 	stats *runtimeStatsWithSnapshot
+
+	// Speculative MaxTS read state used when overlapping autocommit UPDATE's
+	// PointGet with the in-flight PD TSO RPC, and flag enabling standalone
+	// root PointGet caching into sessVars.LastPointGetSpec.
+	speculativeMaxTS   bool
+	allowSpecReadCache bool
+	specKey            kv.Key
+	specCommitTS       uint64
 }
 
 // GetPhysID returns the physical id used, either the table's id or a partition's ID
@@ -191,6 +224,17 @@ func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.
 
 	e.Init(p)
 	InitSnapshotWithSessCtx(e.snapshot, ctx, nil)
+}
+
+func mysqlPriorityToKV(p mysql.PriorityEnum) int {
+	switch p {
+	case mysql.LowPriority:
+		return kv.PriorityLow
+	case mysql.HighPriority:
+		return kv.PriorityHigh
+	default:
+		return kv.PriorityNormal
+	}
 }
 
 // Init set fields needed for PointGetExecutor reuse, this does NOT change baseExecutor field
@@ -694,9 +738,57 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 		// fallthrough to snapshot get.
 	}
 
+	sessVars := e.Ctx().GetSessionVars()
+	canReuseValBuf := !e.lock &&
+		e.tblInfo.TableCacheStatusType != model.TableCacheStatusEnable &&
+		(e.idxInfo == nil || isCommonHandleRead(e.tblInfo, e.idxInfo))
+
+	if e.speculativeMaxTS {
+		spec := &sessVars.LastPointGetSpec
+		if spec.Valid {
+			spec.Valid = false
+			if canReuseValBuf &&
+				e.tblInfo.TempTableType == model.TempTableNone &&
+				!sessVars.StmtCtx.InExplainAnalyzeStmt &&
+				spec.CommitTS > 0 &&
+				spec.TblID == e.tblInfo.ID &&
+				spec.TblUpdateTS == e.tblInfo.UpdateTS &&
+				spec.TblRevision == e.tblInfo.Revision &&
+				bytes.Equal(spec.KeyBuf, key) {
+				e.specKey = bytes.Clone(key)
+				e.specCommitTS = spec.CommitTS
+				return spec.ValBuf, nil
+			}
+		}
+		getCtx := ctx
+		var cancel context.CancelFunc
+		if maxExecutionTime := sessVars.GetMaxExecutionTime(); maxExecutionTime > 0 {
+			getCtx, cancel = context.WithTimeout(ctx, time.Duration(maxExecutionTime)*time.Millisecond)
+			defer cancel()
+		}
+		entry, specErr := e.snapshot.Get(getCtx, key, kv.WithReturnCommitTS())
+		if specErr == nil && len(entry.Value) > 0 && entry.CommitTS > 0 {
+			e.specKey = bytes.Clone(key)
+			e.specCommitTS = entry.CommitTS
+			return entry.Value, nil
+		}
+		if specErr != nil && getCtx.Err() != nil {
+			return nil, specErr
+		}
+		if fbErr := e.fallbackToRealTxnSnapshot(); fbErr != nil {
+			return nil, fbErr
+		}
+		e.done = true
+		return e.get(ctx, key)
+	}
+
+	if e.allowSpecReadCache {
+		sessVars.LastPointGetSpec.Valid = false
+	}
+
 	lock := e.tblInfo.Lock
 	if lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) {
-		if e.Ctx().GetSessionVars().EnablePointGetCache {
+		if sessVars.EnablePointGetCache {
 			cacheDB := e.Ctx().GetStore().GetMemCache()
 			val, err = cacheDB.UnionGet(ctx, e.tblInfo.ID, e.snapshot, key)
 			if err != nil {
@@ -705,15 +797,80 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 			return val, nil
 		}
 	}
+	canCacheSpecRead := e.allowSpecReadCache &&
+		canReuseValBuf &&
+		tikv.HasDefaultLocalStore() &&
+		!sessVars.InTxn() &&
+		sessVars.IsAutocommit() &&
+		!e.isStaleness &&
+		sessVars.SnapshotTS == 0 &&
+		e.tblInfo.TempTableType == model.TempTableNone &&
+		!sessVars.StmtCtx.InExplainAnalyzeStmt &&
+		(e.txn == nil || !e.txn.Valid())
+	const (
+		maxSpecKeyLen = 256
+		maxSpecValLen = 4096
+	)
+	recordSpecRead := func(entry kv.ValueEntry) {
+		if canCacheSpecRead && entry.CommitTS > 0 &&
+			len(key) > 0 && len(key) <= maxSpecKeyLen &&
+			len(entry.Value) > 0 && len(entry.Value) <= maxSpecValLen {
+			spec := &sessVars.LastPointGetSpec
+			spec.TblID = e.tblInfo.ID
+			spec.TblUpdateTS = e.tblInfo.UpdateTS
+			spec.TblRevision = e.tblInfo.Revision
+			spec.CommitTS = entry.CommitTS
+			spec.KeyBuf = append(spec.KeyBuf[:0], key...)
+			spec.ValBuf = append(spec.ValBuf[:0], entry.Value...)
+			spec.Valid = true
+		}
+	}
 	// if not read lock or table was unlock then snapshot get
-	maxExecutionTime := e.Ctx().GetSessionVars().GetMaxExecutionTime()
+	maxExecutionTime := sessVars.GetMaxExecutionTime()
 	if maxExecutionTime > 0 {
 		// if the query has max execution time set, we need to set the context deadline for the get request
 		ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Duration(maxExecutionTime)*time.Millisecond)
 		defer cancel()
+		if canCacheSpecRead {
+			entry, gErr := e.snapshot.Get(ctxWithTimeout, key, kv.WithReturnCommitTS())
+			if gErr == nil {
+				recordSpecRead(entry)
+			}
+			return entry.Value, gErr
+		}
 		return kv.GetValue(ctxWithTimeout, e.snapshot, key)
 	}
+	if canCacheSpecRead {
+		entry, gErr := e.snapshot.Get(ctx, key, kv.WithReturnCommitTS())
+		if gErr == nil {
+			recordSpecRead(entry)
+		}
+		return entry.Value, gErr
+	}
 	return kv.GetValue(ctx, e.snapshot, key)
+}
+
+func (e *PointGetExecutor) fallbackToRealTxnSnapshot() error {
+	txn, err := e.Ctx().Txn(true)
+	if err != nil {
+		return err
+	}
+	e.resetToTxnSnapshot(txn)
+	return nil
+}
+
+func (e *PointGetExecutor) resetToTxnSnapshot(txn kv.Transaction) {
+	e.speculativeMaxTS = false
+	e.specKey = nil
+	e.specCommitTS = 0
+	e.txn = txn
+	e.done = false
+	e.snapshot = txn.GetSnapshot()
+	InitSnapshotWithSessCtx(e.snapshot, e.Ctx(), &e.readReplicaScope)
+	if e.stats != nil {
+		e.snapshot.SetOption(kv.CollectRuntimeStats, e.stats.SnapshotRuntimeStats)
+	}
+	setOptionForTopSQL(e.Ctx().GetSessionVars().StmtCtx, e.snapshot)
 }
 
 func (e *PointGetExecutor) verifyTxnScope() error {
