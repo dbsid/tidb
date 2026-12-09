@@ -517,6 +517,19 @@ type injectTraceClient struct {
 	tikv.Client
 }
 
+// DirectLocalStore delegates to the wrapped client when it exposes an
+// in-process LocalStore so direct zero-protobuf local Get and 1PC Prewrite
+// fast paths resolve through TiDB's driver wrapper.
+func (c *injectTraceClient) DirectLocalStore() tikv.LocalStore {
+	if c == nil {
+		return nil
+	}
+	if provider, ok := c.Client.(interface{ DirectLocalStore() tikv.LocalStore }); ok {
+		return provider.DirectLocalStore()
+	}
+	return nil
+}
+
 // SendRequest sends Request.
 func (c *injectTraceClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
 	if info := tracing.TraceInfoFromContext(ctx); info != nil {
