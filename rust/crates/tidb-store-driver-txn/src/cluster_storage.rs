@@ -307,6 +307,15 @@ pub fn select_staged_value(buffer: &tikv_client::transaction::unionstore::MemDb,
 
 /// SQL access to the client's MemDB. SQL retains only duplicate-key text and
 /// statement deltas; values, flags, checkpoints and rollback belong to MemDB.
+#[derive(Default)]
+struct MutationBufferInner {
+    state: RwLock<Arc<BufferState>>,
+    /// False while `state.memdb.is_untouched()` (no local writes, no bound
+    /// native transaction, no pending footprint hook), allowing read-only
+    /// statements to bypass `RwLock::read` + `Arc<BufferState>` clone/drop.
+    touched: AtomicBool,
+}
+
 #[derive(Clone, Default)]
 pub struct MutationBuffer {
     /// The binding (Go `LazyTxn`'s transaction, whose MemDB the writes go
@@ -314,7 +323,7 @@ pub struct MutationBuffer {
     /// binds or its transaction ends, avoiding process-wide `arc_swap` debt
     /// scans across concurrent connections while keeping staged writes on the
     /// MemDB's own lock alone.
-    state: Arc<RwLock<Arc<BufferState>>>,
+    inner: Arc<MutationBufferInner>,
     /// Go `tikvTxn.idxNameCache`.
     idx_name_cache: TableInfoCache,
     /// Go `LazyTxn.inStmtBufCleanup`: the statement-buffer owner sets this
@@ -499,8 +508,21 @@ impl MutationBuffer {
     /// only the buffer flags client-go's exclusive lock sets, so COMMIT
     /// prewrites each key as an `Op_Lock` mutation that conflicts with a
     /// write a peer committed after the transaction started.
+    #[inline]
+    pub(crate) fn is_touched(&self) -> bool {
+        self.inner.touched.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn mark_touched(&self) {
+        if !self.inner.touched.load(Ordering::Relaxed) {
+            self.inner.touched.store(true, Ordering::Release);
+        }
+    }
+
     pub fn lock_keys_optimistically(&self, keys: &[Vec<u8>]) {
         use tikv_client::kv::FlagsOp;
+        self.mark_touched();
         self.state().memdb.write(|buffer| {
             for key in keys {
                 buffer.update_flags(
@@ -552,10 +574,16 @@ impl MutationBuffer {
     /// session that serves another owner's transaction (Go's DDL step
     /// session, whose `Txn()` is the step's) binds its own buffer to it.
     pub fn native_binding(&self) -> Option<(u64, NativeMemDb)> {
+        if !self.is_touched() {
+            return None;
+        }
         self.state().memdb.bound.clone()
     }
     /// The start timestamp of the bound native transaction, if any.
     pub fn native_owner(&self) -> Option<u64> {
+        if !self.is_touched() {
+            return None;
+        }
         self.state().memdb.bound.as_ref().map(|(id, _)| *id)
     }
     #[must_use]
@@ -565,6 +593,7 @@ impl MutationBuffer {
     }
     /// Stages a nonempty SQL value.
     pub fn set(&self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
+        self.mark_touched();
         self.state().stage(key, Some(value))
     }
 
@@ -575,20 +604,40 @@ impl MutationBuffer {
     where
         I: IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_kv::AssertionOp)>,
     {
+        self.mark_touched();
         self.state().stage_batch(writes)
     }
 
     /// Stages a delete as a tombstone, so the read path stops seeing the
     /// snapshot's value for the key.
     pub fn delete(&self, key: Key) -> Result<(), StorageError> {
+        self.mark_touched();
         self.state().stage(key, None)
     }
     /// Returns the staged value or tombstone; a missing entry requires a snapshot read.
+    #[inline]
     pub fn get(&self, key: &Key) -> Option<Option<Vec<u8>>> {
+        if !self.is_touched() {
+            return None;
+        }
         self.state().get(key)
+    }
+    /// Reads a staged value or tombstone in place without acquiring `RwLock`
+    /// or cloning `Arc<BufferState>` when the buffer is untouched.
+    #[inline]
+    pub(crate) fn with_value<T>(
+        &self,
+        key: &[u8],
+        consume: impl FnMut(Option<&[u8]>) -> T,
+    ) -> Option<T> {
+        if !self.is_touched() {
+            return None;
+        }
+        self.state().with_value(key, consume)
     }
     /// Go `MemBuffer.UpdateFlags`: flags for `key` with no write.
     pub fn update_flags(&self, key: &Key, flags: &[tikv_client::kv::FlagsOp]) {
+        self.mark_touched();
         self.state().memdb.update_flags(key.as_bytes(), flags);
     }
     /// Go `MemBuffer.SetWithFlags` / `DeleteWithFlags` (a `None` value is
@@ -600,6 +649,7 @@ impl MutationBuffer {
         flags: &[tikv_client::kv::FlagsOp],
         assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
+        self.mark_touched();
         self.state().set_with_flags(key, value, flags, assertion)
     }
     /// Go `tikvTxn.CacheTableInfo`: a table whose keys this transaction
@@ -668,6 +718,9 @@ impl MutationBuffer {
     }
     /// Whether the native buffer has values in the encoded-key range.
     pub fn has_keys_in_range(&self, start: &Key, end: &Key) -> bool {
+        if !self.is_touched() {
+            return false;
+        }
         self.state()
             .memdb
             .try_read(|b| b.iter(Some(start.as_bytes()), Some(end.as_bytes())).valid())
@@ -676,6 +729,7 @@ impl MutationBuffer {
     /// Go `MemBuffer.Staging()` for one table write (`AddRecord` /
     /// `UpdateRecord`), nested inside the statement's checkpoint.
     pub fn staging(&self) -> usize {
+        self.mark_touched();
         self.state().memdb.staging()
     }
 
@@ -709,6 +763,7 @@ impl MutationBuffer {
 
     /// Starts a native staging scope and records the SQL delta position.
     pub fn checkpoint(&self) -> BufferCheckpoint {
+        self.mark_touched();
         let state = self.state();
         // Go `LazyTxn.initStmtBuf`: no statement staging on a pipelined
         // transaction.
@@ -723,6 +778,9 @@ impl MutationBuffer {
     /// Go `LazyTxn.IsPipelined`: the buffer is bound to a pipelined
     /// transaction's MemDB.
     pub fn is_pipelined(&self) -> bool {
+        if !self.is_touched() {
+            return false;
+        }
         self.state().memdb.read(|buffer| buffer.is_managed_pipelined())
     }
 
@@ -733,6 +791,9 @@ impl MutationBuffer {
     ///
     /// The flush's failure (a key error the flush met is the statement's).
     pub fn may_flush(&self) -> Result<(), StorageError> {
+        if !self.is_touched() {
+            return Ok(());
+        }
         let state = self.state();
         if !state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
             return Ok(());
@@ -806,6 +867,16 @@ impl MutationBuffer {
             state.memdb.release(handle);
         }
     }
+
+    /// Detaches the buffer if its bound native transaction has already
+    /// finished, without opening or releasing a staging checkpoint.
+    pub fn detach_if_finished(&self) {
+        if !self.is_touched() {
+            return;
+        }
+        let state = self.state();
+        let _ = self.detach_finished(&state);
+    }
     /// The buffered entries of the `[start, end)` ranges as they stand now,
     /// for a `UnionScanExec` (see [`MemBufferSnapshot`]).
     pub fn snapshot_of(&self, ranges: &[(Key, Key)]) -> MemBufferSnapshot {
@@ -845,6 +916,9 @@ impl MutationBuffer {
     /// Reading metrics must not clone or scan staged values.
     #[must_use]
     pub fn write_details(&self) -> (usize, usize) {
+        if !self.is_touched() {
+            return (0, 0);
+        }
         self.state()
             .memdb
             .read(|buffer| (buffer.size(), buffer.len()))
@@ -867,23 +941,36 @@ impl MutationBuffer {
     }
     /// Number of native entries, including flags-only keys.
     pub fn len(&self) -> usize {
+        if !self.is_touched() {
+            return 0;
+        }
         self.state().memdb.len()
     }
     /// Whether the authoritative native buffer is empty.
     pub fn is_empty(&self) -> bool {
+        if !self.is_touched() {
+            return true;
+        }
         self.state().memdb.is_empty()
     }
     /// Current native key/value byte count.
     pub fn staged_bytes(&self) -> usize {
+        if !self.is_touched() {
+            return 0;
+        }
         self.state().memdb.size()
     }
     /// Native MemDB memory retained by values, flags and staging history.
     pub fn memory_footprint(&self) -> u64 {
+        if !self.is_touched() {
+            return 0;
+        }
         self.state().memdb.memory_footprint()
     }
     /// Go `txn.SetMemoryFootprintChangeHook`: `hook` hears the
     /// authoritative MemDB's footprint each time it changes.
     pub fn set_memory_footprint_change_hook(&self, hook: Arc<dyn Fn(u64) + Send + Sync>) {
+        self.mark_touched();
         let state = self.state();
         state
             .memdb
@@ -900,6 +987,9 @@ impl MutationBuffer {
     }
     /// Go `txn.MemHookSet`.
     pub fn memory_hook_is_set(&self) -> bool {
+        if !self.is_touched() {
+            return false;
+        }
         self.state().memdb.read(|buffer| buffer.memory_hook_is_set())
     }
     /// Clears the completed transaction buffer and SQL metadata.
@@ -910,7 +1000,7 @@ impl MutationBuffer {
     /// native owner (only this boundary may detach it, as the cleanup also
     /// runs after that owner is consumed), and the local one is replaced.
     pub fn reset(&self) {
-        if !self.state().memdb.is_untouched() {
+        if self.is_touched() {
             self.store_state(Arc::default());
         }
         self.idx_name_cache.clear();
@@ -950,15 +1040,21 @@ impl MutationBuffer {
     /// Go `MemBuffer.GetFlags`: the flags staged with `key`, if any.
     #[must_use]
     pub fn get_flags(&self, key: &[u8]) -> Option<tikv_client::kv::KeyFlags> {
+        if !self.is_touched() {
+            return None;
+        }
         self.state().memdb.read(|db| db.get_flags_readonly(key).ok())
     }
 
     fn state(&self) -> Arc<BufferState> {
-        Arc::clone(&self.state.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.inner.state.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn store_state(&self, next: Arc<BufferState>) {
-        *self.state.write().unwrap_or_else(PoisonError::into_inner) = next;
+        let touched = !next.memdb.is_untouched();
+        let mut guard = self.inner.state.write().unwrap_or_else(PoisonError::into_inner);
+        *guard = next;
+        self.inner.touched.store(touched, Ordering::Release);
     }
 
     /// Drops the binding to a native transaction that has already finished
@@ -1714,7 +1810,7 @@ impl TableStorage for ClusterTableStorage {
     ) -> Result<(), StorageError> {
         self.check_usable()?;
         tidb_kv::storage::note_storage_op(|ops| ops.gets += 1);
-        let staged = self.shared.buffer.state().with_value(&key, |value| {
+        let staged = self.shared.buffer.with_value(&key, |value| {
             let value = value.ok_or(StorageError::NotFound)?;
             consume(Cow::Borrowed(value));
             Ok(())
@@ -1749,6 +1845,14 @@ impl TableStorage for ClusterTableStorage {
             return Ok(HashMap::new());
         }
         tidb_kv::storage::note_storage_op(|ops| ops.gets += 1);
+        if !self.shared.buffer.is_touched() {
+            let snapshot_values = self.shared.snapshot.batch_get(keys)?;
+            let mut values = HashMap::with_capacity(snapshot_values.len());
+            for (key, value) in snapshot_values {
+                values.insert(Key::from_bytes(key), value);
+            }
+            return Ok(values);
+        }
         let mut values = HashMap::with_capacity(keys.len());
         let mut missing = Vec::with_capacity(keys.len());
         for key in keys {

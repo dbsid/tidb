@@ -37,6 +37,7 @@ impl Session {
     /// Go `authenticateWithPlugin`: retain authorization callbacks only after a successful login.
     pub fn set_auth_plugin(&mut self, name: &str) {
         self.vars.auth_plugin = name.to_owned();
+        self.invalidate_session_hooks();
         self.auth_plugin_verification = tidb_extension::get_extensions()
             .expect("extensions setup before authentication")
             .and_then(|es| es.get_auth_plugins().remove(name))
@@ -119,6 +120,23 @@ impl Session {
     /// method's: Go words it per statement (`ANALYZE` reports
     /// `ErrTableaccessDenied` naming INSERT or SELECT), and only the caller
     /// knows which privilege it was asking about.
+    #[inline]
+    fn fast_global_privilege_allows(&self, database: &str, mask: u64) -> bool {
+        if !self.extension_access_check_funcs.is_empty()
+            || self.auth_plugin_verification.is_some()
+            || tidb_sem_compat::is_enabled()
+        {
+            return false;
+        }
+        if tidb_hack::GoCaseCompare::go_lower_eq(database, "information_schema")
+            || tidb_hack::GoCaseCompare::go_lower_eq(database, "performance_schema")
+            || tidb_hack::GoCaseCompare::go_lower_eq(database, "metrics_schema")
+        {
+            return false;
+        }
+        self.with_cached_session_hooks(|hooks| hooks.global_priv_mask & mask != 0)
+    }
+
     #[must_use]
     pub fn has_scoped_privilege(
         &self,
@@ -129,6 +147,9 @@ impl Session {
         let Some((registry, user, host)) = self.privilege_context() else {
             return true;
         };
+        if self.fast_global_privilege_allows(database, global_priv.bit()) {
+            return true;
+        }
         scoped_privilege(
             registry,
             user,
@@ -183,6 +204,10 @@ impl Session {
     /// for the statement context.
     #[must_use]
     pub(crate) fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
+        self.with_cached_session_hooks(|hooks| hooks.schema_read_only_write.clone())
+    }
+
+    pub(crate) fn build_schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
         let bypass = self.schema_read_only_bypass.clone();
         let account = match (self.current_identity(), self.privileges.as_ref()) {
             (Some((user, host)), Some(registry)) => Some((
@@ -218,6 +243,10 @@ impl Session {
     /// unrestricted session.
     #[must_use]
     pub(crate) fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {
+        self.with_cached_session_hooks(|hooks| hooks.dynamic_privilege.clone())
+    }
+
+    pub(crate) fn build_dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {
         let (registry, user, host) = self.privilege_context()?;
         let registry = registry.clone();
         let (user, host) = (user.to_owned(), host.to_owned());
@@ -240,6 +269,10 @@ impl Session {
     /// planner: whether this session's account, with its active roles, holds
     /// a privilege. `None` is a session that enforces no privileges.
     pub(crate) fn session_privilege_check(&self) -> Option<tidb_sessionctx::SessionPrivilegeCheck> {
+        self.with_cached_session_hooks(|hooks| hooks.session_privilege.clone())
+    }
+
+    pub(crate) fn build_session_privilege_check(&self) -> Option<tidb_sessionctx::SessionPrivilegeCheck> {
         let (registry, user, host) = self.privilege_context()?;
         let registry = registry.clone();
         let (user, host) = (user.to_owned(), host.to_owned());
@@ -293,6 +326,9 @@ impl Session {
         let Some((registry, user, host)) = self.privilege_context() else {
             return true;
         };
+        if self.fast_global_privilege_allows(database, mask) {
+            return true;
+        }
         scoped_privilege(
             registry,
             user,
@@ -919,6 +955,12 @@ impl Session {
     pub(crate) fn request_verification_with_user(
         &self,
     ) -> Option<tidb_sessionctx::ViewDefinerPrivilegeCheck> {
+        self.with_cached_session_hooks(|hooks| hooks.view_definer_privilege.clone())
+    }
+
+    pub(crate) fn build_request_verification_with_user(
+        &self,
+    ) -> Option<tidb_sessionctx::ViewDefinerPrivilegeCheck> {
         let (registry, _, _) = self.privilege_context()?;
         let registry = registry.clone();
         Some(Arc::new(
@@ -1317,6 +1359,7 @@ impl Session {
     /// NULL, which is what Go does for a session without one.
     pub fn set_user(&mut self, current_user: String, login_user: String) {
         self.vars.current_user = Some(current_user);
+        self.invalidate_session_hooks();
         self.vars.login_user = Some(login_user);
     }
 
@@ -1423,6 +1466,7 @@ impl Session {
     pub fn attach_privileges(&mut self, registry: tidb_privilege::PrivilegeRegistry) {
         // Go `CreateSession`: `privileges.NewUserPrivileges(handle,
         // extension.GetExtensions())` keeps the extensions' access checks.
+        self.invalidate_session_hooks();
         self.extension_access_check_funcs = tidb_extension::get_extensions()
             .expect("the extensions are set up before a session binds its privilege manager")
             .map(|extensions| extensions.get_access_check_funcs())
@@ -1474,6 +1518,7 @@ impl Session {
             }
         }
         self.privileges = Some(registry);
+        self.invalidate_session_hooks();
     }
 
     /// Carries the login's process-wide skip-grant-table admission into this
@@ -1482,6 +1527,7 @@ impl Session {
     pub fn enable_privilege_bypass(&mut self) {
         self.privilege_bypassed = true;
         Arc::make_mut(&mut self.vars.active_roles).clear();
+        self.invalidate_session_hooks();
     }
 
     /// Go `session.SetTLSState`: the connection's negotiated TLS state,
@@ -1521,7 +1567,9 @@ impl Session {
         &mut self,
         registry: tidb_privilege::PrivilegeRegistry,
     ) -> Option<tidb_privilege::PrivilegeRegistry> {
-        self.privileges.replace(registry)
+        let prev = self.privileges.replace(registry);
+        self.invalidate_session_hooks();
+        prev
     }
 
     /// Joins this session to the server's shared GLOBAL-scope sysvar table
@@ -1839,25 +1887,16 @@ impl Session {
     /// schema's read-only databases (`GetLatestISWithoutSessExt`) and the
     /// replica-writer bypass, for the statement context.
     pub(crate) fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
-        // The flags are read when the statement context is built: evaluation
-        // runs under the session's catalog lock.
-        let read_only: std::collections::BTreeMap<String, String> = {
-            let latest = self.shared_catalog();
-            let latest = latest.lock().ok()?;
-            latest
-                .stored_schemas()
-                .into_iter()
-                .filter_map(|database| {
-                    let database = database.read();
-                    database
-                        .read_only
-                        .then(|| (database.name.lowercase().to_owned(), database.name.original().to_owned()))
-                })
-                .collect()
-        };
-        if read_only.is_empty() {
+        if !tidb_model::db::any_read_only_schema_seen() {
             return None;
         }
+        // The flags are read when the statement context is built: evaluation
+        // runs under the session's catalog lock.
+        let read_only = {
+            let latest = self.shared_catalog();
+            let latest = latest.lock().ok()?;
+            latest.collect_read_only_schemas()?
+        };
         let can_write = self.schema_read_only_write_check();
         Some(std::sync::Arc::new(move |db: &str| {
             let Some(name) = read_only.get(&tidb_hack::go_to_lower(db.to_owned())) else {

@@ -258,6 +258,40 @@ impl PrivilegeRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Monotonic version bumped whenever global privileges, users, or role edges change.
+    #[inline]
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_version(&self) {
+        self.version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Returns the combined global privilege bitmask of `(user, host)` and its effective `active_roles`.
+    #[must_use]
+    pub fn global_priv_mask_with_roles(
+        &self,
+        user: &str,
+        host: &str,
+        active_roles: &[Account],
+    ) -> u64 {
+        let _view = self.read_view();
+        if active_roles.is_empty() {
+            return self
+                .lock()
+                .get(&(user.to_owned(), host.to_owned()))
+                .map_or(0, |record| record.privs);
+        }
+        let identities = self.identities_for_check(user, host, active_roles);
+        let users = self.lock();
+        identities
+            .iter()
+            .fold(0u64, |acc, id| acc | users.get(id).map_or(0, |r| r.privs))
+    }
+
     /// Whether an account with this exact user/host pair has been created
     /// (`CREATE USER`) and not since dropped.
     #[must_use]
@@ -419,6 +453,7 @@ impl PrivilegeRegistry {
                 auth_token_issuer: String::new(),
             },
         );
+        self.bump_version();
         true
     }
 
@@ -560,6 +595,7 @@ impl PrivilegeRegistry {
         *self.lock_dynamic() = std::mem::take(&mut *fresh.lock_dynamic());
         *self.lock_role_edges() = std::mem::take(&mut *fresh.lock_role_edges());
         *self.lock_default_roles() = std::mem::take(&mut *fresh.lock_default_roles());
+        self.bump_version();
     }
 
     /// Go `RENAME USER`: moves the account row and every DB/TABLE grant row
@@ -574,6 +610,10 @@ impl PrivilegeRegistry {
         new_user: &str,
         new_host: &str,
     ) -> bool {
+        let _reload = self
+            .reload_gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old_key = (old_user.to_owned(), old_host.to_owned());
         let new_key = (new_user.to_owned(), new_host.to_owned());
         {
@@ -654,6 +694,8 @@ impl PrivilegeRegistry {
                 roles.insert(new_account.clone());
             }
         }
+        drop(defaults);
+        self.bump_version();
         true
     }
 
@@ -892,6 +934,9 @@ impl PrivilegeRegistry {
             roles.remove(&account);
         }
         defaults.retain(|_, roles| !roles.is_empty());
+        if removed {
+            self.bump_version();
+        }
         removed
     }
 
@@ -905,6 +950,7 @@ impl PrivilegeRegistry {
             .entry(grantee.clone())
             .or_default()
             .insert(role.clone());
+        self.bump_version();
     }
 
     /// The roles granted DIRECTLY to this account, sorted. This is the set
@@ -1012,6 +1058,7 @@ impl PrivilegeRegistry {
     pub(crate) fn grant(&self, user: &str, host: &str, mask: u64) {
         if let Some(record) = self.lock().get_mut(&(user.to_owned(), host.to_owned())) {
             record.privs |= mask;
+            self.bump_version();
         }
     }
 
@@ -1021,6 +1068,7 @@ impl PrivilegeRegistry {
     pub(crate) fn revoke(&self, user: &str, host: &str, mask: u64) {
         if let Some(record) = self.lock().get_mut(&(user.to_owned(), host.to_owned())) {
             record.privs &= !mask;
+            self.bump_version();
         }
     }
 
@@ -1052,6 +1100,9 @@ impl PrivilegeRegistry {
         global_priv: PrivilegeType,
     ) -> bool {
         let _view = self.read_view();
+        if active_roles.is_empty() {
+            return self.has_global_priv(user, host, global_priv);
+        }
         self.identities_for_check(user, host, active_roles)
             .into_iter()
             .any(|(role_user, role_host)| self.has_global_priv(&role_user, &role_host, global_priv))
@@ -1366,6 +1417,9 @@ impl PrivilegeRegistry {
         mask: u64,
     ) -> bool {
         let _view = self.read_view();
+        if active_roles.is_empty() {
+            return self.has_priv_mask(user, host, database, table, mask);
+        }
         self.identities_for_check(user, host, active_roles)
             .into_iter()
             .any(|(role_user, role_host)| {
@@ -2147,6 +2201,39 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         reloader.join().unwrap();
+    }
+
+    #[test]
+    fn rename_user_updates_roles_atomically_before_bumping_version() {
+        let registry = PrivilegeRegistry::default();
+        registry.create_user("alice", "%", "");
+        registry.create_user("r1", "%", "");
+        registry.grant_db("r1", "%", "app", tidb_mysql::SelectPriv.mask());
+        registry.grant_role(
+            &("r1".to_owned(), "%".to_owned()),
+            &("alice".to_owned(), "%".to_owned()),
+        );
+        let roles = [("r1".to_owned(), "%".to_owned())];
+        registry.set_default_roles(&("alice".to_owned(), "%".to_owned()), &roles);
+        let v_before = registry.version();
+        assert!(registry.rename_user("alice", "%", "bob", "%"));
+        assert!(registry.version() > v_before);
+        assert!(registry.has_table_priv_with_roles(
+            "bob",
+            "%",
+            &roles,
+            "app",
+            "t",
+            tidb_mysql::SelectPriv,
+        ));
+        assert!(!registry.has_table_priv_with_roles(
+            "alice",
+            "%",
+            &roles,
+            "app",
+            "t",
+            tidb_mysql::SelectPriv,
+        ));
     }
 }
 

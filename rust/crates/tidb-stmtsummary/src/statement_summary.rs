@@ -1379,22 +1379,21 @@ impl StmtSummaryByDigest {
         if !self.initialized {
             return false;
         }
-        let Some(last_element) = self.history.back() else {
-            return false;
-        };
-        let element = {
-            let guard = last_element.lock().unwrap();
+        {
+            let Some(last_element) = self.history.back() else {
+                return false;
+            };
+            let mut guard = last_element.lock().unwrap();
             if guard.begin_time < begin_time {
                 return false;
             }
-            Arc::clone(last_element)
-        };
+            guard.add_fast(fast, interval_seconds);
+        }
         self.is_internal = self.is_internal && fast.is_internal;
         self.cumulative.add_fast(fast);
         while self.history.len() > history_size && self.history.len() > 1 {
             self.history.pop_front();
         }
-        element.lock().unwrap().add_fast(fast, interval_seconds);
         true
     }
 
@@ -1679,6 +1678,9 @@ impl StmtSummaryByDigestMap {
         fast: &StmtExecFastUpdate<'_>,
         build_full: impl FnOnce() -> StmtExecInfo,
     ) {
+        if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
+            return;
+        }
         let mut now = unix_now();
         if let Some(unix_time) = tidb_failpoint::eval(
             "github.com/pingcap/tidb/pkg/util/stmtsummary/mockTimeForStatementsSummary",
@@ -1702,12 +1704,9 @@ impl StmtSummaryByDigestMap {
         }
         let updated = REUSABLE_DIGEST_KEY.with(|cell| {
             let mut key = cell.borrow_mut();
-            let mut inner = self.inner.write().unwrap();
-            let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
-                fast.user
-            } else {
-                ""
-            };
+            let group_by_user = self.opt_group_by_user.load(Ordering::Acquire);
+            let user_for_key = if group_by_user { fast.user } else { "" };
+            // Compute the digest key outside the global map lock.
             key.init(
                 fast.schema_name,
                 fast.digest,
@@ -1716,6 +1715,44 @@ impl StmtSummaryByDigestMap {
                 fast.resource_group_name,
                 user_for_key,
             );
+            // Shared-read fast path: avoid exclusive write-lock contention across
+            // concurrent connections when the interval is active, `opt_group_by_user`
+            // is unchanged, and either the entry is already MRU or the map is well
+            // below capacity.
+            {
+                let inner = self.inner.read().unwrap();
+                if self.opt_group_by_user.load(Ordering::Acquire) == group_by_user {
+                    if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
+                        return true;
+                    }
+                    if inner.begin_time_for_cur_interval + interval_seconds > now {
+                        if let Some((summary, is_newest)) = inner.summary_map.peek_with_is_newest(&*key) {
+                            let cap = inner.summary_map.capacity();
+                            if is_newest || (cap >= 64 && inner.summary_map.size() * 2 < cap) {
+                                let begin_time = inner.begin_time_for_cur_interval;
+                                let ok = summary
+                                    .lock()
+                                    .unwrap()
+                                    .try_add_fast(fast, begin_time, interval_seconds, history_size);
+                                return ok;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut inner = self.inner.write().unwrap();
+            let current_group_by_user = self.opt_group_by_user.load(Ordering::SeqCst);
+            if current_group_by_user != group_by_user {
+                let user_for_key = if current_group_by_user { fast.user } else { "" };
+                key.init(
+                    fast.schema_name,
+                    fast.digest,
+                    fast.prev_sql_digest,
+                    fast.plan_digest,
+                    fast.resource_group_name,
+                    user_for_key,
+                );
+            }
             if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
                 return true;
             }
@@ -1727,15 +1764,15 @@ impl StmtSummaryByDigestMap {
             let Some(summary) = inner.summary_map.get(&*key).map(Arc::clone) else {
                 return false;
             };
-            if !summary
+            // Hold `inner` across the per-digest bucket lock (matching canonical
+            // `inner -> summary` lock order) so concurrent `clear()` /
+            // `set_group_by_user()` / LRU eviction cannot detach the bucket
+            // before `try_add_fast` updates it.
+            let ok = summary
                 .lock()
                 .unwrap()
-                .try_add_fast(fast, begin_time, interval_seconds, history_size)
-            {
-                return false;
-            }
-            self.update_metrics_locked(&inner);
-            true
+                .try_add_fast(fast, begin_time, interval_seconds, history_size);
+            ok
         });
         if !updated {
             self.add_statement(&build_full());

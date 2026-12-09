@@ -61,16 +61,18 @@ impl PushdownBlacklists {
     pub fn publish_expressions(&self, loaded: ExprPushDownBlacklist) {
         *self.expressions.lock().expect("blacklist mutex") = Arc::new(loaded);
         self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// The reload counter the prepared plan cache mixes into its key.
     pub fn generation(&self) -> u64 {
-        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn publish_rules(&self, loaded: HashSet<String>) {
         *self.rules.lock().expect("blacklist mutex") = Arc::new(loaded);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 

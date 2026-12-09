@@ -345,6 +345,23 @@ impl InfoCache {
         self.capacity.load(Ordering::Relaxed)
     }
 
+    /// Fast lock-free read of the latest published `schema_meta_version` without
+    /// cloning a per-reader `InfoSchemaV2` wrapper.
+    #[inline]
+    #[must_use]
+    pub fn latest_schema_meta_version(&self) -> i64 {
+        self.published.load().schema_meta_version()
+    }
+
+    /// Lock-free read-only handle to the latest published `InfoSchema` without
+    /// cloning a per-reader `InfoSchemaV2` wrapper. Use for pure metadata reads
+    /// that do not install session-local mutations.
+    #[inline]
+    #[must_use]
+    pub fn get_latest_shared(&self) -> Arc<SessionExtendedInfoSchema> {
+        arc_swap::Guard::into_inner(self.published.load())
+    }
+
     /// Go `InfoCache.GetLatest`: the `InfoSchema` in force now.
     #[must_use]
     pub fn get_latest(&self) -> Arc<SessionExtendedInfoSchema> {

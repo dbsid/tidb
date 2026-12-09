@@ -1311,6 +1311,14 @@ impl SessionVars {
             .expect("SessionVars cached_stmt_ctx initialized with mismatched type")
     }
 
+    /// Returns the cached statement-context pool if already initialized.
+    pub fn get_cached_stmt_ctx<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.cached_stmt_ctx
+            .0
+            .get()
+            .and_then(|cell| cell.downcast_ref::<T>())
+    }
+
     /// Go `SessionVars.AddPreparedStmt`: one more prepared statement, refused
     /// with `ErrMaxPreparedStmtCountReached` when it would pass the GLOBAL
     /// `max_prepared_stmt_count` (-1: unbounded).
@@ -1371,6 +1379,7 @@ impl SessionVars {
     /// SetExecutor leaves the system-variable string as assigned.
     pub fn restore_snapshot_ts(&mut self, ts: u64) {
         self.snapshot_ts = ts;
+        self.generation += 1;
     }
 
     /// Go TxnReadTS: one selection, consumed when the selected transaction ends.
@@ -1806,6 +1815,7 @@ impl SessionVars {
     /// on their borrowed session (`setMVRefreshObserveRedaction`).
     pub fn set_enable_redact_log(&mut self, value: String) {
         self.enable_redact_log = value;
+        self.generation += 1;
     }
 
     /// Go `SessionVars.BuildParserConfig`: the switches every statement this
@@ -1907,6 +1917,25 @@ impl SessionVars {
     #[must_use]
     pub const fn bulk_dml_enabled(&self) -> bool {
         self.bulk_dml_enabled
+    }
+
+    /// Indexed zero-allocation read of `@@tidb_retry_limit`.
+    #[must_use]
+    pub fn tidb_retry_limit(&self) -> i64 {
+        static IDX: crate::sysvar::StaticSysVarIndex =
+            crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT);
+        self.system_value_at(IDX.get())
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT)
+    }
+
+    /// Indexed zero-allocation read of `@@tidb_txn_mode`.
+    #[must_use]
+    pub fn tidb_txn_mode(&self) -> Cow<'_, str> {
+        static IDX: crate::sysvar::StaticSysVarIndex =
+            crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_TXN_MODE);
+        self.system_value_at(IDX.get()).unwrap_or(Cow::Borrowed(""))
     }
 
     /// Go `SessionVars.BatchInsert`, set by `tidb_batch_insert`. Read from
@@ -3053,6 +3082,7 @@ impl SessionVars {
     /// Go `tidb_partition_prune_mode`'s `SetSession` store.
     pub fn store_partition_prune_mode(&mut self, mode: String) {
         self.partition_prune_mode = mode;
+        self.generation += 1;
     }
 
     /// Go `tidb_enable_inl_join_inner_multi_pattern`'s `SetSession`.
@@ -3378,4 +3408,22 @@ mod last_txn_info_lazy_tests {
             r#"{"txn_scope":"dc\"1\\a","start_ts":200,"commit_ts":0,"txn_commit_mode":"async_commit","async_commit_fallback":true,"one_pc_fallback":false,"error":"write \"conflict\"","pipelined":true,"flush_wait_ms":12}"#
         );
     }
+
+    #[test]
+    fn generation_bumps_on_snapshot_ts_redact_log_and_partition_prune_mode() {
+        let mut vars = super::SessionVars::new();
+        let g0 = vars.generation();
+        vars.restore_snapshot_ts(12345);
+        let g1 = vars.generation();
+        assert!(g1 > g0, "restore_snapshot_ts must bump generation");
+
+        vars.set_enable_redact_log("ON".to_owned());
+        let g2 = vars.generation();
+        assert!(g2 > g1, "set_enable_redact_log must bump generation");
+
+        vars.store_partition_prune_mode("static".to_owned());
+        let g3 = vars.generation();
+        assert!(g3 > g2, "store_partition_prune_mode must bump generation");
+    }
+
 }

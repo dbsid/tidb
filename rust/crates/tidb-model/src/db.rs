@@ -73,12 +73,31 @@ impl_go_json_merge_object!(DBInfo, destination, map, key, {
         map.next_value_seed(OptionSharedMergeSeed(&mut destination.placement_policy_ref))?;
     } else if go_json_field_matches(&key, "read_only") {
         map.next_value_seed(NullNoopSeed(&mut destination.read_only))?;
+        if destination.read_only {
+            mark_read_only_schema_seen();
+        }
     } else {
         ignore_unknown(&mut map)?;
     }
 });
 
 impl_go_json_deserialize!(DBInfo);
+
+static ANY_READ_ONLY_SCHEMA_SEEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records that at least one database in this process has been marked read-only.
+#[inline]
+pub fn mark_read_only_schema_seen() {
+    ANY_READ_ONLY_SCHEMA_SEEN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Fast-path gate: `false` guarantees no database has ever been marked read-only.
+#[inline]
+#[must_use]
+pub fn any_read_only_schema_seen() -> bool {
+    ANY_READ_ONLY_SCHEMA_SEEN.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Go's anonymous `Deprecated struct { Tables []*TableInfo \`json:"-"\` }`
 /// marshals as a constant empty object, which every stored `DBInfo` carries.

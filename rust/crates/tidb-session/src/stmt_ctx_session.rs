@@ -29,6 +29,10 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         std::sync::Arc::clone(&self.stats_handle)
     }
 
+    fn stats_handle_ptr(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.stats_handle) as usize
+    }
+
     fn chunk_allocator(&self) -> Option<tidb_chunk::alloc::ChunkAllocator> {
         Some(self.chunk_alloc.clone())
     }
@@ -64,6 +68,16 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         std::sync::Arc::clone(self.catalog.inner())
     }
 
+    fn domain_info_schema_ref(&self) -> Option<&std::sync::Mutex<SessionExtendedInfoSchema>> {
+        Some(self.catalog.inner())
+    }
+
+    fn statement_chunk_pool_slot_ref(
+        &self,
+    ) -> Option<&std::sync::Arc<std::sync::Mutex<Option<tidb_executor::stmt_ctx_build::StatementChunkPool>>>> {
+        Some(&self.statement_chunk_pool)
+    }
+
 
     fn region_store(&self) -> std::sync::Arc<dyn tidb_kv::region_map::RegionStore> {
         Session::region_store(self)
@@ -76,6 +90,10 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
     fn hypo_indexes(&self) -> std::sync::Arc<tidb_variable::hypo_index::HypoIndexes> {
         std::sync::Arc::clone(&self.hypo_indexes)
+    }
+
+    fn hypo_indexes_ref(&self) -> Option<&std::sync::Arc<tidb_variable::hypo_index::HypoIndexes>> {
+        Some(&self.hypo_indexes)
     }
 
     fn advisory_locks_ref(&self) -> &tidb_sessionctx::advisory_lock_state::AdvisoryLockSession {
@@ -208,16 +226,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
     fn rand_ref(&self) -> &Arc<MysqlRng> {
         &self.vars.rng
-    }
-
-    fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
-        let usage = self.builtin_function_usage_cell();
-        Arc::new(move |scalar_func_sig_name| {
-            usage
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .inc(scalar_func_sig_name);
-        })
     }
 
     fn rand_mut(&mut self) -> &mut Arc<MysqlRng> {
@@ -424,15 +432,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::txn_plan_advisor(self)
     }
 
-    fn tiflash_cluster_info(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>> {
-        self.cluster_topology.as_ref().map(|topology| {
-            std::sync::Arc::new(crate::tiflash_cluster::SessionTiFlashCluster {
-                topology: std::sync::Arc::clone(topology),
-                diagnostics: self.cluster_diagnostics.clone(),
-            }) as std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>
-        })
-    }
-
     fn stmt_weak_consistency(&self) -> bool {
         self.stmt_weak_consistency
     }
@@ -503,8 +502,27 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::with_txn_catalog(self, body)
     }
 
-    fn view_definer_privilege_check(&self) -> Option<tidb_sessionctx::ViewDefinerPrivilegeCheck> {
-        Session::request_verification_with_user(self)
+    fn session_hooks_version(&self, _cache: &tidb_sessionctx::CachedStmtCtx) -> u64 {
+        self.with_cached_session_hooks(|hooks| hooks.hooks_version)
+    }
+
+    fn cached_session_hooks_bundle(&self) -> tidb_executor::stmt_ctx_build::CachedSessionHooksBundle {
+        self.with_cached_session_hooks(|hooks| tidb_executor::stmt_ctx_build::CachedSessionHooksBundle {
+            builtin_function_usage_inc: Arc::clone(&hooks.builtin_function_usage_inc),
+            ddl_owner_info: Some(Arc::clone(&hooks.ddl_owner_info)),
+            related_table_ids: Some(Arc::clone(&hooks.related_table_ids_recorder)),
+            mdl_related_table: hooks.mdl_related_table.clone(),
+            schema_read_only_write: hooks.schema_read_only_write.clone(),
+            dynamic_privilege: hooks.dynamic_privilege.clone(),
+            session_privilege: hooks.session_privilege.clone(),
+            view_definer_privilege: hooks.view_definer_privilege.clone(),
+            tiflash_cluster_info: hooks.tiflash_cluster_info.clone(),
+            pushdown_blacklists: (
+                Arc::clone(&hooks.pushdown_blacklists.0),
+                Arc::clone(&hooks.pushdown_blacklists.1),
+            ),
+            col_stats_usage: hooks.col_stats_usage.clone(),
+        })
     }
 
     fn sys_warning_count(&self) -> usize {
@@ -519,13 +537,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::restricted_sql_executor(self)
     }
 
-    /// A session with no owner manager runs its node's DDL itself, as Go's
-    /// mock store's one node is the owner.
-    fn ddl_owner_info(&self) -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
-        let owner = self.ddl_owner_manager.clone();
-        Some(std::sync::Arc::new(move || owner.as_ref().is_none_or(|owner| owner.is_owner())))
-    }
-
     fn session_txn_future(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::SessionTxnFuture>> {
         Some(self.pipelined_dml_decision())
     }
@@ -538,35 +549,12 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self.min_safe_ts_provider.clone()
     }
 
-    fn session_privilege_check(&self) -> Option<tidb_sessionctx::SessionPrivilegeCheck> {
-        Session::session_privilege_check(self)
-    }
-
-    fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
-        Session::schema_read_only_write_check(self)
-    }
-
     fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
         Session::sequence_read_only_check(self)
     }
 
-    fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {
-        Session::dynamic_privilege_check(self)
-    }
-
     fn pessimistic_constraint_check_in_place(&self) -> bool {
         Session::pessimistic_constraint_check_in_place(self)
-    }
-
-    fn mdl_related_table_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
-        Session::mdl_related_table_recorder(self)
-    }
-
-    fn related_table_ids_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
-        let ids = std::sync::Arc::clone(&self.stmt_related_table_ids);
-        Some(std::sync::Arc::new(move |id| {
-            ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
-        }))
     }
 
     fn locked_tables(&self) -> Option<tidb_sessionctx::LockedTables> {

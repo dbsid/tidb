@@ -217,21 +217,121 @@ fn mock_plan_row_count(physical: &PhysicalPlan, roots: &mut [ExplainOperator]) {
 ///
 /// # Errors
 /// The quarantine error of a KILL runaway watch.
+struct PhysicalPlanMetaRenderer {
+    catalog: SessionExtendedInfoSchema,
+    cost_env: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    prefer_range: bool,
+    index_force: bool,
+    zone: tidb_datatype::SessionTimeZone,
+    block_as: Vec<(String, String)>,
+    sql_mode: tidb_mysql::SqlMode,
+    enable_redact_log: String,
+}
+
+impl tidb_stmtctx::CachedPlanMetaRenderer for PhysicalPlanMetaRenderer {
+    fn plan_hints(&self, stmt_plan: &tidb_stmtctx::StoredPlan) -> Vec<tidb_ast::Hint> {
+        let Some(plan) = stmt_plan.downcast_ref::<PhysicalPlan>() else {
+            return Vec::new();
+        };
+        tidb_planner::plan_hint::gen_hints_from_physical_plan(
+            plan,
+            &CatalogHints(&self.catalog),
+            &self.block_as,
+        )
+    }
+
+    fn zone_differs(&self, zone_any: &dyn std::any::Any) -> bool {
+        zone_any
+            .downcast_ref::<tidb_datatype::SessionTimeZone>()
+            .is_some_and(|z| z != &self.zone)
+    }
+
+    fn redact_log_differs(&self, redact_log: &str) -> bool {
+        self.enable_redact_log != redact_log
+    }
+
+    fn plan_encodings(
+        &self,
+        stmt_plan: &tidb_stmtctx::StoredPlan,
+        stmt_runtime_stats_coll: Option<&tidb_stmtctx::StoredPlan>,
+        statement_memory: Option<&tidb_stmtctx::StoredPlan>,
+        exec_zone: Option<&tidb_stmtctx::StoredPlan>,
+        exec_sql_mode: Option<i64>,
+        exec_redact_log: Option<&str>,
+        exec_prepared_params: Option<&tidb_stmtctx::StoredPlan>,
+    ) -> (String, String) {
+        let Some(plan) = stmt_plan.downcast_ref::<PhysicalPlan>() else {
+            return (String::new(), String::new());
+        };
+        let runtime_stats = stmt_runtime_stats_coll
+            .and_then(|sp| {
+                sp.get::<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>()
+            });
+        let target_mem = statement_memory
+            .and_then(|sp| sp.downcast_ref::<crate::StatementMemory>())
+            .cloned();
+        let zone = exec_zone
+            .and_then(|sp| sp.downcast_ref::<tidb_datatype::SessionTimeZone>())
+            .cloned()
+            .unwrap_or_else(|| self.zone.clone());
+        let sql_mode = exec_sql_mode
+            .map(tidb_mysql::SqlMode)
+            .unwrap_or(self.sql_mode);
+        let redact_log = exec_redact_log.unwrap_or(self.enable_redact_log.as_str());
+        let prepared_params = exec_prepared_params
+            .and_then(|sp| sp.downcast_ref::<(std::sync::Arc<[tidb_datatype::Datum]>, bool)>())
+            .cloned();
+        let enc_ctx = crate::StmtContext::for_explain_encoding(
+            self.cost_env.clone(),
+            self.prefer_range,
+            self.index_force,
+            zone,
+            self.block_as.clone(),
+            sql_mode,
+            runtime_stats,
+            target_mem,
+            redact_log,
+            prepared_params,
+        );
+        plan_encodings(&enc_ctx, plan, &self.catalog)
+    }
+}
+
 pub fn publish_physical_process_info(
     ctx: &crate::StmtContext,
     physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<(), tidb_driver_error::DriverError> {
+    publish_physical_process_info_inner(ctx, physical, None, catalog)
+}
+
+/// Like [`publish_physical_process_info`], sharing `physical` into the stored
+/// process-plan snapshot without calling `PhysicalPlan::deep_clone()`.
+pub fn publish_shared_physical_process_info(
+    ctx: &crate::StmtContext,
+    physical: &std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+) -> Result<(), tidb_driver_error::DriverError> {
+    publish_physical_process_info_inner(ctx, physical.as_ref(), Some(physical), catalog)
+}
+
+fn publish_physical_process_info_inner(
+    ctx: &crate::StmtContext,
+    physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
+    shared: Option<&std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+) -> Result<(), tidb_driver_error::DriverError> {
     let Some(execution_started) = ctx.begin_physical_process_info() else {
         return Ok(());
     };
-    let plan = process_plan_info_with_brief(
+    let plan = process_plan_info_with_brief_inner(
         ctx,
         physical,
+        shared,
         catalog,
         ctx.publishes_brief_binary_plan(),
     );
-    ctx.check_runaway_before_executor(&plan.plan_digest)?;
+    ctx.check_runaway_before_executor(plan.plan_digest_str())?;
     ctx.finish_physical_process_info(plan, Some(execution_started));
     Ok(())
 }
@@ -246,10 +346,78 @@ pub fn process_plan_info_with_brief(
     catalog: &SessionExtendedInfoSchema,
     with_brief: bool,
 ) -> crate::ProcessPlanInfo {
-    let stored = std::sync::Arc::new(physical.deep_clone());
+    process_plan_info_with_brief_inner(statement_context, physical, None, catalog, with_brief)
+}
+
+fn process_plan_info_with_brief_inner(
+    statement_context: &crate::StmtContext,
+    physical: &PhysicalPlan,
+    shared: Option<&std::sync::Arc<PhysicalPlan>>,
+    catalog: &SessionExtendedInfoSchema,
+    with_brief: bool,
+) -> crate::ProcessPlanInfo {
+    // Fast path for repeat binary-protocol cached plan hits: reuse the static
+    // process metadata computed on the first execution of this cache entry
+    // without deep-cloning the physical plan, cloning StmtContextData, or
+    // re-traversing the plan for hints / table IDs / index names / stats.
+    if !with_brief
+        && !tidb_config_kerneltype::is_next_gen()
+        && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/mockPlanRowCount").is_none()
+    {
+        if let Some(cell) = statement_context.cached_plan_digest() {
+            if let Some(meta) = cell.meta.get() {
+                let stmt_plan = match shared {
+                    Some(arc) => Some(crate::StoredPlan::new(std::sync::Arc::clone(arc))),
+                    None => Some(crate::StoredPlan::new(std::sync::Arc::new(
+                        physical.deep_clone(),
+                    ))),
+                };
+                return crate::ProcessPlanInfo {
+                    plan_digest_bytes: std::sync::Arc::clone(&meta.plan_digest_bytes),
+                    is_fast_plan: meta.is_fast_plan,
+                    stmt_plan,
+                    plan: None,
+                    runtime_stats_coll: None,
+                    stmt_runtime_stats_coll: statement_context
+                        .executor_runtime_stats_stored_plan(),
+                    statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(
+                        statement_context.statement_memory(),
+                    ))),
+                    plan_source: None,
+                    in_execute: statement_context.in_execute(),
+                    exec_zone: meta
+                        .meta_renderer
+                        .as_ref()
+                        .and_then(|r| {
+                            let cur = statement_context.session_zone();
+                            r.0.zone_differs(&cur)
+                                .then(|| crate::StoredPlan::new(std::sync::Arc::new(cur)))
+                        }),
+                    exec_sql_mode: Some(statement_context.session_sql_mode().0),
+                    exec_redact_log: meta
+                        .meta_renderer
+                        .as_ref()
+                        .and_then(|r| {
+                            let cur = statement_context.enable_redact_log();
+                            r.0.redact_log_differs(cur).then(|| cur.to_owned())
+                        }),
+                    exec_prepared_params: statement_context
+                        .prepared_params_for_explain()
+                        .map(|params| crate::StoredPlan::new(std::sync::Arc::new(params))),
+                    cached_meta: Some(std::sync::Arc::clone(meta)),
+                    ..crate::ProcessPlanInfo::default()
+                };
+            }
+        }
+    }
+
+    let stored = match shared {
+        Some(arc) => std::sync::Arc::clone(arc),
+        None => std::sync::Arc::new(physical.deep_clone()),
+    };
     // The summary and the slow log render the encodings when they sample or
     // write the plan (Go `LazyInfo`), after the statement ran.
-    let plan_source = {
+    let make_live_plan_source = || {
         let ctx = statement_context.clone().without_process_plan_info();
         let catalog = catalog.clone();
         let plan = std::sync::Arc::clone(&stored);
@@ -259,6 +427,7 @@ pub fn process_plan_info_with_brief(
     };
     let (normalized_plan, plan_digest) = match statement_context.cached_plan_digest() {
         Some(cached) => cached
+            .digest
             .get_or_init(|| normalize_flat_plan(statement_context, physical, catalog))
             .clone(),
         None => normalize_flat_plan(statement_context, physical, catalog),
@@ -269,57 +438,179 @@ pub fn process_plan_info_with_brief(
         }
         _ => physical,
     };
-    let mut info = crate::ProcessPlanInfo {
-        // The process list reads the brief binary plan while the statement
-        // runs (Go `SetProcessInfo` before `ExecStmt.Exec`).
-        brief_binary_plan: if with_brief {
-            brief_binary_plan(statement_context, physical, catalog)
-        } else {
-            String::new()
-        },
-        brief_plan_source: with_brief.then(|| {
-            let ctx = statement_context.clone().without_process_plan_info();
-            let catalog = catalog.clone();
-            let plan = std::sync::Arc::clone(&stored);
-            tidb_stmtctx::BriefPlanSource(std::sync::Arc::new(move || {
-                brief_binary_plan(&ctx, &plan, &catalog)
-            }))
-        }),
-        normalized_plan,
-        plan_digest,
-        plan_hints: tidb_planner::plan_hint::gen_hints_from_physical_plan(
-            physical,
-            &CatalogHints(catalog),
-            &statement_context.block_as_names(),
-        ),
-        is_fast_plan: matches!(
+    let cached_meta = statement_context
+        .cached_plan_digest()
+        .and_then(|cell| cell.meta.get());
+    let info = if let Some(meta) = cached_meta {
+        crate::ProcessPlanInfo {
+            brief_binary_plan: String::new(),
+            brief_plan_source: with_brief.then(|| {
+                let ctx = statement_context.clone().without_process_plan_info();
+                let catalog = catalog.clone();
+                let plan = std::sync::Arc::clone(&stored);
+                tidb_stmtctx::BriefPlanSource(std::sync::Arc::new(move || {
+                    brief_binary_plan(&ctx, &plan, &catalog)
+                }))
+            }),
+            normalized_plan,
+            plan_digest,
+            plan_digest_bytes: std::sync::Arc::clone(&meta.plan_digest_bytes),
+            plan_hints: meta
+                .plan_hints_slice(Some(&crate::StoredPlan::new(std::sync::Arc::clone(&stored))))
+                .to_vec(),
+            is_fast_plan: meta.is_fast_plan,
+            table_ids: meta.table_ids.clone(),
+            index_names: meta.index_names.clone(),
+            stats_info: meta.stats_info.clone(),
+            stmt_plan: Some(crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
+            plan: with_brief.then(|| crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
+            runtime_stats_coll: statement_context
+                .executor_runtime_stats_source()
+                .filter(|_| with_brief)
+                .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
+            stmt_runtime_stats_coll: statement_context
+                .executor_runtime_stats_source()
+                .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
+            statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(statement_context.statement_memory()))),
+            plan_source: Some(make_live_plan_source()),
+            in_execute: statement_context.in_execute(),
+            ..crate::ProcessPlanInfo::default()
+        }
+    } else if !with_brief && statement_context.cached_plan_digest().is_some() {
+        let cell = statement_context.cached_plan_digest().expect("checked");
+        let plan_digest_bytes: std::sync::Arc<[u8]> =
+            crate::exec_stmt_observation::decode_hex_digest(&plan_digest).into();
+        let is_fast_plan = matches!(
             fast_candidate,
             PhysicalPlan::PointGet(_) | PhysicalPlan::TableDual(_)
-        ),
-        // Go `runStmt`: a binary-protocol EXECUTE's `currentPlan` is nil, so
-        // its process info publishes no plan.
-        stmt_plan: Some(crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
-        plan: with_brief.then(|| crate::StoredPlan::new(stored)),
-        // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`.
-        runtime_stats_coll: statement_context
-            .executor_runtime_stats_source()
-            .filter(|_| with_brief)
-            .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
-        stmt_runtime_stats_coll: statement_context
-            .executor_runtime_stats_source()
-            .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
-        statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(statement_context.statement_memory()))),
-        plan_source: Some(plan_source),
-        in_execute: statement_context.in_execute(),
-        ..crate::ProcessPlanInfo::default()
+        );
+        let mut table_ids = Vec::new();
+        let mut index_names = Vec::new();
+        collect_executor_process_fields(physical, catalog, &mut table_ids, &mut index_names);
+        let mut stats_info = std::collections::HashMap::new();
+        collect_stats_info(physical, statement_context, catalog, &mut stats_info);
+        let meta_renderer = tidb_stmtctx::PlanMetaRenderer(std::sync::Arc::new(
+            PhysicalPlanMetaRenderer {
+                catalog: catalog.clone(),
+                cost_env: statement_context.optimizer_cost_env_any().cloned(),
+                prefer_range: statement_context.allow_prefer_range_scan(),
+                index_force: statement_context.get_index_force(),
+                zone: statement_context.session_zone(),
+                block_as: statement_context.block_as_names(),
+                sql_mode: statement_context.session_sql_mode(),
+                enable_redact_log: statement_context.enable_redact_log().to_owned(),
+            },
+        ));
+        let live_stmt_plan = crate::StoredPlan::new(stored);
+        let meta = std::sync::Arc::new(tidb_stmtctx::CachedPlanProcessMeta {
+            normalized_plan,
+            plan_digest,
+            plan_digest_bytes,
+            plan_hints: std::sync::OnceLock::new(),
+            is_fast_plan,
+            table_ids,
+            index_names,
+            stats_info,
+            fallback_stored_plan: None,
+            meta_renderer: Some(meta_renderer),
+        });
+        let _ = cell.meta.set(std::sync::Arc::clone(&meta));
+        crate::ProcessPlanInfo {
+            plan_digest_bytes: std::sync::Arc::clone(&meta.plan_digest_bytes),
+            is_fast_plan: meta.is_fast_plan,
+            stmt_plan: Some(live_stmt_plan),
+            plan: None,
+            runtime_stats_coll: None,
+            stmt_runtime_stats_coll: statement_context.executor_runtime_stats_stored_plan(),
+            statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(
+                statement_context.statement_memory(),
+            ))),
+            plan_source: None,
+            in_execute: statement_context.in_execute(),
+            exec_prepared_params: statement_context
+                .prepared_params_for_explain()
+                .map(|params| crate::StoredPlan::new(std::sync::Arc::new(params))),
+            cached_meta: Some(meta),
+            ..crate::ProcessPlanInfo::default()
+        }
+    } else {
+        let plan_digest_bytes: std::sync::Arc<[u8]> =
+            crate::exec_stmt_observation::decode_hex_digest(&plan_digest).into();
+        let mut info = crate::ProcessPlanInfo {
+            // Rendered lazily via `brief_plan_source` when `SHOW PROCESSLIST`
+            // or `EXPLAIN FOR CONNECTION` reads the process plan (matching Go).
+            brief_binary_plan: String::new(),
+            brief_plan_source: with_brief.then(|| {
+                let ctx = statement_context.clone().without_process_plan_info();
+                let catalog = catalog.clone();
+                let plan = std::sync::Arc::clone(&stored);
+                tidb_stmtctx::BriefPlanSource(std::sync::Arc::new(move || {
+                    brief_binary_plan(&ctx, &plan, &catalog)
+                }))
+            }),
+            normalized_plan,
+            plan_digest,
+            plan_digest_bytes,
+            plan_hints: tidb_planner::plan_hint::gen_hints_from_physical_plan(
+                physical,
+                &CatalogHints(catalog),
+                &statement_context.block_as_names(),
+            ),
+            is_fast_plan: matches!(
+                fast_candidate,
+                PhysicalPlan::PointGet(_) | PhysicalPlan::TableDual(_)
+            ),
+            // Go `runStmt`: a binary-protocol EXECUTE's `currentPlan` is nil, so
+            // its process info publishes no plan.
+            stmt_plan: Some(crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
+            plan: with_brief.then(|| crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
+            // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`.
+            runtime_stats_coll: with_brief
+                .then(|| statement_context.executor_runtime_stats_stored_plan())
+                .flatten(),
+            stmt_runtime_stats_coll: statement_context.executor_runtime_stats_stored_plan(),
+            statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(statement_context.statement_memory()))),
+            plan_source: (with_brief || statement_context.cached_plan_digest().is_none()).then(make_live_plan_source),
+            in_execute: statement_context.in_execute(),
+            ..crate::ProcessPlanInfo::default()
+        };
+        collect_executor_process_fields(
+            physical,
+            catalog,
+            &mut info.table_ids,
+            &mut info.index_names,
+        );
+        collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
+        if let Some(cell) = statement_context.cached_plan_digest() {
+            let meta_renderer = tidb_stmtctx::PlanMetaRenderer(std::sync::Arc::new(
+                PhysicalPlanMetaRenderer {
+                    catalog: catalog.clone(),
+                    cost_env: statement_context.optimizer_cost_env_any().cloned(),
+                    prefer_range: statement_context.allow_prefer_range_scan(),
+                    index_force: statement_context.get_index_force(),
+                    zone: statement_context.session_zone(),
+                    block_as: statement_context.block_as_names(),
+                    sql_mode: statement_context.session_sql_mode(),
+                    enable_redact_log: statement_context.enable_redact_log().to_owned(),
+                },
+            ));
+            let hints_cell = std::sync::OnceLock::new();
+            let _ = hints_cell.set(info.plan_hints.clone());
+            let _ = cell.meta.set(std::sync::Arc::new(tidb_stmtctx::CachedPlanProcessMeta {
+                normalized_plan: info.normalized_plan.clone(),
+                plan_digest: info.plan_digest.clone(),
+                plan_digest_bytes: std::sync::Arc::clone(&info.plan_digest_bytes),
+                plan_hints: hints_cell,
+                is_fast_plan: info.is_fast_plan,
+                table_ids: info.table_ids.clone(),
+                index_names: info.index_names.clone(),
+                stats_info: info.stats_info.clone(),
+                fallback_stored_plan: None,
+                meta_renderer: Some(meta_renderer),
+            }));
+        }
+        info
     };
-    collect_executor_process_fields(
-        physical,
-        catalog,
-        &mut info.table_ids,
-        &mut info.index_names,
-    );
-    collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
     info
 }
 

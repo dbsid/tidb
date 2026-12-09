@@ -281,6 +281,41 @@ fn a_reload_on_one_session_changes_what_another_plans() {
 }
 
 #[test]
+fn cross_session_reload_invalidates_warmed_cached_stmt_ctx() {
+    let shared = tidb_executor::blacklist::PushdownBlacklists::default();
+
+    let mut writer = Session::new();
+    let catalog = writer.shared_catalog();
+    writer.attach_pushdown_blacklists(shared.clone());
+    writer
+        .run("CREATE TABLE t(a enum('a','b','c'), b int, index ia(a))")
+        .unwrap();
+
+    let mut reader = Session::with_catalog(crate::SharedCatalog::clone(&catalog));
+    reader.attach_pushdown_blacklists(shared.clone());
+    // Warm both slots of CachedStmtCtx with consecutive queries on reader.
+    assert!(plan(&mut reader, "SELECT * FROM t WHERE a = 'a'").contains("IndexRangeScan"));
+    assert!(plan(&mut reader, "SELECT * FROM t WHERE a = 'a'").contains("IndexRangeScan"));
+    let ver_before = reader.with_cached_session_hooks(|h| h.hooks_version);
+
+    writer
+        .run("INSERT INTO mysql.expr_pushdown_blacklist(name) VALUES ('enum')")
+        .unwrap();
+    writer.run("ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST").unwrap();
+
+    let after = plan(&mut reader, "SELECT * FROM t WHERE a = 'a'");
+    let ver_after = reader.with_cached_session_hooks(|h| h.hooks_version);
+    assert!(
+        ver_after > ver_before,
+        "cross-session pushdown blacklist reload must advance session_hooks_version"
+    );
+    assert!(
+        !after.contains("IndexRangeScan"),
+        "warmed CachedStmtCtx must invalidate and see the reloaded blacklist:\n{after}"
+    );
+}
+
+#[test]
 fn tikv_only_blacklist_keeps_ordinary_scan_residuals_at_root() {
     let mut session = Session::new();
     session

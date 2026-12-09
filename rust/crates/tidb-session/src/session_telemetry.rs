@@ -112,8 +112,10 @@ impl Session {
 
     /// Go `SessionVars.StoreBatchSize`.
     fn store_batch_size(&self) -> i64 {
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE);
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE)
+            .system_value_at(IDX.get())
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0)
@@ -261,17 +263,22 @@ pub(crate) struct StatementTelemetry {
 impl StatementTelemetry {
     /// Go `session.updateTelemetryMetric`.
     pub(crate) fn update_telemetry_metric(&self) {
+        static CTE_NOT_CTE: std::sync::LazyLock<tidb_metrics::Counter> =
+            std::sync::LazyLock::new(|| m::TELEMETRY_SQL_CTE_CNT.with_label_values(&["notCTE"]));
+        static CTE_NON_RECUR: std::sync::LazyLock<tidb_metrics::Counter> =
+            std::sync::LazyLock::new(|| m::TELEMETRY_SQL_CTE_CNT.with_label_values(&["nonRecurCTE"]));
+        static CTE_RECUR: std::sync::LazyLock<tidb_metrics::Counter> =
+            std::sync::LazyLock::new(|| m::TELEMETRY_SQL_CTE_CNT.with_label_values(&["recurCTE"]));
         if self.internal {
             return;
         }
-        let ti = self.info.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let cte = &m::TELEMETRY_SQL_CTE_CNT;
+        let ti = self.info.lock().unwrap_or_else(PoisonError::into_inner);
         if ti.use_recursive {
-            cte.with_label_values(&["recurCTE"]).inc();
+            CTE_RECUR.inc();
         } else if ti.use_non_recursive {
-            cte.with_label_values(&["nonRecurCTE"]).inc();
+            CTE_NON_RECUR.inc();
         } else {
-            cte.with_label_values(&["notCTE"]).inc();
+            CTE_NOT_CTE.inc();
         }
         if ti.use_index_merge {
             m::TELEMETRY_INDEX_MERGE_USAGE.inc();

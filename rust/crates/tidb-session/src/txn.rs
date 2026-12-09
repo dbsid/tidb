@@ -23,6 +23,7 @@
 //! `sessiontxn.TxnManager`), which the transaction statements reach through
 //! [`TxnManagerOps`] as Go's executors reach `sessiontxn.GetTxnManager(sctx)`.
 
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::sync::MutexGuard;
 
 use tidb_ast::{SessionStmt, Stmt};
@@ -369,9 +370,11 @@ impl Session {
 
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
     pub fn pessimistic_constraint_check_in_place(&self) -> bool {
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new("tidb_constraint_check_in_place_pessimistic");
         self.vars
-            .get_system("tidb_constraint_check_in_place_pessimistic")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1")
+            .system_value_at(IDX.get())
+            .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value.as_ref() == "1")
     }
 
     /// The mode the open transaction runs in, if one is open (Go
@@ -407,9 +410,8 @@ impl Session {
                 // Go `IsIsolation` adopts a waiting `SET TRANSACTION` level.
                 Some(level) => level.eq_ignore_ascii_case("READ-COMMITTED"),
                 None => self
-                    .vars
-                    .get_system("transaction_isolation")
-                    .is_ok_and(|value| value.eq_ignore_ascii_case("READ-COMMITTED")),
+                    .statement_var_snapshot()
+                    .transaction_isolation_read_committed(),
             },
             |txn| txn.isolation.eq_ignore_ascii_case("READ-COMMITTED"),
         )
@@ -442,7 +444,7 @@ impl Session {
             && self.is_autocommit()
             && !self.vars.restricted_sql
             && crate::txn_mode::decide_txn_mode(crate::txn_mode::StatementTxnModeInputs {
-                txn_mode_var: &self.vars.get_system("tidb_txn_mode").unwrap_or_default(),
+                txn_mode_var: self.statement_var_snapshot().tidb_txn_mode(),
                 retrying: false,
                 autocommit: true,
                 pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()
@@ -626,15 +628,17 @@ impl Session {
     /// Go `LazyTxn.Commit`'s `updateState(txninfo.TxnCommitting)`.
     pub(crate) fn publish_transaction_committing(&self) {
         if let Some(process) = &self.process {
-            process.registry().transaction_state(process.id(), "Committing");
+            process.transaction_state("Committing");
         }
     }
 
     /// Go `SessionVars.ForeignKeyCheckInSharedLock`.
     pub(crate) fn foreign_key_check_in_shared_lock(&self) -> bool {
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_FOREIGN_KEY_CHECK_IN_SHARED_LOCK);
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_FOREIGN_KEY_CHECK_IN_SHARED_LOCK)
-            .is_ok_and(|value| value == "ON")
+            .system_value_at(IDX.get())
+            .is_ok_and(|value| value.as_ref() == "ON")
     }
 
     /// Go `staleread.IsStmtStaleness`.
@@ -670,11 +674,13 @@ impl Session {
     /// (its start timestamp already follows every earlier commit).
     pub(crate) fn guarantee_linearizability(&self) -> bool {
         let begin_stmt = self.txn_ctx.as_ref().and_then(|ctx| ctx.begin_stmt);
+        static IDX_LIN: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_GUARANTEE_LINEARIZABILITY);
         if begin_stmt == Some(true)
             || !self
                 .vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_GUARANTEE_LINEARIZABILITY)
-                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+                .system_value_at(IDX_LIN.get())
+                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(value.as_ref()))
         {
             return false;
         }
@@ -904,7 +910,7 @@ impl Session {
             observer.activated(ts);
         }
         if let Some(process) = &self.process {
-            process.registry().transaction_started(process.id(), ts);
+            process.transaction_started(ts);
         }
         // Go `StalenessTxnContextProvider.activateStaleTxn`:
         // `SetSystemVar(TiDBSnapshot, "")`, so `SnapshotTS` and
@@ -936,18 +942,15 @@ impl Session {
             self.set_last_txn_info_started(ts);
         }
         if let Some(process) = &self.process {
-            process.registry().transaction_finished(process.id());
+            process.transaction_finished();
         }
         self.current_tso().clear();
     }
 
     /// Go `newProviderWithRequest`: `BEGIN <mode>` wins over `@@tidb_txn_mode`.
     fn resolve_begin_txn_mode(&self, mode: tidb_ast::TransactionMode) -> SessionTxnMode {
-        let variable = self
-            .vars
-            .get_system("tidb_txn_mode")
-            .unwrap_or_else(|_| PESSIMISTIC_TXN_MODE.to_owned());
-        txn_mode_for_begin(mode, &variable)
+        let variable = self.vars.tidb_txn_mode();
+        txn_mode_for_begin(mode, variable.as_ref())
     }
 
     /// Applies `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK` or a
@@ -1004,10 +1007,12 @@ impl Session {
     /// when prepared): the transactional DML budget, unless
     /// `tidb_batch_commit`; it is what the process info shows the watchdog.
     pub(crate) fn publish_commit_max_execution_time(&self) {
+        static IDX_BC: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new("tidb_batch_commit");
         let batch_commit = self
             .vars
-            .get_system("tidb_batch_commit")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
+            .system_value_at(IDX_BC.get())
+            .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value.as_ref() == "1");
         let max_execution_time = if batch_commit { 0 } else { self.vars.dml_max_execution_time() };
         self.process_plan_info
             .lock()
@@ -1032,7 +1037,7 @@ impl Session {
             self.set_last_txn_info_started(ts);
             self.current_tso().clear();
             if let Some(process) = &self.process {
-                process.registry().transaction_finished(process.id());
+                process.transaction_finished();
             }
         }
     }
@@ -1063,7 +1068,7 @@ impl Session {
             // tables' rows among them (Go keeps those in the membuffer
             // until `commitTxnWithTemporaryData`).
             if let Some(process) = &self.process {
-                process.registry().transaction_finished(process.id());
+                process.transaction_finished();
             }
         }
     }

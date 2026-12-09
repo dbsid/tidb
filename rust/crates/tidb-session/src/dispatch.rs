@@ -330,7 +330,7 @@ fn update_schema_if_necessary(
     table: &str,
     pessimistic_read_consistency: bool,
 ) -> Result<(i64, i64, bool), DriverError> {
-    let latest_is = latest.latest();
+    let latest_is = latest.latest_shared();
     let domain_schema_ver = latest_is.schema_meta_version();
     let key = tidb_infoschema::CatalogTableKey::new(db, table);
     let Some(entry) = latest_is.table_handle_by_key(&key) else {
@@ -697,8 +697,10 @@ impl Session {
     /// `@@tidb_distsql_scan_concurrency`, the statement-summary history
     /// reader's worker count.
     pub(crate) fn dist_sql_scan_concurrency(&self) -> usize {
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY);
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY)
+            .system_value_at(IDX.get())
             .expect("registered DistSQL scan concurrency")
             .parse::<usize>()
             .expect("validated positive scan concurrency")
@@ -899,9 +901,20 @@ impl Session {
         execution: &tidb_executor::PlanCacheExecution,
         prepared: &crate::PreparedAst,
     ) -> Result<crate::OpenedStatement, DriverError> {
+        self.open_prepared_record_set_for_checked(execution, prepared, None)
+    }
+
+    /// Like [`Self::open_prepared_record_set_for`], reusing a pre-lookup MDL
+    /// result (`Some(stale)`) already recorded by the caller for this statement.
+    pub fn open_prepared_record_set_for_checked(
+        &mut self,
+        execution: &tidb_executor::PlanCacheExecution,
+        prepared: &crate::PreparedAst,
+        mdl_stale: Option<bool>,
+    ) -> Result<crate::OpenedStatement, DriverError> {
         self.begin_statement_execution(prepared.sql())?;
-        self.observe_statement_node(prepared.statement(), true);
-        let result = self.open_cached_prepared_select(execution, prepared)?;
+        self.observe_prepared_statement_node(prepared);
+        let result = self.open_cached_prepared_select(execution, prepared, mdl_stale)?;
         let result = match result {
             Some(result) => Ok(result),
             None => self.prepare_cached_select_execution(
@@ -922,11 +935,12 @@ impl Session {
         &mut self,
         execution: &tidb_executor::PlanCacheExecution,
         prepared: &crate::PreparedAst,
+        mdl_stale: Option<bool>,
     ) -> Result<Option<PendingExecution>, DriverError> {
         let started = std::time::Instant::now();
         let cache_hit = execution.cache_hit();
         let schema_version = execution.schema_version();
-        let table_names = execution.plan().table_names().to_vec();
+        let table_names = execution.plan().table_names();
         let parameters = execution.parameters();
         let plan_digest = execution.plan_digest_cell();
         self.set_statement_arbitration_key(prepared.sql());
@@ -948,17 +962,29 @@ impl Session {
         });
 
         let opened = execution.with_plan(|statement, physical| {
-            self.apply_set_var_hints(statement)?;
+            if prepared.has_statement_hints() {
+                self.apply_set_var_hints(statement)?;
+            }
             self.activate_statement_resource_group(statement);
             self.check_table_privilege_requests(prepared.privilege_requests())?;
             self.vars.statement_insert_id = 0;
             self.statement_kind = StatementKind::Select;
             // Go `GetPlanFromPlanCache` step 3: a table changed since the
             // transaction began makes the cached plan stale, which replans.
-            if self.in_transaction() && self.record_mdl_related_table_names(&table_names, statement.is_read_only(true))? {
+            let read_only = matches!(statement, Stmt::Query(_)) && !query_has_lock(statement);
+            let stale = match mdl_stale {
+                Some(stale) => stale,
+                None if !read_only || self.in_transaction() || !self.is_autocommit() => {
+                    self.record_mdl_related_table_names(table_names, read_only)?
+                }
+                None => {
+                    self.mdl_statement_locks.set(crate::MdlStatementLocks::Off);
+                    false
+                }
+            };
+            if stale {
                 return Ok(None);
             }
-            let current_db = self.vars.current_db.clone();
             let stmt_ctx = self
                 .statement_context_for_stmt(statement, false)
                 .with_prepared_params(parameters.clone())
@@ -972,16 +998,11 @@ impl Session {
                         "prepared SELECT cache entry is not a query",
                     ));
                 };
-                let open_query = if execution.plan().contains_sequence_functions() {
-                    tidb_executor::driver::open_query_meta_stmt_with_physical
-                } else {
-                    tidb_executor::driver::open_query_meta_stmt_with_physical_without_sequence_validation
-                };
-                open_query(
+                tidb_executor::driver::open_query_meta_stmt_with_physical(
                     query,
-                    Some(&mut *physical),
+                    Some(physical),
                     catalog,
-                    &current_db,
+                    stmt_ctx.current_database_name().unwrap_or_default(),
                     &stmt_ctx,
                 )
                 .map(|record_set| Some((record_set, stmt_ctx.clone())))
@@ -1023,13 +1044,16 @@ impl Session {
         let mut used = false;
         let output = execution
             .with_plan(|statement, physical| {
-                self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
+                let params = execution.parameters();
+                self.begin_prepared_statement_boundary(statement, Some(params.clone()));
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
+                let mut bound_stmt = statement.clone();
+                let _ = tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut bound_stmt, &params);
                 self.prepare_parsed_statement_with_optional_physical_plan(
                     sql,
-                    statement.clone(),
+                    bound_stmt,
                     Some(privilege_requests),
                     Some(RetainedSelectPlan {
                         physical,
@@ -1102,44 +1126,101 @@ impl Session {
         execution: &tidb_executor::PlanCacheExecution,
         prepared: &crate::PreparedAst,
     ) -> Result<StmtOutput, DriverError> {
+        self.execute_cached_prepared_dml_for_checked(execution, prepared, None)
+    }
+
+    /// Like [`Self::execute_cached_prepared_dml_for`], reusing a pre-lookup MDL
+    /// result (`Some(stale)`) already recorded by the caller for this statement.
+    pub fn execute_cached_prepared_dml_for_checked(
+        &mut self,
+        execution: &tidb_executor::PlanCacheExecution,
+        prepared: &crate::PreparedAst,
+        mdl_stale: Option<bool>,
+    ) -> Result<StmtOutput, DriverError> {
         self.run_with_columns_using(prepared.sql(), false, |session| {
-            session.execute_cached_prepared_dml(
-                execution,
-                prepared.sql(),
-                prepared.privilege_requests(),
-            )
+            session.execute_cached_prepared_dml_with_ast(execution, prepared, mdl_stale)
         })
         .map(|(output, _)| output)
     }
 
-    /// Executes a bound prepared DML statement through the ordinary statement
-    /// funnel, then publishes whether Go's complete cache key was reused.
-    /// Cache hits and misses therefore share privilege checks, metadata locks,
-    /// resource-group selection, statement context, and the DML executor.
-    /// It runs inside the current statement's lifecycle: Go plans and runs
-    /// an EXECUTE's prepared statement under the EXECUTE's one `StmtCtx`.
     pub(crate) fn execute_cached_prepared_dml(
         &mut self,
         execution: &tidb_executor::PlanCacheExecution,
         sql: &str,
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
     ) -> Result<StmtOutput, DriverError> {
-        // go's stats meta bumps the target table's row count on every INSERT
+        self.execute_cached_prepared_dml_inner(execution, sql, privilege_requests, None, None)
+    }
+
+    fn execute_cached_prepared_dml_with_ast(
+        &mut self,
+        execution: &tidb_executor::PlanCacheExecution,
+        prepared: &crate::PreparedAst,
+        mdl_stale: Option<bool>,
+    ) -> Result<StmtOutput, DriverError> {
+        self.execute_cached_prepared_dml_inner(
+            execution,
+            prepared.sql(),
+            prepared.privilege_requests(),
+            Some(prepared),
+            mdl_stale,
+        )
+    }
+
+    fn execute_cached_prepared_dml_inner(
+        &mut self,
+        execution: &tidb_executor::PlanCacheExecution,
+        sql: &str,
+        privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
+        prepared_ast: Option<&crate::PreparedAst>,
+        mdl_stale: Option<bool>,
+    ) -> Result<StmtOutput, DriverError> {
+        // Go's stats meta bumps the target table's row count on every INSERT
         // (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
         let current_db = self.vars.current_db.clone();
+        let schema_version = execution.schema_version();
+        let parameters = execution.parameters();
+        let plan_digest = execution.plan_digest_cell();
+        let table_names = execution.plan().table_names();
         let mut stats_update: Option<(String, String, i64)> = None;
         let output = execution
             .with_plan(|statement, physical| {
-                self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
+                if let Some(prepared) = prepared_ast {
+                    self.begin_prepared_ast_boundary(prepared, Some(parameters.clone()));
+                } else {
+                    self.begin_prepared_statement_boundary(statement, Some(parameters.clone()));
+                }
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
-                let output = self.execute_parsed_statement_with_dml_plan(
+                let direct_output = self.try_execute_cached_prepared_dml_direct(
                     sql,
-                    statement.clone(),
-                    Some(privilege_requests),
+                    statement,
+                    privilege_requests,
+                    prepared_ast,
+                    table_names,
+                    schema_version,
+                    &parameters,
+                    &plan_digest,
                     physical,
+                    mdl_stale,
                 )?;
+                let output = match direct_output {
+                    Some(output) => output,
+                    None => {
+                        let mut bound_stmt = statement.clone();
+                        let _ = tidb_planner::plan_cache::bind_prepared_statement_in_place(
+                            &mut bound_stmt,
+                            &parameters,
+                        );
+                        self.execute_parsed_statement_with_dml_plan(
+                            sql,
+                            bound_stmt,
+                            Some(privilege_requests),
+                            physical,
+                        )?
+                    }
+                };
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
                 {
@@ -1164,13 +1245,197 @@ impl Session {
                 )
             })??;
         if let Some((database, name, delta)) = stats_update {
-            let _ = self.with_catalog_mut(|catalog| {
+            if let Ok(mut catalog) = self.lock_catalog() {
                 catalog.adjust_table_row_count(&database, &name, delta);
-                Ok::<_, DriverError>(())
-            });
+            }
         }
         self.vars.found_in_plan_cache = execution.cache_hit();
         Ok(output)
+    }
+
+    /// Executes a cache-rebuilt single-table DML (VALUES INSERT, single-table
+    /// UPDATE, or single-table DELETE) directly without cloning the AST or
+    /// re-running `preprocess()`, mirroring `open_cached_prepared_select`.
+    /// Returns `Ok(None)` to fall back to `execute_parsed_statement_with_dml_plan`
+    /// whenever special cases apply (SEM, stale read, multi-table DML, etc.).
+    #[allow(clippy::too_many_arguments)]
+    fn try_execute_cached_prepared_dml_direct(
+        &mut self,
+        sql: &str,
+        statement: &Stmt,
+        privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
+        prepared_ast: Option<&crate::PreparedAst>,
+        table_names: &[(String, String)],
+        schema_version: u64,
+        parameters: &std::sync::Arc<[tidb_datatype::Datum]>,
+        plan_digest: &std::sync::Arc<tidb_stmtctx::CachedPlanDigestCell>,
+        physical: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+        mdl_stale: Option<bool>,
+    ) -> Result<Option<StmtOutput>, DriverError> {
+        if tidb_sem_v2::is_enabled()
+            || self.vars.snapshot_ts() != 0
+            || self.executing_snapshot_ts_evaluator.is_some()
+            || !self.local_temporary_tables.is_empty()
+        {
+            return Ok(None);
+        }
+        let Stmt::Dml(dml) = statement else {
+            return Ok(None);
+        };
+        let is_supported = match dml.as_ref() {
+            DmlStmt::Insert(insert) => insert.source.is_none(),
+            DmlStmt::Update(update) => matches!(update.kind, tidb_ast::UpdateKind::Single(_)),
+            DmlStmt::Delete(delete) => matches!(delete.kind, tidb_ast::DeleteKind::Single(_)),
+            _ => false,
+        };
+        if !is_supported {
+            return Ok(None);
+        }
+        let started = std::time::Instant::now();
+        self.start_observation_compile();
+        self.stmt_ctx_shared.set_preserve_found_rows(false);
+        static EMPTY_READONLY_USER_VARS: std::sync::OnceLock<std::sync::Arc<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        self.readonly_user_vars = std::sync::Arc::clone(
+            EMPTY_READONLY_USER_VARS.get_or_init(|| std::sync::Arc::new(std::collections::HashSet::new())),
+        );
+        self.validate_statement_in_txn(statement, self.server_status_in_trans())?;
+        self.validate_statement_read_only_in_staleness(statement)?;
+        if prepared_ast.is_none_or(crate::PreparedAst::has_statement_hints) {
+            self.apply_set_var_hints(statement)?;
+        }
+        self.activate_statement_resource_group(statement);
+        self.check_table_privilege_requests(privilege_requests)?;
+        self.vars.statement_insert_id = 0;
+        self.statement_kind = StatementKind::Other;
+        self.stmt_related_table_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        // Go `tryLockMDLAndUpdateSchemaIfNecessary` locks MDL on all writes
+        // (including autocommit DML) and pins implicit MLog tables.
+        let stale = match mdl_stale {
+            Some(stale) => stale,
+            None => self.record_mdl_related_table_names(table_names, false)?,
+        };
+        if stale {
+            return Ok(None);
+        }
+        let current_db = self.vars.current_db.clone();
+        let output = match dml.as_ref() {
+            DmlStmt::Insert(insert) => {
+                let mut physical_plan = cached_dml_plan(Some(physical), "Insert")?;
+                let ctx = self
+                    .reset_insert_stmt_ctx(insert, statement)
+                    .with_prepared_params(parameters.clone())
+                    .with_cached_plan_digest(std::sync::Arc::clone(plan_digest));
+                let ctx = self.with_plan_privilege_check(ctx, statement)?;
+                let result = self.retrieving_memory_tables(&ctx, |session| {
+                    session.with_staged_catalog(|catalog| {
+                        if schema_version != catalog.schema_version() {
+                            return Ok(None);
+                        }
+                        tidb_executor::run_insert_stmt_with_physical(
+                            insert,
+                            catalog,
+                            &current_db,
+                            &ctx,
+                            physical_plan.as_deref_mut(),
+                        )
+                        .map(Some)
+                    })
+                });
+                if let Ok(None) = &result {
+                    return Ok(None);
+                }
+                self.drain_eval_warnings(&ctx);
+                self.vars.statement_insert_id = ctx
+                    .published_last_insert_id()
+                    .unwrap_or_else(|| ctx.given_insert_id());
+                self.statement_message = ctx.message();
+                let Some((affected, _)) = result? else {
+                    return Ok(None);
+                };
+                StmtOutput::Affected(affected)
+            }
+            DmlStmt::Update(update) => {
+                let mut physical_plan = cached_dml_plan(Some(physical), "Update")?;
+                let ctx = self
+                    .reset_update_stmt_ctx(update, statement)
+                    .with_prepared_params(parameters.clone())
+                    .with_cached_plan_digest(std::sync::Arc::clone(plan_digest));
+                let ctx = self.with_plan_privilege_check(ctx, statement)?;
+                let result = self.retrieving_memory_tables(&ctx, |session| {
+                    session.with_staged_catalog(|catalog| {
+                        if schema_version != catalog.schema_version() {
+                            return Ok(None);
+                        }
+                        Ok(Some(StmtOutput::Affected(
+                            tidb_executor::run_update_stmt_with_physical(
+                                update,
+                                catalog,
+                                &current_db,
+                                &ctx,
+                                physical_plan.as_deref_mut(),
+                            )?,
+                        )))
+                    })
+                });
+                if let Ok(None) = &result {
+                    return Ok(None);
+                }
+                self.drain_eval_warnings(&ctx);
+                self.statement_message = ctx.message();
+                let Some(output) = result? else {
+                    return Ok(None);
+                };
+                output
+            }
+            DmlStmt::Delete(delete) => {
+                let mut physical_plan = cached_dml_plan(Some(physical), "Delete")?;
+                let ctx = self
+                    .reset_delete_stmt_ctx(delete, statement)
+                    .with_prepared_params(parameters.clone())
+                    .with_cached_plan_digest(std::sync::Arc::clone(plan_digest));
+                let ctx = self.with_plan_privilege_check(ctx, statement)?;
+                let result = self.retrieving_memory_tables(&ctx, |session| {
+                    session.with_staged_catalog(|catalog| {
+                        if schema_version != catalog.schema_version() {
+                            return Ok(None);
+                        }
+                        Ok(Some(StmtOutput::Affected(
+                            tidb_executor::run_delete_stmt_with_physical(
+                                delete,
+                                catalog,
+                                &current_db,
+                                &ctx,
+                                physical_plan.as_deref_mut(),
+                            )?,
+                        )))
+                    })
+                });
+                if let Ok(None) = &result {
+                    return Ok(None);
+                }
+                self.drain_eval_warnings(&ctx);
+                self.statement_message = ctx.message();
+                let Some(output) = result? else {
+                    return Ok(None);
+                };
+                output
+            }
+            _ => return Ok(None),
+        };
+        let _ = sql;
+        let _ = self.statement_pool_chunk(&[]);
+        self.successful_compiles += 1;
+        tidb_metrics::session::observe_compile_duration(
+            self.observed_compile_duration()
+                .unwrap_or_else(|| started.elapsed())
+                .as_secs_f64(),
+            false,
+        );
+        Ok(Some(output))
     }
 
     /// Records one cached point read's table on the transaction's metadata-
@@ -1200,7 +1465,7 @@ impl Session {
         // apply to locking reads. `SELECT ... FOR UPDATE/FOR SHARE` enters
         // the transaction's related-table map even when autocommit is on.
         let read_only = matches!(stmt, Stmt::Query(_)) && !query_has_lock(stmt);
-        self.mdl_statement_locks = if read_only && !self.in_transaction() && self.is_autocommit() {
+        let mdl_locks = if read_only && !self.in_transaction() && self.is_autocommit() {
             crate::MdlStatementLocks::Off
         } else {
             // Go `StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`).
@@ -1211,7 +1476,8 @@ impl Session {
                 self.vars.bulk_dml_enabled(),
             )
         };
-        if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
+        self.mdl_statement_locks.set(mdl_locks);
+        if mdl_locks != crate::MdlStatementLocks::Off {
             // Go `handleTableName` binds PURGE MATERIALIZED VIEW LOG's
             // target like any table name the statement writes.
             let mut names = names.to_vec();
@@ -1263,25 +1529,45 @@ impl Session {
         self.record_mdl_related_tables(&stmt, &names)
     }
 
+    /// [`Self::update_prepared_tables_for_plan_cache`] when the prepared
+    /// statement's [`tidb_executor::PlanCacheStmt`] already resolved its
+    /// table names at PREPARE time (avoids cloning the AST and running
+    /// `preprocess` on every in-transaction EXECUTE).
+    pub fn update_prepared_table_names_for_plan_cache(
+        &mut self,
+        names: &[(String, String)],
+        read_only: bool,
+    ) -> Result<bool, DriverError> {
+        if !self.in_transaction() {
+            return Ok(false);
+        }
+        self.record_mdl_related_table_names(names, read_only)
+    }
+
     /// Returns whether a table changed since the transaction began was
     /// swapped in: Go's `GetPlanFromPlanCache` step 3 then finds the cached
     /// plan's `RelateVersion` stale (`schemaNotMatch`) and replans.
     fn record_mdl_related_table_names(&mut self, names: &[(String, String)], read_only: bool) -> Result<bool, DriverError> {
-        if let Ok(mut locked) = self.mdl_statement_tables.lock() {
-            locked.clear();
-        }
-        self.mdl_statement_locks = if self.in_transaction() {
+        let mdl_locks = if read_only && !self.in_transaction() && self.is_autocommit() {
+            crate::MdlStatementLocks::Off
+        } else {
             crate::MdlStatementLocks::locking(
                 self.vars.restricted_sql,
                 read_only,
                 self.statement_is_pessimistic(),
                 self.vars.bulk_dml_enabled(),
             )
-        } else {
-            crate::MdlStatementLocks::Off
         };
-        if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
-            return self.record_mdl_named_tables(names);
+        self.mdl_statement_locks.set(mdl_locks);
+        if mdl_locks != crate::MdlStatementLocks::Off {
+            let stale = self.record_mdl_named_tables_inner(names, true)?;
+            if !read_only {
+                self.record_mdl_implicit_mlogs(names)?;
+            }
+            return Ok(stale);
+        }
+        if let Ok(mut locked) = self.mdl_statement_tables.lock() {
+            locked.clear();
         }
         Ok(false)
     }
@@ -1289,67 +1575,110 @@ impl Session {
     /// The preprocessor's half: each name the statement writes, as its own
     /// stored object.
     fn record_mdl_named_tables(&mut self, names: &[(String, String)]) -> Result<bool, DriverError> {
-        let Some(sink) = self.mdl_related_tables.clone() else {
+        self.record_mdl_named_tables_inner(names, false)
+    }
+
+    fn record_mdl_named_tables_inner(
+        &mut self,
+        names: &[(String, String)],
+        clear_statement_tables: bool,
+    ) -> Result<bool, DriverError> {
+        if names.is_empty() {
+            if clear_statement_tables {
+                if let Ok(mut locked) = self.mdl_statement_tables.lock() {
+                    locked.clear();
+                }
+            }
+            return Ok(false);
+        }
+        let Some(sink) = self.mdl_related_tables.as_ref() else {
+            if clear_statement_tables {
+                if let Ok(mut locked) = self.mdl_statement_tables.lock() {
+                    locked.clear();
+                }
+            }
             return Ok(false);
         };
-        let version = self.cluster_schema_version_now();
-        let current_db = self.current_database().to_owned();
+        let current_db = self.current_database();
         // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s early returns: no MDL,
         // a `tidb_snapshot` schema, a staleness transaction.
         let latest_info_schema = self
             .latest_info_schema
-            .clone()
+            .as_ref()
             .filter(|_| tidb_vardef::is_mdl_enabled(false))
             .filter(|_| self.snapshot_schema.is_none() && !self.is_staleness_txn());
         let pessimistic_read_consistency = self.statement_is_pessimistic() && self.is_read_committed();
         let mut catalog = match self.lock_catalog() {
             Ok(catalog) => catalog,
             Err(_) => {
+                if clear_statement_tables {
+                    if let Ok(mut locked) = self.mdl_statement_tables.lock() {
+                        locked.clear();
+                    }
+                }
                 sink.record_unresolved();
                 return Ok(false);
             }
         };
+        let mut locked_tables = self.mdl_statement_tables.lock().ok();
+        if clear_statement_tables {
+            if let Some(locked) = locked_tables.as_mut() {
+                locked.clear();
+            }
+        }
+        let mut cached_version: Option<i64> = None;
         let mut updated = false;
-        let mode = self.mdl_statement_locks;
+        let mode = self.mdl_statement_locks.get();
         for (db, table) in names {
-            let db = if db.is_empty() { &current_db } else { db };
+            let db = if db.is_empty() { current_db } else { db.as_str() };
             match catalog.related_table_id_for_mdl(db, table) {
                 Some(Some(table_id)) => {
                     // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s
                     // internal-session skips (fd418040e3b).
+                    let already_recorded = sink.related_table(table_id).is_some();
+                    let is_ddl_sys = db.len() == 5
+                        && db.eq_ignore_ascii_case("mysql")
+                        && (table.eq_ignore_ascii_case("tidb_ddl_job")
+                            || table.eq_ignore_ascii_case("tidb_ddl_reorg")
+                            || table.eq_ignore_ascii_case("tidb_ddl_history")
+                            || table.eq_ignore_ascii_case("tidb_mdl_info")
+                            || table.eq_ignore_ascii_case("tidb_ddl_notifier"));
                     if mode.skips_lock(
-                        crate::is_ddl_system_table(&tidb_hack::go_to_lower(db), &tidb_hack::go_to_lower(table)),
-                        sink.related_table(table_id).is_some(),
+                        is_ddl_sys,
+                        already_recorded,
                         |read_only| sink.record_skipped(table_id, read_only),
                     ) {
                         continue;
                     }
-                    if !self
-                        .mdl_statement_tables
-                        .lock()
-                        .is_ok_and(|mut locked| locked.insert(table_id))
+                    if !locked_tables
+                        .as_mut()
+                        .is_some_and(|locked| locked.insert(table_id))
                     {
                         continue;
                     }
-                    let (table_id, version) = match &latest_info_schema {
-                        Some(latest) if sink.related_table(table_id).is_none() => {
-                            let (id, version, changed) = update_schema_if_necessary(
-                                &mut catalog,
-                                latest.as_ref(),
-                                db,
-                                table,
-                                pessimistic_read_consistency,
-                            )?;
-                            updated |= changed;
-                            (id, version)
+                    if !already_recorded {
+                        let (table_id, version) = match &latest_info_schema {
+                            Some(latest) => {
+                                let (id, version, changed) = update_schema_if_necessary(
+                                    &mut catalog,
+                                    latest.as_ref(),
+                                    db,
+                                    table,
+                                    pessimistic_read_consistency,
+                                )?;
+                                updated |= changed;
+                                (id, version)
+                            }
+                            None => {
+                                let version = *cached_version
+                                    .get_or_insert_with(|| self.cluster_schema_version_now());
+                                (table_id, version)
+                            }
+                        };
+                        sink.record_table(table_id, version);
+                        if let Some(process) = &self.process {
+                            process.transaction_related_table(table_id);
                         }
-                        _ => (table_id, version),
-                    };
-                    sink.record_table(table_id, version);
-                    if let Some(process) = &self.process {
-                        process
-                            .registry()
-                            .transaction_related_table(process.id(), table_id);
                     }
                 }
                 Some(None) => {}
@@ -1366,21 +1695,27 @@ impl Session {
     /// base table's log, the transaction schema's or else the latest one's,
     /// goes through the same lock and schema update as a named table.
     fn record_mdl_implicit_mlogs(&mut self, names: &[(String, String)]) -> Result<(), DriverError> {
-        let (Some(_), Some(latest)) = (self.mdl_related_tables.as_ref(), self.latest_info_schema.clone()) else {
-            return Ok(());
-        };
-        if !tidb_vardef::is_mdl_enabled(false) || self.snapshot_schema.is_some() || self.is_staleness_txn() {
+        if names.is_empty() {
             return Ok(());
         }
-        let latest = latest.latest();
-        let current_db = self.current_database().to_owned();
+        let (Some(_), Some(latest_provider)) =
+            (self.mdl_related_tables.as_ref(), self.latest_info_schema.as_ref())
+        else {
+            return Ok(());
+        };
+        if !tidb_vardef::is_mdl_enabled(false)
+            || self.snapshot_schema.is_some()
+            || self.is_staleness_txn()
+        {
+            return Ok(());
+        }
+        let latest = latest_provider.latest_shared();
+        let current_db = self.current_database();
         let mut mlogs = Vec::new();
         {
-            let Ok(mut catalog) = self.lock_catalog() else {
-                return Ok(());
-            };
+            let mut catalog_guard = None;
             for (db, table) in names {
-                let db = if db.is_empty() { &current_db } else { db };
+                let db = if db.is_empty() { current_db } else { db.as_str() };
                 let Some((_, info)) = latest.table_info_by_name(db, table) else {
                     continue;
                 };
@@ -1389,13 +1724,27 @@ impl Session {
                     if info.state != tidb_model::SchemaState::PUBLIC {
                         continue;
                     }
-                    let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+                    let mlog_id = info
+                        .materialized_view_base
+                        .as_ref()
+                        .map_or(0, |base| base.read().mlog_id);
+                    if mlog_id == 0 {
+                        continue;
+                    }
                     (mlog_id, info.name.original().to_owned(), info.id)
                 };
-                if mlog_id == 0 {
-                    continue;
-                }
-                let name_of = |table: &tidb_table::tables::TableCommon| table.meta().read().name.lowercase().to_owned();
+                let catalog = match catalog_guard.as_mut() {
+                    Some(guard) => guard,
+                    None => {
+                        let Ok(guard) = self.lock_catalog() else {
+                            return Ok(());
+                        };
+                        catalog_guard.insert(guard)
+                    }
+                };
+                let name_of = |table: &tidb_table::tables::TableCommon| {
+                    table.meta().read().name.lowercase().to_owned()
+                };
                 let mlog_name = match catalog.table_by_id(mlog_id) {
                     Some((_, mlog)) => name_of(mlog),
                     None => {
@@ -1408,9 +1757,9 @@ impl Session {
                             )));
                         };
                         let mlog_name = name_of(mlog);
-                        if let Some(entry) =
-                            latest.table_handle_by_key(&tidb_infoschema::CatalogTableKey::new(mlog_db, &mlog_name))
-                        {
+                        if let Some(entry) = latest.table_handle_by_key(
+                            &tidb_infoschema::CatalogTableKey::new(mlog_db, &mlog_name),
+                        ) {
                             catalog.update_table_info(mlog_db, &mlog_name, entry);
                         }
                         mlog_name
@@ -1418,6 +1767,9 @@ impl Session {
                 };
                 mlogs.push((db.to_owned(), mlog_name));
             }
+        }
+        if mlogs.is_empty() {
+            return Ok(());
         }
         self.record_mdl_named_tables(&mlogs).map(drop)
     }
@@ -1687,7 +2039,7 @@ impl Session {
     ) -> Result<PendingExecution, DriverError> {
         // A statement locks nothing until its preprocessing decides it does
         // (`record_mdl_related_tables`).
-        self.mdl_statement_locks = crate::MdlStatementLocks::Off;
+        self.mdl_statement_locks.set(crate::MdlStatementLocks::Off);
         if let Ok(mut locked) = self.mdl_statement_tables.lock() {
             locked.clear();
         }
@@ -2979,11 +3331,13 @@ impl Session {
     /// asks at statement start: a user connection's read-only statement,
     /// not a retry, inside a transaction, with `tidb_rc_read_check_ts` on.
     pub(crate) fn need_set_rc_check_ts_flag(&self, stmt: &Stmt) -> bool {
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_RC_READ_CHECK_TS);
         self.vars.connection_id.is_some_and(|id| id > 0)
             && self
                 .vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_RC_READ_CHECK_TS)
-                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+                .system_value_at(IDX.get())
+                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(value.as_ref()))
             && self.in_transaction()
             && !self.retrying
             && stmt.is_read_only(true)
@@ -3011,10 +3365,7 @@ impl Session {
     /// `tidb_read_consistency = 'weak'`.
     fn is_weak_consistency_read(&self, stmt: &Stmt) -> bool {
         self.vars.connection_id.is_some_and(|id| id > 0)
-            && self
-                .vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_READ_CONSISTENCY)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("weak"))
+            && self.statement_var_snapshot().read_consistency_weak()
             && self.is_autocommit()
             && !self.in_transaction()
             && stmt.is_read_only(true)
@@ -3062,9 +3413,7 @@ impl Session {
 
     /// Go `SessionVars.RcWriteCheckTS`, set by `tidb_rc_write_check_ts`.
     pub(crate) fn rc_write_check_ts(&self) -> bool {
-        self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_RC_WRITE_CHECK_TS)
-            .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+        self.statement_var_snapshot().rc_write_check_ts()
     }
 
     /// The running statement's next execution is a retry of it (Go
@@ -3100,11 +3449,7 @@ impl Session {
     }
 
     pub(crate) fn external_timestamp_read_enabled(&self) -> bool {
-        !self.vars.restricted_sql
-            && self
-                .vars
-                .get_system("tidb_enable_external_ts_read")
-                .is_ok_and(|v| v == "ON")
+        !self.vars.restricted_sql && self.statement_var_snapshot().enable_external_ts_read()
     }
 
     pub(crate) fn external_read_ts(&self) -> Result<Option<u64>, DriverError> {
@@ -3255,10 +3600,13 @@ impl Session {
 
     /// `tidb_read_staleness`, in seconds.
     fn read_staleness_seconds(&self) -> i64 {
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new("tidb_read_staleness");
         self.vars
-            .get_system("tidb_read_staleness")
-            .unwrap_or_default()
-            .parse::<i64>()
+            .system_value_at(IDX.get())
+            .ok()
+            .filter(|v| !v.is_empty() && v.as_ref() != "0")
+            .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(0)
     }
 

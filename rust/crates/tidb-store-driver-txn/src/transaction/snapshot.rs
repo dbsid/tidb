@@ -52,6 +52,13 @@ pub struct TikvSnapshot<S: PdClient> {
     start_ts: u64,
     stats: Arc<tikv_client::SnapshotRuntimeStats>,
     state: Arc<RwLock<SnapshotState>>,
+    /// Tracks the last `StatementKvContextCell::version()` stamped onto this
+    /// `KvSnapshot` (0 = never stamped), avoiding 6 mutex locks + closure alloc
+    /// per read when multiple reads execute under the same statement context.
+    applied_kv_context_version: Arc<std::sync::atomic::AtomicU64>,
+    /// Tracks the last `enable_async_batch_get` setting stamped onto this
+    /// `KvSnapshot` (0 = unset, 1 = false, 2 = true).
+    applied_async_batch_get: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl<S: PdClient> Clone for TikvSnapshot<S> {
@@ -63,6 +70,8 @@ impl<S: PdClient> Clone for TikvSnapshot<S> {
             start_ts: self.start_ts,
             stats: Arc::clone(&self.stats),
             state: Arc::clone(&self.state),
+            applied_kv_context_version: Arc::clone(&self.applied_kv_context_version),
+            applied_async_batch_get: Arc::clone(&self.applied_async_batch_get),
         }
     }
 }
@@ -81,6 +90,8 @@ impl<S: PdClient> TikvSnapshot<S> {
             start_ts,
             stats,
             state: Arc::default(),
+            applied_kv_context_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            applied_async_batch_get: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         }
     }
 
@@ -96,6 +107,8 @@ impl<S: PdClient> TikvSnapshot<S> {
             start_ts: self.start_ts,
             stats: Arc::clone(&self.stats),
             state: Arc::clone(&self.state),
+            applied_kv_context_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            applied_async_batch_get: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         }
     }
 
@@ -177,24 +190,57 @@ impl<S: PdClient> TikvSnapshot<S> {
         F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
     {
         let span = tidb_tracing::current_span();
-        self.union
-            .block_on(move |store| tidb_kv::rpc::trace::with_span_ctx(span, operation(store)))
+        if span.is_some() {
+            self.union
+                .block_on(move |store| tidb_kv::rpc::trace::with_span_ctx(span, operation(store)))
+        } else if std::mem::size_of::<F>() > 256 {
+            self.union.block_on(move |store| Box::pin(operation(store)))
+        } else {
+            self.union.block_on(operation)
+        }
     }
 
     /// Prepares one read: Go passes the read the statement ctx (its deadline
     /// and interceptor, its `RUDetails`, `ExecDetails` and tagger, which
     /// `SetOption` installs on the `KVSnapshot`).
     fn prepare_read(&self, call: &tidb_gocontext::Context) {
-        let (interceptor, context) = {
+        let applied_ver = self
+            .applied_kv_context_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        let (interceptor, context_update) = {
             let state = self.read_state();
-            (
-                state.rpc_interceptor.clone().unwrap_or_default(),
-                state.kv_context.as_ref().map(|cell| cell.get()),
-            )
+            let context_update = state.kv_context.as_ref().and_then(|cell| {
+                let ver = cell.version();
+                if ver != 0 && ver == applied_ver {
+                    None
+                } else {
+                    Some(cell.with_ref(|ver, ctx| (ver, ctx.clone())))
+                }
+            });
+            (state.rpc_interceptor.clone(), context_update)
         };
-        self.calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
+        match interceptor {
+            Some(interceptor) => {
+                self.calls
+                    .set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
+            }
+            None => {
+                self.calls.set(call);
+            }
+        }
+        let enable_async_batch_get = tidb_config::config_tree::config::get_global_config()
+            .performance
+            .enable_async_batch_get;
+        let encoded_async = if enable_async_batch_get { 2u8 } else { 1u8 };
+        let async_changed = self
+            .applied_async_batch_get
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != encoded_async;
+        if context_update.is_none() && !async_changed {
+            return;
+        }
         let snapshot = self.union.inner().get_snapshot();
-        if let Some(context) = context {
+        if let Some((ver, context)) = context_update {
             if let Some(caller) = &context.caller_context {
                 snapshot.set_caller_context(caller.clone());
             }
@@ -218,12 +264,16 @@ impl<S: PdClient> TikvSnapshot<S> {
             if let Some(name) = &context.resource_group_name {
                 snapshot.set_resource_group_name(name.clone());
             }
+            if ver != 0 {
+                self.applied_kv_context_version
+                    .store(ver, std::sync::atomic::Ordering::Release);
+            }
         }
-        snapshot.set_enable_async_batch_get(
-            tidb_config::config_tree::config::get_global_config()
-                .performance
-                .enable_async_batch_get,
-        );
+        if async_changed {
+            snapshot.set_enable_async_batch_get(enable_async_batch_get);
+            self.applied_async_batch_get
+                .store(encoded_async, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Go `tikvSnapshot.Get`: one key at this snapshot's timestamp.

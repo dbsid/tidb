@@ -10,7 +10,7 @@
 //! and a dynamically adjustable level gate.
 
 use std::io;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use crate::{Entry, Field, Level, TextEncoder};
 
@@ -45,24 +45,50 @@ pub trait WriteSyncer: Send + Sync + 'static {
     }
 }
 
+fn level_to_u8(level: Level) -> u8 {
+    match level {
+        Level::Debug => 0,
+        Level::Info => 1,
+        Level::Warn => 2,
+        Level::Error => 3,
+        Level::DPanic => 4,
+        Level::Panic => 5,
+        Level::Fatal => 6,
+    }
+}
+
+fn level_from_u8(value: u8) -> Level {
+    match value {
+        0 => Level::Debug,
+        1 => Level::Info,
+        2 => Level::Warn,
+        3 => Level::Error,
+        4 => Level::DPanic,
+        5 => Level::Panic,
+        _ => Level::Fatal,
+    }
+}
+
 /// Dynamically adjustable level shared by a logger and its properties.
 #[derive(Clone, Debug)]
-pub struct AtomicLevel(Arc<RwLock<Level>>);
+pub struct AtomicLevel(Arc<std::sync::atomic::AtomicU8>);
 
 impl AtomicLevel {
     /// Creates a level controller.
     pub fn new(level: Level) -> Self {
-        Self(Arc::new(RwLock::new(level)))
+        Self(Arc::new(std::sync::atomic::AtomicU8::new(level_to_u8(level))))
     }
 
     /// Returns the current threshold.
+    #[inline]
     pub fn get(&self) -> Level {
-        *self.0.read().unwrap_or_else(|error| error.into_inner())
+        level_from_u8(self.0.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Changes the threshold.
+    #[inline]
     pub fn set(&self, level: Level) {
-        *self.0.write().unwrap_or_else(|error| error.into_inner()) = level;
+        self.0.store(level_to_u8(level), std::sync::atomic::Ordering::Relaxed);
     }
 }
 

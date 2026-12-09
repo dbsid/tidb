@@ -290,7 +290,7 @@ impl Session {
     fn rebind_target(&self, dropped: &str) -> Option<Option<String>> {
         // Go reads `infoCache.GetLatest()`, not the open transaction's
         // schema: a group dropped mid-transaction is gone.
-        let latest = self.latest_info_schema.as_ref().map(|latest| latest.latest());
+        let latest = self.latest_info_schema.as_ref().map(|latest| latest.latest_shared());
         let session_catalog;
         let catalog: &tidb_infoschema::SessionExtendedInfoSchema = match &latest {
             Some(latest) => latest,

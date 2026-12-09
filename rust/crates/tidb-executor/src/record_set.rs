@@ -157,11 +157,32 @@ impl StatementRecordSet {
         self.query.record_set.columns()
     }
 
+    /// Shared handle to result field types avoiding per-statement clones.
+    pub fn field_types_arc(&self) -> std::sync::Arc<[FieldType]> {
+        self.query.record_set.field_types_arc()
+    }
+
     /// Go `ExecStmt.OutputNames`, one per column, and the `CurrentDB` the
     /// statement opened under: the inputs of `colNames2ResultFields`.
     pub fn output_names(&self) -> (&[tidb_datatype::FieldNameMetadata], &str) {
         let record_set = &self.query.record_set;
         (record_set.output_names(), record_set.current_db())
+    }
+
+    /// Shared handle counterpart of [`Self::output_names`] avoiding `FieldNameMetadata` clones.
+    pub fn output_names_arc(&self) -> (std::sync::Arc<[tidb_datatype::FieldNameMetadata]>, &str) {
+        let record_set = &self.query.record_set;
+        (record_set.output_names_arc(), record_set.current_db())
+    }
+
+    /// Cached plan cell attached to this statement context, if executed from plan cache.
+    pub fn cached_plan_digest(&self) -> Option<&std::sync::Arc<tidb_stmtctx::CachedPlanDigestCell>> {
+        self.query.context.cached_plan_digest_arc()
+    }
+
+    /// Current database name under which this record set was opened.
+    pub fn current_db(&self) -> &str {
+        self.query.record_set.current_db()
     }
 
     /// Allocates the result's configured chunk shape.

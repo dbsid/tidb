@@ -500,6 +500,12 @@ impl ChunkAllocator {
         }
     }
 
+    /// Whether two allocator handles share the exact same underlying pool state.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state) && self.reuse_enabled == other.reuse_enabled
+    }
+
     #[cfg(test)]
     fn cached_chunks(&self) -> usize {
         self.state.lock().free_chunks.len()

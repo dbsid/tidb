@@ -25,6 +25,7 @@
 //! the issuing session itself, as Go's `useCurrentSession` does, including
 //! its transaction, variables and temporary tables.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tidb_context::SqlWarn;
@@ -43,7 +44,11 @@ use tidb_sqlexec::RestrictedSqlExecutor;
 /// An executor with no issuing session (the domain's own) keeps the default,
 /// which copies nothing.
 #[derive(Default)]
-pub(crate) struct RestrictedSqlIssuer(Mutex<RestrictedSqlIssuerState>);
+pub(crate) struct RestrictedSqlIssuer {
+    inner: Mutex<RestrictedSqlIssuerState>,
+    synced_vars_generation: AtomicU64,
+    has_warnings: AtomicBool,
+}
 
 #[derive(Default)]
 struct RestrictedSqlIssuerState {
@@ -57,7 +62,7 @@ struct RestrictedSqlIssuerState {
 
 impl RestrictedSqlIssuer {
     fn state(&self) -> std::sync::MutexGuard<'_, RestrictedSqlIssuerState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `se.sessionVars.OptimizerUseInvisibleIndexes =
@@ -87,7 +92,11 @@ impl RestrictedSqlIssuer {
     /// `s.GetSessionVars().StmtCtx.AppendWarnings(warnings)` of
     /// `getInternalSession`'s `clean`.
     pub(crate) fn append_warnings(&self, warnings: &[SqlWarn]) {
+        if warnings.is_empty() {
+            return;
+        }
         self.state().warnings.extend_from_slice(warnings);
+        self.has_warnings.store(true, Ordering::Release);
     }
 }
 
@@ -96,19 +105,41 @@ impl Session {
     /// variables an internal session copies from it now.
     pub(crate) fn restricted_sql_issuer(&self) -> Arc<RestrictedSqlIssuer> {
         use tidb_vardef::tidb_vars::{TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS};
-        let mut state = self.restricted_sql_issuer.state();
-        state.inherited =
-            Some([TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS]
-                .map(|name| self.vars.get_system(name).unwrap_or_default()));
-        state.inspection_table_cache = Some(Arc::clone(&self.inspection_table_cache));
-        drop(state);
+        use tidb_variable::sysvar::StaticSysVarIndex;
+        static IDX_INVISIBLE: StaticSysVarIndex =
+            StaticSysVarIndex::new(TIDB_OPT_USE_INVISIBLE_INDEXES);
+        static IDX_SKIP_STATS: StaticSysVarIndex =
+            StaticSysVarIndex::new(TIDB_SKIP_MISSING_PARTITION_STATS);
+        let gen_tag = self.vars.generation().wrapping_add(1).max(1);
+        if self.restricted_sql_issuer.synced_vars_generation.load(Ordering::Acquire) != gen_tag {
+            let mut state = self.restricted_sql_issuer.state();
+            let v0 = self.vars.system_value_at(IDX_INVISIBLE.get()).ok()
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_default();
+            let v1 = self.vars.system_value_at(IDX_SKIP_STATS.get()).ok()
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_default();
+            state.inherited = Some([v0, v1]);
+            state.inspection_table_cache = Some(Arc::clone(&self.inspection_table_cache));
+            drop(state);
+            self.restricted_sql_issuer
+                .synced_vars_generation
+                .store(gen_tag, Ordering::Release);
+        }
         Arc::clone(&self.restricted_sql_issuer)
     }
 
     /// The warnings internal sessions handed back since the last call join
     /// the statement's.
     pub(crate) fn append_restricted_sql_warnings(&mut self) {
-        let warnings = std::mem::take(&mut self.restricted_sql_issuer.state().warnings);
+        if !self.restricted_sql_issuer.has_warnings.load(Ordering::Acquire) {
+            return;
+        }
+        let warnings = {
+            let mut state = self.restricted_sql_issuer.state();
+            self.restricted_sql_issuer.has_warnings.store(false, Ordering::Release);
+            std::mem::take(&mut state.warnings)
+        };
         for warning in warnings {
             self.append_sql_warning(warning);
         }

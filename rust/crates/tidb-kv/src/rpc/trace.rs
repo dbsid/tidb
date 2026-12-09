@@ -95,7 +95,6 @@ pub fn client_span_handler(root: Span) -> ClientSpanHandler {
 /// by value -- this scope, the blocking wrapper, the runtime's `block_on` --
 /// would otherwise hold another copy on the calling thread's stack.
 pub fn with_span_ctx<F: Future>(span: Option<Span>, future: F) -> impl Future<Output = F::Output> {
-    let future = Box::pin(future);
     match span {
         Some(span) => {
             // The client places the tree under each `rpcClient.SendRequest`
@@ -103,7 +102,7 @@ pub fn with_span_ctx<F: Future>(span: Option<Span>, future: F) -> impl Future<Ou
             let details: tikv_client::trace::ExecutionDetailsTraceHandler = Arc::new(|_, _| {});
             futures::future::Either::Right(tikv_client::trace::with_client_spans(
                 client_span_handler(span),
-                tikv_client::trace::with_trace_exec_details(details, future),
+                tikv_client::trace::with_trace_exec_details(details, Box::pin(future)),
             ))
         }
         None => futures::future::Either::Left(future),

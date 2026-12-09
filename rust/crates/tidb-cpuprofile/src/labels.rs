@@ -33,13 +33,31 @@ pub type LabelSet = Arc<BTreeMap<String, String>>;
 /// samples.
 const TIMELINE_RETENTION: Duration = Duration::from_secs(10);
 
+type Timeline = VecDeque<(SystemTime, Option<LabelSet>)>;
+type ThreadTimeline = Arc<Mutex<Timeline>>;
+
 thread_local! {
     static CURRENT: RefCell<Option<LabelSet>> = const { RefCell::new(None) };
+    static THREAD_TIMELINE: RefCell<Option<ThreadTimeline>> = const { RefCell::new(None) };
 }
 
-type Timeline = VecDeque<(SystemTime, Option<LabelSet>)>;
+static TIMELINES: LazyLock<Mutex<HashMap<u64, ThreadTimeline>>> = LazyLock::new(Mutex::default);
 
-static TIMELINES: LazyLock<Mutex<HashMap<u64, Timeline>>> = LazyLock::new(Mutex::default);
+fn current_thread_timeline() -> ThreadTimeline {
+    THREAD_TIMELINE.with(|slot| {
+        if let Some(existing) = slot.borrow().as_ref() {
+            return Arc::clone(existing);
+        }
+        let timeline = TIMELINES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(current_thread_id())
+            .or_insert_with(|| Arc::new(Mutex::new(VecDeque::new())))
+            .clone();
+        *slot.borrow_mut() = Some(Arc::clone(&timeline));
+        timeline
+    })
+}
 
 /// The thread identity pprof-rs stores in each sample (`pthread_self`).
 #[must_use]
@@ -61,10 +79,20 @@ pub fn with_labels(parent: Option<&LabelSet>, pairs: &[(&str, String)]) -> Label
 /// Go `pprof.SetGoroutineLabels(ctx)`: the labels this thread's samples carry
 /// from now on.
 pub fn set_goroutine_labels(labels: Option<LabelSet>) {
-    CURRENT.with(|current| *current.borrow_mut() = labels.clone());
+    let unchanged_none = CURRENT.with(|current| {
+        let mut slot = current.borrow_mut();
+        if slot.is_none() && labels.is_none() {
+            return true;
+        }
+        *slot = labels.clone();
+        false
+    });
+    if unchanged_none {
+        return;
+    }
     let now = SystemTime::now();
-    let mut timelines = TIMELINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let timeline = timelines.entry(current_thread_id()).or_default();
+    let shared = current_thread_timeline();
+    let mut timeline = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     timeline.push_back((now, labels));
     // Keep the newest replaced set an old sample may still need.
     while timeline.len() > 1 && timeline[1].0 + TIMELINE_RETENTION < now {
@@ -106,6 +134,22 @@ impl Drop for RestoreGoroutineLabels {
     }
 }
 
+/// Wraps `future` so each poll runs with `labels` and restores the polling
+/// thread's own labels afterwards. Callers that spawn onto an executor can
+/// check [`goroutine_labels`] first and spawn `future` directly when no labels
+/// are active.
+pub fn with_inherited_future<F: std::future::Future>(
+    labels: LabelSet,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let mut future = Box::pin(future);
+    std::future::poll_fn(move |cx| {
+        let _restore = RestoreGoroutineLabels(goroutine_labels());
+        set_goroutine_labels(Some(Arc::clone(&labels)));
+        future.as_mut().poll(cx)
+    })
+}
+
 /// [`inherit`] for a task: each poll runs with the creating thread's labels
 /// and gives the polling thread its own back after.
 pub fn inherit_future<F: std::future::Future>(future: F) -> impl std::future::Future<Output = F::Output> {
@@ -115,11 +159,9 @@ pub fn inherit_future<F: std::future::Future>(future: F) -> impl std::future::Fu
         let Some(labels) = &labels else {
             return future.as_mut().poll(cx);
         };
-        let polling = goroutine_labels();
+        let _restore = RestoreGoroutineLabels(goroutine_labels());
         set_goroutine_labels(Some(Arc::clone(labels)));
-        let poll = future.as_mut().poll(cx);
-        set_goroutine_labels(polling);
-        poll
+        future.as_mut().poll(cx)
     })
 }
 
@@ -127,24 +169,34 @@ pub fn inherit_future<F: std::future::Future>(future: F) -> impl std::future::Fu
 /// kept timeline: whose CPU a profile attributes to that label.
 #[must_use]
 pub fn threads_labelled(key: &str, value: &str) -> Vec<u64> {
-    let timelines = TIMELINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    timelines
-        .iter()
+    let entries: Vec<(u64, ThreadTimeline)> = {
+        let timelines = TIMELINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        timelines.iter().map(|(&id, tl)| (id, Arc::clone(tl))).collect()
+    };
+    entries
+        .into_iter()
         .filter(|(_, timeline)| {
             timeline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .any(|(_, labels)| labels.as_ref().and_then(|labels| labels.get(key)).is_some_and(|v| v == value))
         })
-        .map(|(thread_id, _)| *thread_id)
+        .map(|(thread_id, _)| thread_id)
         .collect()
 }
 
 /// The labels thread `thread_id` held at `at`.
 #[must_use]
 pub fn labels_at(thread_id: u64, at: SystemTime) -> Option<LabelSet> {
-    let timelines = TIMELINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    timelines
-        .get(&thread_id)?
+    let timeline = {
+        let timelines = TIMELINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        timelines.get(&thread_id).cloned()?
+    };
+    let guard = timeline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
         .iter()
         .rev()
         .find(|(since, _)| *since <= at)
@@ -226,5 +278,30 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(seen, (Some(sql), true, None, true));
+    }
+
+    #[test]
+    fn with_inherited_future_restores_labels_on_panic() {
+        let task_labels = with_labels(None, &[("sql_digest", "cc".to_owned())]);
+        let own = with_labels(None, &[("sql_digest", "dd".to_owned())]);
+        let restored = std::thread::spawn(move || {
+            set_goroutine_labels(Some(Arc::clone(&own)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let task = with_inherited_future(task_labels, async {
+                    panic!("simulated poll panic");
+                });
+                let waker = std::task::Waker::noop();
+                let mut task = std::pin::pin!(task);
+                let _ = std::future::Future::poll(
+                    task.as_mut(),
+                    &mut std::task::Context::from_waker(waker),
+                );
+            }));
+            assert!(result.is_err());
+            goroutine_labels() == Some(own)
+        })
+        .join()
+        .unwrap();
+        assert!(restored, "polling thread labels must be restored after unwind");
     }
 }

@@ -758,6 +758,36 @@ impl Default for DdlReorgVars {
     }
 }
 
+impl DdlReorgVars {
+    /// Resets all fields to [`Default::default`] in place without allocating
+    /// when the string defaults are untouched (the common non-DDL path).
+    pub fn reset_in_place(&mut self) {
+        fn reset_str(slot: &mut String, default: &str) {
+            if slot != default {
+                slot.clear();
+                slot.push_str(default);
+            }
+        }
+        self.worker_count = tidb_vardef::defaults::DEF_TIDB_DDL_REORG_WORKER_COUNT;
+        self.batch_size = tidb_vardef::defaults::DEF_TIDB_DDL_REORG_BATCH_SIZE;
+        self.max_write_speed = 0;
+        self.max_dist_task_nodes = tidb_vardef::defaults::DEF_TIDB_MAX_DIST_TASK_NODES;
+        self.enable_dist_task = true;
+        self.enable_fast_reorg = tidb_vardef::defaults::DEF_TIDB_ENABLE_FAST_REORG;
+        self.target_scope.clear();
+        self.resource_group_name.clear();
+        reset_str(&mut self.enable_ddl_analyze, "OFF");
+        reset_str(&mut self.analyze_version, "2");
+        reset_str(&mut self.scatter_region, tidb_vardef::defaults::DEF_TIDB_SCATTER_REGION);
+        reset_str(&mut self.time_zone_name, "UTC");
+        self.time_zone_offset = 0;
+        self.div_precision_increment = tidb_vardef::defaults::DEF_DIV_PRECISION_INCREMENT;
+        self.sql_mode_var.clear();
+        reset_str(&mut self.time_zone_var, "SYSTEM");
+        self.mview_execution.reset_in_place();
+    }
+}
+
 /// Go `ToTiPBTiFlashPreAggMode`: the PB form of a
 /// `tiflash_hashagg_preaggregation_mode` value, and whether it is one.
 #[must_use]

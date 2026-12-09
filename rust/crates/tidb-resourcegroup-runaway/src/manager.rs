@@ -596,6 +596,17 @@ impl Manager {
         }
     }
 
+    /// Fast check whether `resource_group_name` has neither active runaway watches
+    /// nor runaway settings configured in the controller's local cache, allowing
+    /// callers to skip per-statement closure construction and protobuf cloning.
+    #[must_use]
+    pub fn can_skip_runaway_for_group(&self, resource_group_name: &str) -> bool {
+        if self.get_active_watch_count(resource_group_name) != 0 {
+            return false;
+        }
+        matches!(self.resource_group_ctl.has_runaway_settings(resource_group_name), Ok(false))
+    }
+
     /// Go `DeriveChecker`: the statement's checker, `None` when its group
     /// has neither runaway settings nor active watches, or it has no plan.
     pub fn derive_checker(
@@ -606,6 +617,11 @@ impl Manager {
         plan_digest: &str,
         start_time: DateTime<Local>,
     ) -> Option<Arc<Checker>> {
+        if self.get_active_watch_count(resource_group_name) == 0
+            && matches!(self.resource_group_ctl.has_runaway_settings(resource_group_name), Ok(false))
+        {
+            return None;
+        }
         let group = match self.resource_group_ctl.get_resource_group(resource_group_name) {
             Ok(Some(group)) => group,
             Ok(None) => {

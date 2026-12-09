@@ -757,14 +757,15 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     pub fn lifecycle(&mut self) -> StatementLifecycle<'_> {
-        let hooks = self.commit_hooks();
         let node = &mut *self.node;
+        let schema_version = node.follower.schema_version();
         StatementLifecycle {
             session: &mut self.session,
             txn: &mut node.txn,
             slot: &node.slot,
             follower: &mut node.follower,
-            hooks,
+            hooks_factory: &node.commit_hooks,
+            schema_version,
         }
     }
 
@@ -889,10 +890,12 @@ impl<'s> ClusterServerSession<'s> {
         self.rebuild_catalog_if_stale();
         if read_only && self.node.txn.explicit().is_none() && !self.session.in_transaction() {
             let vars = self.session.vars();
+            static IDX_READ_STALENESS: tidb_variable::sysvar::StaticSysVarIndex =
+                tidb_variable::sysvar::StaticSysVarIndex::new("tidb_read_staleness");
             if vars.snapshot_ts() != 0
                 || vars
-                    .get_system("tidb_read_staleness")
-                    .is_ok_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
+                    .system_value_at(IDX_READ_STALENESS.get())
+                    .is_ok_and(|v| !v.is_empty() && v.as_ref() != "0" && v.parse::<i64>().is_ok_and(|v| v != 0))
             {
                 return Ok(());
             }
@@ -906,8 +909,10 @@ impl<'s> ClusterServerSession<'s> {
         // Go `SetOptionsOnTxnActive` reads the session values when the
         // transaction activates, so a pending one follows each statement's.
         if let Some(transaction) = self.node.txn.explicit() {
-            transaction
-                .set_activation_options(TxnManager::statement_transaction_options(&self.session));
+            if transaction.start_ts_if_active().is_none() {
+                transaction
+                    .set_activation_options(TxnManager::statement_transaction_options(&self.session));
+            }
         }
         Ok(())
     }
@@ -2203,8 +2208,8 @@ impl<'s> ClusterServerSession<'s> {
         // Go `PrepareTxnCtx`'s `decideTxnMode`, before the statement plans.
         match statement.prepared_ast() {
             Some(prepared) => {
-                let stmt = prepared.statement().clone();
-                self.session.decide_autocommit_statement_txn_mode(&stmt);
+                self.session
+                    .decide_autocommit_statement_txn_mode(prepared.statement());
             }
             None => self.session.set_autocommit_pessimistic_statement(false),
         }
@@ -2269,7 +2274,7 @@ impl<'s> ClusterServerSession<'s> {
         // Bind and classify against the catalog and transaction that this
         // execution will use, not the state preceding the statement refresh.
         let params = crate::domain::pipeline_session::prepared_parameters(values);
-        let sql = statement.sql().to_owned();
+        let sql = statement.sql();
         let prepared_ast = statement.prepared_ast().cloned();
         let snapshot_ts_evaluator = prepared_ast.as_ref().and_then(crate::PreparedAst::snapshot_ts_evaluator);
         self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
@@ -2310,6 +2315,7 @@ impl<'s> ClusterServerSession<'s> {
         )?;
         // Go `ExecuteStmt`: `PrepareTxnCtx`, then `ResetContextOfStmt` once,
         // before `Compile`'s plan-cache lookup.
+        let mut prechecked_mdl_stale: Option<bool> = None;
         let is_write = match effective {
             Some(template) => self.session.statement_kind_parsed(template) == StmtKind::Write,
             None => self.session.statement_kind(&sql).map_err(map_error)? == StmtKind::Write,
@@ -2329,13 +2335,23 @@ impl<'s> ClusterServerSession<'s> {
                 // Session finishes its scratch execution inside the durable
                 // storage attempt. Retain one observation until commit/retry
                 // has completed.
-                self.session
-                    .begin_prepared_routed_statement_observation_with_digest(
-                        &sql,
-                        template,
-                        statement.normalized_sql(),
-                        statement.sql_digest(),
-                    );
+                if let (Some(prepared), true) = (prepared_ast.as_ref(), binding_sql.is_none()) {
+                    self.session
+                        .begin_prepared_routed_statement_observation_with_ast(
+                            &sql,
+                            prepared,
+                            statement.normalized_sql(),
+                            statement.sql_digest(),
+                        );
+                } else {
+                    self.session
+                        .begin_prepared_routed_statement_observation_with_digest(
+                            &sql,
+                            template,
+                            statement.normalized_sql(),
+                            statement.sql_digest(),
+                        );
+                }
                 // Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry`, before
                 // `Compile`'s plan-cache lookup (whose miss warms the
                 // statement's provider up).
@@ -2343,12 +2359,33 @@ impl<'s> ClusterServerSession<'s> {
                 self.lifecycle().on_provider_stmt_start(template)?;
             }
             self.session.set_binary_prepared_execution(true);
-            self.session.reset_context_of_prepared_stmt(&sql, template);
+            if let (Some(prepared), true) = (prepared_ast.as_ref(), binding_sql.is_none()) {
+                self.session.reset_context_of_prepared_ast(&sql, prepared);
+            } else {
+                self.session.reset_context_of_prepared_stmt(&sql, template);
+            }
             self.session.set_binary_prepared_execution(false);
             // Go `GetPlanFromPlanCache` step 3, before the lookups below.
-            self.session
-                .update_prepared_tables_for_plan_cache(template)
-                .map_err(map_error)?;
+            if self.session.in_transaction() {
+                let cached_tables = binding_sql
+                    .is_none()
+                    .then(|| statement.select_plan().or_else(|| statement.dml_plan()))
+                    .flatten();
+                if let Some(plan) = cached_tables.as_deref() {
+                    let stale = self
+                        .session
+                        .update_prepared_table_names_for_plan_cache(
+                            plan.table_names(),
+                            template.is_read_only(true),
+                        )
+                        .map_err(map_error)?;
+                    prechecked_mdl_stale = Some(stale);
+                } else {
+                    self.session
+                        .update_prepared_tables_for_plan_cache(template)
+                        .map_err(map_error)?;
+                }
+            }
         }
         // A stale read plans afresh, as every other stale read here does
         // (`prepared_plan_cache_environment`).
@@ -2382,7 +2419,18 @@ impl<'s> ClusterServerSession<'s> {
         let dml_candidate = cache_allowed.then(|| statement.dml_plan()).flatten();
         let direct_dml = dml_candidate.is_some();
         let direct = fast_select || direct_dml;
-        let bound_template = if direct && !fast_select {
+        let bound_template = if direct {
+            if let (Some(prepared), Some(template)) = (prepared_ast.as_ref(), effective) {
+                if params.len() != prepared.parameter_count() {
+                    if let Err(error) = tidb_executor::bind_statement(template.clone(), &params) {
+                        generate_new_plan_error =
+                            Some(tidb_executor::compiler::GenerateNewPlanError {
+                                error,
+                                warnings: Vec::new(),
+                            });
+                    }
+                }
+            }
             None
         } else {
             // A statement whose values do not bind fails inside the
@@ -2401,12 +2449,12 @@ impl<'s> ClusterServerSession<'s> {
         };
         let shape = if fast_select {
             // A retained physical SELECT still needs the locking statement's
-            // fresh for-update snapshot and lock-value cache on every replay.
-            bound_template
-                .as_ref()
-                .map_or(StatementReadShape::Unknown, |bound| {
-                    self.session.statement_read_shape_bound(bound)
-                })
+            // fresh for-update snapshot and lock-value cache on every replay;
+            // `statement_read_shape_bound` inspects only lock clauses on the
+            // AST and never needs bound parameter values.
+            effective.map_or(StatementReadShape::Unknown, |template| {
+                self.session.statement_read_shape_bound(template)
+            })
         } else if direct_dml {
             StatementReadShape::AutocommitWrite
         } else {
@@ -2461,11 +2509,12 @@ impl<'s> ClusterServerSession<'s> {
                     };
                     if let Some(cached) = &cached_select {
                         cached_select_served = true;
-                        session.open_prepared_record_set_for(
+                        session.open_prepared_record_set_for_checked(
                             cached,
                             prepared_ast
                                 .as_ref()
                                 .expect("cached SELECT retains its definition"),
+                            prechecked_mdl_stale.take(),
                         )
                     } else {
                         // A point-plan identity miss rebuilds the ordinary bound plan.
@@ -2538,7 +2587,13 @@ impl<'s> ClusterServerSession<'s> {
                     .expect("direct prepared DML has its retained definition");
                 match session.get_plan_from_plan_cache(plan, &params, template, binding_sql.as_deref()) {
                     Ok(Some(cached)) => {
-                        return session.execute_cached_prepared_dml_for(&cached, prepared).map_err(map_error);
+                        return session
+                            .execute_cached_prepared_dml_for_checked(
+                                &cached,
+                                prepared,
+                                prechecked_mdl_stale.take(),
+                            )
+                            .map_err(map_error);
                     }
                     // Go `generateNewPlan`'s error is the statement's.
                     Err(failure) => {
@@ -2894,7 +2949,7 @@ impl<'s> ClusterServerSession<'s> {
         // No plan the previous statement compiled outlives it.
         self.session.clear_precompiled_statement();
         // A statement without a query result leaves no result field names.
-        self.session.last_result_output_names.clear();
+        self.session.last_result_output_names = crate::empty_output_names();
         // Go resolves and plans against the current infoschema before it
         // chooses a statement snapshot. Keep schema refresh ahead of routing,
         // access-shape classification, and the statement lifecycle.

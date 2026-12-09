@@ -405,6 +405,20 @@ impl Session {
         self.install_statement_warning_state(stmt, previous);
     }
 
+    pub(crate) fn begin_prepared_ast_boundary(
+        &mut self,
+        prepared: &crate::PreparedAst,
+        parameters: Option<std::sync::Arc<[Datum]>>,
+    ) {
+        self.observe_prepared_statement_node(prepared);
+        self.prepared_params = parameters;
+        if std::mem::take(&mut self.statement_boundary_open) {
+            return;
+        }
+        let previous = std::mem::take(&mut self.warnings);
+        self.install_statement_warning_state(prepared.statement(), previous);
+    }
+
     /// Starts the boundary for the cached prepared PointGet path. That path is
     /// known to be a SELECT rather than SHOW WARNINGS, so the previous buffer
     /// is discarded without revisiting the retained AST.

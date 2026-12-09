@@ -619,6 +619,9 @@ pub(super) fn on_modify_schema_read_only(
             // because all mutations follow this assignment.
             active.job.schema_state = SchemaState::PENDING_READ_ONLY;
             info.read_only = read_only;
+            if read_only {
+                tidb_model::db::mark_read_only_schema_seen();
+            }
             let (schema_version, diff) = match publish(txn, active, &info) {
                 Ok(published) => published,
                 Err(error) => return Err(cancel_ddl_job(active, error)),
@@ -706,6 +709,9 @@ pub(super) fn rollback_modify_schema_read_only(
         .ok_or_else(|| DdlPlanError::Encode("ALTER DATABASE READ ONLY job has nil args".to_owned()))?;
     let mut info = database.unwrap_or_default();
     info.read_only = !args.read().read_only.get();
+    if info.read_only {
+        tidb_model::db::mark_read_only_schema_seen();
+    }
     meta.update_database(&info).map_err(|error| job_meta_error(&meta, error))?;
     let action_type = active.job.type_;
     let (schema_version, diff) = update_schema_version(

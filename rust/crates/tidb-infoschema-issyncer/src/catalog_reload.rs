@@ -509,6 +509,9 @@ fn apply_schema_diff<S: MetaSnapshot>(
             diff.schema_id,
             |loaded, fresh| {
                 loaded.read_only = fresh.read_only;
+                if fresh.read_only {
+                    tidb_model::db::mark_read_only_schema_seen();
+                }
             },
         ),
         // Go `applyCreateOrAlterResourceGroup` (`builder_misc.go:74-86`):
@@ -1053,6 +1056,9 @@ fn refresh_meta<S: MetaSnapshot>(
                 // Go (bf712cf67f6): `needsReadOnlyUpdate`.
                 if loaded.read_only != fresh.read_only {
                     loaded.read_only = fresh.read_only;
+                    if fresh.read_only {
+                        tidb_model::db::mark_read_only_schema_seen();
+                    }
                 }
                 if loaded.charset != fresh.charset || loaded.collate != fresh.collate {
                     loaded.charset = fresh.charset;

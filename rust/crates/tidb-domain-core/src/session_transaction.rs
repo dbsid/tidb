@@ -54,34 +54,25 @@ fn options_from_getter<V: AsRef<str>>(
     )
 }
 
-/// Reads only the transaction assertion level without allocating full options.
-#[must_use]
-pub fn assertion_level_on_txn_active(
-    vars: &tidb_variable::SessionVars,
-) -> tidb_proto::KvrpcAssertionLevel {
-    use tidb_variable::sysvar::StaticSysVarIndex;
-    use tidb_variable::varsutil::{tidb_opt_assertion_level, AssertionLevel};
-    static IDX_ASSERTION_LEVEL: StaticSysVarIndex =
-        StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_TXN_ASSERTION_LEVEL);
-    let raw = vars
-        .system_value_at(IDX_ASSERTION_LEVEL.get())
-        .expect("transaction options are registered");
-    match tidb_opt_assertion_level(raw.as_ref()) {
-        AssertionLevel::Off => tidb_proto::KvrpcAssertionLevel::Off,
-        AssertionLevel::Fast => tidb_proto::KvrpcAssertionLevel::Fast,
-        AssertionLevel::Strict => tidb_proto::KvrpcAssertionLevel::Strict,
-    }
+#[derive(Clone)]
+struct CachedTxnSysVarOptions {
+    generation: u64,
+    options: SessionTransactionOptions,
 }
 
-/// Go `SetOptionsOnTxnActive`: capture the validated session values once.
-pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTransactionOptions {
+#[cold]
+#[inline(never)]
+fn compute_txn_sysvar_options(vars: &tidb_variable::SessionVars) -> SessionTransactionOptions {
     use tidb_variable::sysvar::StaticSysVarIndex;
+    use tidb_variable::varsutil::{tidb_opt_assertion_level, AssertionLevel};
     use tidb_vardef::tidb_vars::{
         TIDB_BACKOFF_LOCK_FAST, TIDB_BACK_OFF_WEIGHT, TIDB_ENABLE1_PC, TIDB_ENABLE_ASYNC_COMMIT,
-        TIDB_TXN_ENTRY_SIZE_LIMIT,
+        TIDB_TXN_ASSERTION_LEVEL, TIDB_TXN_ENTRY_SIZE_LIMIT,
     };
     static IDX_ASYNC_COMMIT: StaticSysVarIndex = StaticSysVarIndex::new(TIDB_ENABLE_ASYNC_COMMIT);
     static IDX_ONE_PC: StaticSysVarIndex = StaticSysVarIndex::new(TIDB_ENABLE1_PC);
+    static IDX_ASSERTION_LEVEL: StaticSysVarIndex =
+        StaticSysVarIndex::new(TIDB_TXN_ASSERTION_LEVEL);
     static IDX_BACKOFF_LOCK_FAST: StaticSysVarIndex =
         StaticSysVarIndex::new(TIDB_BACKOFF_LOCK_FAST);
     static IDX_BACKOFF_WEIGHT: StaticSysVarIndex = StaticSysVarIndex::new(TIDB_BACK_OFF_WEIGHT);
@@ -96,10 +87,15 @@ pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTr
         vars.system_value_at(idx.get())
             .expect("transaction options are registered")
     };
+    let assertion_level = match tidb_opt_assertion_level(get_at(&IDX_ASSERTION_LEVEL).as_ref()) {
+        AssertionLevel::Off => tidb_proto::KvrpcAssertionLevel::Off,
+        AssertionLevel::Fast => tidb_proto::KvrpcAssertionLevel::Fast,
+        AssertionLevel::Strict => tidb_proto::KvrpcAssertionLevel::Strict,
+    };
     let mut options = options_from_values(
         get_at(&IDX_ASYNC_COMMIT).as_ref(),
         get_at(&IDX_ONE_PC).as_ref(),
-        assertion_level_on_txn_active(vars),
+        assertion_level,
     );
     // Go `txn.SetVars(sessVars.KVVars)`, whose two knobs the variables set
     // through `tidbOptPositiveInt32` (anything but a positive number is the
@@ -125,6 +121,47 @@ pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTr
         get_at(&IDX_TXN_FILE_MIN_MUTATION_SIZE).as_ref(),
         tidb_vardef::defaults::DEF_TIDB_TXN_FILE_MIN_MUTATION_SIZE,
     );
+    // Go `LazyTxn`'s activation: "overwrite entry size limit by sys var".
+    options.entry_size_limit = get_at(&IDX_ENTRY_SIZE_LIMIT)
+        .as_ref()
+        .parse::<u64>()
+        .unwrap_or(0);
+    options
+}
+
+/// Reads only the transaction assertion level without allocating full options.
+#[must_use]
+pub fn assertion_level_on_txn_active(
+    vars: &tidb_variable::SessionVars,
+) -> tidb_proto::KvrpcAssertionLevel {
+    let generation = vars.generation();
+    let cache = vars.get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new);
+    cache.access_txn_options::<CachedTxnSysVarOptions, _>(|slot| {
+        if let Some(cached) = slot.as_ref().filter(|c| c.generation == generation) {
+            return cached.options.assertion_level;
+        }
+        let options = compute_txn_sysvar_options(vars);
+        let level = options.assertion_level;
+        *slot = Some(CachedTxnSysVarOptions { generation, options });
+        level
+    })
+}
+
+/// Go `SetOptionsOnTxnActive`: capture the validated session values once.
+pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTransactionOptions {
+    let generation = vars.generation();
+    let cache = vars.get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new);
+    let mut options = cache.access_txn_options::<CachedTxnSysVarOptions, _>(|slot| {
+        if let Some(cached) = slot.as_ref().filter(|c| c.generation == generation) {
+            return cached.options.clone();
+        }
+        let options = compute_txn_sysvar_options(vars);
+        *slot = Some(CachedTxnSysVarOptions {
+            generation,
+            options: options.clone(),
+        });
+        options
+    });
     // Go `SetTxnOption`: `kv.RequestSourceInternal` for restricted SQL, the
     // session's `RequestSourceType`, and `kv.ExplicitRequestSourceType`.
     options.request_source = Some(tidb_kv::RequestSource {
@@ -132,11 +169,6 @@ pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTr
         source_type: vars.request_source_type.clone(),
         explicit_source_type: vars.explicit_request_source_type().to_owned(),
     });
-    // Go `LazyTxn`'s activation: "overwrite entry size limit by sys var".
-    options.entry_size_limit = get_at(&IDX_ENTRY_SIZE_LIMIT)
-        .as_ref()
-        .parse::<u64>()
-        .unwrap_or(0);
     options
 }
 

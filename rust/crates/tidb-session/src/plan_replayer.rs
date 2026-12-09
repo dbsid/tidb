@@ -585,6 +585,21 @@ impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
 }
 
 impl tidb_executor::exec_stmt_observation::PlanReplayerCapture for Session {
+    fn has_plan_replayer_capture_tasks(&self) -> bool {
+        let Some(services) = self.domain_services() else {
+            return false;
+        };
+        if let Some(handle) = services.plan_replayer_handle_cache.get() {
+            return handle.collector.has_tasks();
+        }
+        let Some(handle) = services.domain.upgrade().and_then(|d| d.plan_replayer_handle()) else {
+            return false;
+        };
+        let has_tasks = handle.collector.has_tasks();
+        let _ = services.plan_replayer_handle_cache.set(handle);
+        has_tasks
+    }
+
     fn plan_replayer_capture_tasks(&self) -> Option<Vec<tidb_replayer::PlanReplayerTaskKey>> {
         self.plan_replayer_handle().map(|handle| handle.collector.get_tasks())
     }

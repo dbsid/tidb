@@ -86,18 +86,29 @@ pub fn go_max_procs() -> usize {
 /// one parked worker) instead of racing an idle sibling for it, while the
 /// response decoding of every session no longer serialises on the single
 /// transport thread.
+pub(crate) fn shared_store_runtime_arc() -> Result<Arc<Runtime>, String> {
+    shared_store_runtime_slot().clone()
+}
+
+fn shared_store_runtime_slot() -> &'static Result<Arc<Runtime>, String> {
+    static RUNTIME: OnceLock<Result<Arc<Runtime>, String>> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        // Half of GOMAXPROCS balances h2/2PC concurrency against Tokio's
+        // `notify_parked_local` multi-worker wakeup storms on multi-core hosts.
+        let workers = (go_max_procs() / 2).max(1);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .thread_name("tikv-store")
+            .enable_all()
+            .build()
+            .map(Arc::new)
+            .map_err(|error| error.to_string())
+    })
+}
+
 pub fn query_worker_runtime() -> Result<&'static Runtime, String> {
-    static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(go_max_procs())
-                .thread_name("tikv-query-worker")
-                .enable_all()
-                .build()
-                .map_err(|error| error.to_string())
-        })
-        .as_ref()
+    shared_store_runtime_slot()
+        .as_deref()
         .map_err(Clone::clone)
 }
 

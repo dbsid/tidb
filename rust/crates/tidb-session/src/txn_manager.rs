@@ -131,12 +131,7 @@ impl ProviderSessionVars for SessionTxnContext<'_> {
 
 impl ProviderSessionVars for ActivationVars<'_> {
     fn retry_limit(&self) -> i64 {
-        self.session
-            .vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT)
+        self.session.vars().tidb_retry_limit()
     }
     fn snapshot_ts(&self) -> u64 {
         self.session.vars().snapshot_ts()
@@ -148,8 +143,10 @@ impl ProviderSessionVars for ActivationVars<'_> {
         self.session.vars().restricted_sql
     }
     fn disable_txn_auto_retry(&self) -> bool {
-        self.session.vars().system_bool(
-            tidb_vardef::tidb_vars::TIDB_DISABLE_TXN_AUTO_RETRY,
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_DISABLE_TXN_AUTO_RETRY);
+        self.session.vars().system_bool_at(
+            IDX.get(),
             tidb_vardef::defaults::DEF_TIDB_DISABLE_TXN_AUTO_RETRY,
         )
     }
@@ -708,10 +705,7 @@ impl TxnManager {
         match session.txn_mode() {
             Some(mode) => mode.is_pessimistic(),
             None => tidb_vardef::txn_mode::txn_mode_variable(
-                &session
-                    .vars()
-                    .get_system("tidb_txn_mode")
-                    .unwrap_or_else(|_| "pessimistic".to_owned()),
+                session.vars().tidb_txn_mode().as_ref(),
             )
             .is_pessimistic(),
         }
@@ -1000,18 +994,76 @@ impl TxnManager {
         session: &mut Session,
         hooks: &dyn CommitHooks,
     ) -> Result<(), SqlQueryError> {
+        self.flush_if_autocommit_with_hooks(session, |_| hooks)
+    }
+
+    /// Variant of [`Self::flush_if_autocommit`] that constructs [`CommitHooks`]
+    /// only when an implicit transaction actually commits, avoiding allocating
+    /// `NodeCommitHooks` on every read-only or explicit-txn statement.
+    pub fn flush_if_autocommit_lazy<F>(
+        &mut self,
+        session: &mut Session,
+        make_hooks: F,
+    ) -> Result<(), SqlQueryError>
+    where
+        F: FnOnce(&Session) -> Box<dyn CommitHooks>,
+    {
         if self.explicit().is_some() || session.in_transaction() {
             return Ok(());
         }
         // Go `doCommitWithRetry`'s deferred `OnTxnEnd`.
         let start_ts = session.txn_ctx_start_ts();
-        let outcome = self.commit_autocommit_txn(session, hooks);
+        let outcome = self.commit_autocommit_txn_lazy(session, make_hooks);
+        self.on_txn_end(session, start_ts);
+        outcome
+    }
+
+    fn commit_autocommit_txn_lazy<F>(
+        &mut self,
+        session: &mut Session,
+        make_hooks: F,
+    ) -> Result<(), SqlQueryError>
+    where
+        F: FnOnce(&Session) -> Box<dyn CommitHooks>,
+    {
+        let transaction = self.take_implicit();
+        session.set_txn_isolation_level_one_shot_state_for_next_txn();
+        let write_details = self.buffer_write_details();
+        self.autocommit_txn_bytes = self.buffer.staged_bytes();
+        session.publish_transaction_committing();
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
+        let Some(transaction) = transaction else {
+            debug_assert!(self.buffer.is_empty(), "writes staged outside a transaction");
+            session.finish_txn_fair_locking(true);
+            return Ok(());
+        };
+        let hooks_box = make_hooks(session);
+        self.finish_autocommit_flush(session, hooks_box.as_ref(), transaction, write_details)
+    }
+
+    fn flush_if_autocommit_with_hooks<'h, F>(
+        &mut self,
+        session: &mut Session,
+        make_hooks: F,
+    ) -> Result<(), SqlQueryError>
+    where
+        F: FnOnce(&Session) -> &'h dyn CommitHooks,
+    {
+        if self.explicit().is_some() || session.in_transaction() {
+            return Ok(());
+        }
+        // Go `doCommitWithRetry`'s deferred `OnTxnEnd`.
+        let start_ts = session.txn_ctx_start_ts();
+        let outcome = self.commit_autocommit_txn(session, make_hooks);
         self.on_txn_end(session, start_ts);
         outcome
     }
 
     /// Go `CommitTxn` of an autocommit statement's transaction.
-    fn commit_autocommit_txn(&mut self, session: &mut Session, hooks: &dyn CommitHooks) -> Result<(), SqlQueryError> {
+    fn commit_autocommit_txn<'h, F>(&mut self, session: &mut Session, make_hooks: F) -> Result<(), SqlQueryError>
+    where
+        F: FnOnce(&Session) -> &'h dyn CommitHooks,
+    {
         let transaction = self.take_implicit();
         // Go's autocommit `CommitTxn`, which a failed commit has run too.
         session.set_txn_isolation_level_one_shot_state_for_next_txn();
@@ -1021,7 +1073,7 @@ impl TxnManager {
         // committing from here on.
         session.publish_transaction_committing();
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
-        let Some(mut transaction) = transaction else {
+        let Some(transaction) = transaction else {
             // Go `doCommitWithRetry` returns for a transaction that is not
             // valid: a statement that entered none staged nothing (a write
             // activates the transaction it stages in).
@@ -1029,6 +1081,17 @@ impl TxnManager {
             session.finish_txn_fair_locking(true);
             return Ok(());
         };
+        let hooks = make_hooks(session);
+        self.finish_autocommit_flush(session, hooks, transaction, write_details)
+    }
+
+    fn finish_autocommit_flush(
+        &mut self,
+        session: &mut Session,
+        hooks: &dyn CommitHooks,
+        mut transaction: Box<dyn OpenClusterTransaction>,
+        write_details: (isize, isize),
+    ) -> Result<(), SqlQueryError> {
         let pipelined = self.buffer.is_pipelined();
         if !pipelined {
             let skipped_mdl_table_ids = self.note_skipped_mdl_tables(hooks);
@@ -1540,7 +1603,15 @@ impl TxnEvents {
 
     /// Go `OnStmtEnd`.
     pub(crate) fn on_stmt_end(&mut self) {
-        self.record_event("stmt end".to_owned());
+        // A statement's trailing `stmt end` often fires after `on_txn_end`
+        // already ended the transaction; do not arm a new `enter_txn_instant`
+        // for a nonexistent transaction.
+        self.events.push(TxnEvent {
+            event: "stmt end".to_owned(),
+            duration: since(self.last_instant),
+            redact_mode: String::new(),
+        });
+        self.last_instant = Some(std::time::Instant::now());
     }
 
     /// Go `OnStmtCommit`'s event.
@@ -1562,8 +1633,9 @@ impl TxnEvents {
             duration: since(self.last_instant),
             redact_mode: String::new(),
         });
-        let duration = since(self.enter_txn_instant);
-        if threshold_ms > 0 && u64::try_from(duration.as_millis()).unwrap_or(u64::MAX) >= threshold_ms {
+        if let Some(enter_txn_instant) = self.enter_txn_instant {
+            let duration = enter_txn_instant.elapsed();
+            if threshold_ms > 0 && u64::try_from(duration.as_millis()).unwrap_or(u64::MAX) >= threshold_ms {
             tidb_logutil::bg_logger().info(
                 "slow transaction",
                 &[
@@ -1579,10 +1651,12 @@ impl TxnEvents {
                     ),
                 ],
             );
+            }
         }
         // Go `clear(m.events)`: the raw SQL kept for lazy redaction goes.
         self.events.clear();
         self.deferred_sql_bytes = 0;
+        self.enter_txn_instant = None;
         self.last_instant = Some(std::time::Instant::now());
     }
 }

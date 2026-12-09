@@ -180,18 +180,7 @@ impl<PdC: PdClient> std::fmt::Debug for TikvStore<PdC> {
 /// store's background work stops with the store itself (client-rust's tasks
 /// hold it weakly).
 pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
-    static RUNTIME: OnceLock<Result<Arc<tokio::runtime::Runtime>, String>> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(crate::rpc::go_max_procs())
-                .thread_name("tikv-store")
-                .enable_all()
-                .build()
-                .map(Arc::new)
-                .map_err(|error| error.to_string())
-        })
-        .clone()
+    crate::rpc::shared_store_runtime_arc()
 }
 
 impl TikvStore {
@@ -492,10 +481,16 @@ impl<PdC: PdClient> TikvStore<PdC> {
         F::Output: Send,
     {
         let span = tidb_tracing::current_span();
-        block_on_runtime(
-            &self.runtime,
-            crate::rpc::trace::with_span_ctx(span, operation),
-        )
+        if span.is_some() {
+            block_on_runtime(
+                &self.runtime,
+                crate::rpc::trace::with_span_ctx(span, operation),
+            )
+        } else if std::mem::size_of::<F>() > 256 {
+            block_on_runtime(&self.runtime, Box::pin(operation))
+        } else {
+            block_on_runtime(&self.runtime, operation)
+        }
     }
 
     /// client-go `KVStore.CheckVisibility`.

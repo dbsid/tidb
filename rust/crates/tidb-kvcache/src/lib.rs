@@ -231,6 +231,16 @@ impl<K: CacheKey, V> SimpleLruCache<K, V> {
         Some(&self.node(index).value)
     }
 
+    /// Read-only lookup that also reports whether the entry is already at the
+    /// most-recently-used head of the LRU list.
+    pub fn peek_with_is_newest<Q>(&self, key: &Q) -> Option<(&V, bool)>
+    where
+        Q: CacheKey + ?Sized,
+    {
+        let index = self.find_index(key.hash_bytes())?;
+        Some((&self.node(index).value, self.newest == Some(index)))
+    }
+
     /// Inserts or updates a value.
     ///
     /// Updating an existing byte hash retains its original key object and
@@ -299,6 +309,11 @@ impl<K: CacheKey, V> SimpleLruCache<K, V> {
     /// Returns the current cache size (`SimpleLRUCache.Size`).
     pub fn size(&self) -> usize {
         self.entry_count()
+    }
+
+    /// Returns the configured maximum entry capacity.
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Returns values in most-recently-used order.

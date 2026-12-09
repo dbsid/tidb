@@ -102,3 +102,48 @@ fn view_body_tables_are_locked_as_the_planner_resolves_them() {
     assert_eq!(locked, [view, base]);
     assert_eq!(*sink.unresolved.lock().unwrap(), 0);
 }
+
+
+#[test]
+fn autocommit_cached_prepared_dml_records_mdl_table_lock() {
+    let sink = Arc::new(RecordingMdlSink::default());
+    let mut session = Session::new();
+    session.set_mdl_related_table_sink(sink.clone());
+    session
+        .run("CREATE TABLE cached_dml_mdl (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    session
+        .run("INSERT INTO cached_dml_mdl VALUES (1, 10), (2, 20)")
+        .unwrap();
+    let rows = crate::tests_support::row_text(session.run(
+        "SELECT tidb_table_id FROM information_schema.tables          WHERE table_schema = 'test' AND table_name = 'cached_dml_mdl'",
+    ));
+    let table_id: i64 = rows[0][0].parse().unwrap();
+
+    session
+        .run("PREPARE u FROM 'UPDATE cached_dml_mdl SET v = ? WHERE id = ?'")
+        .unwrap();
+    session.run("SET @v1 = 11, @id1 = 1, @v2 = 22, @id2 = 2").unwrap();
+
+    // Exec 1: warms plan cache.
+    sink.tables.lock().unwrap().clear();
+    session.run("EXECUTE u USING @v1, @id1").unwrap();
+    assert!(
+        sink.tables.lock().unwrap().iter().any(|(id, _)| *id == table_id),
+        "exec 1 autocommit prepared UPDATE must record MDL lock"
+    );
+
+    // Run a plain autocommit SELECT so mdl_statement_locks resets to Off.
+    sink.tables.lock().unwrap().clear();
+    session.run("SELECT v FROM cached_dml_mdl WHERE id = 1").unwrap();
+    assert!(sink.tables.lock().unwrap().is_empty());
+
+    // Exec 2: hits cached prepared DML direct path and must still record MDL lock!
+    sink.tables.lock().unwrap().clear();
+    session.run("EXECUTE u USING @v2, @id2").unwrap();
+    assert!(
+        sink.tables.lock().unwrap().iter().any(|(id, _)| *id == table_id),
+        "exec 2 cached prepared DML under autocommit must record MDL lock"
+    );
+}
+

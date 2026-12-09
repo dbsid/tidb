@@ -275,7 +275,7 @@ impl CursorState {
             current_tso,
             _start_ts_guard: start_ts_guard,
             columns: Vec::new(),
-            field_types,
+            field_types: field_types.to_vec(),
             init_chunk_size: init_chunk_size.max(1).min(max_chunk_size.max(1)),
             max_chunk_size: max_chunk_size.max(1),
             memory,
@@ -586,7 +586,7 @@ mod tests {
             CursorMaterializationAuthority {
                 current_tso: Some(current_tso),
                 start_ts_guard: None,
-                field_types: fields,
+                field_types: fields.into(),
                 init_chunk_size: 2,
                 max_chunk_size: 8,
                 memory,

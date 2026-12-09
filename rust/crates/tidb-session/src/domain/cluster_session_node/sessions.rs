@@ -100,6 +100,8 @@ impl DomainSessions for Domain {
             stats: super::statistics::stats_statement_service(self),
             analyze_plan: super::statistics::analyze_plan_service(self),
             domain: self.binding_session_factory.clone(),
+            runaway_manager_cache: std::sync::OnceLock::new(),
+            plan_replayer_handle_cache: std::sync::OnceLock::new(),
         });
         // Go `GetBindingHandle(sctx)` reads the domain's handle at match time:
         // a session opened while the domain initializes (bootstrap, pooled
@@ -516,7 +518,7 @@ impl DomainSessions for Domain {
         // read at statement time rather than captured when the session opens.
         let catalog_versions = Arc::clone(&self.catalog);
         session.set_cluster_schema_version_source(Arc::new(move || {
-            catalog_versions.get_latest().schema_meta_version()
+            catalog_versions.latest_schema_meta_version()
         }));
         session.set_latest_info_schema(Arc::new(NodeLatestInfoSchema {
             catalog: Arc::clone(&self.catalog),
@@ -1718,6 +1720,10 @@ struct NodeLatestInfoSchema {
 impl crate::LatestInfoSchema for NodeLatestInfoSchema {
     fn latest(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
         self.catalog.get_latest()
+    }
+
+    fn latest_shared(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        self.catalog.get_latest_shared()
     }
 
     fn table_from_meta(

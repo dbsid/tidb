@@ -430,14 +430,19 @@ impl Context {
     }
 
     /// Go `ctx.Err()`.
+    #[inline]
     pub fn err(&self) -> Option<CtxError> {
         self.inner.as_ref().and_then(|inner| {
-            if inner.deadline.is_none()
-                && !inner.canceled.load(std::sync::atomic::Ordering::Acquire)
-            {
-                return None;
+            if !inner.canceled.load(std::sync::atomic::Ordering::Acquire) {
+                let deadline = inner.deadline?;
+                if Instant::now() < deadline {
+                    return None;
+                }
+                inner.check_deadline_expired();
+                if !inner.canceled.load(std::sync::atomic::Ordering::Acquire) {
+                    return None;
+                }
             }
-            inner.check_deadline_expired();
             inner
                 .state
                 .lock()
@@ -450,9 +455,19 @@ impl Context {
 
     /// Go `context.Cause(ctx)`: why the context ended, `None` while it has
     /// not.
+    #[inline]
     pub fn cause(&self) -> Option<Cause> {
         self.inner.as_ref().and_then(|inner| {
-            inner.check_deadline_expired();
+            if !inner.canceled.load(std::sync::atomic::Ordering::Acquire) {
+                let deadline = inner.deadline?;
+                if Instant::now() < deadline {
+                    return None;
+                }
+                inner.check_deadline_expired();
+                if !inner.canceled.load(std::sync::atomic::Ordering::Acquire) {
+                    return None;
+                }
+            }
             inner
                 .state
                 .lock()

@@ -125,6 +125,7 @@ impl Session {
     /// Go `UserPrivileges.GetAuthWithoutVerification`.
     pub fn auth_without_verification(&mut self) {
         self.auth_plugin_verification = None;
+        self.invalidate_session_hooks();
     }
 
     /// Go `session.SetExtensions` and `SessionVars.ConnectionInfo`.

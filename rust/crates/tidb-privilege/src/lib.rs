@@ -233,6 +233,8 @@ pub struct PrivilegeRegistry {
     /// its whole swap of the separate tables, and every reader that combines
     /// tables holds the read side ([`PrivilegeRegistry::read_view`]).
     reload_gate: Arc<std::sync::RwLock<()>>,
+    /// Monotonic counter bumped whenever account/role global grants change.
+    version: Arc<std::sync::atomic::AtomicU64>,
     /// Go `Handle`: what the published tables were loaded from.
     handle: Arc<crate::handle::HandleState>,
 }
@@ -324,6 +326,7 @@ impl PrivilegeRegistry {
             default_roles: Arc::new(Mutex::new(HashMap::new())),
             clock,
             reload_gate: Arc::new(std::sync::RwLock::new(())),
+            version: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             handle: Arc::default(),
         }
     }

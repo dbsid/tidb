@@ -402,7 +402,7 @@ pub struct CachedPlan {
     generation: u64,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, shared by every
     /// execution of this entry.
-    digest: std::sync::Arc<std::sync::OnceLock<(String, String)>>,
+    digest: std::sync::Arc<tidb_stmtctx::CachedPlanDigestCell>,
 }
 
 impl CachedPlan {
@@ -476,7 +476,7 @@ impl CachedPlan {
     }
 
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, once computed.
-    pub fn digest(&self) -> std::sync::Arc<std::sync::OnceLock<(String, String)>> {
+    pub fn digest(&self) -> std::sync::Arc<tidb_stmtctx::CachedPlanDigestCell> {
         std::sync::Arc::clone(&self.digest)
     }
 
@@ -1972,7 +1972,7 @@ impl PlanCacheExecution {
 
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest` of the cached plan.
     #[must_use]
-    pub fn plan_digest_cell(&self) -> Arc<std::sync::OnceLock<(String, String)>> {
+    pub fn plan_digest_cell(&self) -> Arc<tidb_stmtctx::CachedPlanDigestCell> {
         self.cached_plan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

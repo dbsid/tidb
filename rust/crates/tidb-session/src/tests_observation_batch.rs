@@ -1594,3 +1594,68 @@ fn observation_batch_executors_register_the_statement_once_top_sql_is_on() {
     tidb_topsql_state::disable_top_sql();
     assert!(registered(&reporter), "the executors registered the statement");
 }
+
+
+#[test]
+fn flush_if_autocommit_lazy_drains_txn_events() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE ac_events_t (id INT PRIMARY KEY)").unwrap();
+    for i in 1..=5 {
+        session.run(&format!("INSERT INTO ac_events_t VALUES ({i})")).unwrap();
+        let names: Vec<String> = session
+            .node
+            .as_ref()
+            .expect("a node session")
+            .txn_events_for_test()
+            .events()
+            .iter()
+            .map(|event| event.event().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["stmt end"],
+            "autocommit INSERT must drain txn events via on_txn_end without leaking SQL"
+        );
+    }
+    for _ in 1..=5 {
+        session.run("SELECT * FROM ac_events_t WHERE id = 1").unwrap();
+        let names: Vec<String> = session
+            .node
+            .as_ref()
+            .expect("a node session")
+            .txn_events_for_test()
+            .events()
+            .iter()
+            .map(|event| event.event().to_owned())
+            .collect();
+        assert!(
+            names.is_empty() || names == ["stmt end"],
+            "autocommit SELECT must drain txn events via on_txn_end without leaking SQL, got {names:?}"
+        );
+    }
+}
+
+#[test]
+fn set_cluster_diagnostics_client_invalidates_session_hooks() {
+    let mut session = Session::new();
+    let v0 = session
+        .vars
+        .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new)
+        .session_hooks_version();
+    let client = Arc::new(
+        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(
+            &tidb_pd_client::ClusterSecurity::default(),
+        )
+        .unwrap(),
+    );
+    session.set_cluster_diagnostics_client(client);
+    let v1 = session
+        .vars
+        .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new)
+        .session_hooks_version();
+    assert!(
+        v1 > v0,
+        "set_cluster_diagnostics_client must bump session_hooks_version"
+    );
+}
+

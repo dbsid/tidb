@@ -69,7 +69,7 @@ impl tidb_executor::record_set::RecordSetSession for Session {
         names: Vec<tidb_datatype::FieldNameMetadata>,
         current_db: &str,
     ) {
-        self.last_result_output_names = names;
+        self.last_result_output_names = std::sync::Arc::from(names);
         current_db.clone_into(&mut self.last_result_current_db);
     }
 

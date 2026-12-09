@@ -1530,6 +1530,20 @@ pub fn add(stmt_exec_info: &StmtExecInfo) {
     }
 }
 
+/// [`add`] with borrowed fast-path payload: updates an existing summary bucket
+/// in place without constructing cold fields, invoking `build_full` only when
+/// a new bucket/element must be created (or when persistent v2 is enabled).
+pub fn add_lazy(
+    fast: &crate::statement_summary::StmtExecFastUpdate<'_>,
+    build_full: impl FnOnce() -> StmtExecInfo,
+) {
+    if enable_persistent() {
+        require_global().add(&build_full());
+    } else {
+        STMT_SUMMARY_BY_DIGEST_MAP.add_statement_lazy(fast, build_full);
+    }
+}
+
 /// Go `Enabled`.
 pub fn enabled() -> bool {
     if enable_persistent() {

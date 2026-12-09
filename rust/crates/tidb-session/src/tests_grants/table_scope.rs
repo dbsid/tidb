@@ -469,6 +469,36 @@ fn a_prepared_execute_keeps_its_requests_and_checks_live_grants() {
     );
 }
 
+#[test]
+fn cross_session_global_revoke_invalidates_warmed_cached_stmt_ctx() {
+    let (_, mut boot, mut bob) = scoped();
+    boot.run("GRANT SELECT ON *.* TO 'bob'@'%'").unwrap();
+    // Warm bob's CachedStmtCtx config stamp with repeated queries.
+    bob.run("SELECT * FROM t").unwrap();
+    bob.run("SELECT * FROM t").unwrap();
+    let ver_before = bob.with_cached_session_hooks(|h| h.hooks_version);
+
+    // Another session revokes bob's global SELECT privilege.
+    boot.run("REVOKE SELECT ON *.* FROM 'bob'@'%'").unwrap();
+
+    assert_eq!(
+        denied(&mut bob, "SELECT * FROM t"),
+        table_denied("SELECT", "t"),
+        "cross-session global REVOKE must immediately deny bob"
+    );
+    let ver_after = bob.with_cached_session_hooks(|h| h.hooks_version);
+    assert!(
+        ver_after > ver_before,
+        "cross-session global REVOKE must advance session_hooks_version to invalidate CachedStmtCtx"
+    );
+
+    // Granting back in another session must immediately restore access too.
+    boot.run("GRANT SELECT ON *.* TO 'bob'@'%'").unwrap();
+    bob.run("SELECT * FROM t").unwrap();
+    let ver_restored = bob.with_cached_session_hooks(|h| h.hooks_version);
+    assert!(ver_restored > ver_after);
+}
+
 /// Go pins the database current at PREPARE into the retained statement
 /// (`Preprocess` -> `handleTableName`, kept as `PlanCacheStmt.StmtDB`), so a
 /// `USE` between PREPARE and EXECUTE changes neither the table the statement

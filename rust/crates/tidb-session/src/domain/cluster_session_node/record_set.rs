@@ -24,7 +24,7 @@ use crate::{OpenedStatement, StatementRecordSet};
 struct ClusterRecordSet<'a> {
     owner: ClusterServerSession<'a>,
     state: StatementRecordSet,
-    field_types: Vec<FieldType>,
+    field_types: std::sync::Arc<[FieldType]>,
     snapshot: Option<ReadStatement>,
     finished: bool,
     closed: bool,
@@ -126,16 +126,12 @@ impl<'s> ClusterServerSession<'s> {
         };
         match opened {
             OpenedStatement::Rows(state) => {
-                let field_types: Vec<_> = state
-                    .columns()
-                    .iter()
-                    .map(|(_, field)| field.clone())
-                    .collect();
+                let field_types = state.field_types_arc();
                 let authority = self.session.result_materialization_authority();
                 Ok(QueryResult::new(Box::new(ClusterRecordSet {
                     owner: self,
                     state,
-                    field_types: field_types.clone(),
+                    field_types: std::sync::Arc::clone(&field_types),
                     snapshot,
                     finished: false,
                     closed: false,
@@ -247,16 +243,15 @@ impl ResultSetSource for ClusterRecordSet<'_> {
             self.state.columns(),
             self.state.output_names(),
         ))
-    }
-    fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
+    }    fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
         if std::mem::replace(&mut self.finished, true) {
             return Ok(());
         }
         // The result set's field origins, as the in-process collect records
         // them for the statement that produced them.
-        let (names, current_db) = self.state.output_names();
+        let (names, current_db) = self.state.output_names_arc();
         let session = &mut *self.owner.session;
-        session.last_result_output_names = names.to_vec();
+        session.last_result_output_names = names;
         current_db.clone_into(&mut session.last_result_current_db);
         let result = self
             .state
@@ -358,7 +353,7 @@ impl ResultSetSource for ClusterRecordSet<'_> {
 /// the detached executor tree with no session behind it.
 struct DetachedRecordSet {
     record_set: tidb_executor::staticrecordset::CursorRecordSet,
-    field_types: Vec<FieldType>,
+    field_types: std::sync::Arc<[FieldType]>,
     fields: Vec<tidb_executor::adapter::ResultFieldMetadata>,
 }
 

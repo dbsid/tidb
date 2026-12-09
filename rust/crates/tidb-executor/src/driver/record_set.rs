@@ -18,14 +18,21 @@ use tidb_datatype::FieldType;
 use super::{DriverError, SelectMeta};
 use crate::{Executor, StatementMemory};
 
+fn empty_output_names() -> std::sync::Arc<[tidb_datatype::FieldNameMetadata]> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<[tidb_datatype::FieldNameMetadata]>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::from([])))
+}
+
 /// Go `recordSet`: an opened query executor whose results remain in chunks.
 /// The caller retains the statement and snapshot until `finish`.
 pub struct RecordSet {
     executor: Option<Box<dyn Executor>>,
-    columns: Vec<(String, FieldType)>,
+    columns: std::sync::Arc<[(String, FieldType)]>,
+    field_types: std::sync::Arc<[FieldType]>,
     /// Go `ExecStmt.OutputNames`, one per column; empty when the plan has
     /// none.
-    output_names: Vec<tidb_datatype::FieldNameMetadata>,
+    output_names: std::sync::Arc<[tidb_datatype::FieldNameMetadata]>,
     /// Go `SessionVars.CurrentDB` when the statement opened.
     current_db: String,
     memory: StatementMemory,
@@ -37,8 +44,22 @@ pub struct RecordSet {
 
 impl RecordSet {
     pub(super) fn open(
-        mut executor: Box<dyn Executor>,
+        executor: Box<dyn Executor>,
         columns: Vec<(String, FieldType)>,
+        memory: StatementMemory,
+    ) -> Result<Self, DriverError> {
+        let field_types: std::sync::Arc<[FieldType]> =
+            columns.iter().map(|(_, ft)| ft.clone()).collect();
+        let columns: std::sync::Arc<[(String, FieldType)]> = std::sync::Arc::from(columns);
+        Self::open_shared(executor, columns, field_types, empty_output_names(), "", memory)
+    }
+
+    pub(super) fn open_shared(
+        mut executor: Box<dyn Executor>,
+        columns: std::sync::Arc<[(String, FieldType)]>,
+        field_types: std::sync::Arc<[FieldType]>,
+        output_names: std::sync::Arc<[tidb_datatype::FieldNameMetadata]>,
+        current_db: &str,
         memory: StatementMemory,
     ) -> Result<Self, DriverError> {
         if let Err(error) = executor.open() {
@@ -47,13 +68,19 @@ impl RecordSet {
             let _ = executor.close();
             return Err(error.into());
         }
+        let (output_names, current_db) = if output_names.len() == columns.len() {
+            (output_names, current_db.to_owned())
+        } else {
+            (empty_output_names(), String::new())
+        };
         Ok(Self {
             init_cap: executor.init_cap(),
             max_chunk_size: executor.max_chunk_size(),
             executor: Some(executor),
             columns,
-            output_names: Vec::new(),
-            current_db: String::new(),
+            field_types,
+            output_names,
+            current_db,
             memory,
             found_rows: None,
         })
@@ -70,8 +97,8 @@ impl RecordSet {
         }
         let executor = self.executor.take()?;
         Some(crate::staticrecordset::StaticRecordSet::new(
-            self.columns.clone(),
-            self.output_names.clone(),
+            self.columns.to_vec(),
+            self.output_names.to_vec(),
             self.current_db.clone(),
             executor,
             self.memory.clone(),
@@ -87,7 +114,7 @@ impl RecordSet {
         current_db: &str,
     ) -> Self {
         if output_names.len() == self.columns.len() {
-            self.output_names = output_names;
+            self.output_names = std::sync::Arc::from(output_names);
             current_db.clone_into(&mut self.current_db);
         }
         self
@@ -98,10 +125,20 @@ impl RecordSet {
         &self.columns
     }
 
+    /// Shared result field types slice avoiding per-statement clones.
+    pub fn field_types_arc(&self) -> std::sync::Arc<[FieldType]> {
+        std::sync::Arc::clone(&self.field_types)
+    }
+
     /// Go `ExecStmt.OutputNames`, one per column; empty when the plan has
     /// none.
     pub fn output_names(&self) -> &[tidb_datatype::FieldNameMetadata] {
         &self.output_names
+    }
+
+    /// Shared handle to `output_names`, avoiding cloning `FieldNameMetadata` on finish.
+    pub fn output_names_arc(&self) -> std::sync::Arc<[tidb_datatype::FieldNameMetadata]> {
+        std::sync::Arc::clone(&self.output_names)
     }
 
     /// Go `SessionVars.CurrentDB` as the statement saw it.
@@ -190,7 +227,7 @@ impl RecordSet {
             }
         }
         self.finish()?;
-        Ok((std::mem::take(&mut self.columns), rows))
+        Ok((self.columns.to_vec(), rows))
     }
 }
 

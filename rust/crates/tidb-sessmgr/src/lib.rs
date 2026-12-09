@@ -1045,31 +1045,41 @@ impl ProcessRegistry {
                 .process_plan_info
                 .as_ref()
                 .map_or(ProcessPlan::None, |plan| {
-                    let cell = plan
+                    let mut cell = plan
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let current = cell.plan.clone().map(|plan| PublishedPlan {
-                        plan,
-                        runtime_stats_coll: cell.runtime_stats_coll.clone(),
-                        statement_memory: cell.statement_memory.clone(),
-                        brief_binary_plan: cell.brief_binary_plan.clone(),
-                        in_execute: cell.in_execute,
-                    });
-                    let previous = || {
-                        cell.previous_plan.clone().map(|plan| PublishedPlan {
+                    let current = if let Some(plan) = cell.plan.clone() {
+                        let brief_binary_plan = cell.resolve_brief_binary_plan().to_owned();
+                        Some(PublishedPlan {
                             plan,
-                            runtime_stats_coll: cell.previous_runtime_stats_coll.clone(),
-                            // Go reads the plan's memory through its
-                            // session's current `StmtCtx`, whichever plan the
-                            // process info kept.
+                            runtime_stats_coll: cell.runtime_stats_coll.clone(),
                             statement_memory: cell.statement_memory.clone(),
-                            brief_binary_plan: cell.previous_brief_binary_plan.clone(),
-                            in_execute: cell.previous_in_execute,
+                            brief_binary_plan,
+                            in_execute: cell.in_execute,
                         })
+                    } else {
+                        None
                     };
                     if current.is_none() && cell.explain_marker {
                         return ProcessPlan::Explain;
                     }
+                    let previous = || {
+                        if let Some(plan) = cell.previous_plan.clone() {
+                            let brief_binary_plan = cell.resolve_previous_brief_binary_plan().to_owned();
+                            Some(PublishedPlan {
+                                plan,
+                                runtime_stats_coll: cell.previous_runtime_stats_coll.clone(),
+                                // Go reads the plan's memory through its
+                                // session's current `StmtCtx`, whichever plan the
+                                // process info kept.
+                                statement_memory: cell.statement_memory.clone(),
+                                brief_binary_plan,
+                                in_execute: cell.previous_in_execute,
+                            })
+                        } else {
+                            None
+                        }
+                    };
                     match current.or_else(previous) {
                         Some(published) => ProcessPlan::Plan(published),
                         None if cell.previous_explain => ProcessPlan::Explain,
@@ -1114,8 +1124,8 @@ impl ProcessRegistry {
     }
 
     fn process_info(&self, id: u64) -> Option<Arc<ProcessInfo>> {
-        self.with_entry(id, |entry| {
-            let plan_info = entry
+        let (mut plan_info, mut info) = self.with_entry(id, |entry| {
+            let mut plan_info = entry
                 .process_plan_info
                 .as_ref()
                 .map(|plan| {
@@ -1132,7 +1142,7 @@ impl ProcessRegistry {
                 .execution_started
                 .filter(|_| running)
                 .unwrap_or((entry.since, entry.started_at));
-            Arc::new(ProcessInfo {
+            let info = ProcessInfo {
                 id,
                 user: entry.user.clone(),
                 host: entry.host.clone(),
@@ -1150,11 +1160,11 @@ impl ProcessRegistry {
                 session_alias: entry.session_alias.clone(),
                 affected_rows: entry.affected_rows,
                 oom_alarm_variables_info: entry.oom_alarm_variables_info,
-                brief_binary_plan: plan_info.brief_binary_plan,
-                table_ids: plan_info.table_ids,
-                index_names: plan_info.index_names,
+                brief_binary_plan: String::new(),
+                table_ids: plan_info.table_ids_slice().to_vec(),
+                index_names: plan_info.index_names_slice().to_vec(),
                 is_ddl_job_in_queue: plan_info.is_ddl_job_in_queue,
-                stats_info: plan_info.stats_info,
+                stats_info: plan_info.stats_info_ref().clone(),
                 max_execution_time: if running {
                     plan_info.max_execution_time
                 } else {
@@ -1166,11 +1176,17 @@ impl ProcessRegistry {
                 cursor_tracker: entry.cursor_tracker.clone(),
                 runaway_rule_kill_action: plan_info
                     .runaway_rule_kill_action
+                    .take()
                     .filter(|_| running)
                     .map(|action| action.0),
                 ..ProcessInfo::default()
-            })
-        })
+            };
+            (plan_info, info)
+        })?;
+        // Resolve lazy brief binary plan outside both `entry.lock()` and `plan.lock()`.
+        let _ = plan_info.resolve_brief_binary_plan();
+        info.brief_binary_plan = plan_info.brief_binary_plan;
+        Some(Arc::new(info))
     }
 }
 
@@ -1468,8 +1484,11 @@ impl ProcessGuard {
 
     /// Direct per-entry callback for statement-state updates without touching the global registry map.
     pub fn statement_state_updater(&self) -> impl Fn(&str) + Send + Sync + 'static {
-        let entry = Arc::clone(&self.entry);
+        let entry = Arc::downgrade(&self.entry);
         move |state: &str| {
+            let Some(entry) = entry.upgrade() else {
+                return;
+            };
             let mut entry = entry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1547,14 +1566,38 @@ impl ProcessGuard {
 
     /// Direct per-entry callback for lock-state updates without touching the global registry map.
     pub fn transaction_state_updater(&self) -> impl Fn(&'static str) + Send + Sync + 'static {
-        let entry = Arc::clone(&self.entry);
+        let entry = Arc::downgrade(&self.entry);
         move |state: &'static str| {
+            let Some(entry) = entry.upgrade() else {
+                return;
+            };
             let mut entry = entry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(transaction) = &mut entry.transaction {
                 transaction.state = state;
                 transaction.waiting_start = (state == "LockWaiting").then(chrono::Utc::now);
+            }
+        }
+    }
+
+    /// Direct per-entry callback for transaction related-table updates without touching the global registry map.
+    pub fn transaction_related_table_updater(&self) -> impl Fn(i64) + Send + Sync + 'static {
+        let entry = Arc::downgrade(&self.entry);
+        move |table_id: i64| {
+            let Some(entry) = entry.upgrade() else {
+                return;
+            };
+            let mut entry = entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &mut entry.transaction {
+                Some(transaction) => {
+                    transaction.related_table_ids.insert(table_id);
+                }
+                None => {
+                    entry.pending_related_table_ids.insert(table_id);
+                }
             }
         }
     }

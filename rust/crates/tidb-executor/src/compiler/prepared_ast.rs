@@ -35,7 +35,7 @@ use crate::{
 pub struct PreparedAst {
     /// Go `PlanCacheStmt.SchemaVersion`, shared by clones of this prepared definition.
     schema_version: Arc<std::sync::atomic::AtomicU64>,
-    sql: String,
+    sql: Arc<str>,
     statement: Arc<Stmt>,
     parameter_count: usize,
     /// Go `PlanCacheStmt.VisitInfos`: the table privileges this statement
@@ -49,6 +49,13 @@ pub struct PreparedAst {
     stmt_cacheable: bool,
     /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
     snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+    /// Precomputed table hints from PREPARE time (avoids AST walk per EXECUTE).
+    original_table_hints: Arc<[tidb_ast::Hint]>,
+    /// Whether the prepared statement carries any optimizer hints at all.
+    has_statement_hints: bool,
+    /// Cached `(current_db, binding_sql, binding_digest)` from the first
+    /// EXECUTE under a database, avoiding AST restore + SHA-256 per EXECUTE.
+    binding_cache: Arc<std::sync::OnceLock<(String, String, String)>>,
 }
 
 pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironmentCache;
@@ -65,9 +72,32 @@ impl PreparedAst {
         stmt_cacheable: bool,
         snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
     ) -> Self {
+        let original_table_hints = if !tidb_hint::extract_table_hints_from_stmt_node(&statement).0.is_empty() {
+            let mut handled = statement.clone();
+            let _ = tidb_hint::QBHintHandler::build(&mut handled);
+            tidb_hint::extract_table_hints_from_stmt_node(&handled).0
+        } else {
+            Vec::new()
+        };
+        let has_statement_hints = !original_table_hints.is_empty() || match &statement {
+            Stmt::Query(query) => match &**query {
+                tidb_ast::QueryStmt::Select(select) => !select.hints.is_empty(),
+                tidb_ast::QueryStmt::SetOpr(set_opr) => set_opr.terms.first().is_some_and(|term| {
+                    matches!(&term.body, tidb_ast::SetOprTermBody::Select(select) if !select.hints.is_empty())
+                }),
+            },
+            Stmt::Dml(dml) => match &**dml {
+                tidb_ast::DmlStmt::Insert(s) => !s.hints.is_empty(),
+                tidb_ast::DmlStmt::Update(s) => !s.hints.is_empty(),
+                tidb_ast::DmlStmt::Delete(s) => !s.hints.is_empty(),
+                _ => false,
+            },
+            Stmt::Admin(_) => true,
+            _ => false,
+        };
         Self {
             schema_version: Arc::new(std::sync::atomic::AtomicU64::new(schema_version)),
-            sql,
+            sql: Arc::from(sql),
             statement: Arc::new(statement),
             parameter_count,
             privilege_requests: privilege_requests.into(),
@@ -75,6 +105,37 @@ impl PreparedAst {
             select_plan: select_plan.map(Arc::new),
             stmt_cacheable,
             snapshot_ts_evaluator,
+            original_table_hints: original_table_hints.into(),
+            has_statement_hints,
+            binding_cache: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// Precomputed table hints for statement summary observation.
+    #[must_use]
+    pub fn original_table_hints(&self) -> &[tidb_ast::Hint] {
+        &self.original_table_hints
+    }
+
+    /// Whether this prepared statement carries any optimizer hints.
+    #[must_use]
+    pub const fn has_statement_hints(&self) -> bool {
+        self.has_statement_hints
+    }
+
+    /// Cached `(binding_sql, binding_digest)` for `current_db`, avoiding AST
+    /// restore + SHA-256 on repeat executions under the same database.
+    #[must_use]
+    pub fn binding_for_db(&self, current_db: &str) -> (String, String) {
+        let cached = self.binding_cache.get_or_init(|| {
+            let (sql, digest) =
+                tidb_bindinfo::binding::normalize_stmt_for_binding(&self.statement, current_db);
+            (current_db.to_owned(), sql, digest)
+        });
+        if cached.0 == current_db {
+            (cached.1.clone(), cached.2.clone())
+        } else {
+            tidb_bindinfo::binding::normalize_stmt_for_binding(&self.statement, current_db)
         }
     }
 

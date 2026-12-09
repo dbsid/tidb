@@ -70,9 +70,15 @@ pub struct Warning {
 /// Go's `DistSQLContext.Detach` preserves the `WarnHandler` pointer. Cloning
 /// this value therefore clones the `Arc`, not the warning vector: warnings
 /// appended by a detached request remain visible to its owning session.
+#[derive(Debug, Default)]
+struct WarningCollectorInner {
+    non_empty: std::sync::atomic::AtomicBool,
+    warnings: Mutex<Vec<Warning>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WarningCollector {
-    warnings: Arc<Mutex<Vec<Warning>>>,
+    inner: Arc<WarningCollectorInner>,
 }
 
 impl WarningCollector {
@@ -100,6 +106,9 @@ impl WarningCollector {
     /// Returns a stable snapshot of all warnings currently collected.
     #[must_use]
     pub fn warnings(&self) -> Vec<Warning> {
+        if !self.inner.non_empty.load(std::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
         self.lock().clone()
     }
 
@@ -111,12 +120,20 @@ impl WarningCollector {
     /// appends into the same buffer the next drain reads.
     #[must_use]
     pub fn take(&self) -> Vec<Warning> {
-        std::mem::take(&mut *self.lock())
+        if !self.inner.non_empty.load(std::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut guard = self.lock();
+        self.inner.non_empty.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *guard)
     }
 
     /// Returns the number of currently collected warnings.
     #[must_use]
     pub fn len(&self) -> usize {
+        if !self.inner.non_empty.load(std::sync::atomic::Ordering::Acquire) {
+            return 0;
+        }
         self.lock().len()
     }
 
@@ -129,18 +146,22 @@ impl WarningCollector {
     /// Reports whether two collectors retain the exact same underlying handler.
     #[must_use]
     pub fn shares_handler_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.warnings, &other.warnings)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Clears the underlying warning buffer in place when this collector is the
     /// sole owner (`Arc::get_mut`), returning `false` if any detached clone
     /// still shares the handler.
     pub fn try_reset_in_place(&mut self) -> bool {
-        if let Some(mutex) = Arc::get_mut(&mut self.warnings) {
-            mutex
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            if inner.non_empty.load(std::sync::atomic::Ordering::Relaxed) {
+                inner
+                    .warnings
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                inner.non_empty.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             true
         } else {
             false
@@ -183,11 +204,13 @@ impl WarningCollector {
         let mut warnings = self.lock();
         if warnings.len() < MAX_WARNING_COUNT {
             warnings.push(warning);
+            self.inner.non_empty.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Warning>> {
-        self.warnings
+        self.inner
+            .warnings
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }

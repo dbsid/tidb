@@ -1270,6 +1270,26 @@ impl SessionExtendedInfoSchema {
         schemas
     }
 
+    /// Returns a map of `(lowercase_name, original_name)` for stored schemas
+    /// marked `read_only`, or `None` when none are read-only, without cloning
+    /// or sorting every schema on the hot statement-context path.
+    #[must_use]
+    pub fn collect_read_only_schemas(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        let mut read_only: Option<std::collections::BTreeMap<String, String>> = None;
+        for database in self.schema.databases.values() {
+            if database.id() & (1 << 62) != 0 {
+                continue;
+            }
+            let info = database.info.read();
+            if info.read_only {
+                read_only
+                    .get_or_insert_with(std::collections::BTreeMap::new)
+                    .insert(info.name.lowercase().to_owned(), info.name.original().to_owned());
+            }
+        }
+        read_only
+    }
+
     /// Go `InfoSchema.SchemaByName`: the stored schema's `DBInfo`.
     #[must_use]
     pub fn schema_by_name(&self, schema: &str) -> Option<tidb_model::GoShared<tidb_model::db::DBInfo>> {

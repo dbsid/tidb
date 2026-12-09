@@ -53,6 +53,18 @@ pub struct DomainServices {
     /// Go `domain.GetDomain(sctx)`, for what the session reads off the
     /// domain itself (its plan replayer handle).
     pub domain: std::sync::Weak<tidb_domain_core::domain::Domain>,
+    /// Lazily cached runaway manager for non-restricted user sessions so
+    /// per-statement runaway checks avoid upgrading `Weak<Domain>`.
+    pub runaway_manager_cache: std::sync::OnceLock<Arc<tidb_resourcegroup_runaway::Manager>>,
+    /// Lazily cached plan replayer handle so per-statement capture checks read
+    /// `collector.has_tasks()` atomically without upgrading `Weak<Domain>`.
+    pub plan_replayer_handle_cache: std::sync::OnceLock<
+        Arc<
+            tidb_domain::plan_replayer::PlanReplayerHandle<
+                tidb_domain_core::domain::plan_replayer_owner::PooledSql,
+            >,
+        >,
+    >,
 }
 
 /// The statistics handle as Go's `buildAnalyze` reads it.

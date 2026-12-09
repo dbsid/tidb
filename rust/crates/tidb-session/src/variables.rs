@@ -220,6 +220,9 @@ impl Session {
     /// connection's `SET RESOURCE GROUP` selection is used.
     #[must_use]
     pub fn statement_resource_group<'a>(&'a self, stmt: &Stmt) -> Cow<'a, str> {
+        if statement_hints(stmt).is_none_or(|hints| hints.is_empty()) {
+            return Cow::Borrowed(&self.vars.resource_group);
+        }
         let stmt_hints = parse_statement_hints_without_catalog(stmt, &self.vars.current_db);
         if stmt_hints.has_resource_group && self.resource_group_hint_rejection().is_none() {
             // Go `ExecuteStmt`: a hinted group that does not exist falls back
@@ -274,6 +277,9 @@ impl Session {
         // `ResetContextOfStmt`, before the statement compiles.
         self.rebind_dropped_resource_group();
         self.resolve_statement_resource_group(stmt);
+        if self.active_resource_group != self.vars.resource_group {
+            self.rearm_statement_runaway_if_needed();
+        }
         self.publish_statement_resource_group();
     }
 
@@ -281,9 +287,7 @@ impl Session {
     /// process-list entry.
     pub(crate) fn publish_statement_resource_group(&self) {
         if let Some(guard) = &self.process {
-            guard
-                .registry()
-                .statement_resource_group(guard.id(), self.active_resource_group.clone());
+            guard.statement_resource_group(&self.active_resource_group);
         }
     }
 

@@ -284,7 +284,7 @@ pub struct QueryResult<'a> {
 pub struct CursorMaterializationAuthority {
     pub current_tso: Option<tidb_exprctx::CurrentTso>,
     pub start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
-    pub field_types: Vec<tidb_datatype::FieldType>,
+    pub field_types: Arc<[tidb_datatype::FieldType]>,
     pub init_chunk_size: usize,
     pub max_chunk_size: usize,
     pub memory: tidb_executor::StatementMemory,
@@ -472,7 +472,7 @@ impl<'a> QueryResult<'a> {
     #[must_use]
     pub fn with_cursor_materialization(
         mut self,
-        field_types: Vec<tidb_datatype::FieldType>,
+        field_types: Arc<[tidb_datatype::FieldType]>,
         mut authority: crate::ResultMaterializationAuthority,
     ) -> Self {
         let current_tso = authority.take_current_tso();
@@ -660,7 +660,6 @@ impl ResultSetSource for ProcessTrackedResultSet<'_> {
         self.inner.add_write_sql_resp_duration(duration);
     }
 
-
     fn try_detach(&mut self) -> crate::domain::resultset_source::TryDetach {
         let detached = self.inner.try_detach();
         // A detached statement is finished: Go's command ends with no
@@ -719,7 +718,6 @@ impl ResultSetSource for BoxedResultSetSource<'_> {
     fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
         self.inner.add_write_sql_resp_duration(duration);
     }
-
 
     fn try_detach(&mut self) -> crate::domain::resultset_source::TryDetach {
         self.inner.try_detach()

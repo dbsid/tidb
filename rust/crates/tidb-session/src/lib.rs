@@ -438,6 +438,43 @@ impl MdlStatementLocks {
             }
         }
     }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Lock { internal: false, read_only: false } => 1,
+            Self::Lock { internal: false, read_only: true } => 2,
+            Self::Lock { internal: true, read_only: false } => 3,
+            Self::Lock { internal: true, read_only: true } => 4,
+            Self::InternalReadOnlySkip => 5,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Lock { internal: false, read_only: false },
+            2 => Self::Lock { internal: false, read_only: true },
+            3 => Self::Lock { internal: true, read_only: false },
+            4 => Self::Lock { internal: true, read_only: true },
+            5 => Self::InternalReadOnlySkip,
+            _ => Self::Off,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct MdlStatementLocksCell(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl MdlStatementLocksCell {
+    #[inline]
+    pub(crate) fn get(&self) -> MdlStatementLocks {
+        MdlStatementLocks::from_u8(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, mode: MdlStatementLocks) {
+        self.0.store(mode.to_u8(), std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Go `isDDLSystemTable` (fd418040e3b): the DDL framework tables
@@ -584,7 +621,7 @@ pub struct Session {
     /// `ROW_COUNT()` promotion that a routed statement does not reach
     /// through the executor's own boundary.
     routed_statement_kind: Option<crate::classify::StatementKind>,
-    previous_summary_statement: Option<(String, String)>,
+    previous_summary_statement: Option<tidb_executor::exec_stmt_observation::PreviousSummaryStmt>,
     statement_stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     /// Go's statement ctx values (`RUDetails`, resource-group taggers) of the
     /// statement that runs, shared with its transactions and requests.
@@ -880,7 +917,7 @@ pub struct Session {
     /// `IsAutoCommitTxn && StmtCtx.IsReadOnly` exemption does not apply), so
     /// the planner records them on [`Self::mdl_related_tables`], and how an
     /// internal session skips some of them (fd418040e3b).
-    mdl_statement_locks: MdlStatementLocks,
+    mdl_statement_locks: MdlStatementLocksCell,
     /// The tables the running statement has already locked: Go's
     /// `GetRelatedTableForMDL().Load(id)` check, so each is recorded once.
     mdl_statement_tables: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<i64>>>,
@@ -957,7 +994,7 @@ pub struct Session {
     /// result, one per column; empty for any other result. With
     /// `last_result_current_db` they give Go `recordSet.Fields()`, which the
     /// wire's column definitions and text rows read.
-    pub(crate) last_result_output_names: Vec<tidb_datatype::FieldNameMetadata>,
+    pub(crate) last_result_output_names: Arc<[tidb_datatype::FieldNameMetadata]>,
     /// Go `SessionVars.CurrentDB` when that result's statement opened.
     pub(crate) last_result_current_db: String,
     /// Go `SessionVars.userVars`: this session's user variables, keyed
@@ -1294,7 +1331,7 @@ impl Session {
                 tidb_variable::table_delta::TableDeltaMap::new(),
             ),
             mdl_related_tables: None,
-            mdl_statement_locks: MdlStatementLocks::Off,
+            mdl_statement_locks: MdlStatementLocksCell::default(),
             mdl_statement_tables: std::sync::Arc::default(),
             stmt_related_table_ids: std::sync::Arc::default(),
             exec_ctx: tidb_gocontext::Context::background(),
@@ -1320,7 +1357,7 @@ impl Session {
             parse_warnings: None,
             statement_parse_warnings: Vec::new(),
             tiflash_fallback: false,
-            last_result_output_names: Vec::new(),
+            last_result_output_names: empty_output_names(),
             last_result_current_db: String::new(),
             user_vars: tidb_variable::user_vars::UserVars::new(),
             readonly_user_vars: Arc::default(),
@@ -1484,6 +1521,9 @@ impl Drop for Session {
         // `GlobalAnalyzeMemoryTracker`; a closed session leaves it.
         self.session_memory.session_tracker().detach();
         self.session_memory.session_disk_tracker().detach();
+        if let Some(cache) = self.vars.get_cached_stmt_ctx::<tidb_sessionctx::CachedStmtCtx>() {
+            cache.clear_pool();
+        }
     }
 }
 
@@ -1581,6 +1621,11 @@ pub use vars::{SessionVars, VarError};
 pub trait LatestInfoSchema: Send + Sync {
     /// Go `GetLatestISWithoutSessExt`.
     fn latest(&self) -> Arc<SessionExtendedInfoSchema>;
+    /// Read-only shared handle to the latest `InfoSchema`, avoiding per-reader
+    /// `InfoSchemaV2` cloning on pure metadata lookups.
+    fn latest_shared(&self) -> Arc<SessionExtendedInfoSchema> {
+        self.latest()
+    }
     /// Go `table.TableFromMeta(autoid.NewAllocatorsFromTblInfo(.., dbID, info), info)`.
     ///
     /// # Errors
@@ -1699,8 +1744,7 @@ impl Session {
         let Some(process) = self.process.as_ref() else {
             return;
         };
-        process.registry().transaction_buffer_metrics(
-            process.id(),
+        process.transaction_buffer_metrics(
             u64::try_from(keys).unwrap_or(u64::MAX),
             i64::try_from(bytes).unwrap_or(i64::MAX),
         );
@@ -1714,11 +1758,10 @@ impl Session {
         &self,
     ) -> Option<tidb_sessionctx::select_lock::LockStateObserver> {
         let process = self.process.as_ref()?;
-        let registry = process.registry().clone();
-        let id = process.id();
+        let update = process.transaction_state_updater();
         Some(tidb_sessionctx::select_lock::LockStateObserver::new(
             move |waiting| {
-                registry.transaction_state(id, if waiting { "LockWaiting" } else { "Running" });
+                update(if waiting { "LockWaiting" } else { "Running" });
             },
         ))
     }
@@ -1727,10 +1770,7 @@ impl Session {
         let Some(process) = self.process.as_ref() else {
             return;
         };
-        process.registry().transaction_state(
-            process.id(),
-            if waiting { "LockWaiting" } else { "Running" },
-        );
+        process.transaction_state(if waiting { "LockWaiting" } else { "Running" });
     }
 
     /// Binds the node's server-info syncer, which is what
@@ -1806,6 +1846,7 @@ impl Session {
         client: Arc<tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient>,
     ) {
         self.cluster_diagnostics = Some(client);
+        self.invalidate_session_hooks();
     }
 
     /// Installs the shared outgoing TiDB coprocessor capability.
@@ -1850,18 +1891,19 @@ impl Session {
     /// view's body included -- joins the transaction's map at the node's
     /// schema version then. `None` when this statement locks nothing.
     pub(crate) fn mdl_related_table_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
-        let mode = self.mdl_statement_locks;
-        if mode == MdlStatementLocks::Off {
-            return None;
-        }
         let sink = self.mdl_related_tables.clone()?;
+        let mode_cell = self.mdl_statement_locks.clone();
         let locked = self.mdl_statement_tables.clone();
         let version = self.cluster_schema_version.clone();
         let process = self
             .process
             .as_ref()
-            .map(|process| (process.registry().clone(), process.id()));
+            .map(tidb_sessmgr::ProcessGuard::transaction_related_table_updater);
         Some(std::sync::Arc::new(move |table_id: i64| {
+            let mode = mode_cell.get();
+            if mode == MdlStatementLocks::Off {
+                return;
+            }
             // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
             // skips (fd418040e3b); the DDL framework tables have reserved IDs.
             if mode.skips_lock(is_ddl_system_table_id(table_id), sink.related_table(table_id).is_some(), |read_only| {
@@ -1873,8 +1915,8 @@ impl Session {
                 return;
             }
             sink.record_table(table_id, version.as_ref().map_or(0, |source| source()));
-            if let Some((registry, id)) = &process {
-                registry.transaction_related_table(*id, table_id);
+            if let Some(record_table) = &process {
+                record_table(table_id);
             }
         }))
     }
@@ -1907,14 +1949,7 @@ impl Session {
     /// back, stale -- records the same struct with only scope and start set,
     /// zeros included, because Go marshals the whole thing.
     pub(crate) fn set_last_txn_info_started(&mut self, start_ts: u64) {
-        self.vars.last_txn_info.set(
-            tikv_client::transaction::TxnInfo {
-                txn_scope: "global".to_owned(),
-                start_ts,
-                ..Default::default()
-            }
-            .marshal(),
-        );
+        self.vars.last_txn_info.set_started(start_ts);
     }
 
     pub(crate) fn last_txn_info_value(&self) -> String {
@@ -2146,6 +2181,7 @@ impl Session {
     /// Installs the node's DDL owner manager.
     pub fn set_ddl_owner_manager(&mut self, owner: std::sync::Arc<dyn tidb_owner::Manager>) {
         self.ddl_owner_manager = Some(owner);
+        self.invalidate_session_hooks();
     }
 
     /// Whether the BDR role lives in an installed store.
@@ -2323,9 +2359,7 @@ impl Session {
     pub fn select_database(&mut self, name: &str) -> Result<(), DriverError> {
         self.use_database(name)?;
         if let Some(guard) = &self.process {
-            guard
-                .registry()
-                .statement_finished(guard.id(), &self.vars.current_db, &self.server_status_2_str());
+            guard.statement_finished(&self.vars.current_db, &self.server_status_2_str());
         }
         Ok(())
     }
@@ -2359,10 +2393,12 @@ impl Session {
                 previous.previous_runtime_stats_coll = previous.runtime_stats_coll.take();
                 previous.previous_explain = previous.explain_marker;
                 previous.previous_brief_binary_plan = std::mem::take(&mut previous.brief_binary_plan);
+                previous.previous_brief_plan_source = previous.brief_plan_source.take();
                 previous.previous_in_execute = previous.in_execute;
             }
             cell.previous_plan = previous.previous_plan;
             cell.previous_brief_binary_plan = previous.previous_brief_binary_plan;
+            cell.previous_brief_plan_source = previous.previous_brief_plan_source;
             cell.previous_in_execute = previous.previous_in_execute;
             cell.previous_runtime_stats_coll = previous.previous_runtime_stats_coll;
             cell.previous_explain = previous.previous_explain;
@@ -2388,15 +2424,8 @@ impl Session {
     }
 
     pub fn refresh_process_status(&self) {
-        {
-            let mut cell = self
-                .process_plan_info
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(source) = cell.brief_plan_source.take() {
-                cell.brief_binary_plan = (source.0)();
-            }
-        }
+        // `brief_binary_plan` is materialized lazily on demand when `SHOW PROCESSLIST`
+        // or `EXPLAIN FOR CONNECTION` inspects `ProcessPlanInfo` (matching Go).
         if let Some(guard) = &self.process {
             guard
                 .registry()
@@ -2560,34 +2589,16 @@ impl Session {
     /// enter the session, so parsing here cannot depend on client input shape.
     #[must_use]
     pub fn wait_timeout(&self) -> Duration {
+        let snapshot = self.statement_var_snapshot();
         // Go `getWaitTimeout`: an open transaction may idle only
         // `tidb_idle_transaction_timeout` seconds when that is set
         // (`tidbOptPositiveInt32`: anything but a positive number is unset).
         if self.in_transaction() {
-            static IDLE: tidb_variable::sysvar::StaticSysVarIndex =
-                tidb_variable::sysvar::StaticSysVarIndex::new("tidb_idle_transaction_timeout");
-            let idle = self
-                .vars
-                .system_value_at(IDLE.get())
-                .ok()
-                .and_then(|value| value.parse::<i64>().ok())
-                .filter(|seconds| *seconds > 0);
-            if let Some(seconds) = idle {
-                return Duration::from_secs(seconds as u64);
+            if let Some(seconds) = snapshot.idle_transaction_timeout_secs() {
+                return Duration::from_secs(seconds);
             }
         }
-        // Read once per command (Go `getSessionVarsWaitTimeout`, one
-        // `systems[name]` probe). The name-to-index step is resolved once
-        // for the process so the per-command read is a plain slot read.
-        static INDEX: tidb_variable::sysvar::StaticSysVarIndex =
-            tidb_variable::sysvar::StaticSysVarIndex::new("wait_timeout");
-        let seconds = self
-            .vars
-            .system_value_at(INDEX.get())
-            .expect("wait_timeout is a registered session variable")
-            .parse::<u64>()
-            .expect("wait_timeout validation stores unsigned decimal seconds");
-        Duration::from_secs(seconds)
+        Duration::from_secs(snapshot.wait_timeout_secs())
     }
 
     /// Go's typed `SessionVars.MaxAllowedPacket`, used directly by the packet
@@ -3291,12 +3302,11 @@ impl Session {
     /// statement's pool, taken without the chunk: the pool is still valid
     /// and can reuse columns.
     pub(crate) fn mark_result_write_alloc(&self) {
-        let pool = self
+        let guard = self
             .statement_chunk_pool
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some((valid, allocator)) = pool {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((valid, allocator)) = guard.as_ref() {
             if valid.load(std::sync::atomic::Ordering::Relaxed) && allocator.check_reuse_alloc_size() {
                 self.use_chunk_alloc.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -3319,12 +3329,9 @@ impl Session {
         if !valid.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        let var = |name: &str| self.vars.get_system(name).ok();
-        let size = |name: &str, default: i64| {
-            var(name).and_then(|value| value.parse::<usize>().ok()).unwrap_or(default as usize)
-        };
-        let init_cap = size(tidb_vardef::tidb_vars::TIDB_INIT_CHUNK_SIZE, tidb_vardef::defaults::DEF_INIT_CHUNK_SIZE);
-        let max_chunk_size = size(tidb_vardef::tidb_vars::TIDB_MAX_CHUNK_SIZE, tidb_vardef::defaults::DEF_MAX_CHUNK_SIZE);
+        let snapshot = self.statement_var_snapshot();
+        let init_cap = snapshot.init_chunk_size();
+        let max_chunk_size = snapshot.max_chunk_size();
         Some(allocator.alloc(fields, init_cap, max_chunk_size).into_pooled_chunk())
     }
 
@@ -3336,9 +3343,7 @@ impl Session {
         }
         // Go `conn.handleQuery`'s `SetAlloc(cc.chunkAlloc)` for this statement.
         self.chunk_pool_valid.store(
-            self.vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_REUSECHUNK)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1"),
+            self.statement_var_snapshot().enable_reusechunk(),
             std::sync::atomic::Ordering::Relaxed,
         );
         // Go `clientConn.dispatch`'s tail for the previous statement:
@@ -3418,6 +3423,21 @@ impl Session {
         }
     }
 
+    /// [`Self::reset_context_of_prepared_stmt`] reusing a retained
+    /// [`tidb_executor::PreparedAst`]'s cached observation metadata.
+    pub fn reset_context_of_prepared_ast(
+        &mut self,
+        sql: &str,
+        prepared: &crate::PreparedAst,
+    ) {
+        self.close_context_of_prepared_stmt();
+        if self.begin_statement_execution(sql).is_ok() {
+            self.begin_prepared_ast_boundary(prepared, None);
+            self.context_of_stmt_reset = true;
+            self.statement_boundary_open = true;
+        }
+    }
+
     /// The end of the statement [`Self::reset_context_of_prepared_stmt`]
     /// opened: a statement that failed before its execution began leaves no
     /// boundary open for the next one.
@@ -3432,7 +3452,7 @@ impl Session {
     fn reset_for_retry(&mut self) {
         self.mpp_attempt_completed = false;
         self.in_execute = false;
-        self.last_result_output_names.clear();
+        self.last_result_output_names = empty_output_names();
         if !self.external_executor_breakpoint_scope {
             self.executor_first_run_breakpoint
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -4398,6 +4418,9 @@ impl Session {
     /// once (`EnterNewTxnWithBeginStmt`): `usePipelinedDmlOrWarn` over the
     /// `BEGIN` statement, never a DML, warns under `tidb_dml_type = bulk`.
     pub(crate) fn warn_pipelined_dml_at_begin(&mut self) {
+        if !self.vars.bulk_dml_enabled() {
+            return;
+        }
         let mut decision = PipelinedDmlDecision::from_session(self);
         decision.read_only = false;
         decision.in_dml_stmt = false;
@@ -4412,17 +4435,51 @@ impl Session {
     /// Go `session.PrepareTSFuture`'s session half for the statement about to
     /// run (see [`PipelinedDmlDecision`]).
     pub(crate) fn pipelined_dml_decision(&self) -> Arc<dyn tidb_sessionctx::SessionTxnFuture> {
+        if !self.vars.bulk_dml_enabled() {
+            static DISABLED: std::sync::LazyLock<
+                Arc<dyn tidb_sessionctx::SessionTxnFuture>,
+            > = std::sync::LazyLock::new(|| Arc::new(DisabledPipelinedDml));
+            return Arc::clone(&*DISABLED);
+        }
         Arc::new(PipelinedDmlDecision::from_session(self))
+    }
+}
+
+#[derive(Debug)]
+struct DisabledPipelinedDml;
+
+impl tidb_sessionctx::SessionTxnFuture for DisabledPipelinedDml {
+    fn bulk_dml_enabled(&self) -> bool {
+        false
+    }
+
+    fn use_pipelined_dml_or_warn(
+        &self,
+        _ctx: &tidb_sessionctx::StmtContext,
+        _is: &dyn std::any::Any,
+    ) -> Option<tikv_client::PipelinedTxnOptions> {
+        None
     }
 }
 
 impl PipelinedDmlDecision {
     fn from_session(session: &Session) -> Self {
+        use tidb_variable::sysvar::StaticSysVarIndex;
+        static IDX_DML_BATCH_SIZE: StaticSysVarIndex =
+            StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_DML_BATCH_SIZE);
+        static IDX_BATCH_COMMIT: StaticSysVarIndex =
+            StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_BATCH_COMMIT);
+        static IDX_BATCH_DELETE: StaticSysVarIndex =
+            StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_BATCH_DELETE);
         let this = session;
-        let on = |name: &str| this.vars.get_system(name).is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value));
+        let on_idx = |idx: &StaticSysVarIndex| {
+            this.vars
+                .system_value_at(idx.get())
+                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(value.as_ref()))
+        };
         let dml_batch_size = this
             .vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_DML_BATCH_SIZE)
+            .system_value_at(IDX_DML_BATCH_SIZE.get())
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0);
@@ -4431,15 +4488,213 @@ impl PipelinedDmlDecision {
             config: this.vars.pipelined_dml_config(),
             read_only: this.statement_read_only,
             in_dml_stmt: this.statement_kind == StatementKind::Dml,
-            batch_dml: (on(tidb_vardef::tidb_vars::TIDB_BATCH_COMMIT)
+            batch_dml: (on_idx(&IDX_BATCH_COMMIT)
                 || this.vars.batch_insert()
-                || on(tidb_vardef::tidb_vars::TIDB_BATCH_DELETE))
+                || on_idx(&IDX_BATCH_DELETE))
                 && dml_batch_size > 0
                 && tidb_vardef::ENABLE_BATCH_DML.load(std::sync::atomic::Ordering::SeqCst),
             internal: this.vars.restricted_sql,
             in_txn: this.in_transaction(),
             autocommit: this.is_autocommit(),
             phases: this.statement_observation.as_ref().map(|observation| Arc::clone(&observation.phases)),
+        }
+    }
+}
+
+pub(crate) fn empty_output_names() -> Arc<[tidb_datatype::FieldNameMetadata]> {
+    static EMPTY: std::sync::OnceLock<Arc<[tidb_datatype::FieldNameMetadata]>> =
+        std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+pub(crate) struct CachedSessionHooks {
+    vars_generation: u64,
+    pub(crate) hooks_version: u64,
+    privilege_bypassed: bool,
+    privilege_version: u64,
+    privilege_registry: Option<tidb_privilege::PrivilegeRegistry>,
+    current_user: Option<String>,
+    active_roles: std::sync::Arc<Vec<(String, String)>>,
+    schema_read_only_bypass: Vec<String>,
+    mdl_related_tables_ptr: usize,
+    cluster_schema_version_ptr: usize,
+    process_id: Option<u64>,
+    cluster_topology_ptr: usize,
+    pushdown_blacklists_gen: u64,
+    stats_collector_ptr: usize,
+    pub(crate) global_priv_mask: u64,
+    pub(crate) builtin_function_usage_inc: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+    pub(crate) ddl_owner_info: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    pub(crate) related_table_ids_recorder: tidb_variable::MdlRelatedTableRecorder,
+    pub(crate) mdl_related_table: Option<tidb_variable::MdlRelatedTableRecorder>,
+    pub(crate) schema_read_only_write: Option<tidb_sessionctx::SchemaReadOnlyWriteCheck>,
+    pub(crate) dynamic_privilege: Option<tidb_sessionctx::DynamicPrivilegeCheck>,
+    pub(crate) session_privilege: Option<tidb_sessionctx::SessionPrivilegeCheck>,
+    pub(crate) view_definer_privilege: Option<tidb_sessionctx::ViewDefinerPrivilegeCheck>,
+    pub(crate) tiflash_cluster_info: Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>,
+    pub(crate) pushdown_blacklists: (
+        std::sync::Arc<tidb_expr::infer_pushdown::ExprPushDownBlacklist>,
+        std::sync::Arc<std::collections::HashSet<String>>,
+    ),
+    pub(crate) col_stats_usage: Option<tidb_sessionctx::ColStatsUsageUpdater>,
+}
+
+impl Session {
+    #[inline]
+    pub(crate) fn invalidate_session_hooks(&mut self) {
+        self.vars
+            .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new)
+            .invalidate_session_hooks();
+    }
+
+    pub(crate) fn with_cached_session_hooks<R>(
+        &self,
+        f: impl FnOnce(&CachedSessionHooks) -> R,
+    ) -> R {
+        let vars_generation = self.vars.generation();
+        let privilege_version = self
+            .privileges
+            .as_ref()
+            .map_or(0, tidb_privilege::PrivilegeRegistry::version);
+        let mdl_related_tables_ptr = self
+            .mdl_related_tables
+            .as_ref()
+            .map_or(0, |a| std::sync::Arc::as_ptr(a) as *const () as usize);
+        let cluster_schema_version_ptr = self
+            .cluster_schema_version
+            .as_ref()
+            .map_or(0, |a| std::sync::Arc::as_ptr(a) as *const () as usize);
+        let process_id = self.process.as_ref().map(|p| p.id());
+        let cluster_topology_ptr = self
+            .cluster_topology
+            .as_ref()
+            .map_or(0, |a| std::sync::Arc::as_ptr(a) as usize);
+        let pushdown_blacklists_gen = self.pushdown_blacklists.generation();
+        let stats_collector_ptr = self
+            .stats_collector
+            .as_ref()
+            .map_or(0, |a| std::sync::Arc::as_ptr(a) as usize);
+        let pool = self
+            .vars
+            .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new);
+        pool.access_session_hooks::<CachedSessionHooks, _>(|hooks_version, slot| {
+            let valid = slot.as_ref().is_some_and(|cached| {
+                cached.vars_generation == vars_generation
+                    && cached.hooks_version == hooks_version
+                    && cached.privilege_bypassed == self.privilege_bypassed
+                    && cached.privilege_version == privilege_version
+                    && cached.mdl_related_tables_ptr == mdl_related_tables_ptr
+                    && cached.cluster_schema_version_ptr == cluster_schema_version_ptr
+                    && cached.process_id == process_id
+                    && cached.cluster_topology_ptr == cluster_topology_ptr
+                    && cached.pushdown_blacklists_gen == pushdown_blacklists_gen
+                    && cached.stats_collector_ptr == stats_collector_ptr
+                    && match (&cached.privilege_registry, &self.privileges) {
+                        (Some(a), Some(b)) => a.is_same_table(b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+                    && cached.current_user.as_deref() == self.vars.current_user.as_deref()
+                    && std::sync::Arc::ptr_eq(&cached.active_roles, &self.vars.active_roles)
+                    && cached.schema_read_only_bypass == self.schema_read_only_bypass
+            });
+            if !valid {
+                let next_version = pool.bump_session_hooks_version();
+                *slot = Some(self.rebuild_cached_session_hooks(
+                    vars_generation,
+                    next_version,
+                    privilege_version,
+                    mdl_related_tables_ptr,
+                    cluster_schema_version_ptr,
+                    process_id,
+                    cluster_topology_ptr,
+                    pushdown_blacklists_gen,
+                    stats_collector_ptr,
+                ));
+            }
+            f(slot.as_ref().expect("populated above"))
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_cached_session_hooks(
+        &self,
+        vars_generation: u64,
+        hooks_version: u64,
+        privilege_version: u64,
+        mdl_related_tables_ptr: usize,
+        cluster_schema_version_ptr: usize,
+        process_id: Option<u64>,
+        cluster_topology_ptr: usize,
+        pushdown_blacklists_gen: u64,
+        stats_collector_ptr: usize,
+    ) -> CachedSessionHooks {
+        let usage = self.builtin_function_usage_cell();
+        let builtin_function_usage_inc: std::sync::Arc<dyn Fn(&str) + Send + Sync> =
+            std::sync::Arc::new(move |scalar_func_sig_name| {
+                usage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .inc(scalar_func_sig_name);
+            });
+        let owner = self.ddl_owner_manager.clone();
+        let ddl_owner_info: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+            std::sync::Arc::new(move || owner.as_ref().is_none_or(|owner| owner.is_owner()));
+        let ids = std::sync::Arc::clone(&self.stmt_related_table_ids);
+        let related_table_ids_recorder: tidb_variable::MdlRelatedTableRecorder =
+            std::sync::Arc::new(move |id| {
+                ids.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(id);
+            });
+        let global_priv_mask = match self.privilege_context() {
+            Some((registry, user, host)) => {
+                registry.global_priv_mask_with_roles(user, host, self.active_roles())
+            }
+            None => 0,
+        };
+        let tiflash_cluster_info = self.cluster_topology.as_ref().map(|topology| {
+            std::sync::Arc::new(crate::tiflash_cluster::SessionTiFlashCluster {
+                topology: std::sync::Arc::clone(topology),
+                diagnostics: self.cluster_diagnostics.clone(),
+            }) as std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>
+        });
+        let col_stats_usage = self.stats_collector.as_ref().map(|usage| {
+            let usage = std::sync::Arc::clone(usage);
+            let updater: tidb_sessionctx::ColStatsUsageUpdater = std::sync::Arc::new(move |items| {
+                usage.update_col_stats_usage(items, std::time::SystemTime::now());
+            });
+            updater
+        });
+        CachedSessionHooks {
+            vars_generation,
+            hooks_version,
+            privilege_bypassed: self.privilege_bypassed,
+            privilege_version,
+            privilege_registry: self.privileges.clone(),
+            current_user: self.vars.current_user.clone(),
+            active_roles: std::sync::Arc::clone(&self.vars.active_roles),
+            schema_read_only_bypass: self.schema_read_only_bypass.clone(),
+            mdl_related_tables_ptr,
+            cluster_schema_version_ptr,
+            process_id,
+            cluster_topology_ptr,
+            pushdown_blacklists_gen,
+            stats_collector_ptr,
+            global_priv_mask,
+            builtin_function_usage_inc,
+            ddl_owner_info,
+            related_table_ids_recorder,
+            mdl_related_table: self.mdl_related_table_recorder(),
+            schema_read_only_write: self.build_schema_read_only_write_check(),
+            dynamic_privilege: self.build_dynamic_privilege_check(),
+            session_privilege: self.build_session_privilege_check(),
+            view_definer_privilege: self.build_request_verification_with_user(),
+            tiflash_cluster_info,
+            pushdown_blacklists: self.pushdown_blacklists.snapshot(),
+            col_stats_usage,
         }
     }
 }

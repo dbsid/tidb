@@ -61,6 +61,25 @@ impl Default for MViewExecutionSessionVars {
 }
 
 impl MViewExecutionSessionVars {
+    /// Resets all fields to [`Default::default`] in place without freeing or
+    /// reallocating backing string buffers.
+    pub fn reset_in_place(&mut self) {
+        self.maintain_mem_quota = 0;
+        self.isolation_read_engines.clear();
+        self.tiflash_max_threads = 0;
+        self.tiflash_max_bytes_before_ext_join = 0;
+        self.tiflash_max_bytes_before_ext_agg = 0;
+        self.tiflash_max_bytes_before_ext_sort = 0;
+        self.tiflash_mem_quota_query_per_node = 0;
+        self.tiflash_query_spill_ratio = 0.0;
+        self.fine_grained_stream_count = 0;
+        self.fine_grained_batch_size = 0;
+        self.import_threads = 0;
+        self.import_disk_quota.clear();
+        self.track_aggregate_memory_usage = false;
+        self.enable_parallel_hashagg_spill = false;
+    }
+
     /// Go master `CaptureMViewExecutionSessionVars`: the session's values,
     /// read from its system variables (`get` answers a variable's session
     /// value), each as Go's `SetSession` keeps it.

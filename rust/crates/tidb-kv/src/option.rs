@@ -398,22 +398,73 @@ impl StatementKvContext {
 /// and snapshots its statements use: the session publishes each statement's
 /// values as Go derives that statement's ctx, and a call reads the values in
 /// force when it is made, as a Go call reads the ctx it is passed.
+static NEXT_STATEMENT_KV_CONTEXT_VERSION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Default)]
+struct StatementKvContextCellInner {
+    version: std::sync::atomic::AtomicU64,
+    value: std::sync::Mutex<StatementKvContext>,
+}
+
 #[derive(Clone, Default)]
-pub struct StatementKvContextCell(std::sync::Arc<std::sync::Mutex<StatementKvContext>>);
+pub struct StatementKvContextCell(std::sync::Arc<StatementKvContextCellInner>);
 
 impl StatementKvContextCell {
     /// Installs the values of the statement that now runs.
     pub fn publish(&self, context: StatementKvContext) {
-        *self
+        let mut guard = self
             .0
+            .value
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = context;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = context;
+        let next = NEXT_STATEMENT_KV_CONTEXT_VERSION
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .version
+            .store(next, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Monotonic counter bumped on every [`Self::publish`]; lets snapshots skip
+    /// re-stamping identical statement options on consecutive reads.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.0.version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Updates only `request_source_type` in place without cloning the full context.
+    pub fn set_request_source_type(&self, source_type: Option<String>) {
+        let mut guard = self
+            .0
+            .value
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.request_source_type = source_type;
+        let next = NEXT_STATEMENT_KV_CONTEXT_VERSION
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .version
+            .store(next, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Borrows the values of the statement in force under the lock without
+    /// cloning all fields (returning the current monotonic version too).
+    pub fn with_ref<R>(&self, f: impl FnOnce(u64, &StatementKvContext) -> R) -> R {
+        let guard = self
+            .0
+            .value
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let version = self.0.version.load(std::sync::atomic::Ordering::Acquire);
+        f(version, &guard)
     }
 
     /// The values of the statement in force.
     #[must_use]
     pub fn get(&self) -> StatementKvContext {
         self.0
+            .value
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()

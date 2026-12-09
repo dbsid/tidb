@@ -120,6 +120,8 @@ fn domain_with_sysvars(sysvars: FakeSysvars) -> DomainServices {
         }),
         analyze_plan: Arc::new(Unreached),
         domain: std::sync::Weak::new(),
+        runaway_manager_cache: std::sync::OnceLock::new(),
+        plan_replayer_handle_cache: std::sync::OnceLock::new(),
     }
 }
 
