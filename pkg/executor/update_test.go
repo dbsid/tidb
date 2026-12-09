@@ -346,14 +346,15 @@ func TestSpeculativeUpdateEdgeCasesAndPipelinedBulkHint(t *testing.T) {
 	tk1.MustExec("update ignore t_chk set c = -5 where id = 1")
 	tk1.MustQuery("show warnings").Check(testkit.Rows())
 
-	// 4. Early AdviseWarmup must preserve SET_VAR(tidb_dml_type='bulk') hint for pipelined DML.
+	// 4. CSE disables pipelined bulk DML (`tidb_dml_type='bulk'`); verify the
+	// statement still succeeds cleanly without entering pipelined mode.
 	tk1.MustExec("create table t_bulk (id int primary key, v int)")
 	tk1.MustExec("set tidb_dml_type = standard")
 	tk1.MustExec("set tidb_constraint_check_in_place = OFF")
 	tk1.MustExec("insert /*+ set_var(tidb_dml_type=bulk) */ into t_bulk values (1, 10)")
-	tk1.MustQuery("select @@tidb_last_txn_info").CheckContain(`"pipelined":true`)
+	tk1.MustQuery("select @@tidb_last_txn_info").CheckContain(`"pipelined":false`)
 	tk1.MustExec("update /*+ set_var(tidb_dml_type=bulk) */ t_bulk set v = 20 where id = 1")
-	tk1.MustQuery("select @@tidb_last_txn_info").CheckContain(`"pipelined":true`)
+	tk1.MustQuery("select @@tidb_last_txn_info").CheckContain(`"pipelined":false`)
 
 	// 5. Parallel UNION ALL of PointGets must not race on LastPointGetSpec.
 	tk1.MustExec("insert into t_bulk values (2, 30)")
