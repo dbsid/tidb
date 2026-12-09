@@ -79,8 +79,8 @@ fn table_reader_clone_rebuilds_the_owned_physical_tree() {
 fn multi_scan_reader_reports_the_real_tree_cardinality() {
     let mut join_base = BasePhysicalPlan::with_id(7, "HashJoin", 0);
     join_base.set_children(vec![
-        PhysicalPlan::TableScan(table_scan(1)),
-        PhysicalPlan::TableScan(table_scan(2)),
+        PhysicalPlan::TableScan(Box::new(table_scan(1))),
+        PhysicalPlan::TableScan(Box::new(table_scan(2))),
     ]);
     let table_plan = PhysicalPlan::HashJoin(PhysicalHashJoin {
         base: join_base,

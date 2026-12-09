@@ -1644,7 +1644,7 @@ fn new_partial_aggregate_for_store(
     // `ExpectedCnt: math.MaxFloat64` and `p`'s stats.
     let mut partial = plan.clone();
     let mut final_base =
-        crate::BasePhysicalPlan::new(plan_ids, plan.tp(), plan.query_block_offset());
+        crate::BasePhysicalPlan::new(plan_ids, plan.base().base.tp_cow(), plan.query_block_offset());
     final_base.base.set_stats(plan.stats_info().cloned());
     final_base.set_children_req_props(vec![Some(
         tidb_planner_property::PhysicalProperty::default(),

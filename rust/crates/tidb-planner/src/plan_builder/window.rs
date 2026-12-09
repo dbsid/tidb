@@ -1834,7 +1834,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .base
                 .set_schema(Some(Schema::new(schema_columns)));
             window.base.base.set_output_names(output_names);
-            plan = LogicalPlan::Window(window);
+            plan = LogicalPlan::Window(Box::new(window));
         }
         Ok((plan, window_columns))
     }

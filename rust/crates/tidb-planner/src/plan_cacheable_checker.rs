@@ -1352,14 +1352,20 @@ pub fn prepared_statement_cacheable<S: crate::plan_cache_utils::PlanCacheSession
         CacheableContext {
             catalog,
             current_database: session.get_session_vars().current_db.as_str(),
-            enable_param_limit: session.get_session_vars().system_bool(
-                tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
-                tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
-            ),
-            enable_subquery: session.get_session_vars().system_bool(
-                tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
-                tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
-            ),
+            enable_param_limit: {
+                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+                    tidb_variable::sysvar::StaticSysVarIndex::new(
+                        tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
+                    );
+                session.get_session_vars().system_bool_at(IDX.get(), tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT)
+            },
+            enable_subquery: {
+                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+                    tidb_variable::sysvar::StaticSysVarIndex::new(
+                        tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
+                    );
+                session.get_session_vars().system_bool_at(IDX.get(), tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY)
+            },
             dynamic_partition_prune: session
                 .get_session_vars()
                 .partition_prune_mode().eq_ignore_ascii_case("dynamic"),

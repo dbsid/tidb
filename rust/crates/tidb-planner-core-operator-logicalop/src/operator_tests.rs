@@ -1388,20 +1388,20 @@ fn enum_dispatch_reaches_every_ported_operator() {
             BaseLogicalPlan::with_id(2, LogicalProjection::TYPE, 0),
             vec![col_expr(1)],
         )),
-        LogicalPlan::Join(LogicalJoin::new(
+        LogicalPlan::Join(Box::new(LogicalJoin::new(
             BaseLogicalPlan::with_id(3, LogicalJoin::TYPE, 0),
             LogicalJoinType::Inner,
-        )),
+        ))),
         LogicalPlan::Aggregation(LogicalAggregation::new(
             BaseLogicalPlan::with_id(4, LogicalAggregation::TYPE, 0),
             vec![],
             vec![col_expr(1)],
         )),
-        LogicalPlan::DataSource(DataSource::new(
+        LogicalPlan::DataSource(Box::new(DataSource::new(
             BaseLogicalPlan::with_id(5, DataSource::TYPE, 0),
             7,
             "t",
-        )),
+        ))),
     ];
     for plan in &plans {
         assert!(plan.extract_correlated_cols().is_empty());
@@ -1424,7 +1424,7 @@ fn clone_shallow_keeps_operator_state_and_drops_children() {
     let mut join = LogicalJoin::new(base, LogicalJoinType::AntiSemi);
     join.straight_join = true;
     join.equal_cond_out_cnt = 12.5;
-    let plan = LogicalPlan::Join(join);
+    let plan = LogicalPlan::Join(Box::new(join));
     let shallow = plan.clone_shallow();
     assert!(shallow.children().is_empty());
     assert_eq!(shallow.id(), 2);
@@ -2024,7 +2024,7 @@ fn apply_hides_the_correlated_cols_its_outer_child_resolves() {
         )),
     ]);
     la.join.base = base;
-    let plan = LogicalPlan::Apply(la);
+    let plan = LogicalPlan::Apply(Box::new(la));
     assert_eq!(plan.extract_correlated_cols().len(), 1);
     // A two-child operator, so the join accessor answers.
     assert!(plan.get_join_child_stats_and_schema().is_some());
@@ -2243,7 +2243,7 @@ fn find_child_full_schema_sees_through_on_clause_selections() {
     let wrapped = LogicalPlan::Selection(LogicalSelection::new(
         {
             let mut base = BaseLogicalPlan::with_id(2, LogicalSelection::TYPE, 0);
-            base.set_children(vec![LogicalPlan::Join(join)]);
+            base.set_children(vec![LogicalPlan::Join(Box::new(join))]);
             base
         },
         vec![],
@@ -2452,7 +2452,7 @@ fn window_extracts_correlated_cols_from_args_and_frame_calc_funcs() {
             .collect::<Vec<_>>(),
         vec![1, 2, 4]
     );
-    assert_eq!(LogicalPlan::Window(w).extract_correlated_cols().len(), 3);
+    assert_eq!(LogicalPlan::Window(Box::new(w)).extract_correlated_cols().len(), 3);
 }
 
 /// Go `EqualPartitionBy` is a SET test and `EqualOrderBy` is a SEQUENCE test
@@ -2670,7 +2670,7 @@ fn window_refuses_duration_against_datetime_on_tiflash() {
 /// `LogicalWindow` reaches every enum dispatch.
 #[test]
 fn window_is_wired_into_the_enum_dispatches() {
-    let plan = LogicalPlan::Window(window(1));
+    let plan = LogicalPlan::Window(Box::new(window(1)));
     assert_eq!(plan.tp(), LogicalWindow::TYPE);
     assert!(plan.pull_up_constant_predicates().is_empty());
     assert!(plan.extract_col_groups(&[]).is_empty());
@@ -3480,7 +3480,7 @@ fn expand_build_key_info_drops_every_key() {
     let mut self_schema = schema(&[1, 2]);
     self_schema.set_keys(vec![vec![column(1)]]);
     self_schema.set_unique_keys(vec![vec![column(2)]]);
-    let mut plan = LogicalPlan::Expand(expand(&[1]));
+    let mut plan = LogicalPlan::Expand(Box::new(expand(&[1])));
     plan.set_children(vec![LogicalPlan::TableDual(LogicalTableDual::new(
         BaseLogicalPlan::with_id(2, LogicalTableDual::TYPE, 0),
         1,
@@ -3599,7 +3599,7 @@ fn expand_extracts_correlated_cols_only_once_levels_exist() {
     expand.level_exprs = Some(vec![vec![cor_expr(4)]]);
     assert_eq!(expand.extract_correlated_cols().len(), 1);
     assert_eq!(
-        LogicalPlan::Expand(expand).extract_correlated_cols().len(),
+        LogicalPlan::Expand(Box::new(expand)).extract_correlated_cols().len(),
         1
     );
 }
@@ -4109,9 +4109,9 @@ fn both_show_operators_derive_the_same_fake_stats() {
 #[test]
 fn the_last_operators_are_wired_into_the_enum() {
     let plans = [
-        LogicalPlan::Expand(expand(&[1])),
+        LogicalPlan::Expand(Box::new(expand(&[1]))),
         LogicalPlan::MemTable(mem_table(TABLE_SLOW_QUERY)),
-        LogicalPlan::Show(show(false)),
+        LogicalPlan::Show(Box::new(show(false))),
         LogicalPlan::ShowDDLJobs(LogicalShowDDLJobs::new(
             BaseLogicalPlan::with_id(1, LogicalShowDDLJobs::TYPE, 0),
             3,
@@ -4139,10 +4139,10 @@ fn the_last_operators_are_wired_into_the_enum() {
 /// `p.Children()[0]` unconditionally for the left-side outer join types.
 #[test]
 fn join_extract_col_groups_panics_on_a_childless_left_outer_join_like_go() {
-    let join = LogicalPlan::Join(LogicalJoin::new(
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         join.extract_col_groups(&[vec![column(1)]])
     }))
@@ -4158,7 +4158,7 @@ fn join_extract_col_groups_panics_on_a_single_child_right_outer_join_like_go() {
         base: BaseLogicalPlan::with_id(2, "TableDual", 0),
         row_count: 1,
     })]);
-    let join = LogicalPlan::Join(LogicalJoin::new(base, LogicalJoinType::RightOuter));
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::RightOuter)));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         join.extract_col_groups(&[vec![column(1)]])
     }))
@@ -4170,10 +4170,10 @@ fn join_extract_col_groups_panics_on_a_single_child_right_outer_join_like_go() {
 /// `la.Children()[0]` for the left-side outer join types.
 #[test]
 fn apply_extract_col_groups_panics_on_a_childless_apply_like_go() {
-    let apply = LogicalPlan::Apply(LogicalApply::new(
+    let apply = LogicalPlan::Apply(Box::new(LogicalApply::new(
         BaseLogicalPlan::with_id(1, LogicalApply::TYPE, 0),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         apply.extract_col_groups(&[vec![column(1)]])
     }))
@@ -4184,10 +4184,10 @@ fn apply_extract_col_groups_panics_on_a_childless_apply_like_go() {
 /// `len(colGroups) == 0` first, so empty groups never reach the child index.
 #[test]
 fn window_extract_col_groups_only_indexes_the_child_for_non_empty_groups() {
-    let window = LogicalPlan::Window(LogicalWindow::new(
+    let window = LogicalPlan::Window(Box::new(LogicalWindow::new(
         BaseLogicalPlan::with_id(1, LogicalWindow::TYPE, 0),
         Vec::new(),
-    ));
+    )));
     assert!(window.extract_col_groups(&[]).is_empty());
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         window.extract_col_groups(&[vec![column(1)]])
@@ -4285,8 +4285,8 @@ fn possible_properties_take_the_session_tiflash_and_mpp_switches() {
         let mut window = LogicalWindow::default();
         window
             .base
-            .set_children(vec![LogicalPlan::DataSource(source.clone())]);
-        LogicalPlan::Window(window)
+            .set_children(vec![LogicalPlan::DataSource(Box::new(source.clone()))]);
+        LogicalPlan::Window(Box::new(window))
     };
     let has_tiflash = |plan: LogicalPlan, isolation: bool, mpp: bool| {
         let (plan, info) = crate::prepare_possible_properties(plan, isolation, mpp);

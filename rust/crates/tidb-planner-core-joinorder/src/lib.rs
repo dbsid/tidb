@@ -770,8 +770,8 @@ impl ConflictDetector {
             )?
         } else {
             LogicalPlan::Join(
-                existing_non_inner
-                    .ok_or_else(|| PlanError::internal("failed to make join plan"))?,
+                Box::new(existing_non_inner
+                    .ok_or_else(|| PlanError::internal("failed to make join plan"))?),
             )
         };
         let (plan, stats_result) =
@@ -1121,7 +1121,7 @@ fn make_inner_join(
         );
         selection
             .base
-            .set_children(vec![LogicalPlan::Join(existing_join)]);
+            .set_children(vec![LogicalPlan::Join(Box::new(existing_join))]);
         return Ok(LogicalPlan::Selection(selection));
     }
 
@@ -1147,7 +1147,7 @@ fn make_inner_join(
     set_new_join_with_hint(context, &mut join, vertex_hints);
     join.equal_conditions = equal_conditions;
     join.other_conditions = other_conditions;
-    Ok(LogicalPlan::Join(join))
+    Ok(LogicalPlan::Join(Box::new(join)))
 }
 
 /// Go `SetNewJoinWithHint`, ending in `LogicalJoin.SetPreferredJoinType`.
@@ -2339,7 +2339,7 @@ pub fn try_annotate_ordered_leading_on_join(
     join: &mut LogicalJoin,
     choice: &OrderedLeadingChoice,
 ) -> bool {
-    let snapshot = LogicalPlan::Join(join.clone());
+    let snapshot = LogicalPlan::Join(Box::new(join.clone()));
     try_annotate_ordered_leading_anchor(context, &snapshot, join, choice)
 }
 
@@ -3011,7 +3011,7 @@ mod tests {
             };
             let mut join = LogicalJoin::new(join_base, LogicalJoinType::Inner);
             join.equal_conditions.push(equality);
-            LogicalPlan::Join(join)
+            LogicalPlan::Join(Box::new(join))
         };
 
         let inner = eq_join(&allocator, &orders, &customer, 2, 3);
@@ -3065,7 +3065,7 @@ mod tests {
             .set_stats(Some(StatsInfo::new(rows, [(column_id, rows)])));
         let mut data_source = DataSource::new(base, column_id, format!("t{column_id}"));
         data_source.table_stats = Some(StatsInfo::new(rows, [(column_id, rows)]));
-        LogicalPlan::DataSource(data_source)
+        LogicalPlan::DataSource(Box::new(data_source))
     }
 
     #[test]
@@ -3091,7 +3091,7 @@ mod tests {
             unreachable!()
         };
         join.equal_conditions.push(equality);
-        let root = Rc::new(LogicalPlan::Join(join));
+        let root = Rc::new(LogicalPlan::Join(Box::new(join)));
         let group = JoinGroup {
             root: Rc::clone(&root),
             vertexes: vec![Rc::new(left), Rc::new(right)],
@@ -3176,7 +3176,7 @@ mod tests {
                 };
                 let mut join = LogicalJoin::new(join_base, LogicalJoinType::Inner);
                 join.equal_conditions.push(equality);
-                LogicalPlan::Join(join)
+                LogicalPlan::Join(Box::new(join))
             };
         let mut root = leaves[0].clone();
         for i in 1..n {

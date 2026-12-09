@@ -416,7 +416,7 @@ mod tests {
         PhysicalTableReader, PhysicalTableScan, PhysicalWindow,
     };
 
-    fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
+    fn node(id: i32, tp: &'static str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, tp, 0);
         base.set_children(children);
         base
@@ -426,10 +426,10 @@ mod tests {
     /// -> Projection -> Window -> Sort(partial) -> ExchangeReceiver ->
     /// ExchangeSender(Hash) -> TableScan`.
     fn mpp_window_plan(partial_sort: bool) -> PhysicalPlan {
-        let scan = PhysicalPlan::TableScan(PhysicalTableScan {
+        let scan = PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
             base: node(1, "TableFullScan", Vec::new()),
             ..Default::default()
-        });
+        }));
         let hash_sender = PhysicalPlan::ExchangeSender(PhysicalExchangeSender {
             base: node(2, "ExchangeSender", vec![scan]),
             exchange_type: ExchangeType::Hash,

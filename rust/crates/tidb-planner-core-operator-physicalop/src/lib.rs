@@ -145,7 +145,7 @@ impl BasePhysicalPlan {
     #[must_use]
     pub fn new(
         allocator: &PlanIdAllocator,
-        tp: impl Into<String>,
+        tp: impl Into<std::borrow::Cow<'static, str>>,
         query_block_offset: i32,
     ) -> Self {
         Self {
@@ -156,7 +156,7 @@ impl BasePhysicalPlan {
 
     /// A base with a caller-chosen plan id; see [`BasePlan::with_id`].
     #[must_use]
-    pub fn with_id(id: i32, tp: impl Into<String>, query_block_offset: i32) -> Self {
+    pub fn with_id(id: i32, tp: impl Into<std::borrow::Cow<'static, str>>, query_block_offset: i32) -> Self {
         Self {
             base: BasePlan::with_id(id, tp, query_block_offset),
             ..Self::default()
@@ -2097,7 +2097,7 @@ pub fn find_best_task_4_logical_cte(
             partition_tp = tidb_planner_property::MppPartitionType::Any;
             partition_cols = Vec::new();
         }
-        Task::Mpp(crate::task::MppTask::new_with_hash_cols(physical, partition_tp, partition_cols, Vec::new()))
+        Task::Mpp(Box::new(crate::task::MppTask::new_with_hash_cols(physical, partition_tp, partition_cols, Vec::new())))
     } else {
         let mut root = RootTask::default();
         root.set_plan(physical);
@@ -2820,7 +2820,7 @@ impl PhysicalTableReader {
         let plan_part_info = table_scan.plan_part_info.clone();
         Ok(Self {
             base,
-            table_plan: Some(Box::new(PhysicalPlan::TableScan(table_scan))),
+            table_plan: Some(Box::new(PhysicalPlan::TableScan(Box::new(table_scan)))),
             store_type,
             is_common_handle,
             read_req_type: ReadReqType::Cop,
@@ -5276,15 +5276,15 @@ pub enum PhysicalPlan {
     MergeJoin(PhysicalMergeJoin),
     /// Go's three index-join execution variants, which share cache-rebuild
     /// behavior.
-    IndexJoin(PhysicalIndexJoin),
+    IndexJoin(Box<PhysicalIndexJoin>),
     /// Go `physicalop.PhysicalIndexHashJoin`.
-    IndexHashJoin(PhysicalIndexHashJoin),
+    IndexHashJoin(Box<PhysicalIndexHashJoin>),
     /// Go `physicalop.PhysicalSort`.
     Sort(PhysicalSort),
     /// Go `physicalop.PhysicalLimit`.
     Limit(PhysicalLimit),
     /// Go `physicalop.PhysicalTableScan`.
-    TableScan(PhysicalTableScan),
+    TableScan(Box<PhysicalTableScan>),
     /// Go `physicalop.PhysicalTableSample`.
     TableSample(PhysicalTableSample),
     /// Go `physicalop.PhysicalMemTable`.
@@ -5326,7 +5326,7 @@ pub enum PhysicalPlan {
     /// Go `physicalop.PhysicalExchangeReceiver`.
     ExchangeReceiver(PhysicalExchangeReceiver),
     /// Go `physicalop.PhysicalIndexScan` (planning slice).
-    IndexScan(PhysicalIndexScan),
+    IndexScan(Box<PhysicalIndexScan>),
     /// Go `physicalop.PhysicalIndexReader`.
     IndexReader(PhysicalIndexReader),
     /// Go `PhysicalIndexLookUpReader`.
@@ -5528,9 +5528,31 @@ impl PhysicalPlan {
         }
     }
 
+    /// Shared `Arc<Schema>` + lazily cached `Arc<[FieldType]>` corresponding to
+    /// [`Self::schema`], avoiding per-execution `Schema` and `FieldType` clones.
+    #[must_use]
+    pub fn schema_and_ret_field_types(
+        &self,
+    ) -> Option<(std::sync::Arc<Schema>, std::sync::Arc<[tidb_datatype::FieldType]>)> {
+        let mut node = self;
+        loop {
+            if let Self::Sequence(_) = node {
+                if let Some(child) = node.children().last() {
+                    node = child;
+                    continue;
+                }
+                return node.base().base.schema_and_ret_field_types();
+            }
+            if let Some(pair) = node.base().base.schema_and_ret_field_types() {
+                return Some(pair);
+            }
+            node = node.children().first()?;
+        }
+    }
+
     /// Go `Plan.StatsInfo()` (`<11th>`, inherited from `baseimpl.Plan`).
     #[must_use]
-    pub const fn stats_info(&self) -> Option<&StatsInfo> {
+    pub fn stats_info(&self) -> Option<&StatsInfo> {
         self.base().base.stats_info()
     }
 
@@ -5770,9 +5792,13 @@ impl PhysicalPlan {
                 expressions(&mut result, &op.right_conditions);
                 expressions(&mut result, &op.other_conditions);
             }
-            Self::IndexJoin(op) | Self::IndexHashJoin(PhysicalIndexHashJoin { physical_index_join: op, .. }) => {
+            Self::IndexJoin(op) => {
                 expressions(&mut result, &op.left_conditions);
                 expressions(&mut result, &op.right_conditions);
+            }
+            Self::IndexHashJoin(op) => {
+                expressions(&mut result, &op.physical_index_join.left_conditions);
+                expressions(&mut result, &op.physical_index_join.right_conditions);
             }
             Self::Sort(op) => expressions(&mut result, op.by_items.iter().map(|item| &item.expr)),
             Self::Apply(op) => {
@@ -6044,11 +6070,11 @@ impl PhysicalPlan {
                 desc: op.desc,
                 compare_funcs: op.compare_funcs.clone(),
             }),
-            Self::IndexJoin(op) => Self::IndexJoin(index_join_of(op)),
-            Self::IndexHashJoin(op) => Self::IndexHashJoin(PhysicalIndexHashJoin {
+            Self::IndexJoin(op) => Self::IndexJoin(Box::new(index_join_of(op))),
+            Self::IndexHashJoin(op) => Self::IndexHashJoin(Box::new(PhysicalIndexHashJoin {
                 physical_index_join: index_join_of(&op.physical_index_join),
                 keep_outer_order: op.keep_outer_order,
-            }),
+            })),
             Self::Sort(op) => Self::Sort(PhysicalSort {
                 base: base_of(&op.base),
                 by_items: op.by_items.clone(),
@@ -6062,7 +6088,7 @@ impl PhysicalPlan {
                 prefix_col: op.prefix_col,
                 prefix_len: op.prefix_len,
             }),
-            Self::TableScan(op) => Self::TableScan(PhysicalTableScan {
+            Self::TableScan(op) => Self::TableScan(Box::new(PhysicalTableScan {
                 table: op.table.clone(),
                 columns: op.columns.clone(),
                 handle_idx: op.handle_idx.clone(),
@@ -6100,7 +6126,7 @@ impl PhysicalPlan {
                 handle_cols: op.handle_cols.clone(),
                 prop: op.prop.clone(),
                 is_temporary: op.is_temporary,
-            }),
+            })),
             Self::TableSample(op) => Self::TableSample(PhysicalTableSample {
                 base: base_of(&op.base),
                 table_sample_info: op.table_sample_info.clone(),
@@ -6239,7 +6265,7 @@ impl PhysicalPlan {
                 base: base_of(&op.base),
                 tasks: Vec::new(),
             }),
-            Self::IndexScan(op) => Self::IndexScan(PhysicalIndexScan {
+            Self::IndexScan(op) => Self::IndexScan(Box::new(PhysicalIndexScan {
                 // Go `plan-cache-clone:"shallow"`.
                 used_stats_info: op.used_stats_info.clone(),
                 columns: op.columns.clone(),
@@ -6274,7 +6300,7 @@ impl PhysicalPlan {
                 prop: op.prop.clone(),
                 pk_is_handle_col: op.pk_is_handle_col.clone(),
                 is_temporary: op.is_temporary,
-            }),
+            })),
             Self::IndexReader(op) => Self::IndexReader(PhysicalIndexReader {
                 output_columns: op.output_columns.clone(),
                 base: base_of(&op.base),
@@ -6623,10 +6649,13 @@ fn visit_physical_correlated_columns_mut(
             expressions(&mut op.right_conditions, visitor);
             expressions(&mut op.other_conditions, visitor);
         }
-        PhysicalPlan::IndexJoin(op)
-        | PhysicalPlan::IndexHashJoin(PhysicalIndexHashJoin { physical_index_join: op, .. }) => {
+        PhysicalPlan::IndexJoin(op) => {
             expressions(&mut op.left_conditions, visitor);
             expressions(&mut op.right_conditions, visitor);
+        }
+        PhysicalPlan::IndexHashJoin(op) => {
+            expressions(&mut op.physical_index_join.left_conditions, visitor);
+            expressions(&mut op.physical_index_join.right_conditions, visitor);
         }
         PhysicalPlan::Sort(op) => {
             for item in &mut op.by_items {

@@ -255,7 +255,7 @@ fn make_children(
             resolve_storage_hints_for_partition(ctx, &mut child, partition_name);
             used_partition_names.insert(tidb_mysql::to_lowercase(partition_name));
         }
-        children.push(LogicalPlan::DataSource(child));
+        children.push(LogicalPlan::DataSource(Box::new(child)));
     }
     warn_for_unknown_index_partitions(ctx, &source, &used_partition_names);
     warn_for_unknown_index_merge_partitions(ctx, &source, &used_partition_names);
@@ -292,7 +292,7 @@ fn prune_data_source(
     mut source: DataSource,
 ) -> Result<LogicalPlan, PlanError> {
     if source.partition_definition_ids().is_empty() {
-        return Ok(LogicalPlan::DataSource(source));
+        return Ok(LogicalPlan::DataSource(Box::new(source)));
     }
     source.possible_access_paths = None;
     source.pushed_down_conds =
@@ -316,7 +316,7 @@ fn prune_data_source(
 
 fn rewrite(ctx: &RuleContext<'_>, mut plan: LogicalPlan) -> Result<LogicalPlan, PlanError> {
     if let LogicalPlan::DataSource(source) = plan {
-        return prune_data_source(ctx, source);
+        return prune_data_source(ctx, *source);
     }
     if let LogicalPlan::UnionScan(mut union_scan) = plan {
         let children = union_scan.base.take_children();
@@ -333,7 +333,7 @@ fn rewrite(ctx: &RuleContext<'_>, mut plan: LogicalPlan) -> Result<LogicalPlan, 
             union_scan.base.set_children(vec![rewrite(ctx, child)?]);
             return Ok(LogicalPlan::UnionScan(union_scan));
         };
-        let pruned = prune_data_source(ctx, source)?;
+        let pruned = prune_data_source(ctx, *source)?;
         if let LogicalPlan::PartitionUnionAll(mut partition_union) = pruned {
             let children = partition_union.union_all.base.take_children();
             let children = children

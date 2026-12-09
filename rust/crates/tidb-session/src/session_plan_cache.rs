@@ -84,18 +84,24 @@ impl Session {
     }
 
     pub(crate) fn configure_session_plan_cache(&self) {
+        let enabled = self.vars.enable_instance_plan_cache();
+        let vars_gen = self.vars.generation();
+        let epoch = self.plan_cache_invalidation.epoch();
+        let guard_ratio_bits = tidb_vardef::PREPARED_PLAN_CACHE_MEMORY_GUARD_RATIO
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if self
+            .plan_cache_rebuild
+            .is_configured_for(vars_gen, epoch, enabled, guard_ratio_bits)
+        {
+            return;
+        }
         if !self.vars.enable_prepared_plan_cache()
             && !self.session_bool("tidb_enable_non_prepared_plan_cache", false)
         {
             return;
         }
-        let enabled = self
-            .vars
-            .get_global("tidb_enable_instance_plan_cache")
-            .is_ok_and(|value| value == "ON" || value == "1");
         self.plan_cache_rebuild
             .select_instance(&self.plan_cache_invalidation, enabled);
-        let epoch = self.plan_cache_invalidation.epoch();
         let monitor = self.session_bool("tidb_enable_prepared_plan_cache_memory_monitor", true);
         let guard = self
             .vars
@@ -109,6 +115,8 @@ impl Session {
             epoch,
             guard,
         );
+        self.plan_cache_rebuild
+            .mark_configured(vars_gen, epoch, enabled, guard_ratio_bits);
     }
 
     pub(crate) fn flush_session_plan_cache(

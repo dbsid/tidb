@@ -567,7 +567,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                     }
                     _ => {}
                 }
-                root_base = Some(BasePhysicalPlan::new(plan_ids, operator, 0));
+                root_base = Some(BasePhysicalPlan::new(plan_ids, operator.to_owned(), 0));
                 if let Some((assigns, expressions)) = fast_update_parts {
                     update_assigns = assigns;
                     update_expressions = expressions;
@@ -1295,7 +1295,7 @@ pub fn physical_dml_source_plan_with_allocators(
             // W51 receipt) before the physical `SelectLock` — reproducing Go's
             // exact id sequence without a filler.
             let root = builder.dml_root.take().unwrap_or_else(|| {
-                tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, operator, 0)
+                tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, operator.to_owned(), 0)
             });
             let logical = optimize_built_logical(
                 plan,

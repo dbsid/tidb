@@ -98,7 +98,7 @@ fn rewrite_selection(
         LogicalPlan::Join(join) => {
             match convert(
                 ctx,
-                join.clone(),
+                *join.clone(),
                 &selection.conditions,
                 parent_schema.as_ref(),
                 parent_names,
@@ -136,7 +136,7 @@ fn rewrite_selection(
             if let LogicalPlan::Join(join) = projection_child {
                 match convert(
                     ctx,
-                    join.clone(),
+                    *join.clone(),
                     &selection.conditions,
                     parent_schema.as_ref(),
                     parent_names,
@@ -317,7 +317,7 @@ fn convert(
     // Go's base `OutputNames()` propagates from `children[0]`.
     let outer_names = join.base.children()[0].output_names().to_vec();
     join.base.base.set_output_names(outer_names);
-    let join = LogicalPlan::Join(join);
+    let join = LogicalPlan::Join(Box::new(join));
 
     let Some(parent_schema) = parent_schema else {
         return Ok(Some(join));

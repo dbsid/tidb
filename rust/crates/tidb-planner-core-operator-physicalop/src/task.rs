@@ -229,7 +229,7 @@ pub struct RootTask {
     plan: Option<Arc<PhysicalPlan>>,
     /// Go `RootTask.IndexJoinInfo`, passed through unary root operators until
     /// the owning physical index join consumes it.
-    pub index_join_info: Option<IndexJoinInfo>,
+    pub index_join_info: Option<Box<IndexJoinInfo>>,
     /// Go `IdxMergeMVCoveredConds`: conditions the IndexMergeReader at the
     /// bottom of this task enforces exactly through MV index ranges (see
     /// `AccessPath.index_merge_mv_covered_conds`).
@@ -537,7 +537,7 @@ pub struct CopTask {
     pub expect_cnt: u64,
     /// Go `CopTask.IndexJoinInfo`, produced only while this data source is an
     /// index-join inner child.
-    pub index_join_info: Option<IndexJoinInfo>,
+    pub index_join_info: Option<Box<IndexJoinInfo>>,
     /// Go `PartialOrderMatchResult`, set when a prefix index supplies the
     /// partial order requested by a TopN child property.
     pub partial_order_match_result: Option<tidb_planner_property::PartialOrderMatchResult>,
@@ -1267,9 +1267,9 @@ pub enum Task {
     /// `physicalop.RootTask`.
     Root(RootTask),
     /// `physicalop.CopTask`.
-    Cop(CopTask),
+    Cop(Box<CopTask>),
     /// `physicalop.MppTask`.
-    Mpp(MppTask),
+    Mpp(Box<MppTask>),
 }
 
 impl Task {
@@ -1307,8 +1307,8 @@ impl Task {
     pub fn copy(&self) -> Task {
         match self {
             Task::Root(task) => Task::Root(task.copy()),
-            Task::Cop(task) => Task::Cop(task.copy()),
-            Task::Mpp(task) => Task::Mpp(task.copy()),
+            Task::Cop(task) => Task::Cop(Box::new(task.copy())),
+            Task::Mpp(task) => Task::Mpp(Box::new(task.copy())),
         }
     }
 
@@ -1337,6 +1337,22 @@ impl Task {
                 }
             }
             Task::Mpp(task) => task.plan.as_deref_mut(),
+        }
+    }
+
+    /// Move the inner [`PhysicalPlan`] out of this task without deep-cloning
+    /// when the root `Arc` is uniquely owned.
+    pub fn take_plan(&mut self) -> Option<PhysicalPlan> {
+        match self {
+            Task::Root(task) => task.plan.take().map(Arc::unwrap_or_clone),
+            Task::Cop(task) => {
+                if task.index_plan_finished {
+                    task.table_plan.take().map(|p| *p)
+                } else {
+                    task.index_plan.take().map(|p| *p)
+                }
+            }
+            Task::Mpp(task) => task.plan.take().map(|p| *p),
         }
     }
 

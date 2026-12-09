@@ -870,7 +870,7 @@ fn push_down_over_join(
         // Go: splitAggFuncsAndGbyCols not valid — nothing happens.
         agg.agg_funcs = funcs;
         join.base.set_children(vec![l_child, r_child]);
-        agg.base.set_children(vec![LogicalPlan::Join(join)]);
+        agg.base.set_children(vec![LogicalPlan::Join(Box::new(join))]);
         return Ok(LogicalPlan::Aggregation(agg));
     };
     let (left_gby, right_gby) = collect_gby_cols(&agg, &l_schema, &join);
@@ -946,7 +946,7 @@ fn push_down_over_join(
     // lets the join keep the other side's key, and with it the outer
     // aggregation's elimination below.
     let mut join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(
-        LogicalPlan::Join(join),
+        LogicalPlan::Join(Box::new(join)),
         ctx.column_allocator,
     );
 
@@ -1031,7 +1031,7 @@ fn agg_push_down(ctx: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan
                 .ok_or_else(|| PlanError::internal("aggregation has no child"))?;
             plan = match child {
                 LogicalPlan::Join(join) if check_valid_join(&join) && ctx.allow_agg_push_down => {
-                    push_down_over_join(ctx, agg, join)?
+                    push_down_over_join(ctx, agg, *join)?
                 }
                 child => {
                     let mut agg = agg;
@@ -1143,7 +1143,7 @@ mod tests {
             .set_stats(Some(StatsInfo::new(rows, [(id, rows)])));
         let mut source = DataSource::new(base, id, table);
         source.table_stats = Some(StatsInfo::new(rows, [(id, rows)]));
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn agg_func(name: &str, arg: Column) -> AggFuncDesc {
@@ -1197,7 +1197,7 @@ mod tests {
             ).unwrap().into_scalar_function().unwrap());
         }
         join.base.set_children(vec![left, right]);
-        LogicalPlan::Join(join)
+        LogicalPlan::Join(Box::new(join))
     }
 
     fn union_node(

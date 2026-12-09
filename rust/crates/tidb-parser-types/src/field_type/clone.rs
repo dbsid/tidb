@@ -14,7 +14,7 @@
 
 //! Source-named pointer clone operations for [`FieldType`].
 
-use super::FieldType;
+use super::{EnumSetElems, FieldType};
 use tidb_goruntime::go_runtime::GoSharedSlice;
 
 impl FieldType {
@@ -51,8 +51,18 @@ impl FieldType {
             collation: self.collation,
             charset_name: self.charset_name.clone(),
             collation_name: self.collation_name.clone(),
-            elems: copy_members(&self.elems),
-            elems_is_binary_literal: copy_members(&self.elems_is_binary_literal),
+            enum_set: self.enum_set.as_ref().and_then(|es| {
+                let elems = copy_members(&es.elems);
+                let elems_is_binary_literal = copy_members(&es.elems_is_binary_literal);
+                if !elems.is_allocated() && !elems_is_binary_literal.is_allocated() {
+                    None
+                } else {
+                    Some(Box::new(EnumSetElems {
+                        elems,
+                        elems_is_binary_literal,
+                    }))
+                }
+            }),
             array: self.array,
         }
     }

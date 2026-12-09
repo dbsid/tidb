@@ -374,7 +374,7 @@ mod tests {
                 ..tidb_model::IndexInfo::default()
             })]);
         }
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     #[test]
@@ -408,7 +408,7 @@ mod tests {
             .base
             .set_output_names(vec![field_name("t1", "a"), field_name("t2", "a")]);
         join_base.set_children(vec![left, right]);
-        let join = LogicalPlan::Join(LogicalJoin::new(join_base, LogicalJoinType::Inner));
+        let join = LogicalPlan::Join(Box::new(LogicalJoin::new(join_base, LogicalJoinType::Inner)));
 
         let mut topn_base = BaseLogicalPlan::new(&allocator, LogicalTopN::TYPE, 1);
         topn_base

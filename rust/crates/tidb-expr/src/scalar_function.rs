@@ -227,6 +227,11 @@ pub fn is_unfoldable_function(name: &str) -> bool {
                 | "lastval"
                 | "setval"
                 | "any_value"
+                | "get_lock"
+                | "release_lock"
+                | "release_all_locks"
+                | "is_free_lock"
+                | "is_used_lock"
         )
 }
 

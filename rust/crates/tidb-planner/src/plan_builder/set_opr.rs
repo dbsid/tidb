@@ -504,7 +504,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         join.base.set_children(vec![left_plan, right_plan]);
         join.base.base.set_schema(Some(left_schema));
         join.base.base.set_output_names(left_names);
-        Ok(LogicalPlan::Join(join))
+        Ok(LogicalPlan::Join(Box::new(join)))
     }
 
     /// Go `buildIntersect(ctx, selects)` (`logical_plan_builder.go:2234`):

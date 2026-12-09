@@ -36,7 +36,7 @@ use tidb_codec::encode_int;
 use tidb_datatype::{Datum, FieldType};
 
 /// Go `Column`: a reference to a column, by unique id, within a plan.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Column {
     /// The column's result type (Go `RetType`, a `*types.FieldType`; `None`
     /// mirrors a nil pointer, though a valid column always carries a type).
@@ -75,6 +75,49 @@ pub struct Column {
 
     /// Go `CorrelatedColUniqueID`.
     pub correlated_col_unique_id: i64,
+}
+
+#[cold]
+#[inline(never)]
+fn clone_column_virtual_expr(expr: &Expression) -> Box<Expression> {
+    Box::new(expr.clone())
+}
+
+#[cold]
+#[inline(never)]
+fn clone_column_hashcode(hashcode: &[u8]) -> Vec<u8> {
+    hashcode.to_vec()
+}
+
+impl Clone for Column {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            ret_type: self.ret_type.clone(),
+            id: self.id,
+            unique_id: self.unique_id,
+            index: self.index,
+            hashcode: if self.hashcode.is_empty() {
+                Vec::new()
+            } else {
+                clone_column_hashcode(&self.hashcode)
+            },
+            virtual_expr: match &self.virtual_expr {
+                None => None,
+                Some(expr) => Some(clone_column_virtual_expr(expr)),
+            },
+            orig_name: if self.orig_name.is_empty() {
+                String::new()
+            } else {
+                self.orig_name.clone()
+            },
+            is_hidden: self.is_hidden,
+            is_prefix: self.is_prefix,
+            in_operand: self.in_operand,
+            collation: self.collation.clone(),
+            correlated_col_unique_id: self.correlated_col_unique_id,
+        }
+    }
 }
 
 impl Column {

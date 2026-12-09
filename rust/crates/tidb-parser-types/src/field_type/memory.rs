@@ -51,15 +51,20 @@ impl FieldType {
     /// Mirrors Go `FieldType.MemoryUsage` on supported 64-bit targets.
     pub fn memory_usage(&self) -> usize {
         const GO_EMPTY_FIELD_TYPE_SIZE: usize = 120;
+        let Some(es) = self.enum_set.as_ref() else {
+            return GO_EMPTY_FIELD_TYPE_SIZE
+                + self.charset_name.len()
+                + self.collation_name.len();
+        };
         let base = GO_EMPTY_FIELD_TYPE_SIZE
             + self.charset_name.len()
             + self.collation_name.len()
-            + self.elems.capacity() * 16
-            + self.elems_is_binary_literal.capacity() * std::mem::size_of::<bool>();
-        if self.elems.is_empty() {
+            + es.elems.capacity() * 16
+            + es.elems_is_binary_literal.capacity() * std::mem::size_of::<bool>();
+        if es.elems.is_empty() {
             return base;
         }
-        base + self.elems.with_visible(|elems| {
+        base + es.elems.with_visible(|elems| {
             // Null-filled slots contribute zero. Skip an empty prefix before
             // summing independent lanes on long member lists.
             let elems = if elems.len() >= 8 && elems[0].is_empty() {

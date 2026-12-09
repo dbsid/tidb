@@ -203,7 +203,7 @@ pub fn enforce_property_in(
             }
             return Ok(Task::invalid_task());
         }
-        task = Task::Mpp(mpp.enforce_exchanger(prop, allocator, mpp_warning_sink)?);
+        task = Task::Mpp(Box::new(mpp.enforce_exchanger(prop, allocator, mpp_warning_sink)?));
     }
     if prop.is_sort_item_empty() || task.invalid() {
         return Ok(task);

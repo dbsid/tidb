@@ -284,7 +284,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             distinct_group_by_names: distinct_gby_field_names,
             distinct_group_by_exprs: distinct_gby_exprs_for_block,
         });
-        Ok((LogicalPlan::Expand(expand), new_gby_items))
+        Ok((LogicalPlan::Expand(Box::new(expand)), new_gby_items))
     }
 
     /// Go `replaceGroupingFunc(expr)` (`logical_plan_builder.go:1723`), over

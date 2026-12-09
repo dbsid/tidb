@@ -191,7 +191,17 @@ enum Task<D> {
 /// `Down` must be `Default` only so that a [`Descend::Children`] vector that
 /// is shorter than the child list can be padded rather than panicking; a
 /// correct rule never triggers that path.
-pub fn fold_owned<R>(rewrite: &mut R, root: LogicalPlan, down: R::Down) -> (LogicalPlan, R::Up)
+/// Maximum depth handled by the stack-recursive fast path before switching to
+/// the heap-backed iterative stack. Real OLTP/analytics plans have depth <= 20,
+/// while adversarial 30,000-level trees seamlessly fall through to the heap
+/// stack without risking stack overflow.
+const MAX_RECURSIVE_FOLD_DEPTH: usize = 64;
+
+fn fold_owned_iterative<R>(
+    rewrite: &mut R,
+    root: LogicalPlan,
+    down: R::Down,
+) -> (LogicalPlan, R::Up)
 where
     R: OwnedRewrite,
     R::Down: Default,
@@ -220,10 +230,10 @@ where
                 }
             }
             Task::Exit(mut node, child_count) => {
-                let finished = done.split_off(done.len() - child_count);
+                let start = done.len() - child_count;
                 let mut children = Vec::with_capacity(child_count);
                 let mut ups = Vec::with_capacity(child_count);
-                for (child, up) in finished {
+                for (child, up) in done.drain(start..) {
                     children.push(child);
                     ups.push(up);
                 }
@@ -236,4 +246,64 @@ where
 
     done.pop()
         .unwrap_or_else(|| unreachable!("fold_owned always finishes with exactly one result"))
+}
+
+fn fold_owned_recursive<R>(
+    rewrite: &mut R,
+    mut node: LogicalPlan,
+    mut down: R::Down,
+    depth: usize,
+) -> (LogicalPlan, R::Up)
+where
+    R: OwnedRewrite,
+    R::Down: Default,
+{
+    loop {
+        if depth >= MAX_RECURSIVE_FOLD_DEPTH {
+            return fold_owned_iterative(rewrite, node, down);
+        }
+        match rewrite.descend(&mut node, down) {
+            Descend::Stop(up) => return (node, up),
+            Descend::Reenter(next_down) => {
+                down = next_down;
+            }
+            Descend::Children(mut downs) => {
+                let mut children = node.base_mut().take_children();
+                let child_count = children.len();
+                if child_count == 0 {
+                    node.set_children(children);
+                    return rewrite.ascend(node, Vec::new());
+                }
+                if child_count == 1 {
+                    let child = children.pop().expect("len == 1");
+                    let child_down = downs.into_iter().next().unwrap_or_default();
+                    let (new_child, up) =
+                        fold_owned_recursive(rewrite, child, child_down, depth + 1);
+                    children.push(new_child);
+                    node.set_children(children);
+                    return rewrite.ascend(node, vec![up]);
+                }
+                downs.resize_with(child_count, R::Down::default);
+                let mut ups = Vec::with_capacity(child_count);
+                let mut rebuilt = Vec::with_capacity(child_count);
+                for (child, child_down) in children.drain(..).zip(downs) {
+                    let (new_child, up) =
+                        fold_owned_recursive(rewrite, child, child_down, depth + 1);
+                    rebuilt.push(new_child);
+                    ups.push(up);
+                }
+                node.set_children(rebuilt);
+                return rewrite.ascend(node, ups);
+            }
+        }
+    }
+}
+
+/// Rewrites `root` bottom-up with `rewrite`.
+pub fn fold_owned<R>(rewrite: &mut R, root: LogicalPlan, down: R::Down) -> (LogicalPlan, R::Up)
+where
+    R: OwnedRewrite,
+    R::Down: Default,
+{
+    fold_owned_recursive(rewrite, root, down, 0)
 }

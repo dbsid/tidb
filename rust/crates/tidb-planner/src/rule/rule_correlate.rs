@@ -154,7 +154,7 @@ impl CorrelateSolver {
             cor_cols,
             ..LogicalApply::default()
         };
-        Ok((LogicalPlan::Apply(ap), true))
+        Ok((LogicalPlan::Apply(Box::new(ap)), true))
     }
 
     /// Go `(*CorrelateSolver).buildCorrelatedCond`: `rightCol <op>
@@ -245,7 +245,7 @@ fn clone_logical_subtree(ctx: &RuleContext<'_>, p: &LogicalPlan) -> Option<Logic
     // Go `NewBaseLogicalPlan`: a new id and none of the derived state; the
     // schema and names are the copied operator's own.
     let source = &p.base().base;
-    let mut base = BaseLogicalPlan::new(ctx.allocator, source.tp(), source.query_block_offset());
+    let mut base = BaseLogicalPlan::new(ctx.allocator, source.tp_cow(), source.query_block_offset());
     base.base.set_schema_shared(source.schema_shared().cloned());
     base.base
         .set_output_names_shared(source.output_names_shared().cloned());

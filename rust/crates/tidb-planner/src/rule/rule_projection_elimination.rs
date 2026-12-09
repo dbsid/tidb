@@ -468,7 +468,7 @@ mod tests {
         Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong))
     }
 
-    fn base(id: i32, tp: &str, columns: &[i64]) -> BaseLogicalPlan {
+    fn base(id: i32, tp: &'static str, columns: &[i64]) -> BaseLogicalPlan {
         let mut base = BaseLogicalPlan::with_id(id, tp, 0);
         base.base.set_schema(Some(Schema::new(
             columns.iter().copied().map(column).collect(),
@@ -580,10 +580,10 @@ mod apply_schema_tests {
     use super::apply_schema;
 
     fn childless_join(join_type: LogicalJoinType) -> LogicalPlan {
-        LogicalPlan::Join(LogicalJoin::new(
+        LogicalPlan::Join(Box::new(LogicalJoin::new(
             BaseLogicalPlan::with_id(1, "Join", 0),
             join_type,
-        ))
+        )))
     }
 
     #[test]
@@ -609,7 +609,7 @@ mod apply_schema_tests {
                 row_count: 0,
             }),
         ]);
-        let plan = LogicalPlan::Join(LogicalJoin::new(base, LogicalJoinType::Inner));
+        let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
         // Go indexes both children, then `MergeSchema(nil, nil)` returns nil.
         assert!(apply_schema(&plan, LogicalJoinType::Inner).is_none());
     }

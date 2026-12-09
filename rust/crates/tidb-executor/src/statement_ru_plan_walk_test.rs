@@ -29,7 +29,7 @@ use tidb_planner_core_operator_physicalop::{
     PhysicalSelection, PhysicalSort, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 
-fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
+fn node(id: i32, tp: &'static str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
     let mut base = BasePhysicalPlan::with_id(id, tp, 0);
     base.set_children(children);
     base
@@ -55,11 +55,11 @@ fn eq() -> tidb_expr::expression::ScalarFunction {
 fn reader(reader_id: i32, scan_id: i32) -> PhysicalPlan {
     PhysicalPlan::TableReader(PhysicalTableReader {
         base: node(reader_id, "TableReader", Vec::new()),
-        table_plan: Some(Box::new(PhysicalPlan::TableScan(PhysicalTableScan {
+        table_plan: Some(Box::new(PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
             base: node(scan_id, "TableFullScan", Vec::new()),
             store_type: StoreType::TiKv,
             ..Default::default()
-        }))),
+        })))),
         store_type: StoreType::TiKv,
         read_req_type: ReadReqType::Cop,
         ..Default::default()
@@ -178,11 +178,11 @@ fn join(kind: &str, other_conditions: usize) -> PhysicalPlan {
             other_conditions: conditions(other_conditions),
             ..Default::default()
         }),
-        "index" => PhysicalPlan::IndexJoin(index_join(1, 0)),
-        "index_hash" => PhysicalPlan::IndexHashJoin(PhysicalIndexHashJoin {
+        "index" => PhysicalPlan::IndexJoin(Box::new(index_join(1, 0))),
+        "index_hash" => PhysicalPlan::IndexHashJoin(Box::new(PhysicalIndexHashJoin {
             physical_index_join: index_join(0, 1),
             ..Default::default()
-        }),
+        })),
         _ => unreachable!(),
     }
 }

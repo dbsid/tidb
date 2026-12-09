@@ -51,7 +51,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
-use tidb_datatype::FieldName;
+use tidb_datatype::{FieldName, FieldType};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::EvalError;
@@ -90,8 +90,9 @@ impl PlanIdAllocator {
 
     /// Go `PlanID.Add(1)`: the next plan id.
     pub fn alloc(&self) -> i32 {
+        static ALLOC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        if std::env::var_os("TIDB_RS_ALLOC_TRACE").is_some() {
+        if *ALLOC_TRACE.get_or_init(|| std::env::var_os("TIDB_RS_ALLOC_TRACE").is_some()) {
             let bt = std::backtrace::Backtrace::force_capture().to_string();
             let interesting: Vec<&str> = bt
                 .lines()
@@ -144,8 +145,9 @@ impl ColumnIdAllocator {
 
     /// Go `PlanColumnID.Add(1)`.
     pub fn alloc(&self) -> i64 {
+        static COL_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if std::env::var_os("TIDB_RS_COL_TRACE").is_some() {
+        if *COL_TRACE.get_or_init(|| std::env::var_os("TIDB_RS_COL_TRACE").is_some()) {
             let bt = std::backtrace::Backtrace::force_capture().to_string();
             let interesting: Vec<&str> = bt
                 .lines()
@@ -186,16 +188,29 @@ impl ColumnIdAllocator {
 /// share exactly one base struct, and a schema-less operator simply leaves
 /// them `None`/empty — which is also what Go's `baseimpl.Plan.OutputNames()`
 /// returns.
+#[derive(Debug, Default)]
+struct CachedRetFieldTypes(std::sync::OnceLock<Arc<[FieldType]>>);
+
+impl Clone for CachedRetFieldTypes {
+    fn clone(&self) -> Self {
+        let cell = std::sync::OnceLock::new();
+        if let Some(types) = self.0.get() {
+            let _ = cell.set(Arc::clone(types));
+        }
+        Self(cell)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BasePlan {
     /// Go `id`.
     id: i32,
     /// Go `tp`: the plan-codec operator name, e.g. `"Selection"`.
-    tp: String,
+    tp: std::borrow::Cow<'static, str>,
     /// Go `qbBlock`: the query-block offset a hint is resolved against.
     query_block_offset: i32,
     /// Go `stats`, `plan-cache-clone:"shallow"`.
-    stats: Option<StatsInfo>,
+    stats: Option<Arc<StatsInfo>>,
     /// Go `Plan.Schema()`; `None` when the operator derives it from a child.
     ///
     /// Go holds a `*expression.Schema`, and a plan copy or a child-derived
@@ -203,6 +218,9 @@ pub struct BasePlan {
     /// plan tree (join reorder, predicate push-down, the task memo) does not
     /// copy every column of every operator.
     schema: Option<Arc<Schema>>,
+    /// Lazily derived result field types for `schema`, shared across repeat
+    /// cached-plan executions to avoid cloning every `Column` and `FieldType`.
+    ret_field_types: CachedRetFieldTypes,
     /// Go `types.NameSlice`, shared like the slice header Go copies;
     /// `None` is the empty slice.
     output_names: Option<Arc<Vec<FieldName>>>,
@@ -220,7 +238,7 @@ impl BasePlan {
     #[must_use]
     pub fn new(
         allocator: &PlanIdAllocator,
-        tp: impl Into<String>,
+        tp: impl Into<std::borrow::Cow<'static, str>>,
         query_block_offset: i32,
     ) -> Self {
         Self {
@@ -236,7 +254,7 @@ impl BasePlan {
     /// Tests and re-materialised plans need a fixed id; production callers
     /// should use [`Self::new`] so ids stay statement-unique.
     #[must_use]
-    pub fn with_id(id: i32, tp: impl Into<String>, query_block_offset: i32) -> Self {
+    pub fn with_id(id: i32, tp: impl Into<std::borrow::Cow<'static, str>>, query_block_offset: i32) -> Self {
         Self {
             id,
             tp: tp.into(),
@@ -263,8 +281,14 @@ impl BasePlan {
         &self.tp
     }
 
+    /// Cheap clone of the operator type name (`Cow::Borrowed` for static names).
+    #[must_use]
+    pub fn tp_cow(&self) -> std::borrow::Cow<'static, str> {
+        self.tp.clone()
+    }
+
     /// Go `Plan.SetTP(tp)`.
-    pub fn set_tp(&mut self, tp: impl Into<String>) {
+    pub fn set_tp(&mut self, tp: impl Into<std::borrow::Cow<'static, str>>) {
         self.tp = tp.into();
     }
 
@@ -275,7 +299,7 @@ impl BasePlan {
     #[must_use]
     pub fn explain_id(&self, ignore_suffix: bool) -> String {
         if ignore_suffix {
-            self.tp.clone()
+            self.tp.as_ref().to_owned()
         } else {
             format!("{}_{}", self.tp, self.id)
         }
@@ -295,13 +319,13 @@ impl BasePlan {
 
     /// Go `Plan.StatsInfo()`.
     #[must_use]
-    pub const fn stats_info(&self) -> Option<&StatsInfo> {
-        self.stats.as_ref()
+    pub fn stats_info(&self) -> Option<&StatsInfo> {
+        self.stats.as_deref()
     }
 
     /// Go `Plan.SetStats(s)`.
     pub fn set_stats(&mut self, stats: Option<StatsInfo>) {
-        self.stats = stats;
+        self.stats = stats.map(Arc::new);
     }
 
     /// Go `Plan.Schema()`.
@@ -317,14 +341,37 @@ impl BasePlan {
         self.schema.as_ref()
     }
 
+    /// Returns the shared schema and its lazily cached `ret_field_types`
+    /// slice so `ExecutorMeta` construction clones two `Arc`s instead of every
+    /// `Column` and `FieldType`.
+    #[must_use]
+    pub fn schema_and_ret_field_types(&self) -> Option<(Arc<Schema>, Arc<[FieldType]>)> {
+        let schema = self.schema.as_ref()?;
+        let ret_types = self.ret_field_types.0.get_or_init(|| {
+            schema
+                .columns
+                .iter()
+                .map(|c| {
+                    c.ret_type
+                        .clone()
+                        .expect("executor schema column must have a result type")
+                })
+                .collect::<Vec<_>>()
+                .into()
+        });
+        Some((Arc::clone(schema), Arc::clone(ret_types)))
+    }
+
     /// Sets the operator's own schema.
     pub fn set_schema(&mut self, schema: Option<Schema>) {
         self.schema = schema.map(Arc::new);
+        self.ret_field_types = CachedRetFieldTypes::default();
     }
 
     /// Sets the operator's schema to one already shared with another plan.
     pub fn set_schema_shared(&mut self, schema: Option<Arc<Schema>>) {
         self.schema = schema;
+        self.ret_field_types = CachedRetFieldTypes::default();
     }
 
     /// Go `Plan.OutputNames()`.
@@ -384,7 +431,7 @@ impl BasePlan {
 
     /// Go `Plan.ReAlloc4Cascades(tp)`: new type, new id, dropped stats; the
     /// context and query block stay.
-    pub fn realloc_for_cascades(&mut self, allocator: &PlanIdAllocator, tp: impl Into<String>) {
+    pub fn realloc_for_cascades(&mut self, allocator: &PlanIdAllocator, tp: impl Into<std::borrow::Cow<'static, str>>) {
         self.tp = tp.into();
         self.id = allocator.alloc();
         self.stats = None;

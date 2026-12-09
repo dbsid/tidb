@@ -171,6 +171,7 @@ impl EstimatorOptions {
             opt_prefix_index_single_scan: self.opt_prefix_index_single_scan,
             fix_44389: self.fix_44389,
             fix_54337: self.fix_54337,
+            ranges_only: false,
         }
     }
 

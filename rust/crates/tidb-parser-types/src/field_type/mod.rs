@@ -489,6 +489,12 @@ impl FieldTypeCode {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct EnumSetElems {
+    pub(super) elems: GoSharedSlice<GoString>,
+    pub(super) elems_is_binary_literal: GoSharedSlice<bool>,
+}
+
 /// The source-backed `FieldType` metadata required to choose binary versus
 /// character string signatures during expression construction.
 ///
@@ -498,7 +504,7 @@ impl FieldTypeCode {
 /// Programmatic non-UTF-8 charset/collation strings remain an explicit native
 /// surface seam. Length, decimal, and raw flags preserve the parser-owned
 /// metadata without imposing SQL warning or formatting policy.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FieldType {
     code: FieldTypeCode,
     // Go `pkg/parser/types.FieldType.flag` is a `uint`. Keep the complete
@@ -512,9 +518,36 @@ pub struct FieldType {
     // their bytes shared; a setter replaces only this type's string handle.
     charset_name: CharsetName,
     collation_name: CharsetName,
-    elems: GoSharedSlice<GoString>,
-    elems_is_binary_literal: GoSharedSlice<bool>,
+    // Boxed cold metadata for ENUM/SET columns so non-ENUM/SET FieldTypes
+    // (99.9%+ of columns and expressions) avoid 64 bytes of inline slice headers.
+    enum_set: Option<Box<EnumSetElems>>,
     array: bool,
+}
+
+#[cold]
+#[inline(never)]
+fn clone_enum_set_elems(es: &EnumSetElems) -> Box<EnumSetElems> {
+    Box::new(es.clone())
+}
+
+impl Clone for FieldType {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            code: self.code,
+            flags: self.flags,
+            flen: self.flen,
+            decimal: self.decimal,
+            collation: self.collation,
+            charset_name: self.charset_name.clone(),
+            collation_name: self.collation_name.clone(),
+            enum_set: match &self.enum_set {
+                None => None,
+                Some(es) => Some(clone_enum_set_elems(es)),
+            },
+            array: self.array,
+        }
+    }
 }
 
 impl PartialEq for FieldType {
@@ -529,8 +562,17 @@ impl PartialEq for FieldType {
         {
             return false;
         }
-        self.elems.equal_elements(&other.elems)
-            && self.elems_is_binary_literal.equal_elements(&other.elems_is_binary_literal)
+        match (&self.enum_set, &other.enum_set) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.elems.equal_elements(&b.elems)
+                    && a.elems_is_binary_literal
+                        .equal_elements(&b.elems_is_binary_literal)
+            }
+            (Some(es), None) | (None, Some(es)) => {
+                es.elems.is_empty() && es.elems_is_binary_literal.is_empty()
+            }
+        }
     }
 }
 
@@ -544,8 +586,16 @@ impl Hash for FieldType {
         self.decimal.hash(state);
         self.charset_name.hash(state);
         self.collation_name.hash(state);
-        self.elems.snapshot().hash(state);
-        self.elems_is_binary_literal.snapshot().hash(state);
+        match &self.enum_set {
+            None => {
+                ([] as [GoString; 0]).as_slice().hash(state);
+                ([] as [bool; 0]).as_slice().hash(state);
+            }
+            Some(es) => {
+                es.elems.snapshot().hash(state);
+                es.elems_is_binary_literal.snapshot().hash(state);
+            }
+        }
         self.array.hash(state);
     }
 }
@@ -574,8 +624,7 @@ impl FieldType {
             collation,
             charset_name: CharsetName::from_static(collation.charset().name()),
             collation_name: CharsetName::from_static(collation.name()),
-            elems: GoSharedSlice::default(),
-            elems_is_binary_literal: GoSharedSlice::default(),
+            enum_set: None,
             array: false,
         }
     }
@@ -590,8 +639,7 @@ impl FieldType {
             collation: Collation::Binary,
             charset_name: CharsetName::default(),
             collation_name: CharsetName::default(),
-            elems: GoSharedSlice::default(),
-            elems_is_binary_literal: GoSharedSlice::default(),
+            enum_set: None,
             array: false,
         }
     }
@@ -808,45 +856,108 @@ impl FieldType {
         self
     }
 
+    #[inline]
+    fn elems_len(&self) -> usize {
+        self.enum_set.as_ref().map_or(0, |es| es.elems.len())
+    }
+
+    #[inline]
+    fn equal_elems(&self, other: &Self) -> bool {
+        match (&self.enum_set, &other.enum_set) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.elems.equal_elements(&b.elems),
+            (Some(es), None) | (None, Some(es)) => es.elems.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn elems_is_binary_literal_slice(&self) -> GoSharedSlice<bool> {
+        self.enum_set
+            .as_ref()
+            .map_or_else(GoSharedSlice::default, |es| {
+                es.elems_is_binary_literal.clone()
+            })
+    }
+
+    #[inline]
+    pub(super) fn set_enum_set_slices(
+        &mut self,
+        elems: GoSharedSlice<GoString>,
+        elems_is_binary_literal: GoSharedSlice<bool>,
+    ) {
+        if !elems.is_allocated() && !elems_is_binary_literal.is_allocated() {
+            self.enum_set = None;
+        } else {
+            self.enum_set = Some(Box::new(EnumSetElems {
+                elems,
+                elems_is_binary_literal,
+            }));
+        }
+    }
+
     /// Replaces ENUM/SET elements. Go's `SetElems` does not touch the
     /// independently owned, lazily allocated binary-literal marker slice.
     pub fn with_elems(mut self, elems: impl IntoIterator<Item = impl Into<GoString>>) -> Self {
-        self.elems = GoSharedSlice::from_vec(elems.into_iter().map(Into::into).collect());
+        let slice = GoSharedSlice::from_vec(elems.into_iter().map(Into::into).collect());
+        self.set_elems(slice);
         self
     }
 
     /// Mirrors Go `GetElems`: copies the slice header and shares its backing.
     #[must_use]
     pub fn elems(&self) -> GoSharedSlice<GoString> {
-        self.elems.clone()
+        self.enum_set
+            .as_ref()
+            .map_or_else(GoSharedSlice::default, |es| es.elems.clone())
     }
 
     /// Borrows visible ENUM/SET byte strings without cloning. The callback
     /// must not re-enter the same backing through a shallow FieldType clone.
     pub fn with_elems_visible<R>(&self, read: impl FnOnce(&[GoString]) -> R) -> R {
-        self.elems.with_visible(read)
+        match &self.enum_set {
+            Some(es) => es.elems.with_visible(read),
+            None => read(&[]),
+        }
     }
 
     /// Clones ENUM/SET string headers for read-only consumers that cannot use
     /// the scoped borrowed view. The immutable byte backing remains shared.
     #[must_use]
     pub fn elems_snapshot(&self) -> Vec<GoString> {
-        self.elems.snapshot()
+        self.enum_set
+            .as_ref()
+            .map_or_else(Vec::new, |es| es.elems.snapshot())
     }
 
     /// Mirrors Go `SetElems`: replaces only this receiver's slice header.
     pub fn set_elems(&mut self, elems: impl Into<GoSharedSlice<GoString>>) {
-        self.elems = elems.into();
+        let elems = elems.into();
+        if !elems.is_allocated() {
+            if let Some(es) = self.enum_set.as_mut() {
+                es.elems = GoSharedSlice::default();
+                if !es.elems_is_binary_literal.is_allocated() {
+                    self.enum_set = None;
+                }
+            }
+        } else {
+            self.enum_set.get_or_insert_with(Default::default).elems = elems;
+        }
     }
 
     /// Updates one ENUM/SET element without changing binary-literal markers.
     pub fn set_elem(&mut self, index: usize, element: impl Into<GoString>) {
-        self.elems.set(index, element.into());
+        self.enum_set
+            .get_or_insert_with(Default::default)
+            .elems
+            .set(index, element.into());
     }
 
     /// Returns one ENUM/SET element.
     pub fn elem(&self, index: usize) -> GoString {
-        self.elems.get(index)
+        match &self.enum_set {
+            Some(es) => es.elems.get(index),
+            None => GoSharedSlice::<GoString>::default().get(index),
+        }
     }
 
     /// Updates an ENUM/SET element and lazily allocates binary-literal flags.
@@ -856,30 +967,37 @@ impl FieldType {
         element: impl Into<GoString>,
         is_binary_literal: bool,
     ) {
-        self.elems.set(index, element.into());
+        let es = self.enum_set.get_or_insert_with(Default::default);
+        es.elems.set(index, element.into());
         if is_binary_literal {
-            if !self.elems_is_binary_literal.is_allocated() {
-                self.elems_is_binary_literal =
-                    GoSharedSlice::from_vec(vec![false; self.elems.len()]);
+            if !es.elems_is_binary_literal.is_allocated() {
+                es.elems_is_binary_literal =
+                    GoSharedSlice::from_vec(vec![false; es.elems.len()]);
             }
-            self.elems_is_binary_literal.set(index, true);
+            es.elems_is_binary_literal.set(index, true);
         }
     }
 
     /// Mirrors `FieldType.GetElemIsBinaryLit`: an absent marker slice returns
     /// false, while a present slice retains Go's indexed access semantics.
     pub fn elem_is_binary_literal(&self, index: usize) -> bool {
-        if self.elems_is_binary_literal.is_empty() {
-            false
-        } else {
-            self.elems_is_binary_literal.get(index)
+        match &self.enum_set {
+            Some(es) if !es.elems_is_binary_literal.is_empty() => {
+                es.elems_is_binary_literal.get(index)
+            }
+            _ => false,
         }
     }
 
     /// Clears the lazily allocated element binary-literal flags.
     pub fn clean_elem_binary_literals(&mut self) {
-        if self.elems_is_binary_literal.is_allocated() {
-            self.elems_is_binary_literal = GoSharedSlice::default();
+        if let Some(es) = self.enum_set.as_mut() {
+            if es.elems_is_binary_literal.is_allocated() {
+                es.elems_is_binary_literal = GoSharedSlice::default();
+                if !es.elems.is_allocated() {
+                    self.enum_set = None;
+                }
+            }
         }
     }
 
@@ -937,7 +1055,7 @@ impl FieldType {
 
     /// Mirrors the expression-oriented `FieldType.Equal` rules.
     pub fn equal(&self, other: &Self) -> bool {
-        if self.elems.len() != other.elems.len() {
+        if self.elems_len() != other.elems_len() {
             return false;
         }
         let type_equal = self.code() == other.code()
@@ -956,12 +1074,12 @@ impl FieldType {
             && self.collation_name == other.collation_name
             && flen_equal
             && self.is_unsigned() == other.is_unsigned()
-            && self.elems.equal_elements(&other.elems)
+            && self.equal_elems(other)
     }
 
     /// Mirrors `FieldType.PartialEqual`, including NOT NULL semantics.
     pub fn partial_equal(&self, other: &Self, unsafe_string_length: bool) -> bool {
-        if self.elems.len() != other.elems.len()
+        if self.elems_len() != other.elems_len()
             || self.has_flag(FieldTypeFlags::NOT_NULL) != other.has_flag(FieldTypeFlags::NOT_NULL)
         {
             return false;
@@ -975,7 +1093,7 @@ impl FieldType {
         self.charset_name == other.charset_name
             && self.collation_name == other.collation_name
             && self.is_unsigned() == other.is_unsigned()
-            && self.elems.equal_elements(&other.elems)
+            && self.equal_elems(other)
     }
 
     /// Mirrors `FieldType.HasCharset`.
@@ -1189,7 +1307,7 @@ impl FieldType {
         match self.code() {
             FieldTypeCode::Enum | FieldTypeCode::Set => {
                 output.push_str("('");
-                self.elems.with_visible(|elements| {
+                self.with_elems_visible(|elements| {
                     for (index, elem) in elements.iter().enumerate() {
                         if index != 0 {
                             output.push_str("','");
@@ -1309,7 +1427,7 @@ impl FieldType {
         let (precision, scale) = match self.code() {
             FieldTypeCode::Enum | FieldTypeCode::Set => {
                 output.push(b'(');
-                self.elems.with_visible(|elements| {
+                self.with_elems_visible(|elements| {
                     for (index, elem) in elements.iter().enumerate() {
                         if index != 0 {
                             output.push(b',');
@@ -2205,9 +2323,9 @@ mod tests {
         assert_eq!(decoded.flen(), 7);
         assert_eq!(decoded.charset_name(), "utf8");
         assert!(decoded.is_array());
-        assert!(!decoded.elems.is_allocated());
-        assert!(decoded.elems_is_binary_literal.is_allocated());
-        assert!(decoded.elems_is_binary_literal.is_empty());
+        assert!(!decoded.elems().is_allocated());
+        assert!(decoded.elems_is_binary_literal_slice().is_allocated());
+        assert!(decoded.elems_is_binary_literal_slice().is_empty());
 
         assert!(FieldType::from_json(br#"{"Flag":"not-a-number"}"#).is_err());
     }

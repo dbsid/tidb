@@ -322,7 +322,7 @@ impl<C: Columns> RewriterEnv<'_, C> {
         }
     }
 
-    fn base(&self, tp: &str) -> BaseLogicalPlan {
+    fn base(&self, tp: &'static str) -> BaseLogicalPlan {
         BaseLogicalPlan::new(self.plan_ids, tp, self.select_offset)
     }
 
@@ -1015,7 +1015,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let mut apply = LogicalApply::new(base, tp);
         apply.cor_cols = extract_cor_columns_by_schema_4_logical_plan(&mut inner, &outer_schema);
         apply.no_decorrelate = mark_no_decorrelate;
-        let mut plan = LogicalPlan::Apply(apply);
+        let mut plan = LogicalPlan::Apply(Box::new(apply));
         plan.set_children(vec![outer, inner]);
         set_own_schema(&mut plan, schema, names);
         Ok(plan)
@@ -1107,7 +1107,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             schema.append([self.env.new_plan_column(tiny())]);
             names.push(FieldName::default());
         }
-        let mut plan = LogicalPlan::Join(join);
+        let mut plan = LogicalPlan::Join(Box::new(join));
         plan.set_children(vec![outer, inner]);
         set_own_schema(&mut plan, schema, names);
         Ok(plan)
@@ -1164,12 +1164,12 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             }
         };
         join.base.base.set_tp(LogicalApply::TYPE);
-        Ok(LogicalPlan::Apply(LogicalApply {
-            join,
+        Ok(LogicalPlan::Apply(Box::new(LogicalApply {
+            join: *join,
             cor_cols,
             no_decorrelate: mark_no_decorrelate,
             is_lateral: false,
-        }))
+        })))
     }
 
     // ***** expression_rewriter.go: the subquery handlers *****
@@ -2008,7 +2008,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 self.env.ctx,
             );
         }
-        let mut plan = LogicalPlan::Join(join);
+        let mut plan = LogicalPlan::Join(Box::new(join));
         plan.set_children(vec![outer, agg]);
         set_own_schema(&mut plan, schema, names);
         Ok(plan)

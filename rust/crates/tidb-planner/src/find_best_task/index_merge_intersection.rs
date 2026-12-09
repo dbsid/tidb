@@ -55,7 +55,7 @@ pub(super) fn build_prepared_index_merge_task(
         if let Some(reason) = &path.noncacheable_reason {
             base.base.set_noncacheable_reason(reason);
         }
-        let mut partial_plan = PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+        let mut partial_plan = PhysicalPlan::IndexScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
         // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
         range_info: String::new(),
@@ -90,7 +90,7 @@ pub(super) fn build_prepared_index_merge_task(
             pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
             skip_scan: false,
             skip_scan_prefix_column_count: 0,
-        });
+        }));
         if !partial.index_filters.is_empty() {
             // Go `ConvertToPartialIndexScan`: only what TiKV can evaluate
             // stays on the partial; the Selection is kept even if empty.
@@ -134,7 +134,7 @@ pub(super) fn build_prepared_index_merge_task(
         .base
         .set_stats(Some(merge_scan_stats(ds, output_rows, ctx)));
     table_scan_base.base.set_schema(Some(schema.clone()));
-    let table_scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+    let table_scan = PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
         // Go `BuildIndexMergeTableScan`: `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
         handle_idx: Vec::new(),
@@ -177,7 +177,7 @@ pub(super) fn build_prepared_index_merge_task(
         )),
         skip_scan: false,
         skip_scan_prefix_column_count: 0,
-    });
+    }));
     // Go `BuildIndexMergeTableScan` separates root conditions before sealing
     // the cop table phase.
     let (table_filters, table_remaining) = tidb_planner_core_operator_physicalop::pushdown::split_index_merge_table_filters(
@@ -218,7 +218,7 @@ pub(super) fn build_prepared_index_merge_task(
 
     // Go seals the index phase when table-side filtering has begun.
     let index_plan_finished = !matches!(&table_plan, PhysicalPlan::TableScan(_));
-    Ok(Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+    Ok(Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
         phys_plan_part_info: Some(tidb_planner_core_operator_physicalop::PhysPlanPartInfo::from_data_source(ds)),
         table_plan: Some(Box::new(table_plan)),
         idx_merge_part_plans: partial_plans_raw,
@@ -230,6 +230,6 @@ pub(super) fn build_prepared_index_merge_task(
         root_task_conds,
         common_handle_cols: ds.common_handle_cols.clone(),
         ..Default::default()
-    }))
+    })))
 }
 

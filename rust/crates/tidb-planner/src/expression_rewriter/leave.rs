@@ -854,9 +854,18 @@ fn rewrite_leaf_literal(
             // construction; runtime Constant evaluation reads this execution's
             // parameter context. Standalone resolvers can supply an uninstalled
             // marker directly without changing its absolute order.
-            let datum = match (in_execute, value.as_ref().and_then(|value| value.downcast_ref::<Datum>())) {
-                (true, Some(value)) => value.clone(),
-                _ => resolver.param_value(*order)?,
+            // Prefer live execution parameters from `resolver` whenever
+            // present so a cached AST whose ParamMarker still holds a previous
+            // execution's bound value cannot shadow the current execution.
+            let datum = match resolver.param_value(*order) {
+                Ok(datum) => datum,
+                Err(err) => match (
+                    *in_execute,
+                    value.as_ref().and_then(|value| value.downcast_ref::<Datum>()),
+                ) {
+                    (true, Some(value)) => value.clone(),
+                    _ => return Err(err),
+                },
             };
             let value = tidb_expr::expr_util::ParamMarkerValue {
                 datum,
@@ -2194,6 +2203,34 @@ mod tests {
     }
 
     #[test]
+    fn param_marker_prefers_live_resolver_value_over_stale_ast_value() {
+        let stale_marker = Expr::ParamMarker {
+            offset: 0,
+            order: 0,
+            in_execute: true,
+            value: Some(tidb_ast::ParamValue::new(Datum::Int(1))),
+            projection_offset: 0,
+        };
+
+        // When resolver carries live execution parameters, they take precedence
+        // over a stale Exec-1 Datum cached on the AST ParamMarker.
+        let live_resolver = PreparedValues(vec![Datum::Int(42)]);
+        let rewritten = rewrite_leaf_literal(&stale_marker, &live_resolver).unwrap();
+        let Expression::Constant(constant) = rewritten else {
+            panic!("expected constant param marker, got {rewritten:?}");
+        };
+        assert_eq!(constant.value, Datum::Int(42));
+
+        // Standalone resolvers without live params still fall back to in_execute value.
+        let empty_resolver = PreparedValues(vec![]);
+        let fallback = rewrite_leaf_literal(&stale_marker, &empty_resolver).unwrap();
+        let Expression::Constant(fallback_const) = fallback else {
+            panic!("expected constant param marker, got {fallback:?}");
+        };
+        assert_eq!(fallback_const.value, Datum::Int(1));
+    }
+
+    #[test]
     fn prepared_rewriter_preserves_markers_under_lazy_nested_scopes() {
         let planning = PreparedValues(vec![
             Datum::Int(1),
@@ -3408,4 +3445,5 @@ mod builtin_type_tests {
             text_datum("23 23")
         );
     }
+
 }

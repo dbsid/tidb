@@ -1023,13 +1023,19 @@ impl Session {
         let mut used = false;
         let output = execution
             .with_plan(|statement, physical| {
-                self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
+                let params = execution.parameters();
+                self.begin_prepared_statement_boundary(statement, Some(params.clone()));
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
+                let mut bound_stmt = statement.clone();
+                let _ = tidb_planner::plan_cache::bind_prepared_statement_in_place(
+                    &mut bound_stmt,
+                    &params,
+                );
                 self.prepare_parsed_statement_with_optional_physical_plan(
                     sql,
-                    statement.clone(),
+                    bound_stmt,
                     Some(privilege_requests),
                     Some(RetainedSelectPlan {
                         physical,
@@ -1130,13 +1136,19 @@ impl Session {
         let mut stats_update: Option<(String, String, i64)> = None;
         let output = execution
             .with_plan(|statement, physical| {
-                self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
+                let params = execution.parameters();
+                self.begin_prepared_statement_boundary(statement, Some(params.clone()));
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
+                let mut bound_stmt = statement.clone();
+                let _ = tidb_planner::plan_cache::bind_prepared_statement_in_place(
+                    &mut bound_stmt,
+                    &params,
+                );
                 let output = self.execute_parsed_statement_with_dml_plan(
                     sql,
-                    statement.clone(),
+                    bound_stmt,
                     Some(privilege_requests),
                     physical,
                 )?;

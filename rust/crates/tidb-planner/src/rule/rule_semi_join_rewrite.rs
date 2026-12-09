@@ -38,7 +38,7 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
     ) || (join.prefer_join_type & PREFER_REWRITE_SEMI_JOIN == 0
         && !context.enable_semi_join_rewrite)
     {
-        return LogicalPlan::Join(join);
+        return LogicalPlan::Join(Box::new(join));
     }
 
     // Go consumes this hint bit at this rule even when a later applicability
@@ -48,7 +48,7 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
         if let Some(sink) = context.hint_warning_sink {
             sink.set_hint_warning("SEMI_JOIN_REWRITE() is inapplicable for LeftOuterSemiJoin.");
         }
-        return LogicalPlan::Join(join);
+        return LogicalPlan::Join(Box::new(join));
     }
     if !join.left_conditions.is_empty() || !join.other_conditions.is_empty() {
         if let Some(sink) = context.hint_warning_sink {
@@ -56,7 +56,7 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
                 "SEMI_JOIN_REWRITE() is inapplicable for SemiJoin with left conditions or other conditions.",
             );
         }
-        return LogicalPlan::Join(join);
+        return LogicalPlan::Join(Box::new(join));
     }
 
     // Go's implementation indexes the right argument as a column below. Keep
@@ -71,13 +71,13 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
         })
         .collect::<Option<Vec<_>>>()
     else {
-        return LogicalPlan::Join(join);
+        return LogicalPlan::Join(Box::new(join));
     };
 
     let mut children = join.base.take_children();
     if children.len() != 2 {
         join.base.set_children(children);
-        return LogicalPlan::Join(join);
+        return LogicalPlan::Join(Box::new(join));
     }
     let right = children.pop().expect("two join children");
     let left = children.pop().expect("two join children");
@@ -181,7 +181,7 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
     );
     projection
         .base
-        .set_children(vec![LogicalPlan::Join(inner_join)]);
+        .set_children(vec![LogicalPlan::Join(Box::new(inner_join))]);
     projection.base.base.set_schema(Some(left_schema));
     LogicalPlan::Projection(projection)
 }
@@ -198,7 +198,7 @@ fn rewrite(context: &RuleContext<'_>, mut plan: LogicalPlan) -> LogicalPlan {
         .collect();
     plan.base_mut().set_children(children);
     match plan {
-        LogicalPlan::Join(join) => rewrite_join(context, join),
+        LogicalPlan::Join(join) => rewrite_join(context, *join),
         other => other,
     }
 }
@@ -279,7 +279,7 @@ mod tests {
         join.equal_conditions = vec![equal(1, 2)];
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1])));
-        LogicalPlan::Join(join)
+        LogicalPlan::Join(Box::new(join))
     }
 
     #[test]

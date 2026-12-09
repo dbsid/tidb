@@ -1286,10 +1286,10 @@ mod tests {
         base.base.set_schema(Some(Schema::new(vec![Column::new(
             1, FieldType::new(FieldTypeCode::LongLong),
         )])));
-        let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+        let scan = PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
             base,
             ..Default::default()
-        });
+        }));
         let plan = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PhysicalTableReader {
             table_plan: Some(Box::new(scan)),
             ..Default::default()
@@ -1348,11 +1348,11 @@ mod tests {
             topn_base.base.set_stats(Some(StatsInfo::new(10.0, [])));
             topn_base.base.set_schema(base.base.schema().cloned());
             topn_base.set_children(vec![PhysicalPlan::TableScan(
-                tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     base: base.clone(),
                     store_type: tidb_kv::store_type::StoreType::TiFlash,
                     ..Default::default()
-                },
+                }),
             )]);
             PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PhysicalTopN {
                 base: topn_base,
@@ -1361,11 +1361,11 @@ mod tests {
             })
         };
         let coster = Ver2Coster::default();
-        let cop = Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+        let cop = Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
             table_plan: Some(Box::new(scan())),
             index_plan_finished: true,
             ..Default::default()
-        });
+        }));
         let cost = coster.task_cost(&cop).unwrap();
         assert_eq!(cost, Ver2Coster::default().plan_cost(&scan(), TaskType::Mpp, false).value());
         assert_ne!(cost, Ver2Coster::default().plan_cost(&scan(), TaskType::CopSingleRead, false).value());
@@ -1384,15 +1384,15 @@ mod tests {
                 1, FieldType::new(FieldTypeCode::LongLong),
             )])));
             if index {
-                PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+                PhysicalPlan::IndexScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
                     base,
                     ..Default::default()
-                })
+                }))
             } else {
-                PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     base,
                     ..Default::default()
-                })
+                }))
             }
         }
         fn reader(index: PhysicalPlan, table: PhysicalPlan) -> PhysicalPlan {
@@ -1403,12 +1403,12 @@ mod tests {
             })
         }
         let coster = Ver2Coster::default();
-        let cop = Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+        let cop = Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
             index_plan: Some(Box::new(scan(true))),
             table_plan: Some(Box::new(scan(false))),
             index_plan_finished: true,
             ..Default::default()
-        });
+        }));
         coster.task_cost(&cop).unwrap();
         let Task::Cop(cop) = cop else { unreachable!() };
         let table = *cop.table_plan.unwrap();
@@ -1443,12 +1443,12 @@ mod tests {
         // all partial work counts, while table work starts in the next phase.
         assert!(cop.plan().is_none());
         assert_eq!(
-            coster.task_cost(&Task::Cop(cop.clone())).unwrap(),
+            coster.task_cost(&Task::Cop(Box::new(cop.clone()))).unwrap(),
             2.0 * partial_cost
         );
         cop.finish_index_plan();
         assert_eq!(
-            coster.task_cost(&Task::Cop(cop)).unwrap(),
+            coster.task_cost(&Task::Cop(Box::new(cop))).unwrap(),
             2.0 * partial_cost + table_cost
         );
     }

@@ -1375,7 +1375,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
                 join.base.children_mut()[side] = LogicalPlan::Selection(selection);
             }
         }
-        Ok(LogicalPlan::Join(join))
+        Ok(LogicalPlan::Join(Box::new(join)))
     }
 
     fn derive_join(&self, plan: LogicalPlan) -> Result<LogicalPlan, PlanError> {
@@ -1438,7 +1438,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
                         true
                     }
                 });
-                next.push(LogicalPlan::Join(join));
+                next.push(LogicalPlan::Join(Box::new(join)));
             }
             plans = next;
         }
@@ -1561,7 +1561,7 @@ mod tests {
             .set_stats(Some(StatsInfo::new(rows, [(id, rows)])));
         let mut source = DataSource::new(base, id, table);
         source.table_stats = Some(StatsInfo::new(rows, [(id, rows)]));
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn inner_join(
@@ -1584,7 +1584,7 @@ mod tests {
                 ],
             ).unwrap().into_scalar_function().unwrap());
         }
-        LogicalPlan::Join(join)
+        LogicalPlan::Join(Box::new(join))
     }
 
     fn shape(plan: &LogicalPlan) -> String {

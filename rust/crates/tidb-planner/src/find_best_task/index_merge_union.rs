@@ -633,7 +633,7 @@ pub(super) fn build_converged_union_index_merge_task(
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::new(schema_columns)));
             partial_plans_raw.push(PhysicalPlan::TableScan(
-                tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                     used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                     handle_idx: Vec::new(),
@@ -681,7 +681,7 @@ pub(super) fn build_converged_union_index_merge_task(
                     ),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
-                },
+                }),
             ));
             let scan = partial_plans_raw
                 .pop()
@@ -782,7 +782,7 @@ pub(super) fn build_converged_union_index_merge_task(
         // can only be evaluated at root.
         let mut root_task_conds = partial_remaining;
         root_task_conds.extend(table_filters.iter().cloned());
-        return Ok(Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+        return Ok(Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
             phys_plan_part_info: Some(tidb_planner_core_operator_physicalop::PhysPlanPartInfo::from_data_source(ds)),
             table_plan: None,
             idx_merge_part_plans: partial_plans_raw,
@@ -799,7 +799,7 @@ pub(super) fn build_converged_union_index_merge_task(
             index_plan_finished: true,
             common_handle_cols: ds.common_handle_cols.clone(),
             ..Default::default()
-        }));
+        })));
     }
     let table_plan = Some({
         let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
@@ -817,7 +817,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 .unwrap_or_default(),
         )));
         Box::new(PhysicalPlan::TableScan(
-            tidb_planner_core_operator_physicalop::PhysicalTableScan {
+            Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                 // Go `BuildIndexMergeTableScan`: `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                 used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                 handle_idx: Vec::new(),
@@ -860,7 +860,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 )),
                 skip_scan: false,
                 skip_scan_prefix_column_count: 0,
-            },
+            }),
         ))
     });
 
@@ -908,7 +908,7 @@ pub(super) fn build_converged_union_index_merge_task(
         )));
     }
 
-    Ok(Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+    Ok(Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
         phys_plan_part_info: Some(tidb_planner_core_operator_physicalop::PhysPlanPartInfo::from_data_source(ds)),
         table_plan,
         idx_merge_part_plans: partial_plans_raw,
@@ -929,7 +929,7 @@ pub(super) fn build_converged_union_index_merge_task(
         index_plan_finished,
         common_handle_cols: ds.common_handle_cols.clone(),
         ..Default::default()
-    }))
+    })))
 }
 
 /// Go `canBuildSingleMVIndexOnlyIndexMerge`: a union index merge over one
@@ -1160,7 +1160,7 @@ fn push_index_partial(
     base.base.set_stats(Some(merge_scan_stats(ds, scan_rows, ctx)));
     base.base
         .set_schema(Some(tidb_expr::schema::Schema::new(schema_columns)));
-    partial_plans_raw.push(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+    partial_plans_raw.push(PhysicalPlan::IndexScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
         // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
         range_info: String::new(),
@@ -1200,7 +1200,7 @@ fn push_index_partial(
         pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
         skip_scan: false,
         skip_scan_prefix_column_count: 0,
-    }));
+    })));
     let global_partition_filter = super::dispatch::add_selection_condition_for_global_index(
         ctx.allocator,
         ds,
@@ -1641,7 +1641,7 @@ mod tests {
             .base
             .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(2.0, [])));
         logical_source.index_merge_hints = vec![Default::default()];
-        let mut logical = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(logical_source);
+        let mut logical = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(logical_source));
         let rule_context = crate::rule::rule_tests::test_context(&allocator);
         logical
             .recursive_derive_stats_with_context(&[], &rule_context)
@@ -1765,7 +1765,7 @@ mod tests {
                 path.row_estimate = Some(tidb_stats::RowEstimate::new(100.0, 0.0, 0.0));
             }
         }
-        let mut ordinary = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(ordinary_source);
+        let mut ordinary = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(ordinary_source));
         ordinary
             .recursive_derive_stats_with_context(&[], &rule_context)
             .unwrap();
@@ -1829,7 +1829,7 @@ mod tests {
         table_source.table_indices()[0].write().primary = true;
         table_source.table_indices()[0].write().unique = true;
         table_source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, true, Some(table_source.table_indices()[0].clone()))];
-        let mut table = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(table_source);
+        let mut table = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(table_source));
         table
             .recursive_derive_stats_with_context(&[], &rule_context)
             .unwrap();

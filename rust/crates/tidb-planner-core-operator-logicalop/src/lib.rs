@@ -186,7 +186,7 @@ impl BaseLogicalPlan {
     #[must_use]
     pub fn new(
         allocator: &PlanIdAllocator,
-        tp: impl Into<String>,
+        tp: impl Into<std::borrow::Cow<'static, str>>,
         query_block_offset: i32,
     ) -> Self {
         Self {
@@ -197,7 +197,7 @@ impl BaseLogicalPlan {
 
     /// A base with a caller-chosen plan id; see [`BasePlan::with_id`].
     #[must_use]
-    pub fn with_id(id: i32, tp: impl Into<String>, query_block_offset: i32) -> Self {
+    pub fn with_id(id: i32, tp: impl Into<std::borrow::Cow<'static, str>>, query_block_offset: i32) -> Self {
         Self {
             base: BasePlan::with_id(id, tp, query_block_offset),
             ..Self::default()
@@ -330,7 +330,7 @@ impl BaseLogicalPlan {
     /// Go `ReAlloc4Cascades(tp, self)` (`base_logical_plan.go:468`): a new
     /// type and id, a fresh task map, no `self` alias, no `maxOneRow`, no FDs.
     /// The children are deliberately preserved.
-    pub fn realloc_for_cascades(&mut self, allocator: &PlanIdAllocator, tp: impl Into<String>) {
+    pub fn realloc_for_cascades(&mut self, allocator: &PlanIdAllocator, tp: impl Into<std::borrow::Cow<'static, str>>) {
         self.base.realloc_for_cascades(allocator, tp);
         self.max_one_row = false;
     }
@@ -436,9 +436,9 @@ pub enum LogicalPlan {
     /// Go `logicalop.LogicalProjection`.
     Projection(LogicalProjection),
     /// Go `logicalop.LogicalJoin`.
-    Join(LogicalJoin),
+    Join(Box<LogicalJoin>),
     /// Go `logicalop.LogicalApply`, which EMBEDS the above.
-    Apply(LogicalApply),
+    Apply(Box<LogicalApply>),
     /// Go `logicalop.LogicalAggregation`.
     Aggregation(LogicalAggregation),
     /// Go `logicalop.LogicalSort`.
@@ -452,7 +452,7 @@ pub enum LogicalPlan {
     /// Go `logicalop.LogicalPartitionUnionAll`, which EMBEDS the above.
     PartitionUnionAll(LogicalPartitionUnionAll),
     /// Go `logicalop.LogicalWindow`.
-    Window(LogicalWindow),
+    Window(Box<LogicalWindow>),
     /// Go `logicalop.LogicalCTE`.
     CTE(LogicalCTE),
     /// Go `logicalop.LogicalCTETable`.
@@ -472,15 +472,15 @@ pub enum LogicalPlan {
     /// Go `logicalop.LogicalIndexScan`.
     IndexScan(LogicalIndexScan),
     /// Go `logicalop.DataSource`.
-    DataSource(DataSource),
+    DataSource(Box<DataSource>),
     /// Go `logicalop.LogicalTableDual`.
     TableDual(LogicalTableDual),
     /// Go `logicalop.LogicalExpand`.
-    Expand(LogicalExpand),
+    Expand(Box<LogicalExpand>),
     /// Go `logicalop.LogicalMemTable`.
     MemTable(LogicalMemTable),
     /// Go `logicalop.LogicalShow`.
-    Show(LogicalShow),
+    Show(Box<LogicalShow>),
     /// Go `logicalop.LogicalShowDDLJobs`.
     ShowDDLJobs(LogicalShowDDLJobs),
 }
@@ -595,7 +595,7 @@ impl LogicalPlan {
 
     /// Go `Plan.StatsInfo()`.
     #[must_use]
-    pub const fn stats_info(&self) -> Option<&StatsInfo> {
+    pub fn stats_info(&self) -> Option<&StatsInfo> {
         self.base().base.stats_info()
     }
 
@@ -1376,15 +1376,15 @@ impl LogicalPlan {
         match self {
             Self::Selection(op) => Self::Selection(op.clone_shallow()),
             Self::Projection(op) => Self::Projection(op.clone_shallow()),
-            Self::Join(op) => Self::Join(op.clone_shallow()),
-            Self::Apply(op) => Self::Apply(op.clone_shallow()),
+            Self::Join(op) => Self::Join(Box::new(op.clone_shallow())),
+            Self::Apply(op) => Self::Apply(Box::new(op.clone_shallow())),
             Self::Aggregation(op) => Self::Aggregation(op.clone_shallow()),
             Self::Sort(op) => Self::Sort(op.clone_shallow()),
             Self::Limit(op) => Self::Limit(op.clone_shallow()),
             Self::TopN(op) => Self::TopN(op.clone_shallow()),
             Self::UnionAll(op) => Self::UnionAll(op.clone_shallow()),
             Self::PartitionUnionAll(op) => Self::PartitionUnionAll(op.clone_shallow()),
-            Self::Window(op) => Self::Window(op.clone_shallow()),
+            Self::Window(op) => Self::Window(Box::new(op.clone_shallow())),
             Self::MaxOneRow(op) => Self::MaxOneRow(op.clone_shallow()),
             Self::Lock(op) => Self::Lock(op.clone_shallow()),
             Self::Sequence(op) => Self::Sequence(op.clone_shallow()),
@@ -1394,11 +1394,11 @@ impl LogicalPlan {
             Self::IndexScan(op) => Self::IndexScan(op.clone_shallow()),
             Self::CTE(op) => Self::CTE(op.clone_shallow()),
             Self::CTETable(op) => Self::CTETable(op.clone_shallow()),
-            Self::DataSource(op) => Self::DataSource(op.clone_shallow()),
+            Self::DataSource(op) => Self::DataSource(Box::new(op.clone_shallow())),
             Self::TableDual(op) => Self::TableDual(op.clone_shallow()),
-            Self::Expand(op) => Self::Expand(op.clone_shallow()),
+            Self::Expand(op) => Self::Expand(Box::new(op.clone_shallow())),
             Self::MemTable(op) => Self::MemTable(op.clone_shallow()),
-            Self::Show(op) => Self::Show(op.clone_shallow()),
+            Self::Show(op) => Self::Show(Box::new(op.clone_shallow())),
             Self::ShowDDLJobs(op) => Self::ShowDDLJobs(op.clone_shallow()),
         }
     }

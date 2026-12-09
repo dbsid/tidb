@@ -90,7 +90,7 @@ impl Fixture {
     /// A leaf that produces `columns`, standing in for a `DataSource`.
     fn source(&self, columns: Vec<Column>, names: Vec<FieldName>) -> LogicalPlan {
         let base = BaseLogicalPlan::new(&self.plan_ids, DataSource::TYPE, 0);
-        let mut plan = LogicalPlan::DataSource(DataSource::new(base, 1, "t"));
+        let mut plan = LogicalPlan::DataSource(Box::new(DataSource::new(base, 1, "t")));
         set_own_schema(&mut plan, Schema::new(columns), names);
         plan
     }

@@ -861,14 +861,14 @@ mod tests {
         PhysicalPlan::HashJoin(PhysicalHashJoin { base, ..PhysicalHashJoin::default() })
     }
 
-    fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> crate::BasePhysicalPlan {
+    fn node(id: i32, tp: &'static str, children: Vec<PhysicalPlan>) -> crate::BasePhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, tp, 0);
         base.set_children(children);
         base
     }
 
     fn scan(id: i32) -> PhysicalPlan {
-        PhysicalPlan::TableScan(crate::PhysicalTableScan { base: node(id, "TableScan", vec![]), ..Default::default() })
+        PhysicalPlan::TableScan(Box::new(crate::PhysicalTableScan { base: node(id, "TableScan", vec![]), ..Default::default() }))
     }
 
     fn ids(plan: &PhysicalPlan) -> String {
@@ -993,12 +993,12 @@ mod tests {
     #[test]
     fn generate_root_mpp_tasks_wires_each_fragment_to_the_next() {
         let table = tidb_model::TableInfo { id: 42, ..tidb_model::TableInfo::default() };
-        let scan = PhysicalPlan::TableScan(crate::PhysicalTableScan {
+        let scan = PhysicalPlan::TableScan(Box::new(crate::PhysicalTableScan {
             base: node(5, "TableScan", vec![]),
             table: Some(tidb_model::GoShared::new(table)),
             physical_table_id: 42,
             ..Default::default()
-        });
+        }));
         let lower_sender = PhysicalPlan::ExchangeSender(PhysicalExchangeSender {
             base: node(4, "ExchangeSender", vec![scan]),
             exchange_type: ExchangeType::Hash,
@@ -1122,17 +1122,17 @@ mod tests {
     fn table_scan(id: i32, table_id: i64) -> PhysicalPlan {
         let table = tidb_model::TableInfo { id: table_id, ..tidb_model::TableInfo::default() };
         with_schema(
-            PhysicalPlan::TableScan(crate::PhysicalTableScan {
+            PhysicalPlan::TableScan(Box::new(crate::PhysicalTableScan {
                 base: node(id, "TableFullScan", vec![]),
                 table: Some(tidb_model::GoShared::new(table)),
                 physical_table_id: table_id,
                 ..Default::default()
-            }),
+            })),
             3,
         )
     }
 
-    fn one_child(id: i32, tp: &str, child: PhysicalPlan) -> PhysicalPlan {
+    fn one_child(id: i32, tp: &'static str, child: PhysicalPlan) -> PhysicalPlan {
         let base = node(id, tp, vec![child]);
         let plan = match tp {
             "Selection" => PhysicalPlan::Selection(crate::PhysicalSelection { base, ..Default::default() }),

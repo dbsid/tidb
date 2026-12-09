@@ -219,7 +219,7 @@ impl MppPartitionColumn {
 
     /// Go `MPPPartitionColumn.hashCode`.
     pub fn hash_code(&self) -> Vec<u8> {
-        let mut code = Vec::new();
+        let mut code = Vec::with_capacity(17);
         encode_column_id(&mut code, self.col.unique_id);
         tidb_codec::encode_int(
             &mut code,
@@ -921,9 +921,29 @@ impl PhysicalProperty {
             )
     }
 
+    /// Exact byte length of [`Self::hash_code`] when `index_join_prop` is absent,
+    /// or a tight lower bound otherwise.
+    #[inline]
+    fn hash_code_capacity_hint(&self) -> usize {
+        // 6 fixed 8-byte encodings (can_add_enforcer, task_tp, expected_cnt,
+        // cte_producer_status, no_cop_push_down, partial_order flag) = 48 bytes.
+        let mut len = 48
+            + (self.sort_items.len() + self.advisory_sort_items.len()) * 17;
+        if self.task_tp == TaskType::Mpp {
+            len += 8 + self.mpp_partition_cols.len() * 17;
+            if self.vector_prop.search_info.is_some() {
+                len += 17;
+            }
+        }
+        if let Some(partial) = &self.partial_order_info {
+            len += partial.sort_items.len() * 17;
+        }
+        len
+    }
+
     /// Go `HashCode`, with every source field included in the same order.
     pub fn hash_code(&self) -> Vec<u8> {
-        let mut code = Vec::new();
+        let mut code = Vec::with_capacity(self.hash_code_capacity_hint());
         encode_bool(&mut code, self.can_add_enforcer);
         tidb_codec::encode_int(&mut code, i64::from(self.task_tp.raw()));
         tidb_codec::encode_float(&mut code, self.expected_cnt);
@@ -989,8 +1009,13 @@ impl PhysicalProperty {
                 .map(|item| tidb_size::SIZE_OF_BOOL + item.col.memory_usage())
                 .sum::<i64>()
         };
+        let hash_code_len = if self.index_join_prop.is_none() {
+            self.hash_code_capacity_hint() as i64
+        } else {
+            self.hash_code().len() as i64
+        };
         EMPTY_PHYSICAL_PROPERTY_SIZE
-            + self.hash_code().len() as i64
+            + hash_code_len
             + items(&self.sort_items)
             + items(&self.sort_items_for_partition)
             + self

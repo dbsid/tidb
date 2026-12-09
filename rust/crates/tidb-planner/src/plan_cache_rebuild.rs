@@ -248,6 +248,7 @@ impl<'a> CachedPlanRebuildContext<'a> {
                 opt_prefix_index_single_scan: true,
                 fix_44389: false,
                 fix_54337: false,
+                ranges_only: false,
             },
             skip_plan_cache: std::sync::OnceLock::new(),
         }
@@ -501,13 +502,12 @@ fn bind_plan_expressions(
                 bind_conditions(level, context)?;
             }
         }
-        PhysicalPlan::IndexJoin(join)
-        | PhysicalPlan::IndexHashJoin(
-            tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
-                physical_index_join: join,
-                ..
-            },
-        ) => {
+        PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => {
+            let join = match plan {
+                PhysicalPlan::IndexJoin(j) => j.as_mut(),
+                PhysicalPlan::IndexHashJoin(j) => &mut j.physical_index_join,
+                _ => unreachable!(),
+            };
             bind_conditions(&mut join.left_conditions, context)?;
             bind_conditions(&mut join.right_conditions, context)?;
             bind_conditions(&mut join.other_conditions, context)?;
@@ -543,6 +543,19 @@ fn bind_plan_expressions(
         PhysicalPlan::Dml(dml) => {
             for expression in dml.update_expressions.iter_mut().flatten() {
                 bind_expression(expression, context)?;
+            }
+            if let Some(insert_exprs) = dml.insert_expressions.as_mut() {
+                for row in &mut insert_exprs.lists {
+                    for expression in row.iter_mut().flatten() {
+                        bind_expression(expression, context)?;
+                    }
+                }
+                for assign in &mut insert_exprs.on_duplicate {
+                    bind_expression(&mut assign.expr, context)?;
+                }
+                for expression in insert_exprs.generated.iter_mut().flatten() {
+                    bind_expression(expression, context)?;
+                }
             }
         }
         PhysicalPlan::Limit(_)
@@ -618,8 +631,7 @@ fn rebuild_table_scan(
             plan_id,
             detail: "table scan has no table",
         })?
-        .read()
-        .clone();
+        .read();
     bind_conditions(&mut scan.access_condition, context)?;
     let schema_columns = scan
         .base
@@ -675,7 +687,10 @@ fn rebuild_table_scan(
                 &pk_cols_len,
                 0,
                 &|expr: &Expression| context.evaluate(expr),
-                context.ranger_options,
+                tidb_ranger::detacher::RangerOptions {
+                    ranges_only: true,
+                    ..context.ranger_options
+                },
             )
             .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
             note_skipped(context, &result.skip_plan_cache_reason);
@@ -683,8 +698,8 @@ fn rebuild_table_scan(
                 &scan.ranges,
                 &result.ranges,
                 scan.access_condition.len(),
-                result.access_conds.len(),
-                result.remained_conds.len(),
+                result.access_cond_count(),
+                result.remained_cond_count(),
                 false,
             ) {
                 return Err(PlanCacheRebuildError::UnsafeRange { plan_id });
@@ -697,20 +712,20 @@ fn rebuild_table_scan(
             .then(|| table.get_pk_col_info())
             .flatten()
             .and_then(|pk_col_info| {
-                tidb_expr::column::column_by_id(schema_columns, pk_col_info.read().id).cloned()
+                tidb_expr::column::column_by_id(schema_columns, pk_col_info.read().id)
             });
         if let Some(pk_col) = pk_col {
             let pk_type =
                 pk_col
                     .ret_type
-                    .clone()
+                    .as_ref()
                     .ok_or(PlanCacheRebuildError::InvalidMetadata {
                         plan_id,
                         detail: "the primary key column has no type",
                     })?;
             let result = tidb_ranger::ranger::build_table_range_in(
                 &scan.access_condition,
-                &pk_type,
+                pk_type,
                 0,
                 &|expr: &Expression| context.evaluate(expr),
             )
@@ -770,7 +785,10 @@ fn rebuild_index_scan(
         &scan.idx_col_lens,
         0,
         &|expr: &Expression| context.evaluate(expr),
-        context.ranger_options,
+        tidb_ranger::detacher::RangerOptions {
+            ranges_only: true,
+            ..context.ranger_options
+        },
     )
     .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
     note_skipped(context, &result.skip_plan_cache_reason);
@@ -778,8 +796,8 @@ fn rebuild_index_scan(
         &scan.ranges,
         &result.ranges,
         scan.access_condition.len(),
-        result.access_conds.len(),
-        result.remained_conds.len(),
+        result.access_cond_count(),
+        result.remained_cond_count(),
         false,
     ) {
         return Err(PlanCacheRebuildError::UnsafeRange {
@@ -805,10 +823,9 @@ fn rebuild_point_ranges(
     if let PointRangeRebuild::Constants(constants) = rebuild {
         // A batch may read fewer distinct keys than it planned; Go keeps the
         // repeats in the plan and its executor reads each key once.
-        *ranges = rebuild_point_constants(constants, plan_id, context)?;
+        rebuild_point_constants_into(constants, plan_id, context, ranges)?;
         return Ok(());
     }
-    let original = ranges.clone();
     let rebuilt = match rebuild {
         PointRangeRebuild::Table(rebuild) => {
             bind_conditions(&mut rebuild.access_conditions, context)?;
@@ -822,7 +839,7 @@ fn rebuild_point_ranges(
                 .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
                 note_skipped(context, &result.skip_plan_cache_reason);
                 if !range_is_safe(
-                    &original,
+                    ranges,
                     &result.ranges,
                     rebuild.access_conditions.len(),
                     result.access_conds.len(),
@@ -850,16 +867,19 @@ fn rebuild_point_ranges(
                     &rebuild.common_handle_lengths,
                     0,
                     &|expr: &Expression| context.evaluate(expr),
-                    context.ranger_options,
+                    tidb_ranger::detacher::RangerOptions {
+                        ranges_only: true,
+                        ..context.ranger_options
+                    },
                 )
                 .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
                 note_skipped(context, &result.skip_plan_cache_reason);
                 if !range_is_safe(
-                    &original,
+                    ranges,
                     &result.ranges,
                     rebuild.access_conditions.len(),
-                    result.access_conds.len(),
-                    result.remained_conds.len(),
+                    result.access_cond_count(),
+                    result.remained_cond_count(),
                     false,
                 ) {
                     return Err(PlanCacheRebuildError::UnsafeRange { plan_id });
@@ -883,9 +903,9 @@ fn rebuild_point_ranges(
             let (rebuilt, range_info) =
                 rebuilt.ok_or(PlanCacheRebuildError::UnsafeRange { plan_id })?;
             *rebuilt_range_info = Some(range_info);
-            if rebuilt.len() != original.len()
+            if rebuilt.len() != ranges.len()
                 || rebuilt.first().map(|range| range.width())
-                    != original.first().map(|range| range.width())
+                    != ranges.first().map(|range| range.width())
             {
                 return Err(PlanCacheRebuildError::UnsafeRange { plan_id });
             }
@@ -909,16 +929,19 @@ fn rebuild_point_ranges(
                 &rebuild.index_column_lengths,
                 0,
                 &|expr: &Expression| context.evaluate(expr),
-                context.ranger_options,
+                tidb_ranger::detacher::RangerOptions {
+                    ranges_only: true,
+                    ..context.ranger_options
+                },
             )
             .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
             note_skipped(context, &result.skip_plan_cache_reason);
             if !range_is_safe(
-                &original,
+                ranges,
                 &result.ranges,
                 rebuild.access_conditions.len(),
-                result.access_conds.len(),
-                result.remained_conds.len(),
+                result.access_cond_count(),
+                result.remained_cond_count(),
                 false,
             ) {
                 return Err(PlanCacheRebuildError::UnsafeRange { plan_id });
@@ -1058,13 +1081,12 @@ pub fn rebuild_ranges_for_cached_plan(
                 bind_subtree_expressions(table_plan, context)?;
             }
         }
-        PhysicalPlan::IndexJoin(join)
-        | PhysicalPlan::IndexHashJoin(
-            tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
-                physical_index_join: join,
-                ..
-            },
-        ) => {
+        PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => {
+            let join = match plan {
+                PhysicalPlan::IndexJoin(j) => j.as_mut(),
+                PhysicalPlan::IndexHashJoin(j) => &mut j.physical_index_join,
+                _ => unreachable!(),
+            };
             let plan_id = join.base.base.id();
             if let Some(rebuild) = join.range_rebuild.as_mut() {
                 // Go `rebuildRange`: `updateRange(innerPlan, x.Ranges.Range(),
@@ -1205,6 +1227,79 @@ impl RebuildPlanForCache for PhysicalPlan {
 
 /// Go `convertConstant2Datum` over every parameter part, giving the
 /// closed point ranges this execution reads.
+fn rebuild_point_constants_into(
+    constants: &PointConstantsRebuild,
+    plan_id: i32,
+    context: &CachedPlanRebuildContext<'_>,
+    ranges: &mut Ranges,
+) -> Result<(), PlanCacheRebuildError> {
+    if constants.rows.len() == 1 && ranges.len() == 1 {
+        let row = &constants.rows[0];
+        if row.len() != constants.field_types.len() {
+            return Err(PlanCacheRebuildError::InvalidMetadata {
+                plan_id,
+                detail: "point key constants and their column types must be aligned",
+            });
+        }
+        let range = &mut ranges[0];
+        if range.low_val.len() == row.len()
+            && range.high_val.len() == row.len()
+            && range.collators.len() == row.len()
+        {
+            if row.len() == 1 {
+                let part = &row[0];
+                let value = if let Some(order) = part.marker {
+                    let parameter = context
+                        .parameters
+                        .get(order)
+                        .ok_or(PlanCacheRebuildError::MissingParameter(order as i64))?;
+                    let value = crate::point_get_value::point_get_value(
+                        &constants.field_types[0],
+                        parameter,
+                    )
+                    .ok_or(PlanCacheRebuildError::ConstantChanged)?;
+                    match (constants.handle_batch, value) {
+                        (true, Datum::UInt(handle)) => Datum::Int(handle as i64),
+                        (_, value) => value,
+                    }
+                } else {
+                    part.value.clone()
+                };
+                range.low_val[0] = value.clone();
+                range.high_val[0] = value;
+                range.collators[0] = tidb_charset::Collation::Binary;
+                range.low_exclude = false;
+                range.high_exclude = false;
+                return Ok(());
+            }
+            let mut key = Vec::with_capacity(row.len());
+            for (part, field_type) in row.iter().zip(&constants.field_types) {
+                let value = if let Some(order) = part.marker {
+                    let parameter = context
+                        .parameters
+                        .get(order)
+                        .ok_or(PlanCacheRebuildError::MissingParameter(order as i64))?;
+                    crate::point_get_value::point_get_value(field_type, parameter)
+                        .ok_or(PlanCacheRebuildError::ConstantChanged)?
+                } else {
+                    part.value.clone()
+                };
+                key.push(value);
+            }
+            for (idx, value) in key.into_iter().enumerate() {
+                range.low_val[idx] = value.clone();
+                range.high_val[idx] = value;
+                range.collators[idx] = tidb_charset::Collation::Binary;
+            }
+            range.low_exclude = false;
+            range.high_exclude = false;
+            return Ok(());
+        }
+    }
+    *ranges = rebuild_point_constants(constants, plan_id, context)?;
+    Ok(())
+}
+
 fn rebuild_point_constants(
     constants: &PointConstantsRebuild,
     plan_id: i32,
@@ -1341,10 +1436,218 @@ impl CachedPlanBindFailure {
 /// the session time zone) -- is evaluated in the executing statement, and
 /// the probe reports `NeedsStatement` instead of building from a value
 /// computed without it.
+/// Lightweight evaluation context for pure parameter casts (e.g. `CAST(? AS CHAR(120))`)
+/// during context-free plan-cache probing. Any warning, truncation, clock/session-state
+/// lookup, or error marks `needs_statement` so the caller transparently falls back to
+/// the full statement context without losing warnings or strict-mode errors.
+struct PureParamEvalContext<'a> {
+    parameters: &'a [Datum],
+    needs_statement: &'a std::sync::atomic::AtomicBool,
+    strict_sql_mode: bool,
+    no_unsigned_subtraction: bool,
+    date_modes: tidb_datatype::DateModes,
+    charset: &'a str,
+    collation: &'a str,
+}
+
+impl PureParamEvalContext<'_> {
+    #[inline]
+    fn require_statement(&self) {
+        self.needs_statement
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl tidb_exprctx::Columns for PureParamEvalContext<'_> {
+    fn get(&self, _: &[String]) -> Option<Datum> {
+        self.require_statement();
+        None
+    }
+
+    fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+        let datum = self
+            .parameters
+            .get(order)
+            .cloned()
+            .ok_or(tidb_exprctx::EvalError::Unsupported(
+                "unbound prepared parameter",
+            ))?;
+        if matches!(
+            datum,
+            Datum::Time(_) | Datum::Duration(_) | Datum::Json(_)
+        ) {
+            self.require_statement();
+            return Err(tidb_exprctx::EvalError::Unsupported(
+                "the expression needs the executing statement",
+            ));
+        }
+        Ok(datum)
+    }
+
+    fn get_param_value(&self, idx: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+        self.param_value(idx)
+    }
+
+    fn connection_charset_info(&self) -> (&str, &str) {
+        (self.charset, self.collation)
+    }
+
+    fn strict_sql_mode(&self) -> bool {
+        self.strict_sql_mode
+    }
+
+    fn no_unsigned_subtraction(&self) -> bool {
+        self.no_unsigned_subtraction
+    }
+
+    fn truncate_level(&self) -> tidb_exprctx::ErrorLevel {
+        if self.strict_sql_mode {
+            tidb_exprctx::ErrorLevel::Error
+        } else {
+            tidb_exprctx::ErrorLevel::Warn
+        }
+    }
+
+    fn handle_truncate_error(
+        &self,
+        _error: tidb_terror::TerrorError,
+    ) -> Result<(), tidb_exprctx::EvalError> {
+        self.require_statement();
+        Err(tidb_exprctx::EvalError::Unsupported(
+            "the expression needs the executing statement",
+        ))
+    }
+
+    fn now(&self) -> Option<(i64, u32, i32)> {
+        self.require_statement();
+        None
+    }
+
+    fn current_database(&self) -> Option<String> {
+        self.require_statement();
+        None
+    }
+
+    fn auth_user(&self) -> Option<(String, String)> {
+        self.require_statement();
+        None
+    }
+
+    fn connection_id(&self) -> Option<u64> {
+        self.require_statement();
+        None
+    }
+
+    fn sysvar(&self, _scope: Option<tidb_ast::SysVarScope>, _name: &str) -> Option<Datum> {
+        self.require_statement();
+        None
+    }
+
+    fn user_vars(&self) -> Option<&tidb_variable::user_vars::UserVars> {
+        self.require_statement();
+        None
+    }
+
+    fn append_warning(&self, _code: u16, _message: &str) {
+        self.require_statement();
+    }
+
+    fn append_sql_warn(&self, _warning: tidb_context::SqlWarn) {
+        self.require_statement();
+    }
+
+    fn append_error_warning(&self, _error: &tidb_mysql::errors::SqlError) {
+        self.require_statement();
+    }
+
+    fn append_go_warning(&self, _proto: &tidb_terror::TerrorError, _message: &str) {
+        self.require_statement();
+    }
+
+    fn append_error_note(&self, _error: &tidb_mysql::errors::SqlError) {
+        self.require_statement();
+    }
+
+    fn append_go_note(&self, _proto: &tidb_terror::TerrorError, _message: &str) {
+        self.require_statement();
+    }
+
+    fn append_note(&self, _code: u16, _message: &str) {
+        self.require_statement();
+    }
+
+    fn date_modes(&self) -> tidb_datatype::DateModes {
+        self.date_modes
+    }
+
+    fn max_allowed_packet(&self) -> u64 {
+        self.require_statement();
+        64 << 20
+    }
+
+    fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
+        self.require_statement();
+        tidb_datatype::SessionTimeZone::Fixed {
+            name: "UTC+11".to_string(),
+            offset_secs: 11 * 3600,
+        }
+    }
+}
+
+fn is_pure_non_temporal_cast(expression: &tidb_expr::expression::Expression) -> bool {
+    match expression {
+        tidb_expr::expression::Expression::Constant(constant) => constant.deferred_expr.is_none(),
+        tidb_expr::expression::Expression::ScalarFunction(sf)
+            if sf.func_name.lowercase() == "cast" =>
+        {
+            use tidb_parser_types::FieldTypeCode;
+            let Some(ret_type) = sf.ret_type.as_ref() else {
+                return false;
+            };
+            let non_temporal = matches!(
+                ret_type.code(),
+                FieldTypeCode::Tiny
+                    | FieldTypeCode::Short
+                    | FieldTypeCode::Int24
+                    | FieldTypeCode::Long
+                    | FieldTypeCode::LongLong
+                    | FieldTypeCode::Float
+                    | FieldTypeCode::Double
+                    | FieldTypeCode::NewDecimal
+                    | FieldTypeCode::Varchar
+                    | FieldTypeCode::VarString
+                    | FieldTypeCode::String
+                    | FieldTypeCode::TinyBlob
+                    | FieldTypeCode::MediumBlob
+                    | FieldTypeCode::LongBlob
+                    | FieldTypeCode::Blob
+                    | FieldTypeCode::Bit
+                    | FieldTypeCode::Null
+            );
+            non_temporal && sf.args.iter().all(is_pure_non_temporal_cast)
+        }
+        _ => false,
+    }
+}
+
 pub fn rebuild_evaluate(
     expression: &tidb_expr::expression::Expression,
     statement: Option<&StmtContext>,
     parameters: &crate::plan_cache_rebuild::CachedPlanRebuildContext<'_>,
+    needs_statement: &std::sync::atomic::AtomicBool,
+) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
+    rebuild_evaluate_with_env(expression, statement, parameters, None, needs_statement)
+}
+
+/// [`rebuild_evaluate`] with the session environment's SQL mode and charset,
+/// allowing pure non-temporal parameter casts (`CAST(? AS CHAR/INT/DECIMAL)`)
+/// to evaluate during the context-free plan-cache hit probe without triggering
+/// a `NeedsStatement` false miss.
+pub fn rebuild_evaluate_with_env(
+    expression: &tidb_expr::expression::Expression,
+    statement: Option<&StmtContext>,
+    parameters: &crate::plan_cache_rebuild::CachedPlanRebuildContext<'_>,
+    environment: Option<&crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
     needs_statement: &std::sync::atomic::AtomicBool,
 ) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
     if let Some(statement) = statement {
@@ -1355,6 +1658,36 @@ pub fn rebuild_evaluate(
             if constant.deferred_expr.is_none() =>
         {
             tidb_expr::eval_expression_once(expression, parameters)
+        }
+        _ if is_pure_non_temporal_cast(expression) => {
+            if let Some(env) = environment {
+                let sql_mode = env.sql_mode();
+                let eval_ctx = PureParamEvalContext {
+                    parameters: parameters.parameters,
+                    needs_statement,
+                    strict_sql_mode: sql_mode.has_strict_mode(),
+                    no_unsigned_subtraction: sql_mode.has_no_unsigned_subtraction_mode(),
+                    date_modes: tidb_datatype::DateModes {
+                        no_zero_date: sql_mode.has_no_zero_date_mode(),
+                        no_zero_in_date: sql_mode.has_no_zero_in_date_mode(),
+                        allow_invalid_dates: sql_mode.has_allow_invalid_dates_mode(),
+                    },
+                    charset: env.connection_charset(),
+                    collation: env.connection_collation(),
+                };
+                match tidb_expr::eval_expression_once(expression, &eval_ctx) {
+                    Ok(value)
+                        if !needs_statement.load(std::sync::atomic::Ordering::Relaxed) =>
+                    {
+                        return Ok(value);
+                    }
+                    _ => {}
+                }
+            }
+            needs_statement.store(true, std::sync::atomic::Ordering::Relaxed);
+            Err(tidb_exprctx::EvalError::Unsupported(
+                "the expression needs the executing statement",
+            ))
         }
         _ => {
             needs_statement.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1377,4 +1710,42 @@ pub fn deferred_rebuild_context(
         ctx.clone()
             .with_prepared_params(std::sync::Arc::from(values))
     })
+}
+
+#[cfg(test)]
+mod pure_param_eval_context_tests {
+    use super::PureParamEvalContext;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tidb_datatype::{DateModes, Datum, Time};
+    use tidb_exprctx::Columns;
+
+    #[test]
+    fn pure_param_eval_context_requires_statement_for_packet_tz_and_temporal_params() {
+        let params = vec![
+            Datum::new_int(42),
+            Datum::Time(Time::from_go_raw_like_go(0)),
+        ];
+
+        let needs_stmt = AtomicBool::new(false);
+        let ctx = PureParamEvalContext {
+            parameters: &params,
+            needs_statement: &needs_stmt,
+            strict_sql_mode: true,
+            no_unsigned_subtraction: false,
+            date_modes: DateModes::TIDB_DEFAULT_SQL_MODE,
+            charset: "utf8mb4",
+            collation: "utf8mb4_bin",
+        };
+        assert_eq!(ctx.param_value(0).unwrap(), Datum::new_int(42));
+        assert!(!needs_stmt.load(Ordering::Relaxed));
+
+        assert!(ctx.param_value(1).is_err());
+        assert!(needs_stmt.swap(false, Ordering::Relaxed));
+
+        let _ = ctx.max_allowed_packet();
+        assert!(needs_stmt.swap(false, Ordering::Relaxed));
+
+        let _ = ctx.time_zone();
+        assert!(needs_stmt.swap(false, Ordering::Relaxed));
+    }
 }

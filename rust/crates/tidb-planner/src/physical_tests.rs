@@ -40,7 +40,7 @@ fn scan(id: i32, columns: &[i64]) -> PhysicalPlan {
             .map(|&unique_id| Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong)))
             .collect(),
     )));
-    PhysicalPlan::TableScan(PhysicalTableScan {
+    PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
         base,
         physical_table_id: i64::from(id),
         table_as_name: None,
@@ -54,7 +54,7 @@ fn scan(id: i32, columns: &[i64]) -> PhysicalPlan {
         tikv_pushdown: None,
         resolved_descriptor: None,
         ..Default::default()
-    })
+    }))
 }
 
 fn selection(id: i32, child: PhysicalPlan) -> PhysicalPlan {
@@ -179,7 +179,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
     });
 
     let index_column = Column::new(2, int_type.clone());
-    let mut index_scan = PhysicalPlan::IndexScan(PhysicalIndexScan {
+    let mut index_scan = PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
         data_source_schema: None,
         base: BasePhysicalPlan::with_id(3, "IndexRangeScan", 0),
         physical_table_id: 1,
@@ -194,7 +194,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
         covering_ranges: Vec::new(),
         tikv_pushdown: None,
         ..Default::default()
-    });
+    }));
     let PhysicalPlan::IndexScan(scan) = &mut index_scan else {
         unreachable!();
     };
@@ -261,10 +261,10 @@ fn cached_index_lookup_rebuilds_only_gos_index_plan() {
 
     // No `ts.Table`: Go's buildRangeForTableScan would fail on it, so the
     // rebuild must not reach the table side.
-    let invalid_table_side = PhysicalPlan::TableScan(PhysicalTableScan {
+    let invalid_table_side = PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
         base: BasePhysicalPlan::with_id(901, "TableRowIDScan", 0),
         ..PhysicalTableScan::default()
-    });
+    }));
     let lookup = PhysicalPlan::IndexLookUpReader(PhysicalIndexLookUpReader {
         base: BasePhysicalPlan::with_id(900, "IndexLookUp", 0),
         index_plan: None,
@@ -305,10 +305,10 @@ fn physical_plan_cache_admission_matches_go_refusals() {
         Err("TiFlash plan is un-cacheable".to_owned())
     );
 
-    let full_scan = PhysicalPlan::IndexScan(PhysicalIndexScan {
+    let full_scan = PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
         base: BasePhysicalPlan::with_id(913, "IndexFullScan", 0),
         ..PhysicalIndexScan::default()
-    });
+    }));
     let index_merge = PhysicalPlan::IndexMergeReader(PhysicalIndexMergeReader {
         base: BasePhysicalPlan::with_id(912, "IndexMerge", 0),
         partial_plans_raw: vec![full_scan],
@@ -728,7 +728,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
     use tidb_planner_core_operator_physicalop::range_rebuild::{IndexRangeRebuild, PointRangeRebuild};
 
     let index_column = Column::new(2, FieldType::new(FieldTypeCode::LongLong));
-    let inner_scan = PhysicalPlan::IndexScan(PhysicalIndexScan {
+    let inner_scan = PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
         base: BasePhysicalPlan::with_id(21, "IndexRangeScan", 0),
         physical_table_id: 2,
         index_id: 3,
@@ -737,7 +737,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
         idx_cols: vec![index_column.clone()],
         idx_col_lens: vec![tidb_datatype::UNSPECIFIED_LENGTH],
         ..PhysicalIndexScan::default()
-    });
+    }));
     let inner_reader = PhysicalPlan::IndexReader(PhysicalIndexReader {
         base: BasePhysicalPlan::with_id(22, "IndexReader", 0),
         index_plan: Some(Box::new(inner_scan)),
@@ -752,7 +752,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
         }),
         inner_reader,
     ]);
-    let template = PhysicalPlan::IndexJoin(PhysicalIndexJoin {
+    let template = PhysicalPlan::IndexJoin(Box::new(PhysicalIndexJoin {
         base,
         join_type: LogicalJoinType::Inner,
         inner_child_idx: 1,
@@ -763,7 +763,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
             vec![tidb_datatype::UNSPECIFIED_LENGTH],
         ))),
         ..PhysicalIndexJoin::default()
-    });
+    }));
 
     let rebuilt = template
         .rebuild_plan_for_cache(&CachedPlanRebuildContext::new(&[Datum::Int(42)]))
@@ -1169,10 +1169,10 @@ fn flatten_tree_push_down_plan_records_non_adjacent_parents() {
         })
     }
 
-    let index_scan_1 = PhysicalPlan::IndexScan(PhysicalIndexScan {
+    let index_scan_1 = PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
         base: BasePhysicalPlan::with_id(1, "IndexScan", 0),
         ..PhysicalIndexScan::default()
-    });
+    }));
     let mut projection_base = BasePhysicalPlan::with_id(2, "Projection", 0);
     projection_base.set_children(vec![index_scan_1]);
     let projection = PhysicalPlan::Projection(PhysicalProjection {
@@ -1185,14 +1185,14 @@ fn flatten_tree_push_down_plan_records_non_adjacent_parents() {
         base: limit_2_base,
         ..PhysicalLimit::default()
     });
-    let index_scan_2 = PhysicalPlan::IndexScan(PhysicalIndexScan {
+    let index_scan_2 = PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
         base: BasePhysicalPlan::with_id(4, "IndexScan", 0),
         ..PhysicalIndexScan::default()
-    });
-    let table_scan = PhysicalPlan::TableScan(PhysicalTableScan {
+    }));
+    let table_scan = PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
         base: BasePhysicalPlan::with_id(5, "TableScan", 0),
         ..PhysicalTableScan::default()
-    });
+    }));
     let lookup_2 = local(6, index_scan_2, table_scan);
     let lookup_1 = local(7, limit_2, lookup_2);
     let mut limit_1_base = BasePhysicalPlan::with_id(8, "Limit", 0);

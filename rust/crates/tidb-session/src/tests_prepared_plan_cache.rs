@@ -3161,3 +3161,101 @@ fn a_multi_table_update_is_cached_and_rebinds_its_parameters() {
     assert_eq!(cache_flag(&mut session), "1");
     assert_eq!(row_text(session.run("select * from t")), [["1", "21"], ["2", "2"]]);
 }
+
+
+#[test]
+fn cached_insert_with_fold_warning_preserves_warning_on_cache_hit() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "set sql_mode = 'ERROR_FOR_DIVISION_BY_ZERO'",
+        "create table t(id int primary key, v double)",
+        "prepare s from 'insert into t values (?, 1/0)'",
+        "set @id1 = 1",
+        "set @id2 = 2",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    session.run("execute s using @id1").unwrap();
+    let warn1 = row_text(session.run("show warnings"));
+    assert!(
+        warn1.iter().any(|row| row.get(1).map(String::as_str) == Some("1365")),
+        "expected division-by-zero warning on first execution, got {warn1:?}"
+    );
+    session.run("execute s using @id2").unwrap();
+    let warn2 = row_text(session.run("show warnings"));
+    assert!(
+        warn2.iter().any(|row| row.get(1).map(String::as_str) == Some("1365")),
+        "expected division-by-zero warning on cached execution, got {warn2:?}"
+    );
+    session.run("set @id3 = 3").unwrap();
+    session.run("execute s using @id3").unwrap();
+    assert_eq!(cache_flag(&mut session), "1");
+}
+
+#[test]
+fn insert_into_generated_column_reports_rewrite_errors_before_bad_generated_column() {
+    let mut session = Session::new();
+    session
+        .run("create table t(a int, g int as (a + 1))")
+        .unwrap();
+
+    // Unknown column in generated-column value must report 1054 before 3105.
+    let err_unknown = session
+        .run("insert into t(g) values (no_such_col)")
+        .expect_err("unknown column must fail");
+    let msg_unknown = format!("{err_unknown:?}");
+    assert!(
+        msg_unknown.contains("1054") || msg_unknown.contains("Unknown column"),
+        "expected error 1054 (Unknown column), got {msg_unknown}"
+    );
+
+    // Multi-column row in generated-column value must report 1241 before 3105.
+    let err_row = session
+        .run("insert into t(g) values ((1, 2))")
+        .expect_err("multi-column row must fail");
+    let msg_row = format!("{err_row:?}");
+    let disp_row = format!("{err_row}");
+    assert!(
+        msg_row.contains("OperandColumns")
+            || disp_row.contains("1241")
+            || disp_row.contains("Operand should contain 1 column"),
+        "expected error 1241 (Operand should contain 1 column), got {msg_row} ({disp_row})"
+    );
+
+    // Valid literal targeting a generated column still reports 3105.
+    let err_gen = session
+        .run("insert into t(g) values (1)")
+        .expect_err("literal into generated column must fail");
+    let msg_gen = format!("{err_gen:?}");
+    assert!(
+        msg_gen.contains("3105") || msg_gen.contains("generated column"),
+        "expected error 3105 (ERR_BAD_GENERATED_COLUMN), got {msg_gen}"
+    );
+}
+
+#[test]
+fn cached_prepared_select_fallback_rebinds_parameters_correctly() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "create table t(id int primary key, v int)",
+        "insert into t values (1, 100), (2, 200)",
+        "prepare s from 'select v from t where id = ?'",
+        "set @id1 = 1",
+        "set @id2 = 2",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    assert_eq!(row_text(session.run("execute s using @id1")), [["100"]]);
+    // Executing inside an explicit transaction after DDL exercises fallback
+    // replanning (`prepare_cached_select_execution`) on a cached plan whose
+    // AST still holds Execution 1's ParamMarker value when skip_ast_bind=true.
+    assert_eq!(row_text(session.run("execute s using @id2")), [["200"]]);
+    assert_eq!(cache_flag(&mut session), "1");
+
+    session.run("begin").unwrap();
+    assert_eq!(row_text(session.run("execute s using @id1")), [["100"]]);
+    assert_eq!(row_text(session.run("execute s using @id2")), [["200"]]);
+    session.run("commit").unwrap();
+}

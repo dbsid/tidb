@@ -181,20 +181,26 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         target: &InsertTarget,
     ) -> Result<InsertValues, PlanError> {
         let names_a_column = insert.set_syntax || insert.columns_specified;
-        let table = self
+        if self
             .source
             .try_find_table(&target.database, &target.table)?
-            .ok_or_else(|| {
-                PlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
-                        (&target.database).into(),
-                        (&target.table).into(),
-                    ]),
-                )
-            })?
-            .clone();
-        let (schema, names) = self.table_info_2_schema_and_names(target);
-        let mut values = InsertValues::default();
+            .is_none()
+        {
+            return Err(PlanError::from(
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
+                    (&target.database).into(),
+                    (&target.table).into(),
+                ]),
+            ));
+        }
+        let mut cached_table: Option<tidb_infoschema::table_source::SourceTable> = None;
+        let mut cached_schema: Option<(Schema, Vec<FieldName>, BTreeMap<MarkerKind, Vec<Column>>)> =
+            None;
+        let empty_schema = Schema::default();
+        let empty_markers = BTreeMap::new();
+        let mut values = InsertValues {
+            lists: Vec::with_capacity(insert.rows.len()),
+        };
         let mut previous_width = target.offsets.len();
         for (index, row) in insert.rows.iter().enumerate() {
             // The first list answers to the column list, every later one to
@@ -216,8 +222,91 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // `b.visitInfo` (a subquery's tables) stays on the copy, so
                 // `CheckPrivilege` never sees it.
                 let visits = self.visit_info.len();
-                let expression =
-                    self.get_insert_col_expr(target, &table, offset, value, &schema, &names);
+                let expression = if is_simple_insert_literal(value) {
+                    let saved_clause = self.cur_clause;
+                    self.cur_clause = ClauseCode::FieldList;
+                    let rewritten =
+                        self.rewrite_scalar(value, &empty_schema, &[], &empty_markers);
+                    self.cur_clause = saved_clause;
+                    rewritten.and_then(|expr| {
+                        if target.generated[offset] {
+                            let (column_name, _) = &target.columns[offset];
+                            Err(PlanError::from(
+                                tidb_plannererrors::ERR_BAD_GENERATED_COLUMN
+                                    .gen_with_stack_by_args(&[
+                                        (column_name.clone()).into(),
+                                        (target.table.clone()).into(),
+                                    ]),
+                            ))
+                        } else {
+                            Ok(Some(expr))
+                        }
+                    })
+                } else {
+                    if matches!(value, Expr::Default(Some(_))) && cached_table.is_none() {
+                        cached_table = self
+                            .source
+                            .try_find_table(&target.database, &target.table)?
+                            .cloned();
+                    }
+                    if !matches!(value, Expr::Default(_)) && cached_schema.is_none() {
+                        let (schema, names) = self.table_info_2_schema_and_names(target);
+                        let mut markers = BTreeMap::new();
+                        markers.insert(MarkerKind::Column, schema.columns.clone());
+                        cached_schema = Some((schema, names, markers));
+                    }
+                    match (cached_table.as_ref(), cached_schema.as_ref()) {
+                        (table, Some((schema, names, markers)))
+                            if !matches!(value, Expr::Default(_))
+                                && !crate::dml_optimize::expr_has_subquery(value) =>
+                        {
+                            let _ = table;
+                            let saved_clause = self.cur_clause;
+                            self.cur_clause = ClauseCode::FieldList;
+                            let rewritten = self
+                                .rewrite_scalar(value, schema, names, markers)
+                                .and_then(|expr| {
+                                    super::check_not_multi_column_row(&expr)?;
+                                    Ok(expr)
+                                });
+                            self.cur_clause = saved_clause;
+                            rewritten.and_then(|expr| {
+                                if target.generated[offset] {
+                                    let (column_name, _) = &target.columns[offset];
+                                    Err(PlanError::from(
+                                        tidb_plannererrors::ERR_BAD_GENERATED_COLUMN
+                                            .gen_with_stack_by_args(&[
+                                                (column_name.clone()).into(),
+                                                (target.table.clone()).into(),
+                                            ]),
+                                    ))
+                                } else {
+                                    Ok(Some(expr))
+                                }
+                            })
+                        }
+                        _ => {
+                            let table = match cached_table.as_ref() {
+                                Some(table) => table,
+                                None => {
+                                    let found = self
+                                        .source
+                                        .try_find_table(&target.database, &target.table)?
+                                        .expect("table checked above")
+                                        .clone();
+                                    cached_table.insert(found)
+                                }
+                            };
+                            let (schema, names, _) = cached_schema.get_or_insert_with(|| {
+                                let (schema, names) = self.table_info_2_schema_and_names(target);
+                                let mut markers = BTreeMap::new();
+                                markers.insert(MarkerKind::Column, schema.columns.clone());
+                                (schema, names, markers)
+                            });
+                            self.get_insert_col_expr(target, table, offset, value, schema, names)
+                        }
+                    }
+                };
                 self.visit_info.truncate(visits);
                 list.push(expression?);
             }
@@ -364,6 +453,99 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 }
 
+#[inline]
+fn col_name_matches_lower(lower_candidate: &str, name: &str) -> bool {
+    if lower_candidate.is_ascii() && name.is_ascii() {
+        lower_candidate.eq_ignore_ascii_case(name)
+    } else {
+        lower_candidate == go_to_lower(name)
+    }
+}
+
+/// Go `getAffectCols`: resolve the INSERT target layout directly from an
+/// already-fetched [`tidb_model::TableInfo`] without constructing a planner
+/// catalog bridge or allocating lowercased column names for ASCII identifiers.
+pub fn resolve_insert_target_for_table_info(
+    database: &str,
+    info: &tidb_model::TableInfo,
+    is_memory_table: bool,
+    sv: &impl Columns,
+    insert: &InsertStmt,
+) -> Result<InsertTarget, PlanError> {
+    let name = info.name.original();
+    let op = if insert.replace { "REPLACE" } else { "INSERT" };
+    crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(sv), info, name, op)?;
+    let raw_cols = &info.columns;
+    let mut columns: Vec<(String, FieldType)> = Vec::with_capacity(raw_cols.len());
+    let mut lower_names: Vec<String> = Vec::with_capacity(raw_cols.len());
+    let mut generated = Vec::with_capacity(raw_cols.len());
+    for column in raw_cols.iter_deref() {
+        let column = column.read();
+        if !column.hidden && column.state == tidb_model::SchemaState::PUBLIC {
+            columns.push((column.name.original().to_owned(), column.field_type.clone()));
+            lower_names.push(column.name.lowercase().to_owned());
+            generated.push(column.is_generated());
+        }
+    }
+    let set_named: Vec<&str>;
+    let named_strs: Vec<&str> = if insert.set_syntax {
+        set_named = insert
+            .set_columns
+            .iter()
+            .map(|path| path.last().map_or("", String::as_str))
+            .collect();
+        set_named
+    } else {
+        insert.columns.iter().map(String::as_str).collect()
+    };
+    let names_a_column = insert.set_syntax || insert.columns_specified;
+    let heap = !info.pk_is_handle && !info.is_common_handle;
+    let extra_handle_offset = (names_a_column
+        && heap
+        && !is_memory_table
+        && named_strs
+            .iter()
+            .any(|name| col_name_matches_lower(tidb_model::column::EXTRA_HANDLE_NAME, name)))
+    .then(|| {
+        columns.push((
+            tidb_model::column::EXTRA_HANDLE_NAME.to_owned(),
+            FieldType::new(FieldTypeCode::LongLong),
+        ));
+        lower_names.push(tidb_model::column::EXTRA_HANDLE_NAME.to_owned());
+        generated.push(false);
+        columns.len() - 1
+    });
+    let offsets = if names_a_column {
+        named_strs
+            .iter()
+            .map(|name| {
+                lower_names
+                    .iter()
+                    .position(|candidate| col_name_matches_lower(candidate, name))
+                    .ok_or_else(|| {
+                        PlanError::from(
+                            tidb_plannererrors::ERR_UNKNOWN_COLUMN
+                                .gen_with_stack_by_args(&[
+                                    tidb_hack::go_to_lower((*name).to_owned()).into(),
+                                    "field list".into(),
+                                ]),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        (0..columns.len()).collect()
+    };
+    Ok(InsertTarget {
+        database: database.to_owned(),
+        table: info.name.original().to_owned(),
+        columns,
+        generated,
+        offsets,
+        extra_handle_offset,
+    })
+}
+
 /// Go `getAffectCols`: resolve the INSERT target layout without building a plan.
 pub fn resolve_insert_target(
     source: &impl TableSource,
@@ -386,61 +568,64 @@ pub fn resolve_insert_target(
                 .fast_gen_by_args(&[database.into(), name.into()]),
         )
     })?;
-    // Go master `buildInsert`: after the view and sequence refusals.
     if let Some(info) = &table.table_info {
-        let op = if insert.replace { "REPLACE" } else { "INSERT" };
-        crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(sv), &info.read(), name, op)?;
+        return resolve_insert_target_for_table_info(
+            &table.db_name,
+            &info.read(),
+            table.is_memory_table,
+            sv,
+            insert,
+        );
     }
-    let mut columns: Vec<(String, FieldType)> = Vec::new();
-    let mut generated = Vec::new();
-    for column in table
-        .columns
-        .iter()
-        .filter(|column| {
-            let column = column.read();
-            !column.hidden && column.state == tidb_model::SchemaState::PUBLIC
-        })
-    {
-        columns.push((column.read().name.original().to_owned(), column.read().field_type.clone()));
-        generated.push(column.read().is_generated());
+    let mut columns: Vec<(String, FieldType)> = Vec::with_capacity(table.columns.len());
+    let mut lower_names: Vec<String> = Vec::with_capacity(table.columns.len());
+    let mut generated = Vec::with_capacity(table.columns.len());
+    for column in table.columns.iter() {
+        let column = column.read();
+        if !column.hidden && column.state == tidb_model::SchemaState::PUBLIC {
+            columns.push((column.name.original().to_owned(), column.field_type.clone()));
+            lower_names.push(column.name.lowercase().to_owned());
+            generated.push(column.is_generated());
+        }
     }
-    let named: Vec<String> = if insert.set_syntax {
+    let named_strs: Vec<&str> = if insert.set_syntax {
         insert
             .set_columns
             .iter()
-            .map(|path| path.last().cloned().unwrap_or_default())
+            .map(|path| path.last().map_or("", String::as_str))
             .collect()
     } else {
-        insert.columns.clone()
+        insert.columns.iter().map(String::as_str).collect()
     };
     let names_a_column = insert.set_syntax || insert.columns_specified;
     let heap = !table.pk_is_handle() && !table.is_common_handle();
     let extra_handle_offset = (names_a_column
         && heap
         && !table.is_memory_table
-        && named
+        && named_strs
             .iter()
-            .any(|name| go_to_lower(name) == tidb_model::column::EXTRA_HANDLE_NAME))
+            .any(|name| col_name_matches_lower(tidb_model::column::EXTRA_HANDLE_NAME, name)))
     .then(|| {
         columns.push((
             tidb_model::column::EXTRA_HANDLE_NAME.to_owned(),
             FieldType::new(FieldTypeCode::LongLong),
         ));
+        lower_names.push(tidb_model::column::EXTRA_HANDLE_NAME.to_owned());
         generated.push(false);
         columns.len() - 1
     });
     let offsets = if names_a_column {
-        named
+        named_strs
             .iter()
             .map(|name| {
-                columns
+                lower_names
                     .iter()
-                    .position(|(candidate, _)| go_to_lower(candidate) == go_to_lower(name))
+                    .position(|candidate| col_name_matches_lower(candidate, name))
                     .ok_or_else(|| {
                         PlanError::from(
                             tidb_plannererrors::ERR_UNKNOWN_COLUMN
                                 .gen_with_stack_by_args(&[
-                                    tidb_hack::go_to_lower(name.clone()).into(),
+                                    tidb_hack::go_to_lower((*name).to_owned()).into(),
                                     "field list".into(),
                                 ]),
                         )
@@ -458,4 +643,31 @@ pub fn resolve_insert_target(
         offsets,
         extra_handle_offset,
     })
+}
+
+/// Whether `expr` is a pure literal or parameter marker that never references
+/// table columns, subqueries, or `DEFAULT(...)`, so `build_values_list_of_insert`
+/// can lower it directly without constructing `mockTablePlan` schema/names.
+#[inline]
+fn is_simple_insert_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Int(_)
+        | Expr::Decimal(_)
+        | Expr::Float(_)
+        | Expr::Hex(_)
+        | Expr::Bit(_)
+        | Expr::String(_)
+        | Expr::RawString(_)
+        | Expr::CharsetString { .. }
+        | Expr::Null
+        | Expr::Value(_)
+        | Expr::Bool(_)
+        | Expr::ParamMarker { .. } => true,
+        Expr::Unary(op, inner)
+            if matches!(op, tidb_ast::UnaryOp::Plus | tidb_ast::UnaryOp::Minus) =>
+        {
+            is_simple_insert_literal(inner)
+        }
+        _ => false,
+    }
 }

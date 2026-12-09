@@ -49,17 +49,17 @@ fn column(unique_id: i64) -> Column {
 fn data_source(id: i32, unique_id: i64, alias: Option<&str>) -> LogicalPlan {
     let mut base = BaseLogicalPlan::with_id(id, DataSource::TYPE, 0);
     base.base.set_schema(Some(Schema::new(vec![column(unique_id)])));
-    LogicalPlan::DataSource(DataSource {
+    LogicalPlan::DataSource(Box::new(DataSource {
         base,
         table_as_name: alias.map(str::to_owned),
         ..DataSource::default()
-    })
+    }))
 }
 
 fn join(id: i32, children: Vec<LogicalPlan>) -> LogicalPlan {
     let mut base = BaseLogicalPlan::with_id(id, LogicalJoin::TYPE, 0);
     base.set_children(children);
-    LogicalPlan::Join(LogicalJoin::new(base, LogicalJoinType::Inner))
+    LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)))
 }
 
 fn sort(by_items: usize) -> LogicalPlan {

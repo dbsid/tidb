@@ -26,18 +26,18 @@ use tidb_planner_core_operator_physicalop::{
     BasePhysicalPlan, PhysicalDmlRoot, PhysicalPlan, PhysicalTableReader, PhysicalTableScan, PointGetPlan,
 };
 
-fn node(id: i32, tp: &str) -> BasePhysicalPlan {
+fn node(id: i32, tp: &'static str) -> BasePhysicalPlan {
     BasePhysicalPlan::with_id(id, tp, 0)
 }
 
 pub(super) fn table_reader(reader_id: i32, scan_id: i32) -> PhysicalPlan {
     PhysicalPlan::TableReader(PhysicalTableReader {
         base: node(reader_id, "TableReader"),
-        table_plan: Some(Box::new(PhysicalPlan::TableScan(PhysicalTableScan {
+        table_plan: Some(Box::new(PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
             base: node(scan_id, "TableFullScan"),
             store_type: StoreType::TiKv,
             ..Default::default()
-        }))),
+        })))),
         store_type: StoreType::TiKv,
         read_req_type: ReadReqType::Cop,
         ..Default::default()

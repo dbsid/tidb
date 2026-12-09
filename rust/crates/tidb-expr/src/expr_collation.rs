@@ -194,12 +194,17 @@ impl CollationInfo {
 }
 
 impl Clone for CollationInfo {
+    #[inline]
     fn clone(&self) -> Self {
         // Go clones a Column by value copy (`*col`), which copies the atomics'
-        // current contents; reproduce that by loading and re-storing.
+        // current contents; reproduce that by loading and re-storing. Load
+        // `coer_init` with Acquire before `coer` so weak memory models cannot
+        // observe `coer_init == true` paired with an uninitialized `coer`.
+        let coer_init = self.coer_init.load(Ordering::Acquire);
+        let coer = self.coer.load(Ordering::Relaxed);
         CollationInfo {
-            coer: AtomicI32::new(self.coer.load(Ordering::SeqCst)),
-            coer_init: AtomicBool::new(self.coer_init.load(Ordering::SeqCst)),
+            coer: AtomicI32::new(coer),
+            coer_init: AtomicBool::new(coer_init),
             repertoire: self.repertoire,
             charset: self.charset.clone(),
             collation: self.collation.clone(),
@@ -211,8 +216,10 @@ impl Clone for CollationInfo {
 impl PartialEq for CollationInfo {
     /// Go `collationInfo.Equals`: field-wise equality (atomics loaded).
     fn eq(&self, other: &Self) -> bool {
-        self.coer.load(Ordering::SeqCst) == other.coer.load(Ordering::SeqCst)
-            && self.coer_init.load(Ordering::SeqCst) == other.coer_init.load(Ordering::SeqCst)
+        let self_init = self.coer_init.load(Ordering::Acquire);
+        let other_init = other.coer_init.load(Ordering::Acquire);
+        self_init == other_init
+            && self.coer.load(Ordering::Relaxed) == other.coer.load(Ordering::Relaxed)
             && self.repertoire == other.repertoire
             && self.charset == other.charset
             && self.collation == other.collation

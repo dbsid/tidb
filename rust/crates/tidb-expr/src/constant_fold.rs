@@ -615,6 +615,11 @@ pub fn is_unfoldable(name: &str) -> bool {
             | "lastval"
             | "setval"
             | "any_value"
+            | "get_lock"
+            | "release_lock"
+            | "release_all_locks"
+            | "is_free_lock"
+            | "is_used_lock"
     )
 }
 
@@ -667,6 +672,8 @@ fn is_deferred_function(name: &str, arg_count: usize) -> bool {
     let clock = matches!(
         name,
         "now"
+            | "localtime"
+            | "localtimestamp"
             | "random_bytes"
             | "current_timestamp"
             | "utc_time"
@@ -967,6 +974,69 @@ mod deferred_function_tests {
         assert!(
             first.contains("00:16:40"),
             "clock 1000 must render 00:16:40, got {first}"
+        );
+    }
+
+    #[test]
+    fn localtime_and_localtimestamp_are_deferred_and_advisory_locks_are_unfoldable() {
+        for name in ["localtime", "localtimestamp"] {
+            assert!(is_deferred_function(name, 0));
+            let mut expr = crate::new_function::new_function_base(
+                &crate::NoColumns,
+                name,
+                FieldType::new(tidb_datatype::FieldTypeCode::Datetime),
+                vec![],
+            )
+            .unwrap();
+            fold_constant_in_mode(&mut expr, &Clock(1000), ConstantFoldMode::Try);
+            let later = expr
+                .eval(
+                    &Clock(5000),
+                    tidb_chunk::chunk::Chunk::new(&[], 1, 1).get_row(0),
+                )
+                .unwrap()
+                .sql_string()
+                .unwrap();
+            assert!(
+                later.contains("01:23:20"),
+                "{name} at clock 5000 must re-evaluate, got {later}"
+            );
+        }
+
+        for name in [
+            "get_lock",
+            "release_lock",
+            "release_all_locks",
+            "is_free_lock",
+            "is_used_lock",
+        ] {
+            assert!(is_unfoldable(name), "{name} must be unfoldable");
+            assert!(
+                crate::scalar_function::is_unfoldable_function(name),
+                "{name} must be unfoldable in scalar_function"
+            );
+        }
+
+        let mut lock_expr = crate::new_function::new_function_base(
+            &crate::NoColumns,
+            "get_lock",
+            FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            vec![
+                Expression::Constant(crate::constant::Constant::new(
+                    Datum::new_string_datum("k"),
+                    FieldType::new(tidb_datatype::FieldTypeCode::VarString),
+                )),
+                Expression::Constant(crate::constant::Constant::new(
+                    Datum::Int(0),
+                    FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+                )),
+            ],
+        )
+        .unwrap();
+        fold_constant_in_mode(&mut lock_expr, &NoColumns, ConstantFoldMode::Normal);
+        assert!(
+            matches!(lock_expr, Expression::ScalarFunction(_)),
+            "get_lock must not be constant-folded"
         );
     }
 }

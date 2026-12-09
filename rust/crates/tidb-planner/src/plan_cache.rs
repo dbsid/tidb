@@ -395,10 +395,18 @@ mod tests {
 /// planned from, for any cached statement (a query, an UPDATE or a DELETE). A
 /// hit recursively rebuilds every parameter-dependent range in place
 /// (`RebuildPlan4CachedPlan`); nothing is re-planned.
+#[inline]
+fn physical_arc_make_mut(plan: &mut std::sync::Arc<PhysicalPlan>) -> &mut PhysicalPlan {
+    if std::sync::Arc::get_mut(plan).is_none() {
+        *plan = std::sync::Arc::new((**plan).deep_clone());
+    }
+    std::sync::Arc::get_mut(plan).expect("uniquely owned after deep_clone")
+}
+
 #[derive(Debug)]
 pub struct CachedPlan {
-    statement: tidb_ast::Stmt,
-    physical: PhysicalPlan,
+    statement: std::sync::Arc<tidb_ast::Stmt>,
+    physical: std::sync::Arc<PhysicalPlan>,
     generation: u64,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, shared by every
     /// execution of this entry.
@@ -410,23 +418,23 @@ impl CachedPlan {
     #[must_use]
     pub fn new(statement: tidb_ast::Stmt, physical: PhysicalPlan) -> Self {
         Self {
-            statement,
-            physical,
+            statement: std::sync::Arc::new(statement),
+            physical: std::sync::Arc::new(physical),
             generation: 0,
             digest: std::sync::Arc::default(),
         }
     }
 
-    /// The cached plan itself.
+    /// The cached plan itself (copy-on-write if shared with process-plan metadata).
     pub fn physical_mut(&mut self) -> &mut PhysicalPlan {
-        &mut self.physical
+        physical_arc_make_mut(&mut self.physical)
     }
 
-    /// A copy an execution owns, sharing the entry's digest.
+    /// A copy an execution owns, sharing the entry's statement AST and digest.
     pub fn clone_for_execution(&self) -> Self {
         Self {
-            statement: self.statement.clone(),
-            physical: self.physical.deep_clone(),
+            statement: std::sync::Arc::clone(&self.statement),
+            physical: std::sync::Arc::new(self.physical.deep_clone()),
             generation: self.generation,
             digest: std::sync::Arc::clone(&self.digest),
         }
@@ -448,22 +456,66 @@ impl CachedPlan {
         values: &[tidb_datatype::Datum],
         ctx: Option<&StmtContext>,
     ) -> Result<u64, crate::plan_cache_rebuild::CachedPlanBindFailure> {
-        bind_prepared_statement_in_place(&mut self.statement, values)
-            .map_err(|_| crate::plan_cache_rebuild::CachedPlanBindFailure::unbound())?;
+        self.bind_with_env(values, ctx, None, None)
+    }
+
+    /// [`Self::bind`] with optional session environment (enabling context-free
+    /// evaluation of pure parameter casts) and known marker count (skipping
+    /// redundant AST marker walks on cached SELECT hits).
+    pub fn bind_with_env(
+        &mut self,
+        values: &[tidb_datatype::Datum],
+        ctx: Option<&StmtContext>,
+        environment: Option<&PreparedPlanCacheEnvironment>,
+        expected_param_count: Option<usize>,
+    ) -> Result<u64, crate::plan_cache_rebuild::CachedPlanBindFailure> {
+        let skip_ast_bind = expected_param_count.is_some() && match (self.statement.as_ref(), self.physical.as_ref()) {
+            (tidb_ast::Stmt::Query(_), _) => true,
+            (
+                tidb_ast::Stmt::Dml(dml),
+                tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root),
+            ) => match dml.as_ref() {
+                tidb_ast::DmlStmt::Insert(insert) => {
+                    insert.source.is_none() && root.insert_expressions.is_some()
+                }
+                tidb_ast::DmlStmt::Update(update) => {
+                    matches!(update.kind, tidb_ast::UpdateKind::Single(_))
+                        && !root.update_expressions.is_empty()
+                }
+                tidb_ast::DmlStmt::Delete(delete) => {
+                    matches!(delete.kind, tidb_ast::DeleteKind::Single(_))
+                        && root.select_plan.is_some()
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if skip_ast_bind {
+            if values.len() != expected_param_count.expect("checked above") {
+                return Err(crate::plan_cache_rebuild::CachedPlanBindFailure::unbound());
+            }
+        } else {
+            bind_prepared_statement_in_place(std::sync::Arc::make_mut(&mut self.statement), values)
+                .map_err(|_| crate::plan_cache_rebuild::CachedPlanBindFailure::unbound())?;
+        }
         // Rebuild through the current execute parameters, never the datum
         // cached when the marker-bearing expression was first planned.
         let needs_statement = std::sync::atomic::AtomicBool::new(false);
-        let statement = crate::plan_cache_rebuild::deferred_rebuild_context(ctx, values);
+        let statement = std::sync::OnceLock::new();
         let parameters = crate::plan_cache_rebuild::CachedPlanRebuildContext::new(values);
         let evaluator = |expression: &tidb_expr::expression::Expression| {
-            crate::plan_cache_rebuild::rebuild_evaluate(
+            let statement = statement.get_or_init(|| {
+                crate::plan_cache_rebuild::deferred_rebuild_context(ctx, values)
+            });
+            crate::plan_cache_rebuild::rebuild_evaluate_with_env(
                 expression,
                 statement.as_ref(),
                 &parameters,
+                environment,
                 &needs_statement,
             )
         };
-        let rebuilt = self.physical.rebuild_plan_for_cache_in_place(
+        let rebuilt = physical_arc_make_mut(&mut self.physical).rebuild_plan_for_cache_in_place(
             &crate::plan_cache_rebuild::CachedPlanRebuildContext::new(values)
                 .with_deferred_evaluator(&evaluator),
         );
@@ -485,6 +537,19 @@ impl CachedPlan {
         &mut self,
         generation: u64,
     ) -> Option<(&tidb_ast::Stmt, &mut PhysicalPlan)> {
+        if self.generation != generation {
+            return None;
+        }
+        Some((&self.statement, physical_arc_make_mut(&mut self.physical)))
+    }
+
+    /// The statement and shared `Arc<PhysicalPlan>` handle of `generation`,
+    /// allowing process-plan publication to share the `Arc` without deep-cloning
+    /// on first execution / LRU-evicted misses.
+    pub fn execution_arc_mut(
+        &mut self,
+        generation: u64,
+    ) -> Option<(&tidb_ast::Stmt, &mut std::sync::Arc<PhysicalPlan>)> {
         (self.generation == generation).then_some((&self.statement, &mut self.physical))
     }
 }
@@ -507,8 +572,8 @@ pub fn cached_query_plan(
     };
     Ok(Some((
         CachedPlan {
-            statement: tidb_ast::Stmt::Query(tidb_ast::NodeBox::new(query.clone())),
-            physical,
+            statement: std::sync::Arc::new(tidb_ast::Stmt::Query(tidb_ast::NodeBox::new(query.clone()))),
+            physical: std::sync::Arc::new(physical),
             generation: 0,
             digest: std::sync::Arc::default(),
         },
@@ -811,6 +876,11 @@ pub struct SessionPlanCache {
     has_instance: std::sync::atomic::AtomicBool,
     instance: Mutex<Option<Arc<InstancePlanCache<PhysicalPlanCacheKey, CachedPlanValue>>>>,
     instance_schema_version: Mutex<Option<u64>>,
+    configured: std::sync::atomic::AtomicBool,
+    configured_vars_gen: std::sync::atomic::AtomicU64,
+    configured_epoch: std::sync::atomic::AtomicU64,
+    configured_instance: std::sync::atomic::AtomicBool,
+    configured_guard_ratio_bits: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for SessionPlanCache {
@@ -860,6 +930,43 @@ impl SessionPlanCache {
     /// Metrics label for the selected physical cache owner.
     pub fn uses_instance(&self) -> bool {
         self.has_instance.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns whether this cache was already configured for
+    /// `(vars_gen, epoch, instance_enabled, guard_ratio_bits)`.
+    #[inline]
+    pub fn is_configured_for(
+        &self,
+        vars_gen: u64,
+        epoch: u64,
+        instance_enabled: bool,
+        guard_ratio_bits: u64,
+    ) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.configured.load(Acquire)
+            && self.configured_vars_gen.load(Acquire) == vars_gen
+            && self.configured_epoch.load(Acquire) == epoch
+            && self.configured_instance.load(Acquire) == instance_enabled
+            && self.configured_guard_ratio_bits.load(Acquire) == guard_ratio_bits
+    }
+
+    /// Marks the cache as configured for
+    /// `(vars_gen, epoch, instance_enabled, guard_ratio_bits)`.
+    #[inline]
+    pub fn mark_configured(
+        &self,
+        vars_gen: u64,
+        epoch: u64,
+        instance_enabled: bool,
+        guard_ratio_bits: u64,
+    ) {
+        use std::sync::atomic::Ordering::Release;
+        self.configured_vars_gen.store(vars_gen, Release);
+        self.configured_epoch.store(epoch, Release);
+        self.configured_instance.store(instance_enabled, Release);
+        self.configured_guard_ratio_bits
+            .store(guard_ratio_bits, Release);
+        self.configured.store(true, Release);
     }
 
     /// Apply session capacity and memory monitoring and the domain's flush
@@ -1533,11 +1640,9 @@ impl PlanCacheStmt {
                 let Ok(mut guard) = plan.lock() else {
                     return Ok(None);
                 };
-                // An INSERT's expressions are the statement's, not the entry's.
-                if let PhysicalPlan::Dml(root) = guard.physical_mut() {
-                    root.insert_expressions = None;
-                }
-                let generation = guard.bind(values, ctx);
+                // Cached INSERT plans retain their compiled `insert_expressions`
+                // and rebind parameter markers in place below.
+                let generation = guard.bind_with_env(values, ctx, Some(environment), Some(self.parameter_count));
                 drop(guard);
                 match generation {
                     Ok(generation) => Some((plan, generation)),
@@ -1573,7 +1678,7 @@ impl PlanCacheStmt {
                 // (a prefix column keeps its filter) fails on the next hit
                 // instead, which then replans.
                 let generation = if cacheable {
-                    plan.bind(values, Some(&ctx)).unwrap_or(0)
+                    plan.bind_with_env(values, Some(&ctx), Some(environment), Some(self.parameter_count)).unwrap_or(0)
                 } else {
                     0
                 };
@@ -1609,6 +1714,42 @@ impl PlanCacheStmt {
 /// # Errors
 ///
 /// The optimizer's error.
+
+fn insert_has_uncacheable_compiled_expr(insert: &tidb_ast::InsertStmt) -> bool {
+    struct UncacheableInsertExprDetector(bool);
+
+    impl tidb_ast::Visitor for UncacheableInsertExprDetector {
+        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+            if self.0 {
+                return true;
+            }
+            if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
+                if matches!(
+                    expr,
+                    tidb_ast::Expr::Default(_)
+                        | tidb_ast::Expr::Subquery(_)
+                        | tidb_ast::Expr::Exists { .. }
+                        | tidb_ast::Expr::InSubquery { .. }
+                        | tidb_ast::Expr::CompareSubquery { .. }
+                ) {
+                    self.0 = true;
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+            !self.0
+        }
+    }
+
+    let mut cloned = insert.clone();
+    let mut detector = UncacheableInsertExprDetector(false);
+    tidb_ast::Visitable::accept(&mut cloned, &mut detector);
+    detector.0
+}
+
 pub fn cached_dml_physical_plan(
     hooks: &dyn crate::optimize::PlanningHooks,
     statement: &Stmt,
@@ -1625,12 +1766,24 @@ pub fn cached_dml_physical_plan(
         // Go `generateNewPlan` -> `Optimize`'s warm-up: an INSERT has no fast
         // plan (`optimize.go:361`).
         ctx.advise_txn_warmup();
-        let (built, _, _, table_mode_check_tables) =
+        let warnings_before = ctx.warning_count();
+        let fold_warnings_before = tidb_context::fold_warnings::fold_warnings_len();
+        let (built, _, registered_subqueries, table_mode_check_tables) =
             crate::statement_plan::insert_plan(hooks, insert, catalog, current_database, ctx, true)
                 .map_err(crate::optimize::planner_error_to_driver)?;
         // Go `generateNewPlan` -> `Optimize` -> `CheckTableMode`'s view tables.
         crate::privilege_check::check_table_mode_check_tables(&table_mode_check_tables)?;
         let mut root = built;
+        if insert.source.is_some()
+            || !registered_subqueries.is_empty()
+            || ctx.warning_count() > warnings_before
+            || tidb_context::fold_warnings::fold_warnings_len() > fold_warnings_before
+            || insert_has_uncacheable_compiled_expr(insert)
+        {
+            if let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(dml_root) = &mut root {
+                dml_root.insert_expressions = None;
+            }
+        }
         hooks.prepare_plan(&mut root, ctx)?;
         if ctx.skip_plan_cache() {
             return Ok(Some((root, false)));
@@ -1894,14 +2047,17 @@ impl PlanCacheStmt {
                     let Stmt::Query(query) = bound else {
                         return Ok(None);
                     };
-                    return cached_query_plan(
+                    let planned = cached_physical_query_plan(
                         hooks,
-                        &query.into_inner(),
+                        &query,
                         catalog,
                         current_database,
                         ctx,
                         environment.plan_cacheability(parameter_count),
-                    );
+                    )?;
+                    return Ok(planned.map(|(physical, cacheable)| {
+                        (CachedPlan::new(Stmt::Query(query), physical), cacheable)
+                    }));
                 }
                 let planned = cached_dml_physical_plan(
                     hooks,
@@ -1970,15 +2126,6 @@ impl PlanCacheExecution {
         self.schema_version
     }
 
-    /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest` of the cached plan.
-    #[must_use]
-    pub fn plan_digest_cell(&self) -> Arc<std::sync::OnceLock<(String, String)>> {
-        self.cached_plan
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .digest()
-    }
-
     /// Runs a callback while the cache-owned root is pinned to the
     /// generation rebuilt for this execution. The callback is the ordinary
     /// session statement funnel; this type does not own another executor.
@@ -1989,6 +2136,27 @@ impl PlanCacheExecution {
         let mut cached = self.cached_plan.lock().ok()?;
         let (statement, physical) = cached.execution_mut(self.generation)?;
         Some(callback(statement, physical))
+    }
+
+    /// Like [`Self::with_plan`], exposing the shared `Arc<PhysicalPlan>` slot
+    /// so read-only first executions can share it into `ProcessPlanInfo`
+    /// without a redundant `PhysicalPlan::deep_clone()`.
+    pub fn with_plan_arc<R>(
+        &self,
+        callback: impl FnOnce(&Stmt, &mut Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>) -> R,
+    ) -> Option<R> {
+        let mut cached = self.cached_plan.lock().ok()?;
+        let (statement, physical) = cached.execution_arc_mut(self.generation)?;
+        Some(callback(statement, physical))
+    }
+
+    /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest` of the cached plan.
+    #[must_use]
+    pub fn plan_digest_cell(&self) -> Arc<std::sync::OnceLock<(String, String)>> {
+        self.cached_plan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .digest()
     }
 }
 
@@ -2053,4 +2221,49 @@ pub struct GenerateNewPlanError {
     pub error: DriverError,
     /// The warnings it left before failing.
     pub warnings: Vec<tidb_context::SqlWarn>,
+}
+
+#[cfg(test)]
+mod insert_expr_cache_safety_tests {
+    use super::insert_has_uncacheable_compiled_expr;
+
+    #[test]
+    fn detects_default_and_subquery_in_insert_ast() {
+        let plain = tidb_parser::parse("INSERT INTO t (a, b) VALUES (?, 1)").unwrap();
+        let tidb_ast::Stmt::Dml(dml) = plain else { panic!() };
+        let tidb_ast::DmlStmt::Insert(ins) = dml.as_ref() else { panic!() };
+        assert!(!insert_has_uncacheable_compiled_expr(ins));
+
+        let with_default = tidb_parser::parse("INSERT INTO t (a, b) VALUES (?, DEFAULT)").unwrap();
+        let tidb_ast::Stmt::Dml(dml2) = with_default else { panic!() };
+        let tidb_ast::DmlStmt::Insert(ins2) = dml2.as_ref() else { panic!() };
+        assert!(insert_has_uncacheable_compiled_expr(ins2));
+
+        let with_odku_default = tidb_parser::parse(
+            "INSERT INTO t (a, b) VALUES (?, 2) ON DUPLICATE KEY UPDATE b = DEFAULT(b) + 1",
+        )
+        .unwrap();
+        let tidb_ast::Stmt::Dml(dml3) = with_odku_default else { panic!() };
+        let tidb_ast::DmlStmt::Insert(ins3) = dml3.as_ref() else { panic!() };
+        assert!(insert_has_uncacheable_compiled_expr(ins3));
+
+        let with_subq = tidb_parser::parse("INSERT INTO t (a, b) VALUES (?, (SELECT 1))").unwrap();
+        let tidb_ast::Stmt::Dml(dml4) = with_subq else { panic!() };
+        let tidb_ast::DmlStmt::Insert(ins4) = dml4.as_ref() else { panic!() };
+        assert!(insert_has_uncacheable_compiled_expr(ins4));
+    }
+
+    #[test]
+    fn session_plan_cache_config_stamp_tracks_memory_guard_ratio() {
+        let cache = super::SessionPlanCache::default();
+        let ratio_a = 0.1_f64.to_bits();
+        let ratio_b = 0.25_f64.to_bits();
+        assert!(!cache.is_configured_for(1, 0, false, ratio_a));
+        cache.mark_configured(1, 0, false, ratio_a);
+        assert!(cache.is_configured_for(1, 0, false, ratio_a));
+        assert!(
+            !cache.is_configured_for(1, 0, false, ratio_b),
+            "changing global memory guard ratio must invalidate the config stamp"
+        );
+    }
 }

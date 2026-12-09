@@ -52,7 +52,7 @@ fn schema_of(ids: &[i64]) -> Schema {
     Schema::new(ids.iter().map(|id| column(*id)).collect())
 }
 
-fn base(allocator: &PlanIdAllocator, tp: &str, schema: Option<Schema>) -> BaseLogicalPlan {
+fn base(allocator: &PlanIdAllocator, tp: &'static str, schema: Option<Schema>) -> BaseLogicalPlan {
     let mut base = BaseLogicalPlan::new(allocator, tp, 0);
     base.base.set_schema(schema);
     base
@@ -68,7 +68,7 @@ fn stated_source(
 ) -> LogicalPlan {
     let mut source = DataSource::new(base(allocator, "DataSource", Some(schema_of(ids))), 1, "t");
     source.table_stats = Some(StatsInfo::new(row_count, ndvs.iter().copied()));
-    LogicalPlan::DataSource(source)
+    LogicalPlan::DataSource(Box::new(source))
 }
 
 /// Go `initStats` attaches `PseudoTable`'s collection to an unanalyzed
@@ -270,7 +270,7 @@ fn a_join_reproduces_gos_equal_cond_out_cnt() {
         LogicalJoinType::Inner,
     );
     join.equal_conditions = vec![eq_condition(1, 11)];
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
     let (stats, _) = derive(&mut join).expect("a keyed inner join derives");
@@ -296,7 +296,7 @@ fn an_anti_semi_converted_from_an_outer_join_keeps_the_outer_joins_estimate() {
     );
     join.preserved_side_unscaled = true;
     join.equal_conditions = vec![eq_condition(1, 11)];
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
     let (stats, _) = derive(&mut join).expect("a converted anti-semi derives");
@@ -331,7 +331,7 @@ fn a_join_uses_the_session_group_ndv_skew_ratio() {
             LogicalJoinType::Inner,
         );
         join.equal_conditions = vec![eq_condition(1, 11), eq_condition(2, 12)];
-        let mut plan = LogicalPlan::Join(join);
+        let mut plan = LogicalPlan::Join(Box::new(join));
         plan.set_children(vec![left, right]);
         derive_with_group_ndv_skew_ratio(&mut plan, ratio, &allocator)
             .expect("the keyed join derives")
@@ -414,7 +414,7 @@ fn a_cartesian_join_multiplies_the_children() {
         base(&allocator, "Join", Some(schema_of(&[1, 11]))),
         LogicalJoinType::Inner,
     );
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
     let (stats, _) = derive(&mut join).expect("a cartesian join derives");
@@ -436,7 +436,7 @@ fn a_lateral_apply_estimates_explicit_keys_like_a_full_join() {
     );
     apply.is_lateral = true;
     apply.join.equal_conditions = vec![eq_condition(1, 11)];
-    let mut plan = LogicalPlan::Apply(apply);
+    let mut plan = LogicalPlan::Apply(Box::new(apply));
     plan.set_children(vec![left, right]);
 
     let (stats, _) = derive(&mut plan).expect("a keyed lateral apply derives");
@@ -456,7 +456,7 @@ fn a_semi_join_takes_the_left_count_under_the_selection_factor() {
         LogicalJoinType::Semi,
     );
     join.equal_conditions = vec![eq_condition(1, 11)];
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
     let (stats, _) = derive(&mut join).expect("a semi join derives");
@@ -522,11 +522,11 @@ fn a_source_without_table_stats_refuses_rather_than_guessing() {
     // DeriveStats runs; a bare source here means the builder skipped that,
     // and inventing 10000 rows for it would hide the gap.
     let allocator = PlanIdAllocator::new();
-    let mut source = LogicalPlan::DataSource(DataSource::new(
+    let mut source = LogicalPlan::DataSource(Box::new(DataSource::new(
         base(&allocator, "DataSource", Some(schema_of(&[1]))),
         1,
         "t",
-    ));
+    )));
 
     let error = derive(&mut source).expect_err("a stat-less source refuses");
     assert!(format!("{error:?}").contains("table_stats"));
@@ -894,7 +894,7 @@ fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
         .unwrap()
     };
     source.pushed_down_conds = vec![bound("gt", compose_ts(20)), bound("le", compose_ts(50))];
-    let mut plan = LogicalPlan::DataSource(source);
+    let mut plan = LogicalPlan::DataSource(Box::new(source));
     let estimation = EstimationContext(tidb_exprctx::MLogCommitTSEstimation {
         mlog_table_id: 100,
         retained_lower_tso: compose_ts(10),

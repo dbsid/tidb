@@ -386,7 +386,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let show_columns = schema.columns.clone();
         p.base.base.set_schema(Some(schema));
         p.base.base.set_output_names(names);
-        let mut np = LogicalPlan::Show(p);
+        let mut np = LogicalPlan::Show(Box::new(p));
         let mut stacked = false;
         // Go: "If we have ShowPredicateExtractor, we do not buildSelection
         // with Pattern"; the pattern tests the first output column.

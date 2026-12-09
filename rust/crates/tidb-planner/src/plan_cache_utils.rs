@@ -123,22 +123,35 @@ impl std::hash::Hash for StatsHandleRef {
 
 /// Session facts in Go's prepared-plan cache key that can change physical
 /// planning without changing the statement, schema, or parameter types.
+static NEXT_ENV_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Debug)]
-struct CachedEnvHash(std::sync::atomic::AtomicU64);
+struct CachedEnvHash {
+    hash: std::sync::atomic::AtomicU64,
+    instance_id: std::sync::atomic::AtomicU64,
+}
 
 impl CachedEnvHash {
     const fn empty() -> Self {
-        Self(std::sync::atomic::AtomicU64::new(0))
+        Self {
+            hash: std::sync::atomic::AtomicU64::new(0),
+            instance_id: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     #[inline]
     fn load(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.hash.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline]
     fn store(&self, val: u64) {
-        self.0.store(val, std::sync::atomic::Ordering::Relaxed);
+        self.hash.store(val, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn instance_id(&self) -> u64 {
+        self.instance_id.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -150,7 +163,23 @@ impl Default for CachedEnvHash {
 
 impl Clone for CachedEnvHash {
     fn clone(&self) -> Self {
-        Self(std::sync::atomic::AtomicU64::new(self.load()))
+        let mut id = self.instance_id();
+        if id == 0 {
+            let fresh = NEXT_ENV_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            id = match self.instance_id.compare_exchange(
+                0,
+                fresh,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => fresh,
+                Err(existing) => existing,
+            };
+        }
+        Self {
+            hash: std::sync::atomic::AtomicU64::new(self.load()),
+            instance_id: std::sync::atomic::AtomicU64::new(id),
+        }
     }
 }
 
@@ -314,6 +343,10 @@ impl PartialEq for PreparedPlanCacheEnvironment {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         if std::ptr::eq(self, other) {
+            return true;
+        }
+        let id_a = self.cached_hash.instance_id();
+        if id_a != 0 && id_a == other.cached_hash.instance_id() {
             return true;
         }
         let ha = self.cached_hash.load();
@@ -495,6 +528,32 @@ impl PreparedPlanCacheEnvironment {
         self.repeatable_read
     }
 
+    /// Session SQL mode captured in the plan-cache environment.
+    #[must_use]
+    pub const fn sql_mode(&self) -> tidb_mysql::SqlMode {
+        self.sql_mode
+    }
+
+    /// Session connection charset captured in the plan-cache environment.
+    #[must_use]
+    pub fn connection_charset(&self) -> &str {
+        if self.connection_charset.is_empty() {
+            "utf8mb4"
+        } else {
+            self.connection_charset.as_str()
+        }
+    }
+
+    /// Session connection collation captured in the plan-cache environment.
+    #[must_use]
+    pub fn connection_collation(&self) -> &str {
+        if self.connection_collation.is_empty() {
+            "utf8mb4_bin"
+        } else {
+            self.connection_collation.as_str()
+        }
+    }
+
     /// Go `NewPlanCacheKey`: promoted FOR SHARE plans cannot reuse no-op locks.
     #[must_use]
     pub const fn with_shared_lock_promotion(mut self, enabled: bool) -> Self {
@@ -569,6 +628,7 @@ impl PreparedPlanCacheEnvironment {
     #[must_use]
     pub const fn with_opt_objective_determinate(mut self, determinate: bool) -> Self {
         self.stats_hash_objective = StatsHashObjective { determinate };
+        self.cached_hash = CachedEnvHash::empty();
         self
     }
 
@@ -1214,15 +1274,20 @@ pub fn generate_plan_cache_stmt_with_ast(
     }
 }
 
-/// The memo of a session's last [`PreparedPlanCacheEnvironment`], keyed by
-/// what invalidates it.
-pub struct PreparedPlanCacheEnvironmentCache {
+#[derive(Clone)]
+struct PreparedPlanCacheEnvironmentSlot {
     vars_generation: u64,
     blacklist_generation: u64,
-    in_transaction: bool,
     pessimistic_transaction: bool,
     autocommit: bool,
     environment: Option<std::sync::Arc<PreparedPlanCacheEnvironment>>,
+}
+
+/// The memo of a session's last [`PreparedPlanCacheEnvironment`]s (autocommit
+/// slot 0 and in-transaction slot 1), keyed by what invalidates each.
+#[derive(Default)]
+pub struct PreparedPlanCacheEnvironmentCache {
+    slots: [Option<PreparedPlanCacheEnvironmentSlot>; 2],
 }
 
 /// What Go `NewPlanCacheKey` and `GetPlanFromPlanCache` read off `sctx`.
@@ -1298,14 +1363,16 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
     let in_transaction = session.txn_active();
     let autocommit = session.is_autocommit_txn();
     let pessimistic_transaction = session.txn_is_pessimistic();
+    let slot_idx = usize::from(in_transaction);
     if let Some(cached) = session.plan_cache_environment_memo().borrow().as_ref() {
-        if cached.vars_generation == vars_generation
-            && cached.blacklist_generation == blacklist_generation
-            && cached.in_transaction == in_transaction
-            && cached.autocommit == autocommit
-            && cached.pessimistic_transaction == pessimistic_transaction
-        {
-            return cached.environment.clone();
+        if let Some(slot) = cached.slots[slot_idx].as_ref() {
+            if slot.vars_generation == vars_generation
+                && slot.blacklist_generation == blacklist_generation
+                && slot.autocommit == autocommit
+                && slot.pessimistic_transaction == pessimistic_transaction
+            {
+                return slot.environment.clone();
+            }
         }
     }
     let sql_select_limit = session.get_session_vars().get_system("sql_select_limit");
@@ -1384,52 +1451,80 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
                     .get_bool_with_default(tidb_fixcontrol::FIX_45798, true),
             )
             .with_cache_switches(
-                session.get_session_vars().system_bool(
-                    tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
-                    tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
-                ),
-                session.get_session_vars().system_bool(
-                    tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
-                    tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
-                ),
+                {
+                    static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+                        tidb_variable::sysvar::StaticSysVarIndex::new(
+                            tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
+                        );
+                    session.get_session_vars().system_bool_at(IDX.get(), tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT)
+                },
+                {
+                    static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+                        tidb_variable::sysvar::StaticSysVarIndex::new(
+                            tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
+                        );
+                    session.get_session_vars().system_bool_at(IDX.get(), tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY)
+                },
             )
-            .with_opt_objective_determinate(
-                session
-                    .get_session_vars()
-                    .get_system(tidb_vardef::tidb_vars::TIDB_OPT_OBJECTIVE)
-                    .is_ok_and(|value| {
+            .with_opt_objective_determinate({
+                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+                    tidb_variable::sysvar::StaticSysVarIndex::new(
+                        tidb_vardef::tidb_vars::TIDB_OPT_OBJECTIVE,
+                    );
+                session.get_session_vars().system_value_at(IDX.get()).ok()
+                    .is_some_and(|value| {
                         value
                             .eq_ignore_ascii_case(tidb_vardef::tidb_vars::OPT_OBJECTIVE_DETERMINATE)
-                    }),
-            ),
+                    })
+            }),
         )
     });
-    *session.plan_cache_environment_memo().borrow_mut() = Some(PreparedPlanCacheEnvironmentCache {
-        vars_generation,
-        blacklist_generation,
-        in_transaction,
-        pessimistic_transaction,
-        autocommit,
-        environment: environment.clone(),
-    });
+    {
+        let mut memo = session.plan_cache_environment_memo().borrow_mut();
+        let cache = memo.get_or_insert_with(PreparedPlanCacheEnvironmentCache::default);
+        cache.slots[slot_idx] = Some(PreparedPlanCacheEnvironmentSlot {
+            vars_generation,
+            blacklist_generation,
+            pessimistic_transaction,
+            autocommit,
+            environment: environment.clone(),
+        });
+    }
     environment
+}
+
+/// Shared-`Arc` counterpart of [`prepared_plan_cache_environment_for_binding`]
+/// avoiding cloning `PreparedPlanCacheEnvironment` when no binding SQL is active.
+pub fn prepared_plan_cache_environment_for_binding_arc<S: PlanCacheSessionContext + ?Sized>(
+    session: &S,
+    binding_sql: Option<&str>,
+) -> Option<std::sync::Arc<PreparedPlanCacheEnvironment>> {
+    let environment = prepared_plan_cache_environment(session)?;
+    let Some(sql) = binding_sql.filter(|s| !s.is_empty()) else {
+        return Some(environment);
+    };
+    Some(std::sync::Arc::new(
+        environment.as_ref().clone().with_binding_sql(
+            Some(sql),
+            {
+                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+                    tidb_variable::sysvar::StaticSysVarIndex::new(
+                        tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_SKIP_STATS_ON_BINDING,
+                    );
+                session.get_session_vars().system_value_at(IDX.get()).ok()
+                    .as_deref()
+                    != Some("OFF")
+            },
+        ),
+    ))
 }
 
 pub fn prepared_plan_cache_environment_for_binding<S: PlanCacheSessionContext + ?Sized>(
     session: &S,
     binding_sql: Option<&str>,
 ) -> Option<PreparedPlanCacheEnvironment> {
-    let environment = prepared_plan_cache_environment(session)?;
-    Some(
-        environment.as_ref().clone().with_binding_sql(
-            binding_sql,
-            session
-                .get_session_vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_SKIP_STATS_ON_BINDING)
-                .as_deref()
-                != Ok("OFF"),
-        ),
-    )
+    prepared_plan_cache_environment_for_binding_arc(session, binding_sql)
+        .map(|env| env.as_ref().clone())
 }
 
 #[cfg(test)]
@@ -1450,5 +1545,23 @@ mod cached_env_hash_tests {
             .with_enable_alternative_logical_plans(base.enable_alternative_logical_plans);
         assert_eq!(base, restored);
         assert_eq!(h_default, restored.env_hash());
+    }
+
+    #[test]
+    fn with_cache_switches_invalidates_and_opt_objective_preserves_key() {
+        let base = PreparedPlanCacheEnvironment::default();
+        let h_default = base.env_hash();
+        // `tidb_opt_objective` only feeds stats version hashing, never the env key.
+        let det = base
+            .clone()
+            .with_opt_objective_determinate(!base.stats_hash_objective.determinate);
+        assert_eq!(base, det);
+        assert_eq!(h_default, det.env_hash());
+        // Cache switches must invalidate the cached hash and compare unequal.
+        let switched = base
+            .clone()
+            .with_cache_switches(!base.enable_param_limit, base.enable_subquery);
+        assert_ne!(base, switched);
+        assert_ne!(h_default, switched.env_hash());
     }
 }

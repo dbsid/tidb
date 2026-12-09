@@ -21,14 +21,14 @@ use tidb_planner_core_operator_physicalop::{
     PhysicalTableReader, PhysicalTableScan,
 };
 
-fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
+fn node(id: i32, tp: &'static str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
     let mut base = BasePhysicalPlan::with_id(id, tp, 0);
     base.set_children(children);
     base
 }
 
 fn table_scan(id: i32) -> PhysicalPlan {
-    PhysicalPlan::TableScan(PhysicalTableScan { base: node(id, "TableFullScan", Vec::new()), ..Default::default() })
+    PhysicalPlan::TableScan(Box::new(PhysicalTableScan { base: node(id, "TableFullScan", Vec::new()), ..Default::default() }))
 }
 
 fn plan() -> PhysicalPlan {
@@ -52,10 +52,10 @@ fn plan() -> PhysicalPlan {
     });
     let lookup = PhysicalPlan::IndexLookUpReader(PhysicalIndexLookUpReader {
         base: node(5, "IndexLookUp", Vec::new()),
-        index_plan: Some(Box::new(PhysicalPlan::IndexScan(PhysicalIndexScan {
+        index_plan: Some(Box::new(PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
             base: node(6, "IndexRangeScan", Vec::new()),
             ..Default::default()
-        }))),
+        })))),
         table_plan: Some(Box::new(table_scan(7))),
         ..Default::default()
     });

@@ -373,20 +373,21 @@ impl InterestingColumnPruner {
         let Some(schema) = source.base.base.schema() else {
             return Vec::new();
         };
-        let mut seen = HashSet::new();
-        let mut interesting = Vec::new();
+        let mut interesting: Vec<Column> = Vec::new();
         for condition in source.pushed_down_conds.iter().chain(&source.all_conds) {
             let columns = extract_columns(condition);
             if columns.iter().all(|column| schema.contains(column)) {
                 for column in columns {
-                    if seen.insert(column.unique_id) {
+                    if !interesting.iter().any(|c| c.unique_id == column.unique_id) {
                         interesting.push(column);
                     }
                 }
             }
         }
         for column in down.join_columns.iter().chain(&down.ordering_columns) {
-            if schema.contains(column) && seen.insert(column.unique_id) {
+            if schema.contains(column)
+                && !interesting.iter().any(|c| c.unique_id == column.unique_id)
+            {
                 interesting.push(column.clone());
             }
         }
@@ -406,15 +407,10 @@ impl InterestingColumnPruner {
     }
 }
 
-impl OwnedRewrite for InterestingColumnPruner {
-    type Down = InterestingColumnsDown;
-    type Up = ();
-
-    fn descend(
-        &mut self,
-        node: &mut LogicalPlan,
-        mut down: Self::Down,
-    ) -> Descend<Self::Down, Self::Up> {
+impl InterestingColumnPruner {
+    /// Walks `&mut LogicalPlan` in place without moving `LogicalPlan` values
+    /// or allocating per-node `Descend::Children` vectors.
+    fn walk(&mut self, node: &mut LogicalPlan, mut down: InterestingColumnsDown) {
         let child_groups = node.extract_col_groups(&down.asked_col_groups);
         if self.threshold >= 0 {
             Self::add_node_columns(node, &mut down);
@@ -425,7 +421,7 @@ impl OwnedRewrite for InterestingColumnPruner {
                 if self.threshold >= 0 {
                     self.prune_source(source, &down);
                 }
-                Descend::Stop(())
+                return;
             }
             LogicalPlan::IndexScan(scan) => {
                 if let Some(source) = scan.source.as_deref_mut() {
@@ -433,7 +429,12 @@ impl OwnedRewrite for InterestingColumnPruner {
                     // Go does not populate InterestingColumns for scan-source
                     // wrappers in `CollectColumnStatsUsage`.
                     if self.threshold >= 0 {
-                        if let Some(kept) = prune_data_source_with_options(source, self.threshold, self.prefix_single_scan, self.prefer_index_merge_by_fix_control) {
+                        if let Some(kept) = prune_data_source_with_options(
+                            source,
+                            self.threshold,
+                            self.prefix_single_scan,
+                            self.prefer_index_merge_by_fix_control,
+                        ) {
                             self.kept_index_ids
                                 .entry(source.physical_table_id)
                                 .or_default()
@@ -441,14 +442,17 @@ impl OwnedRewrite for InterestingColumnPruner {
                         }
                     }
                 }
-                down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
             }
             LogicalPlan::TableScan(scan) => {
                 if let Some(source) = scan.source.as_deref_mut() {
                     Self::record_asked_groups(source, &down.asked_col_groups, self.scale_ndv_skew_ratio);
                     if self.threshold >= 0 {
-                        if let Some(kept) = prune_data_source_with_options(source, self.threshold, self.prefix_single_scan, self.prefer_index_merge_by_fix_control) {
+                        if let Some(kept) = prune_data_source_with_options(
+                            source,
+                            self.threshold,
+                            self.prefix_single_scan,
+                            self.prefer_index_merge_by_fix_control,
+                        ) {
                             self.kept_index_ids
                                 .entry(source.physical_table_id)
                                 .or_default()
@@ -456,34 +460,32 @@ impl OwnedRewrite for InterestingColumnPruner {
                         }
                     }
                 }
-                down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
             }
             LogicalPlan::CTE(cte) => {
                 if let Some(class) = &cte.cte {
                     let mut class = class.write().unwrap();
-                    if let Some(seed) = class.seed_part_logical_plan.take() {
-                        let (seed, ()) = fold_owned(self, *seed, InterestingColumnsDown::default());
-                        class.seed_part_logical_plan = Some(Box::new(seed));
+                    if let Some(seed) = class.seed_part_logical_plan.as_deref_mut() {
+                        self.walk(seed, InterestingColumnsDown::default());
                     }
-                    if let Some(recursive) = class.recursive_part_logical_plan.take() {
-                        let (recursive, ()) =
-                            fold_owned(self, *recursive, InterestingColumnsDown::default());
-                        class.recursive_part_logical_plan = Some(Box::new(recursive));
+                    if let Some(recursive) = class.recursive_part_logical_plan.as_deref_mut() {
+                        self.walk(recursive, InterestingColumnsDown::default());
                     }
                 }
-                down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
             }
-            _ => {
-                down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
+            _ => {}
+        }
+        down.asked_col_groups = child_groups;
+        let children = node.base_mut().children_mut();
+        match children.len() {
+            0 => {}
+            1 => self.walk(&mut children[0], down),
+            n => {
+                for child in &mut children[..n - 1] {
+                    self.walk(child, down.clone());
+                }
+                self.walk(&mut children[n - 1], down);
             }
         }
-    }
-
-    fn ascend(&mut self, node: LogicalPlan, _children: Vec<Self::Up>) -> (LogicalPlan, Self::Up) {
-        (node, ())
     }
 }
 
@@ -798,7 +800,7 @@ pub fn collect_column_stats_usage(
 }
 
 fn collect_column_stats_usage_with_options(
-    plan: LogicalPlan,
+    mut plan: LogicalPlan,
     opt_index_prune_threshold: i32,
     prefix_single_scan: bool,
     prefer_index_merge_by_fix_control: bool,
@@ -811,7 +813,7 @@ fn collect_column_stats_usage_with_options(
         scale_ndv_skew_ratio,
         kept_index_ids: HashMap::new(),
     };
-    let (plan, ()) = fold_owned(&mut preparation, plan, InterestingColumnsDown::default());
+    preparation.walk(&mut plan, InterestingColumnsDown::default());
     let mut usage = collect_column_stats_usage_readonly(&plan);
     usage.kept_index_ids = preparation.kept_index_ids;
     (plan, usage)
@@ -844,7 +846,7 @@ mod tests {
         column
     }
 
-    fn base(id: i32, name: &str, schema: &[i64]) -> BaseLogicalPlan {
+    fn base(id: i32, name: &'static str, schema: &[i64]) -> BaseLogicalPlan {
         let mut base = BaseLogicalPlan::with_id(id, name, 0);
         base.base.set_schema(Some(Schema::new(
             schema.iter().copied().map(column).collect(),
@@ -913,7 +915,7 @@ mod tests {
             }
             source.base.base.set_schema(Some(schema));
         }
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn item(table_id: i64, id: i64) -> TableItemID {
@@ -956,11 +958,11 @@ mod tests {
     fn join_conditions_request_metadata_from_both_tables() {
         let left = source(1, 7, &[(11, 1)]);
         let right = source(2, 8, &[(21, 2)]);
-        let mut join = LogicalPlan::Join(LogicalJoin {
+        let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2]),
             equal_conditions: vec![eq(1, 2)],
             ..LogicalJoin::default()
-        });
+        }));
         join.set_children(vec![left, right]);
 
         let (_, usage) = collect_column_stats_usage(join, -1);
@@ -973,11 +975,11 @@ mod tests {
     fn join_column_groups_reach_each_data_source_when_index_pruning_is_disabled() {
         let left = source(1, 7, &[(11, 1), (12, 2)]);
         let right = source(2, 8, &[(21, 3), (22, 4)]);
-        let mut join = LogicalPlan::Join(LogicalJoin {
+        let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2, 3, 4]),
             equal_conditions: vec![eq(1, 3), eq(2, 4)],
             ..LogicalJoin::default()
-        });
+        }));
         join.set_children(vec![left, right]);
 
         let allocator = PlanIdAllocator::new();
@@ -1033,11 +1035,11 @@ mod tests {
         };
         system_source.db_name = "mysql".to_owned();
         let ordinary = source(2, 8, &[(21, 3), (22, 4)]);
-        let mut join = LogicalPlan::Join(LogicalJoin {
+        let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2, 3, 4]),
             equal_conditions: vec![eq(1, 3), eq(2, 4)],
             ..LogicalJoin::default()
-        });
+        }));
         join.set_children(vec![system, ordinary]);
 
         let (plan, _) = collect_column_stats_usage(join, -1);

@@ -150,7 +150,7 @@ fn clone_subplan(ctx: &RuleContext<'_>, plan: &LogicalPlan) -> Option<LogicalPla
             let mut cloned = source.clone();
             let mut base = BaseLogicalPlan::new(
                 ctx.allocator,
-                source.base.base.tp(),
+                source.base.base.tp_cow(),
                 source.base.base.query_block_offset(),
             );
             base.base.set_schema(source.base.base.schema().cloned());
@@ -286,7 +286,7 @@ fn compose_by_inner_join(
         let schema = merge_schema(plan.schema(), right.schema());
         let mut base = BaseLogicalPlan::new(ctx.allocator, LogicalJoin::TYPE, query_block_offset);
         base.base.set_schema(schema);
-        let mut join = LogicalPlan::Join(LogicalJoin::new(base, LogicalJoinType::Inner));
+        let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
         join.set_children(vec![plan, right]);
         plan = join;
     }
@@ -483,7 +483,7 @@ mod tests {
             ).unwrap();
         assert!(check_column_can_use_index(
             &test_context(&allocator),
-            &LogicalPlan::DataSource(source.clone()),
+            &LogicalPlan::DataSource(Box::new(source.clone())),
             &handle,
             vec![condition.clone()]
         ));
@@ -502,7 +502,7 @@ mod tests {
         assert!(
             !check_column_can_use_index(
                 &quota_context,
-                &LogicalPlan::DataSource(source.clone()),
+                &LogicalPlan::DataSource(Box::new(source.clone())),
                 &handle,
                 vec![condition.clone()],
             ),
@@ -515,7 +515,7 @@ mod tests {
         assert!(
             !check_column_can_use_index(
                 &test_context(&allocator),
-                &LogicalPlan::DataSource(source.clone()),
+                &LogicalPlan::DataSource(Box::new(source.clone())),
                 &handle,
                 vec![condition.clone()]
             ),
@@ -524,7 +524,7 @@ mod tests {
         source.all_possible_access_paths = vec![index, table];
         assert!(check_column_can_use_index(
             &test_context(&allocator),
-            &LogicalPlan::DataSource(source),
+            &LogicalPlan::DataSource(Box::new(source)),
             &handle,
             vec![condition]
         ));
@@ -549,10 +549,10 @@ mod tests {
         source_base
             .base
             .set_schema(Some(Schema::new(vec![argument.clone()])));
-        let source = LogicalPlan::DataSource(DataSource {
+        let source = LogicalPlan::DataSource(Box::new(DataSource {
             base: source_base,
             ..DataSource::default()
-        });
+        }));
         let plan = aggregation(&allocator, vec![max(argument)], Some(source));
 
         let (plan, changed) = MaxMinEliminator

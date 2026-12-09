@@ -41,14 +41,21 @@ impl FieldType {
         append_go_json_string(&mut json, self.charset_name().as_bytes());
         json.push_str(r#","Collate":"#);
         append_go_json_string(&mut json, self.collation_name().as_bytes());
-        json.push_str(r#","Elems":"#);
-        append_json_slice(&mut json, &self.elems, |out, elem| {
-            append_go_json_string(out, elem.as_bytes());
-        });
-        json.push_str(r#","ElemsIsBinaryLit":"#);
-        append_json_slice(&mut json, &self.elems_is_binary_literal, |out, flag| {
-            out.push_str(if *flag { "true" } else { "false" });
-        });
+        match self.enum_set.as_ref() {
+            None => {
+                json.push_str(r#","Elems":null,"ElemsIsBinaryLit":null"#);
+            }
+            Some(es) => {
+                json.push_str(r#","Elems":"#);
+                append_json_slice(&mut json, &es.elems, |out, elem| {
+                    append_go_json_string(out, elem.as_bytes());
+                });
+                json.push_str(r#","ElemsIsBinaryLit":"#);
+                append_json_slice(&mut json, &es.elems_is_binary_literal, |out, flag| {
+                    out.push_str(if *flag { "true" } else { "false" });
+                });
+            }
+        }
         json.push_str(if self.array {
             r#","Array":true}"#
         } else {
@@ -253,8 +260,8 @@ impl From<&FieldType> for JsonFieldType {
             Decimal: field.decimal,
             Charset: GoString::from(field.charset_name()),
             Collate: GoString::from(field.collation_name()),
-            Elems: field.elems.clone(),
-            ElemsIsBinaryLit: field.elems_is_binary_literal.clone(),
+            Elems: field.elems(),
+            ElemsIsBinaryLit: field.elems_is_binary_literal_slice(),
             Array: field.array,
         }
     }
@@ -269,8 +276,7 @@ impl From<JsonFieldType> for FieldType {
         // These two values came from deserialized JSON strings.
         result.set_charset_name(field.Charset.as_utf8().expect("JSON charset must be UTF-8"));
         result.set_collation_name(field.Collate.as_utf8().expect("JSON collation must be UTF-8"));
-        result.elems = field.Elems;
-        result.elems_is_binary_literal = field.ElemsIsBinaryLit;
+        result.set_enum_set_slices(field.Elems, field.ElemsIsBinaryLit);
         result.array = field.Array;
         result
     }
@@ -308,8 +314,8 @@ mod tests {
             "El\u0065msIsBinaryLit":[false,true],
             "ElemsExtra":42
         }"#).unwrap();
-        assert_eq!(field.elems.snapshot(), ["old", "new"]);
-        assert_eq!(field.elems_is_binary_literal.snapshot(), [false, true]);
+        assert_eq!(field.elems().snapshot(), ["old", "new"]);
+        assert_eq!(field.elems_is_binary_literal_slice().snapshot(), [false, true]);
     }
 
     #[test]
@@ -321,8 +327,8 @@ mod tests {
                 .join(",");
             let decoded =
                 FieldType::from_json(format!(r#"{{"Elems":[{elements}]}}"#).as_bytes()).unwrap();
-            assert_eq!(decoded.elems.len(), length);
-            assert_eq!(decoded.elems.capacity(), capacity);
+            assert_eq!(decoded.elems().len(), length);
+            assert_eq!(decoded.elems().capacity(), capacity);
         }
 
         for (length, capacity) in [(1, 8), (8, 8), (9, 16)] {
@@ -332,8 +338,8 @@ mod tests {
             let decoded =
                 FieldType::from_json(format!(r#"{{"ElemsIsBinaryLit":[{flags}]}}"#).as_bytes())
                     .unwrap();
-            assert_eq!(decoded.elems_is_binary_literal.len(), length);
-            assert_eq!(decoded.elems_is_binary_literal.capacity(), capacity);
+            assert_eq!(decoded.elems_is_binary_literal_slice().len(), length);
+            assert_eq!(decoded.elems_is_binary_literal_slice().capacity(), capacity);
         }
 
         let duplicate = FieldType::from_json(
@@ -341,28 +347,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            duplicate.elems.snapshot(),
+            duplicate.elems().snapshot(),
             vec![GoString::from("old"), GoString::from("new")]
         );
-        assert_eq!(duplicate.elems.capacity(), 4);
-        assert_eq!(duplicate.elems_is_binary_literal.snapshot(), [true]);
-        assert_eq!(duplicate.elems_is_binary_literal.capacity(), 8);
+        assert_eq!(duplicate.elems().capacity(), 4);
+        assert_eq!(duplicate.elems_is_binary_literal_slice().snapshot(), [true]);
+        assert_eq!(duplicate.elems_is_binary_literal_slice().capacity(), 8);
 
         let truncated = FieldType::from_json(
             br#"{"Elems":["kept","dropped"],"Elems":[null],"ElemsIsBinaryLit":[true,false],"ElemsIsBinaryLit":[null]}"#,
         )
         .unwrap();
-        assert_eq!(truncated.elems.snapshot(), ["kept"]);
-        assert_eq!(truncated.elems.len(), 1);
-        assert_eq!(truncated.elems.capacity(), 2);
-        assert_eq!(truncated.elems_is_binary_literal.snapshot(), [true]);
-        assert_eq!(truncated.elems_is_binary_literal.len(), 1);
-        assert_eq!(truncated.elems_is_binary_literal.capacity(), 8);
+        assert_eq!(truncated.elems().snapshot(), ["kept"]);
+        assert_eq!(truncated.elems().len(), 1);
+        assert_eq!(truncated.elems().capacity(), 2);
+        assert_eq!(truncated.elems_is_binary_literal_slice().snapshot(), [true]);
+        assert_eq!(truncated.elems_is_binary_literal_slice().len(), 1);
+        assert_eq!(truncated.elems_is_binary_literal_slice().capacity(), 8);
 
         let fresh_nulls =
             FieldType::from_json(br#"{"Elems":[null],"ElemsIsBinaryLit":[null]}"#).unwrap();
-        assert_eq!(fresh_nulls.elems.snapshot(), vec![GoString::default()]);
-        assert_eq!(fresh_nulls.elems_is_binary_literal.snapshot(), [false]);
+        assert_eq!(fresh_nulls.elems().snapshot(), vec![GoString::default()]);
+        assert_eq!(fresh_nulls.elems_is_binary_literal_slice().snapshot(), [false]);
 
         let nil = FieldType::parser(FieldTypeCode::Enum);
         let empty = FieldType::parser(FieldTypeCode::Enum).with_elems(Vec::<String>::new());
@@ -386,15 +392,15 @@ mod tests {
             vec![GoString::from("a"), GoString::from("b")],
             4,
         ));
-        source.elems_is_binary_literal =
+        source.enum_set.get_or_insert_with(Default::default).elems_is_binary_literal =
             GoSharedSlice::from_vec_with_capacity(vec![true, false], 8);
         assert_eq!(FieldType::memory_usage_pointer(Some(&source)), 194);
         let source_elements = source.elems();
         let mut cloned = source.clone();
         assert!(source_elements.backing_ptr_eq(&cloned.elems()));
         assert!(source
-            .elems_is_binary_literal
-            .backing_ptr_eq(&cloned.elems_is_binary_literal));
+            .elems_is_binary_literal_slice()
+            .backing_ptr_eq(&cloned.elems_is_binary_literal_slice()));
         cloned.set_elem_with_binary_literal(1, "shared", true);
         assert_eq!(source.elem(1), "shared");
         assert!(source.elem_is_binary_literal(1));
@@ -404,46 +410,46 @@ mod tests {
         assert!(source.elems().backing_ptr_eq(&clone_pointer.elems()));
 
         let mut deep = source.deep_copy_like_go();
-        assert_eq!(deep.elems.capacity(), deep.elems.len());
+        assert_eq!(deep.elems().capacity(), deep.elems().len());
         assert_eq!(
-            deep.elems_is_binary_literal.capacity(),
-            deep.elems_is_binary_literal.len()
+            deep.elems_is_binary_literal_slice().capacity(),
+            deep.elems_is_binary_literal_slice().len()
         );
         assert!(!source.elems().backing_ptr_eq(&deep.elems()));
         assert!(!source
-            .elems_is_binary_literal
-            .backing_ptr_eq(&deep.elems_is_binary_literal));
+            .elems_is_binary_literal_slice()
+            .backing_ptr_eq(&deep.elems_is_binary_literal_slice()));
         deep.set_elem(0, "independent");
         assert_eq!(source.elem(0), "a");
 
         let mut cleaned = source.clone();
         cleaned.clean_elem_binary_literals();
-        assert!(!cleaned.elems_is_binary_literal.is_allocated());
+        assert!(!cleaned.elems_is_binary_literal_slice().is_allocated());
         assert!(source.elem_is_binary_literal(0));
 
         let allocated_empty =
             FieldType::from_json(br#"{"Elems":[],"ElemsIsBinaryLit":[]}"#).unwrap();
         let empty_clone = allocated_empty.clone();
-        assert!(allocated_empty.elems.backing_ptr_eq(&empty_clone.elems));
+        assert!(allocated_empty.elems().backing_ptr_eq(&empty_clone.elems()));
         assert!(allocated_empty
-            .elems_is_binary_literal
-            .backing_ptr_eq(&empty_clone.elems_is_binary_literal));
+            .elems_is_binary_literal_slice()
+            .backing_ptr_eq(&empty_clone.elems_is_binary_literal_slice()));
         let deep_empty = allocated_empty.deep_copy_like_go();
-        assert!(!deep_empty.elems.is_allocated());
-        assert!(!deep_empty.elems_is_binary_literal.is_allocated());
+        assert!(!deep_empty.elems().is_allocated());
+        assert!(!deep_empty.elems_is_binary_literal_slice().is_allocated());
 
         let nil = FieldType::parser(FieldTypeCode::Enum);
         let nil_clone = nil.clone();
-        assert!(!nil_clone.elems.is_allocated());
-        assert!(!nil_clone.elems_is_binary_literal.is_allocated());
+        assert!(!nil_clone.elems().is_allocated());
+        assert!(!nil_clone.elems_is_binary_literal_slice().is_allocated());
 
         let old_elements = source.elems();
-        let old_flags = source.elems_is_binary_literal.clone();
+        let old_flags = source.elems_is_binary_literal_slice();
         let mut replaced = source.clone();
         replaced.set_elems(vec![GoString::from("replacement")]);
         assert!(!old_elements.backing_ptr_eq(&replaced.elems()));
-        assert_eq!(source.elems.snapshot(), ["a", "shared"]);
-        assert!(old_flags.backing_ptr_eq(&replaced.elems_is_binary_literal));
+        assert_eq!(source.elems().snapshot(), ["a", "shared"]);
+        assert!(old_flags.backing_ptr_eq(&replaced.elems_is_binary_literal_slice()));
     }
 
     #[test]
@@ -452,13 +458,13 @@ mod tests {
         let mut clone = base.clone();
         clone.set_elem_with_binary_literal(1, "shared", true);
         assert_eq!(base.elem(1), "shared");
-        assert!(!base.elems_is_binary_literal.is_allocated());
+        assert!(!base.elems_is_binary_literal_slice().is_allocated());
         assert!(clone.elem_is_binary_literal(1));
 
         let mut false_marker = FieldType::parser(FieldTypeCode::Enum).with_elems(["a"]);
         false_marker.set_elem_with_binary_literal(0, "plain", false);
         assert_eq!(false_marker.elem(0), "plain");
-        assert!(!false_marker.elems_is_binary_literal.is_allocated());
+        assert!(!false_marker.elems_is_binary_literal_slice().is_allocated());
 
         let mut allocated_empty =
             FieldType::from_json(br#"{"Elems":["a"],"ElemsIsBinaryLit":[]}"#).unwrap();
@@ -467,8 +473,8 @@ mod tests {
         }))
         .is_err());
         assert_eq!(allocated_empty.elem(0), "changed");
-        assert!(allocated_empty.elems_is_binary_literal.is_allocated());
-        assert!(allocated_empty.elems_is_binary_literal.is_empty());
+        assert!(allocated_empty.elems_is_binary_literal_slice().is_allocated());
+        assert!(allocated_empty.elems_is_binary_literal_slice().is_empty());
 
         let mut short =
             FieldType::from_json(br#"{"Elems":["a","b"],"ElemsIsBinaryLit":[false]}"#).unwrap();
@@ -477,7 +483,7 @@ mod tests {
         }))
         .is_err());
         assert_eq!(short.elem(1), "changed");
-        assert_eq!(short.elems_is_binary_literal.snapshot(), [false]);
+        assert_eq!(short.elems_is_binary_literal_slice().snapshot(), [false]);
     }
 
     #[test]
@@ -530,7 +536,7 @@ mod tests {
             .with_array(true);
         let mut check = |members| {
             field.set_elems(members);
-            if !field.elems.is_empty() {
+            if !field.elems().is_empty() {
                 field.set_elem_with_binary_literal(0, field.elem(0), true);
             }
             let mut expected = vec![b'['];

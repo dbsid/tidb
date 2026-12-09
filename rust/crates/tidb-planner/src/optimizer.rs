@@ -628,7 +628,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     dispatch.expr_pushdown_blacklist = ctx.expr_pushdown_blacklist().clone();
     dispatch.shuffle_options = optimizer_cost_env.session.shuffle_options;
     let cascades = ctx.enable_cascades_planner();
-    let task = if cascades {
+    let mut task = if cascades {
         // Go `CascadesOptimize`: `cascades.NewOptimizer(logic)`, `Execute()`,
         // then `impl.ImplementMemoAndCost(rootGroup)`, which keeps no
         // optimizer clock.
@@ -646,11 +646,15 @@ pub fn physical_optimize<C: OptimizeContext>(
     } else {
         // Go `physicalOptimize` records `DurationOptimizer.PhysicalOpt` on
         // every return, an error one included.
-        find_best_task(logical, &PhysicalProperty::default(), &mut dispatch)
-            .inspect_err(|_| ctx.set_physical_opt(begin_physical_opt.elapsed()))?
+        crate::find_best_task::dispatch::find_best_task_root(
+            logical,
+            &PhysicalProperty::default(),
+            &mut dispatch,
+        )
+        .inspect_err(|_| ctx.set_physical_opt(begin_physical_opt.elapsed()))?
     };
     let mut physical =
-        task.plan().cloned().ok_or_else(|| {
+        task.take_plan().ok_or_else(|| {
             PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[
                 "Can't find a proper physical plan for this query".into(),
             ]))
@@ -892,13 +896,37 @@ impl InitStats<'_> {
 }
 
 impl InitStats<'_> {
-    fn initialize_source(
+    /// Iterative in-place traversal over `&mut LogicalPlan`: initializes every
+    /// `DataSource` and clears every node's cached `stats_info` without moving
+    /// any `LogicalPlan` by value or allocating per-node fold frames.
+    fn run_in_place(&mut self, root: &mut LogicalPlan) {
+        let mut stack: Vec<&mut LogicalPlan> = Vec::with_capacity(8);
+        stack.push(root);
+        while let Some(node) = stack.pop() {
+            if self.error.is_some() {
+                break;
+            }
+            match node {
+                LogicalPlan::DataSource(source) => {
+                    if let Err(error) = self.initialize_source_node(source) {
+                        self.error = Some(error);
+                        break;
+                    }
+                }
+                other => {
+                    other.set_stats(None);
+                    for child in other.base_mut().children_mut().iter_mut().rev() {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+
+    fn initialize_source_node(
         &mut self,
-        node: &mut LogicalPlan,
-    ) -> Result<Descend<(), ()>, tidb_planner_core_base::PlanError> {
-        let LogicalPlan::DataSource(source) = node else {
-            return Ok(Descend::Children(vec![(); node.children().len()]));
-        };
+        source: &mut tidb_planner_core_operator_logicalop::DataSource,
+    ) -> Result<(), tidb_planner_core_base::PlanError> {
         source.base.base.set_stats(None);
         source.possible_access_paths = None;
         for path in &mut source.all_possible_access_paths {
@@ -985,44 +1013,7 @@ impl InitStats<'_> {
                 .session
                 .scale_ndv_skew_ratio,
         );
-        Ok(Descend::Stop(()))
-    }
-}
-
-impl OwnedRewrite for InitStats<'_> {
-    type Down = ();
-    type Up = ();
-
-    fn descend(&mut self, node: &mut LogicalPlan, (): Self::Down) -> Descend<Self::Down, Self::Up> {
-        if self.error.is_some() {
-            return Descend::Stop(());
-        }
-        let result = self.initialize_source(node);
-        match result {
-            Ok(descend) => descend,
-            Err(error) => {
-                self.error = Some(error);
-                Descend::Stop(())
-            }
-        }
-    }
-
-    fn ascend(
-        &mut self,
-        mut node: LogicalPlan,
-        _children: Vec<Self::Up>,
-    ) -> (LogicalPlan, Self::Up) {
-        // Clear EVERY node's cached derived statistics, DataSources included.
-        // The sources' cached `stats_info` was derived from whatever histogram
-        // snapshot was loaded when the first derive ran -- commonly BEFORE
-        // `SyncWaitStatsLoadPoint` finishes the synchronous load (Go derives
-        // lazily at physical time, after the wait, so it never caches a cold
-        // estimate). Preserving the source's cached estimate here made every
-        // downstream derive early-return the cold value: TPC-DS q7's
-        // `eq(cd_education_status, 'Primary')` estimated 1.00 instead of
-        // 276934.43 and collapsed the whole plan's row counts.
-        node.set_stats(None);
-        (node, ())
+        Ok(())
     }
 }
 
@@ -1245,7 +1236,8 @@ impl StatementCteOptimizer<'_> {
             context: ctx,
             record_used_stats: true,
         };
-        let (plan, ()) = fold_owned(&mut initializer, plan, ());
+        let mut plan = plan;
+        initializer.run_in_place(&mut plan);
         if let Some(error) = initializer.error {
             return Err(error);
         }
@@ -1400,7 +1392,8 @@ pub fn optimize_built_logical(
                 context: self.context,
                 record_used_stats: self.record_used_stats.get(),
             };
-            let (plan, ()) = fold_owned(&mut initializer, plan, ());
+            let mut plan = plan;
+            initializer.run_in_place(&mut plan);
             if let Some(error) = initializer.error {
                 return Err((plan, error));
             }
@@ -1611,7 +1604,8 @@ mod statistics_initialization_tests {
             context: &context,
             record_used_stats: true,
         };
-        let (plan, ()) = fold_owned(&mut initializer, LogicalPlan::DataSource(source), ());
+        let mut plan = LogicalPlan::DataSource(Box::new(source));
+        initializer.run_in_place(&mut plan);
         let LogicalPlan::DataSource(returned) = plan else {
             panic!("lost datasource");
         };
@@ -1831,11 +1825,8 @@ mod statistics_initialization_tests {
                 context: &context,
                 record_used_stats: true,
             };
-            let (plan, ()) = fold_owned(
-                &mut initializer,
-                LogicalPlan::DataSource(source.clone()),
-                (),
-            );
+            let mut plan = LogicalPlan::DataSource(Box::new(source.clone()));
+            initializer.run_in_place(&mut plan);
             assert!(initializer.error.is_none(), "{:?}", initializer.error);
             let LogicalPlan::DataSource(returned) = plan else {
                 panic!("lost datasource");
@@ -2062,7 +2053,7 @@ mod statistics_initialization_tests {
                 let plan_ids = PlanIdAllocator::new();
                 let column_ids = ColumnIdAllocator::new();
                 let optimized = optimize_built_logical(
-                    LogicalPlan::DataSource(source.clone()),
+                    LogicalPlan::DataSource(Box::new(source.clone())),
                     0,
                     &catalog,
                     &context,

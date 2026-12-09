@@ -753,7 +753,7 @@ mod tests {
             .collect();
         source.set_pk_is_handle(true);
         source.base.base.set_schema(Some(schema(ids)));
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn keyless_data_source(ids: &[i64]) -> LogicalPlan {
@@ -761,7 +761,7 @@ mod tests {
         source.table_columns = ids.iter().copied().map(column).collect();
         source.columns = ids.iter().map(|_| tidb_model::GoShared::new(tidb_model::ColumnInfo::default())).collect();
         source.base.base.set_schema(Some(schema(ids)));
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn nullable_unique_source(with_not_null_filter: bool) -> LogicalPlan {
@@ -828,7 +828,7 @@ mod tests {
             )));
         }
         source.base.base.set_schema(Some(schema(&[1, 2, 3])));
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     #[test]
@@ -848,7 +848,7 @@ mod tests {
             ],
         ).unwrap().into_scalar_function().unwrap());
 
-        let fd = LogicalPlan::Join(join).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
         assert!(fd.in_closure(&FastIntSet::new([10]), &FastIntSet::new([2])));
     }
@@ -875,7 +875,7 @@ mod tests {
             ],
         )));
 
-        let fd = LogicalPlan::Join(join).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
         assert!(!fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
         assert!(fd.constant_cols().has(2));
     }
@@ -1159,7 +1159,7 @@ mod tests {
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1, 2, 10, 11])));
 
-        let fd = LogicalPlan::Join(join).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
         assert!(fd.in_closure(&FastIntSet::new([10]), &FastIntSet::new([11])));
         assert!(fd.in_closure(&FastIntSet::new([1, 10]), &FastIntSet::new([2, 11])));
         assert!(!fd.not_null_cols().has(10));
@@ -1184,7 +1184,7 @@ mod tests {
             vec![Expression::Column(column(1)), Expression::Column(column(2))],
         )));
 
-        let fd = LogicalPlan::Join(join).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
         assert!(!fd.in_closure(&FastIntSet::new([1, 2]), &FastIntSet::new([10])));
     }
 
@@ -1203,7 +1203,7 @@ mod tests {
             .base
             .set_schema(Some(schema(&[1, 2, 10, 11])));
 
-        let fd = LogicalPlan::Apply(apply).extract_fd();
+        let fd = LogicalPlan::Apply(Box::new(apply)).extract_fd();
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
     }
 
@@ -1222,7 +1222,7 @@ mod tests {
             .base
             .set_schema(Some(schema(&[1, 2, 10, 11])));
 
-        let mut fd = LogicalPlan::Apply(apply).extract_fd();
+        let mut fd = LogicalPlan::Apply(Box::new(apply)).extract_fd();
         assert!(!fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
         fd.make_not_null(FastIntSet::new([10]));
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));

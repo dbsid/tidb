@@ -919,7 +919,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // scalar or EXISTS subquery is planned and evaluated into a
             // constant; one that would replace the join with an apply or a
             // semi-join (`newPlan != joinPlan`) is refused.
-            let on_plan = LogicalPlan::Join(join_plan.clone());
+            let on_plan = LogicalPlan::Join(Box::new(join_plan.clone()));
             let on_plan_id = on_plan.id();
             let mut scratch = Self::clause_scratch(on);
             let (on_plan, lowered) = self.lower_scalar_subqueries(on_plan, &mut scratch)?;
@@ -944,14 +944,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     LogicalSelection::new(self.base(LogicalSelection::TYPE), on_condition);
                 selection
                     .base
-                    .set_children(vec![LogicalPlan::Join(join_plan)]);
+                    .set_children(vec![LogicalPlan::Join(Box::new(join_plan))]);
                 return Ok(LogicalPlan::Selection(selection));
             }
             let builder = RealFunctionBuilder::new(self.ctx);
             let opts = SubstituteOptions::new(&builder);
             join_plan.attach_on_conds(&on_condition, &left_schema, &right_schema, &opts);
         }
-        Ok(LogicalPlan::Join(join_plan))
+        Ok(LogicalPlan::Join(Box::new(join_plan)))
     }
 
     /// Go `buildLateralJoin(ctx, leftPlan, rightPlan, joinNode)` (`:956`):
@@ -1073,7 +1073,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         if let Some(on) = join_node.on.as_ref() {
             self.cur_clause = ClauseCode::On;
-            let on_plan = LogicalPlan::Apply(apply.clone());
+            let on_plan = LogicalPlan::Apply(Box::new(apply.clone()));
             let on_expr = self.rewrite_scalar_with_plan(
                 &Self::clause_scratch(on),
                 &on_plan,
@@ -1103,7 +1103,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             (&right_names, right_offset),
             self.ctx,
         );
-        Ok(LogicalPlan::Apply(apply))
+        Ok(LogicalPlan::Apply(Box::new(apply)))
     }
 
     /// Go `buildUsingClause(p, leftPlan, rightPlan, join)` (`:1104`).

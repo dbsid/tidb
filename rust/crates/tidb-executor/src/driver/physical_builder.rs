@@ -8397,7 +8397,7 @@ use super::*;
     #[test]
     fn a_write_executor_registers_its_write_cpu_work() {
         use tidb_model::{GoShared, GoSharedPointerSlice, IndexInfo, TableInfo};
-        let root = |id: i32, operator: &str| {
+        let root = |id: i32, operator: &'static str| {
             PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
                 base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::with_id(id, operator, 0),
                 go_operator: operator.to_owned(),
@@ -9077,7 +9077,7 @@ use super::*;
         let schema = two_long_schema();
         let mut base = BasePhysicalPlan::with_id(id, "TableScan", 0);
         base.base.set_schema(Some(schema.clone()));
-        PhysicalPlan::TableScan(PhysicalTableScan {
+        PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
             base,
             physical_table_id: table_id,
             tbl_cols: schema.columns,
@@ -9089,7 +9089,7 @@ use super::*;
                 high_exclude: false,
             }],
             ..PhysicalTableScan::default()
-        })
+        }))
     }
 
 
@@ -9143,7 +9143,7 @@ use super::*;
         let schema = two_long_schema();
         let mut base = BasePhysicalPlan::with_id(id, "IndexScan", 0);
         base.base.set_schema(Some(schema.clone()));
-        PhysicalPlan::IndexScan(PhysicalIndexScan {
+        PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
             base,
             physical_table_id: table_id,
             cost_columns: schema.columns,
@@ -9157,7 +9157,7 @@ use super::*;
                 high_exclude: false,
             }],
             ..PhysicalIndexScan::default()
-        })
+        }))
     }
 
     fn table_selection(id: i32, child: PhysicalPlan, minimum_value: i64) -> PhysicalPlan {

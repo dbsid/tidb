@@ -1352,12 +1352,12 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         if hints.ignore_plan_cache {
             return false;
         }
-        // Compared, not kept: `get_system` would copy the value into a
-        // `String` for every statement that consults the plan cache.
-        let hint_only = self
-            .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
-            .is_ok_and(|strategy| {
+        static IDX_STRATEGY: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY,
+            );
+        let hint_only = self.get_session_vars().system_value_at(IDX_STRATEGY.get()).ok()
+            .is_some_and(|strategy| {
                 strategy.eq_ignore_ascii_case(
                     tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
                 )
@@ -1382,10 +1382,12 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             effective,
             self.get_session_vars().current_db.as_str(),
         );
-        let hint_only = self
-            .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
-            .is_ok_and(|strategy| {
+        static IDX_STRATEGY: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY,
+            );
+        let hint_only = self.get_session_vars().system_value_at(IDX_STRATEGY.get()).ok()
+            .is_some_and(|strategy| {
                 strategy.eq_ignore_ascii_case(
                     tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
                 )
@@ -1433,7 +1435,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             return Ok(None);
         }
         let Some(environment) =
-            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
+            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding_arc(self, binding_sql)
         else {
             return Ok(None);
         };
@@ -1473,24 +1475,37 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             return Ok(None);
         };
         let hooks = self.planning_hooks(&catalog);
-        // Go's miss arm: the replan is recorded on the miss counter
-        // (plan_cache.go:366).
-        tidb_planner_core_metrics::plan_cache_miss_counter(false).inc();
-        plan.bind_for_statement(
-            &*hooks,
-            self.plan_cache_rebuild(),
-            values,
-            &catalog,
-            self.get_session_vars().current_db.as_str(),
-            &planner_context,
-            &crate::plan_cache_utils::plan_cache_dirty_tables(self),
-            &environment,
-            statement,
-        )
-        .map_err(|error| crate::plan_cache::GenerateNewPlanError {
-            error,
-            warnings: planner_context.take_warnings(),
-        })
+        let bound = plan
+            .bind_for_statement(
+                &*hooks,
+                self.plan_cache_rebuild(),
+                values,
+                &catalog,
+                self.get_session_vars().current_db.as_str(),
+                &planner_context,
+                &crate::plan_cache_utils::plan_cache_dirty_tables(self),
+                &environment,
+                statement,
+            )
+            .map_err(|error| crate::plan_cache::GenerateNewPlanError {
+                error,
+                warnings: planner_context.take_warnings(),
+            });
+        match &bound {
+            Ok(Some(cached)) if cached.cache_hit() => {
+                tidb_planner_core_metrics::inc_plan_cache_hit(false);
+                tidb_planner_core_metrics::get_plan_cache_lookup_duration(
+                    self.plan_cache_rebuild().uses_instance(),
+                )
+                .observe(lookup_start.elapsed().as_secs_f64());
+            }
+            _ => {
+                // Go's miss arm: the replan is recorded on the miss counter
+                // (plan_cache.go:366).
+                tidb_planner_core_metrics::plan_cache_miss_counter(false).inc();
+            }
+        }
+        bound
     }
 
     /// [`Self::get_plan_from_plan_cache`] over the prepared statement itself,
@@ -1524,9 +1539,9 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         // (cacheable=false after `Accept`); clause-level fast-check refusals
         // return their reason without touching any counter. The
         // classification rides on `Refusal::counted`.
-        let enable_param_limit = self
-            .get_session_vars()
-            .system_bool("tidb_enable_plan_cache_for_param_limit", true);
+        static IDX_PARAM_LIMIT: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new("tidb_enable_plan_cache_for_param_limit");
+        let enable_param_limit = self.get_session_vars().system_bool_at(IDX_PARAM_LIMIT.get(), true);
         let string_collation = self
             .get_session_vars()
             .get_system("collation_connection")
@@ -1567,8 +1582,11 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
 
     /// Go's DML switch: `EnableNonPreparedPlanCacheForDML`, true by default.
     fn non_prepared_plan_cache_for_dml_enabled(&self) -> bool {
-        self.get_session_vars()
-            .system_bool("tidb_enable_non_prepared_plan_cache_for_dml", true)
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(
+                "tidb_enable_non_prepared_plan_cache_for_dml",
+            );
+        self.get_session_vars().system_bool_at(IDX.get(), true)
     }
 
     /// Parameterizes one non-prepared UPDATE/INSERT/DELETE statement.
@@ -1578,9 +1596,9 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         {
             return None;
         }
-        let enable_param_limit = self
-            .get_session_vars()
-            .system_bool("tidb_enable_plan_cache_for_param_limit", true);
+        static IDX_PARAM_LIMIT: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new("tidb_enable_plan_cache_for_param_limit");
+        let enable_param_limit = self.get_session_vars().system_bool_at(IDX_PARAM_LIMIT.get(), true);
         let string_collation = self
             .get_session_vars()
             .get_system("collation_connection")
@@ -1635,7 +1653,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             return Ok(None);
         }
         let Some(environment) =
-            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
+            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding_arc(self, binding_sql)
         else {
             return Ok(None);
         };
@@ -1780,7 +1798,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         }
         let lookup_start = std::time::Instant::now();
         let Some(environment) =
-            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
+            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding_arc(self, binding_sql)
         else {
             return Ok(None);
         };
@@ -1907,17 +1925,20 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
 
     /// Go `EnableNonPreparedPlanCache`.
     fn non_prepared_plan_cache_enabled(&self) -> bool {
-        self.get_session_vars()
-            .system_bool("tidb_enable_non_prepared_plan_cache", false)
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new("tidb_enable_non_prepared_plan_cache");
+        self.get_session_vars().system_bool_at(IDX.get(), false)
     }
 
     /// Go `getPlanFromNonPreparedPlanCache`'s strategy gate: `hint_only`
     /// admits only a statement carrying `use_plan_cache()`.
     fn non_prepared_hint_only_refuses(&self, statement: &Stmt) -> bool {
-        let hint_only = self
-            .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
-            .is_ok_and(|strategy| {
+        static IDX_STRATEGY: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY,
+            );
+        let hint_only = self.get_session_vars().system_value_at(IDX_STRATEGY.get()).ok()
+            .is_some_and(|strategy| {
                 strategy.eq_ignore_ascii_case(
                     tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
                 )

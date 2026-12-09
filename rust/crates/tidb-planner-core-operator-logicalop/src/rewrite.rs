@@ -2124,38 +2124,60 @@ fn stats_arity(go_symbol: &str) -> PlanError {
 }
 
 
-impl OwnedRewrite for DeriveStatsFold<'_> {
-    /// Go's `cumColGroups`, one copy per child.
-    type Down = Vec<Vec<tidb_expr::column::Column>>;
-    /// Go's `(*property.StatsInfo, bool)` return, plus the node's
-    /// materialized schema. Go's `LogicalSchemaProducer.Schema()` MEMOISES a
-    /// schema-less operator's answer into the node; this walk must not write
-    /// schemas, so the memo travels UP the fold instead — otherwise asking a
-    /// 60k-deep schema-less chain for its schema would recurse the host
-    /// stack.
-    type Up = (StatsInfo, bool, Schema);
+impl DeriveStatsFold<'_> {
+    const MAX_IN_PLACE_DEPTH: usize = 64;
 
-    fn descend(
+    /// In-place post-order traversal for normal query depths (`< 64`), mutating
+    /// `&mut LogicalPlan` directly without moving `LogicalPlan` values onto the
+    /// stack or heap; falls back to `fold_owned` beyond depth 64 for adversarial
+    /// 60k-deep trees.
+    fn run_in_place(
         &mut self,
         node: &mut LogicalPlan,
-        down: Self::Down,
-    ) -> Descend<Self::Down, Self::Up> {
-        if self.failure.is_failed() {
-            // Dead walk: the fold pads missing downs with Default, and every
-            // ascend below short-circuits.
-            return Descend::Children(Vec::new());
+        down: Vec<Vec<tidb_expr::column::Column>>,
+        depth: usize,
+    ) -> (StatsInfo, bool, Schema) {
+        if depth >= Self::MAX_IN_PLACE_DEPTH {
+            let placeholder = LogicalPlan::TableDual(LogicalTableDual::new(
+                BaseLogicalPlan::new(&tidb_planner_core_base::PlanIdAllocator::new(), "TableDual", 0),
+                0,
+            ));
+            let owned = std::mem::replace(node, placeholder);
+            let (out, up) = fold_owned(self, owned, down);
+            *node = out;
+            return up;
         }
-        // Go: `cumColGroups := p.self.ExtractColGroups(colGroups)`, handed to
-        // EVERY child.
-        let cum = if self.memo { Vec::new() } else { node.extract_col_groups(&down) };
-        Descend::Children(vec![cum; node.children().len()])
+        let child_count = node.children().len();
+        let mut child_ups = Vec::with_capacity(child_count);
+        if child_count > 0 {
+            if self.failure.is_failed() {
+                for child in node.base_mut().children_mut() {
+                    child_ups.push(self.run_in_place(child, Vec::new(), depth + 1));
+                }
+            } else {
+                let cum = if self.memo {
+                    Vec::new()
+                } else {
+                    node.extract_col_groups(&down)
+                };
+                if child_count == 1 {
+                    let child = &mut node.base_mut().children_mut()[0];
+                    child_ups.push(self.run_in_place(child, cum, depth + 1));
+                } else {
+                    for child in node.base_mut().children_mut() {
+                        child_ups.push(self.run_in_place(child, cum.clone(), depth + 1));
+                    }
+                }
+            }
+        }
+        self.ascend_in_place(node, child_ups)
     }
 
-    fn ascend(
+    fn ascend_in_place(
         &mut self,
-        mut node: LogicalPlan,
-        child_ups: Vec<Self::Up>,
-    ) -> (LogicalPlan, Self::Up) {
+        node: &mut LogicalPlan,
+        child_ups: Vec<(StatsInfo, bool, Schema)>,
+    ) -> (StatsInfo, bool, Schema) {
         let dead = || {
             (
                 StatsInfo::new(0.0, std::iter::empty()),
@@ -2164,21 +2186,22 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
             )
         };
         if self.failure.is_failed() {
-            return (node, dead());
+            return dead();
         }
-        let child_stats: Vec<StatsInfo> = child_ups
-            .iter()
-            .map(|(stats, _, _)| stats.clone())
-            .collect();
-        let reloads: Vec<bool> = if self.memo {
+        let mut child_stats = Vec::with_capacity(child_ups.len());
+        let mut reloads = if self.memo {
             Vec::new()
         } else {
-            child_ups.iter().map(|(_, reload, _)| *reload).collect()
+            Vec::with_capacity(child_ups.len())
         };
-        let child_schemas: Vec<Schema> = child_ups
-            .iter()
-            .map(|(_, _, schema)| schema.clone())
-            .collect();
+        let mut child_schemas = Vec::with_capacity(child_ups.len());
+        for (stats, reload, schema) in child_ups {
+            child_stats.push(stats);
+            if !self.memo {
+                reloads.push(reload);
+            }
+            child_schemas.push(schema);
+        }
         // Go `p.self.Schema()`, memoised: own schema, else the single
         // child's, carried up by the fold rather than recomputed by a
         // recursive walk.
@@ -2188,7 +2211,7 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
         );
 
         let source_had_stats = node.base().base.stats_info().is_some();
-        let outcome = match &mut node {
+        let outcome = match node {
             // -- Overrides that exist in this port -------------------------
             LogicalPlan::DataSource(op) => StatsOutcome::Done(
                 self.data_source_stats.derive_stats_4_data_source(
@@ -2508,12 +2531,45 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
             }
         };
         match result {
-            Ok((stats, reload)) => (node, (stats, reload, self_schema)),
+            Ok((stats, reload)) => (stats, reload, self_schema),
             Err(error) => {
                 self.failure.record(error);
-                (node, dead())
+                dead()
             }
         }
+    }
+}
+
+impl OwnedRewrite for DeriveStatsFold<'_> {
+    /// Go's `cumColGroups`, one copy per child.
+    type Down = Vec<Vec<tidb_expr::column::Column>>;
+    /// Go's `(*property.StatsInfo, bool)` return, plus the node's
+    /// materialized schema. Go's `LogicalSchemaProducer.Schema()` MEMOISES a
+    /// schema-less operator's answer into the node; this walk must not write
+    /// schemas, so the memo travels UP the fold instead — otherwise asking a
+    /// 60k-deep schema-less chain for its schema would recurse the host
+    /// stack.
+    type Up = (StatsInfo, bool, Schema);
+
+    fn descend(
+        &mut self,
+        node: &mut LogicalPlan,
+        down: Self::Down,
+    ) -> Descend<Self::Down, Self::Up> {
+        if self.failure.is_failed() {
+            return Descend::Children(Vec::new());
+        }
+        let cum = if self.memo { Vec::new() } else { node.extract_col_groups(&down) };
+        Descend::Children(vec![cum; node.children().len()])
+    }
+
+    fn ascend(
+        &mut self,
+        mut node: LogicalPlan,
+        child_ups: Vec<Self::Up>,
+    ) -> (LogicalPlan, Self::Up) {
+        let up = self.ascend_in_place(&mut node, child_ups);
+        (node, up)
     }
 }
 
@@ -2637,7 +2693,8 @@ fn recursive_derive_stats_with_range_quota(
         data_source_stats,
         memo,
     };
-    let (plan, (stats, reload, _schema)) = fold_owned(&mut fold, plan, col_groups);
+    let mut plan = plan;
+    let (stats, reload, _schema) = fold.run_in_place(&mut plan, col_groups, 0);
     match fold.failure.take() {
         Some(error) => (plan, Err(error)),
         None => (plan, Ok((stats, reload))),

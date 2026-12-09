@@ -93,7 +93,7 @@ fn schema_of(ids: &[i64]) -> Schema {
     Schema::new(ids.iter().copied().map(column).collect())
 }
 
-fn base(allocator: &PlanIdAllocator, tp: &str, schema: Option<Schema>) -> BaseLogicalPlan {
+fn base(allocator: &PlanIdAllocator, tp: &'static str, schema: Option<Schema>) -> BaseLogicalPlan {
     let mut base = BaseLogicalPlan::new(allocator, tp, 0);
     base.base.set_schema(schema);
     base
@@ -105,11 +105,11 @@ fn with_children(mut node: LogicalPlan, children: Vec<LogicalPlan>) -> LogicalPl
 }
 
 fn data_source(allocator: &PlanIdAllocator, ids: &[i64]) -> LogicalPlan {
-    LogicalPlan::DataSource(DataSource::new(
+    LogicalPlan::DataSource(Box::new(DataSource::new(
         base(allocator, DataSource::TYPE, Some(schema_of(ids))),
         1,
         "t",
-    ))
+    )))
 }
 
 fn dual(allocator: &PlanIdAllocator, ids: &[i64], row_count: usize) -> LogicalPlan {
@@ -290,10 +290,10 @@ fn a_sequence_refuses_to_cross_a_multi_child_operator() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
     let join = with_children(
-        LogicalPlan::Join(LogicalJoin::new(
+        LogicalPlan::Join(Box::new(LogicalJoin::new(
             base(&allocator, "Join", Some(schema_of(&[1, 2]))),
             LogicalJoinType::Inner,
-        )),
+        ))),
         vec![data_source(&allocator, &[1]), data_source(&allocator, &[2])],
     );
     let plan = sequence(&allocator, vec![cte(&allocator), join]);
@@ -547,7 +547,7 @@ fn expand_with_two_sets(allocator: &PlanIdAllocator, schema: Schema) -> LogicalP
         grouping_set(&[]),
     ]);
     with_children(
-        LogicalPlan::Expand(expand),
+        LogicalPlan::Expand(Box::new(expand)),
         vec![data_source(allocator, &[1])],
     )
 }
@@ -766,7 +766,7 @@ fn row_number_window(allocator: &PlanIdAllocator, name: &str, child: LogicalPlan
             ..FrameBound::default()
         }),
     });
-    with_children(LogicalPlan::Window(window), vec![child])
+    with_children(LogicalPlan::Window(Box::new(window)), vec![child])
 }
 
 #[test]
@@ -1030,10 +1030,10 @@ fn bare_dual(allocator: &PlanIdAllocator, row_count: usize) -> LogicalPlan {
 fn a_childless_join_panics_when_eliminating_outer_joins_like_go() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
-    let plan = LogicalPlan::Join(LogicalJoin::new(
+    let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1]))),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
 
     // Go `tryToEliminateOuterJoin` indexes `Children()[1^innerChildIdx]` and
     // `Children()[innerChildIdx]` (`rule_join_elimination.go:99-100`).
@@ -1075,7 +1075,7 @@ fn a_selection_over_a_childless_outer_join_panics_when_converting_like_go() {
         int_type(),
         vec![Expression::Column(column(1)), Expression::Column(column(2))],
     ).unwrap().into_scalar_function().unwrap()];
-    let plan = selection(&allocator, vec![is_null_const(1)], LogicalPlan::Join(join));
+    let plan = selection(&allocator, vec![is_null_const(1)], LogicalPlan::Join(Box::new(join)));
 
     // Go `canConvertAntiJoin` indexes `p.Children()[outerChildIdx]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1091,10 +1091,10 @@ fn a_schemaless_left_child_panics_when_rewriting_semi_join_like_go() {
         enable_semi_join_rewrite: true,
         ..test_context(&allocator)
     };
-    let plan = LogicalPlan::Join(LogicalJoin::new(
+    let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", None),
         LogicalJoinType::Semi,
-    ));
+    )));
     let join = with_children(
         plan,
         vec![bare_dual(&allocator, 0), data_source(&allocator, &[1])],

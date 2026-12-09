@@ -98,7 +98,7 @@ impl CostTrace {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CostVer2 {
     cost: f64,
-    trace: Option<CostTrace>,
+    trace: Option<Box<CostTrace>>,
 }
 
 impl CostVer2 {
@@ -112,8 +112,8 @@ impl CostVer2 {
     }
 
     /// Returns the optional cost trace.
-    pub const fn trace(&self) -> Option<&CostTrace> {
-        self.trace.as_ref()
+    pub fn trace(&self) -> Option<&CostTrace> {
+        self.trace.as_deref()
     }
 }
 
@@ -166,7 +166,7 @@ pub const fn cost_ver2_of_value(cost: f64) -> CostVer2 {
 pub fn new_zero_cost_ver2(trace: bool) -> CostVer2 {
     CostVer2 {
         cost: 0.0,
-        trace: trace.then(CostTrace::new),
+        trace: trace.then(|| Box::new(CostTrace::new())),
     }
 }
 
@@ -184,7 +184,7 @@ where
         let mut trace = CostTrace::new();
         trace.factor_costs.insert(factor.name.clone(), cost);
         trace.formula = lazy_formula();
-        trace
+        Box::new(trace)
     });
     CostVer2 { cost, trace }
 }
@@ -198,7 +198,7 @@ pub fn sum_cost_ver2(costs: &[CostVer2]) -> CostVer2 {
     for cost in costs {
         result.cost += cost.cost;
         if let Some(trace) = &cost.trace {
-            let result_trace = result.trace.get_or_insert_with(CostTrace::new);
+            let result_trace = result.trace.get_or_insert_with(|| Box::new(CostTrace::new()));
             for (factor, factor_cost) in &trace.factor_costs {
                 *result_trace
                     .factor_costs
@@ -232,7 +232,7 @@ pub fn div_cost_ver2(cost: &CostVer2, denominator: f64) -> CostVer2 {
             source.formula,
             format_float_fixed_two(denominator)
         );
-        trace
+        Box::new(trace)
     });
     CostVer2 {
         cost: cost.cost / denominator,
@@ -250,7 +250,7 @@ pub fn mul_cost_ver2(cost: &CostVer2, scale: f64) -> CostVer2 {
                 .insert(factor.clone(), factor_cost * scale);
         }
         trace.formula = format!("({})*{}", source.formula, format_float_fixed_two(scale));
-        trace
+        Box::new(trace)
     });
     CostVer2 {
         cost: cost.cost * scale,

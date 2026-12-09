@@ -41,7 +41,7 @@ fn source(id: i32, columns: &[i64]) -> LogicalPlan {
     LogicalPlan::DataSource({ let mut fixture = DataSource {
         base,
         ..DataSource::default()
-    }; fixture.set_table_id(i64::from(id)); fixture })
+    }; fixture.set_table_id(i64::from(id)); Box::new(fixture) })
 }
 
 fn selection(id: i32, child: LogicalPlan) -> LogicalPlan {
@@ -56,10 +56,10 @@ fn selection(id: i32, child: LogicalPlan) -> LogicalPlan {
 fn join(id: i32, left: LogicalPlan, right: LogicalPlan) -> LogicalPlan {
     let mut base = BaseLogicalPlan::with_id(id, "Join", 0);
     base.set_children(vec![left, right]);
-    LogicalPlan::Join(LogicalJoin {
+    LogicalPlan::Join(Box::new(LogicalJoin {
         base,
         ..LogicalJoin::default()
-    })
+    }))
 }
 
 /// A left-deep chain of `depth` selections over one data source.
@@ -417,10 +417,10 @@ fn clone_shallow_keeps_the_node_and_drops_the_children() {
 
 #[test]
 fn a_childless_outer_join_panics_when_extracting_fd_like_go() {
-    let join = LogicalPlan::Join(LogicalJoin::new(
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
     // Go `ExtractFDForOuterJoin` reads `p.Children()[0]` and `[1]`.
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { join.extract_fd() })).is_err()
@@ -431,7 +431,7 @@ fn a_childless_outer_join_panics_when_extracting_fd_like_go() {
 fn a_single_child_inner_join_panics_when_extracting_fd_like_go() {
     let mut base = BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0);
     base.set_children(vec![source(1, &[11])]);
-    let join = LogicalPlan::Join(LogicalJoin::new(base, LogicalJoinType::Inner));
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
     // Go `ExtractFDForInnerJoin` reads `child[1]` before `child[0]`.
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { join.extract_fd() })).is_err()
@@ -441,10 +441,10 @@ fn a_single_child_inner_join_panics_when_extracting_fd_like_go() {
 
 #[test]
 fn a_default_join_type_answers_an_empty_fdset_without_touching_children_like_go() {
-    let join = LogicalPlan::Join(LogicalJoin::new(
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
         LogicalJoinType::LeftOuterSemi,
-    ));
+    )));
     // Go's switch default returns the empty set before any child access.
     let fd = join.extract_fd();
     assert!(fd.not_null_cols.is_empty());
@@ -453,10 +453,10 @@ fn a_default_join_type_answers_an_empty_fdset_without_touching_children_like_go(
 
 #[test]
 fn a_childless_apply_panics_when_extracting_fd_like_go() {
-    let apply = LogicalPlan::Apply(LogicalApply::new(
+    let apply = LogicalPlan::Apply(Box::new(LogicalApply::new(
         BaseLogicalPlan::with_id(1, LogicalApply::TYPE, 0),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
     // Go indexes `la.Children()[1]` before its join-type switch.
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { apply.extract_fd() })).is_err()

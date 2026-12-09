@@ -95,7 +95,7 @@ impl DecorrelateSolver {
             return Ok(pruned);
         }
         match plan {
-            LogicalPlan::Apply(apply) => Self::optimize_apply(ctx, apply, group_by_column),
+            LogicalPlan::Apply(apply) => Self::optimize_apply(ctx, *apply, group_by_column),
             plan => Self::optimize_children(ctx, plan, group_by_column),
         }
     }
@@ -249,10 +249,10 @@ impl DecorrelateSolver {
                 }
                 join.from_decorrelated_apply = true;
             }
-            return Self::optimize_children(ctx, LogicalPlan::Join(join), group_by_column);
+            return Self::optimize_children(ctx, LogicalPlan::Join(Box::new(join)), group_by_column);
         }
         if apply.no_decorrelate {
-            return Self::optimize_children(ctx, LogicalPlan::Apply(apply), group_by_column);
+            return Self::optimize_children(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column);
         }
         let opts = SubstituteOptions::new(ctx.builder);
         let inner = apply.base().children()[1].clone();
@@ -276,7 +276,7 @@ impl DecorrelateSolver {
                     .next()
                     .ok_or_else(|| PlanError::internal("apply has no outer child"))?;
                 apply.base_mut().set_children(vec![outer, child]);
-                return Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column);
+                return Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column);
             }
             LogicalPlan::MaxOneRow(max_one_row) => {
                 let max_one_row_child = max_one_row
@@ -293,7 +293,7 @@ impl DecorrelateSolver {
                         .next()
                         .ok_or_else(|| PlanError::internal("apply has no outer child"))?;
                     apply.base_mut().set_children(vec![outer, child]);
-                    return Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column);
+                    return Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column);
                 }
             }
             LogicalPlan::Projection(projection) => {
@@ -301,7 +301,7 @@ impl DecorrelateSolver {
                     Self::pull_up_projection(ctx, &mut apply, &outer_schema, projection)?
                 {
                     let optimized =
-                        Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column)?;
+                        Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column)?;
                     return Ok(match wrapper {
                         Some(mut proj) => {
                             proj.base.set_children(vec![optimized]);
@@ -322,7 +322,7 @@ impl DecorrelateSolver {
                     .next()
                     .ok_or_else(|| PlanError::internal("apply has no outer child"))?;
                 apply.base_mut().set_children(vec![outer, child]);
-                return Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column);
+                return Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column);
             }
             LogicalPlan::Limit(mut limit) => {
                 let semi_family = matches!(
@@ -347,7 +347,7 @@ impl DecorrelateSolver {
                         .next()
                         .ok_or_else(|| PlanError::internal("apply has no outer child"))?;
                     apply.base_mut().set_children(vec![outer, child]);
-                    return Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column);
+                    return Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column);
                 }
             }
             LogicalPlan::Aggregation(mut aggregation) => {
@@ -355,7 +355,7 @@ impl DecorrelateSolver {
                     PullUpAggregation::NotFired => {}
                     PullUpAggregation::Above => {
                         let optimized =
-                            Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column)?;
+                            Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column)?;
                         aggregation.base.set_children(vec![optimized]);
                         return Ok(LogicalPlan::Aggregation(aggregation));
                     }
@@ -376,7 +376,7 @@ impl DecorrelateSolver {
                         if default_values.is_empty() {
                             return Self::optimize(
                                 ctx,
-                                LogicalPlan::Apply(apply),
+                                LogicalPlan::Apply(Box::new(apply)),
                                 group_by_column,
                             );
                         }
@@ -422,7 +422,7 @@ impl DecorrelateSolver {
                             let mut projection = new_projection(exprs, apply_schema.clone());
                             projection
                                 .base_mut()
-                                .set_children(vec![LogicalPlan::Apply(apply)]);
+                                .set_children(vec![LogicalPlan::Apply(Box::new(apply))]);
                             projection
                         } else {
                             // Go :510: materialise the HAVING condition once,
@@ -473,7 +473,7 @@ impl DecorrelateSolver {
                                 new_projection(default_exprs, default_schema.clone());
                             default_projection
                                 .base_mut()
-                                .set_children(vec![LogicalPlan::Apply(apply)]);
+                                .set_children(vec![LogicalPlan::Apply(Box::new(apply))]);
                             let mut exprs = column_exprs(&Schema::new(
                                 default_schema.columns[..apply_schema.len()].to_vec(),
                             ));
@@ -517,7 +517,7 @@ impl DecorrelateSolver {
             }
             _ => {}
         }
-        Self::optimize_children(ctx, LogicalPlan::Apply(apply), group_by_column)
+        Self::optimize_children(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column)
     }
 
     /// Go `DecorrelateSolver.optimize`'s aggregation arm

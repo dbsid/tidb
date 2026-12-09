@@ -33,13 +33,27 @@ pub const PAD_NONE: &str = "NO PAD";
 /// Immutable charset/collation spelling. Go's built-in names point at static
 /// string data; other names retain shared backing across metadata clones.
 /// This is storage only: aliases, case and unknown spellings stay unchanged.
-#[derive(Clone)]
 pub struct CharsetName(NameBacking);
 
-#[derive(Clone)]
 enum NameBacking {
     Static(&'static str),
     Shared(std::sync::Arc<str>),
+}
+
+#[cold]
+#[inline(never)]
+fn clone_shared_charset_name(name: &std::sync::Arc<str>) -> NameBacking {
+    NameBacking::Shared(std::sync::Arc::clone(name))
+}
+
+impl Clone for CharsetName {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(match &self.0 {
+            NameBacking::Static(name) => NameBacking::Static(name),
+            NameBacking::Shared(name) => clone_shared_charset_name(name),
+        })
+    }
 }
 
 impl CharsetName {

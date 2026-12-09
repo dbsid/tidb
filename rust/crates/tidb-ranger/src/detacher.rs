@@ -259,6 +259,10 @@ pub struct RangerOptions {
     pub fix_44389: bool,
     /// Go `fixcontrol.Fix54337` (default OFF).
     pub fix_54337: bool,
+    /// When true (used by cached-plan range rebuild), skip cloning/composing
+    /// `access_conds`, `remained_conds`, and `column_values` trees and record
+    /// only `access_cond_count` / `remained_cond_count` alongside `ranges`.
+    pub ranges_only: bool,
 }
 
 impl Default for RangerOptions {
@@ -268,6 +272,7 @@ impl Default for RangerOptions {
             opt_prefix_index_single_scan: true,
             fix_44389: false,
             fix_54337: false,
+            ranges_only: false,
         }
     }
 }
@@ -678,13 +683,8 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
     // Go keeps the original expression pointer until intersection synthesizes
     // an EQ/IN. Boxing the rare Owned variant keeps `Option<BoxedExprRef>` at
     // 16 bytes instead of `size_of::<Expression>()` per column slot.
-    let mut accesses: Vec<Option<BoxedExprRef<'a>>> = Vec::with_capacity(cols.len());
-    accesses.resize_with(cols.len(), || None);
-    let mut points: Vec<Vec<Point>> = vec![Vec::new(); cols.len()];
-    let mut merged: Vec<bool> = vec![false; cols.len()];
-    let mut new_conditions = Vec::with_capacity(conditions.len());
-    let mut column_values: Vec<Option<ValueInfo>> = vec![None; cols.len()];
     let mut offsets = vec![-1_i64; conditions.len()];
+    let mut any_eq_or_in = false;
     for (i, cond) in conditions.iter().enumerate() {
         let offset = get_potential_eq_or_in_col_offset_in(
             cond.borrow(),
@@ -693,6 +693,28 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
             eval_expression,
         );
         offsets[i] = offset;
+        if offset != -1 {
+            any_eq_or_in = true;
+        }
+    }
+    if !any_eq_or_in {
+        return EqAndInExtraction {
+            accesses: Vec::new(),
+            filters: Vec::new(),
+            new_conditions: conditions.iter().map(|c| Cow::Borrowed(c.borrow())).collect(),
+            column_values: Vec::new(),
+            empty_range: false,
+            parameters_overwritten: false,
+        };
+    }
+    let mut accesses: Vec<Option<BoxedExprRef<'a>>> = Vec::with_capacity(cols.len());
+    accesses.resize_with(cols.len(), || None);
+    let mut points: Vec<Vec<Point>> = vec![Vec::new(); cols.len()];
+    let mut merged: Vec<bool> = vec![false; cols.len()];
+    let mut new_conditions = Vec::with_capacity(conditions.len());
+    let mut column_values: Vec<Option<ValueInfo>> = vec![None; cols.len()];
+    for (i, cond) in conditions.iter().enumerate() {
+        let offset = offsets[i];
         if offset == -1 {
             continue;
         }
@@ -858,6 +880,26 @@ pub struct DetachRangeResult {
     /// What Go's detacher passed to `sctx.SetSkipPlanCache` during this
     /// detach; the caller forwards it to the statement's plan-cache tracker.
     pub skip_plan_cache_reason: Option<String>,
+    /// Populated when [`RangerOptions::ranges_only`] skips materializing `access_conds`.
+    pub access_cond_count: usize,
+    /// Populated when [`RangerOptions::ranges_only`] skips materializing `remained_conds`.
+    pub remained_cond_count: usize,
+}
+
+impl DetachRangeResult {
+    /// Number of access conditions detached, even when [`RangerOptions::ranges_only`]
+    /// skipped cloning the expression trees.
+    #[must_use]
+    pub fn access_cond_count(&self) -> usize {
+        self.access_cond_count.max(self.access_conds.len())
+    }
+
+    /// Number of residual filter conditions, even when [`RangerOptions::ranges_only`]
+    /// skipped cloning the expression trees.
+    #[must_use]
+    pub fn remained_cond_count(&self) -> usize {
+        self.remained_cond_count.max(self.remained_conds.len())
+    }
 }
 
 /// Go `rangeDetacher`: one detach run's inputs.
@@ -890,6 +932,8 @@ pub struct RangeDetacher<'a> {
     /// Go `fixcontrol.Fix54337` (default false): intersect competing CNF
     /// item ranges instead of the pick-one heuristic.
     pub fix_54337: bool,
+    /// Skip cloning/composing `access_conds`, `remained_conds`, and `column_values`.
+    pub ranges_only: bool,
 }
 
 impl RangeDetacher<'_> {
@@ -1039,6 +1083,57 @@ impl RangeDetacher<'_> {
         Ok((ranges, new_access, remained))
     }
 
+    /// Zero-clone `ranges_only` sibling of [`Self::build_cnf_index_range`] for
+    /// the `eq_and_in_count == 0` column-0 walk.
+    fn build_cnf_col0_index_range_refs(
+        &mut self,
+        access_conds: &[&Expression],
+    ) -> Result<(super::types::Ranges, usize, usize), super::points::PointBuilderError> {
+        let mut builder = Builder::new(self.eval_expression);
+        let mut range_points = super::points::get_full_range();
+        let collator = if self.convert_to_sort_key {
+            tidb_charset::Collation::Binary
+        } else {
+            self.new_tp_slice[0].collation()
+        };
+        for cond in access_conds {
+            let built = builder.build(
+                cond,
+                &self.new_tp_slice[0],
+                self.lengths[0],
+                self.convert_to_sort_key,
+            );
+            range_points = super::points::intersection(&range_points, &built, collator)?;
+            if let Some(error) = builder.err.take() {
+                return Err(error);
+            }
+        }
+        let tmp_new_tp = if self.convert_to_sort_key {
+            Cow::Owned(super::ranger::convert_string_ft_to_binary_collate(
+                &self.new_tp_slice[0],
+            ))
+        } else {
+            Cow::Borrowed(&self.new_tp_slice[0])
+        };
+        let (mut ranges, fallback) = super::ranger::points_2_ranges(
+            range_points,
+            &tmp_new_tp,
+            self.range_max_size,
+            self.eval_expression,
+            &mut self.skip_plan_cache_reason,
+        )?;
+        if fallback.fell_back() {
+            if fallback == super::ranger::RangeFallback::Memory {
+                self.record_range_fallback();
+            }
+            return Ok((ranges, 0, access_conds.len()));
+        }
+        if super::ranger::has_prefix(self.lengths) {
+            ranges = super::ranger::union_ranges(ranges, self.merge_consecutive)?;
+        }
+        Ok((ranges, access_conds.len(), 0))
+    }
+
     /// Go `detachCNFCondAndBuildRangeForIndex` (`detacher.go:397`), both
     /// branches of `considerDNF`.
     fn detach_cnf<C: std::borrow::Borrow<Expression>>(
@@ -1093,7 +1188,12 @@ impl RangeDetacher<'_> {
         // tail ranges to. Copying after the merge appended `col3 != v` to a
         // fused `col2 in (72, 73)` as `[72 -inf, 73 v), (72 v, 73 +inf]`,
         // two overlapping ranges that read a row twice.
-        let point_ranges = if super::ranger::has_prefix(self.lengths) {
+        let point_ranges = if eq_or_in_count == 0 {
+            if super::ranger::has_prefix(self.lengths) {
+                ranges = super::ranger::union_ranges(ranges, self.merge_consecutive)?;
+            }
+            Vec::new()
+        } else if super::ranger::has_prefix(self.lengths) {
             if self.merge_consecutive {
                 let point_ranges = super::ranger::union_ranges(ranges.clone(), false)?;
                 ranges = super::ranger::union_ranges(ranges, true)?;
@@ -1210,6 +1310,7 @@ pub fn detach_simple_cond_and_build_range_for_index_in(
         skip_plan_cache_reason: None,
         fix_44389: options.fix_44389,
         fix_54337: options.fix_54337,
+        ranges_only: options.ranges_only,
     };
     let res = detacher.detach_cnf(conditions, false)?;
     Ok((res.ranges, res.access_conds, res.remained_conds))
@@ -1396,6 +1497,7 @@ impl RangeDetacher<'_> {
                 skip_plan_cache_reason: None,
                 fix_44389: self.fix_44389,
                 fix_54337: self.fix_54337,
+                ranges_only: false,
             };
             let res =
                 inner.detach_cond_and_build_range_for_cols(std::slice::from_ref(cond.borrow()))?;
@@ -1500,6 +1602,48 @@ impl RangeDetacher<'_> {
         mut new_conditions: Vec<Cow<'a, Expression>>,
         mut eq_or_in_count: usize,
     ) -> Result<DetachRangeResult, super::points::PointBuilderError> {
+        if self.ranges_only
+            && eq_or_in_count == 0
+            && self.cols.len() == 1
+            && filter_conds.is_empty()
+            && !new_conditions.iter().any(|c| {
+                matches!(c.as_ref(), Expression::ScalarFunction(sf) if sf.func_name.lowercase() == "or")
+            })
+        {
+            let checker = ConditionChecker {
+                checker_col: Some(&self.cols[0]),
+                length: self.lengths[0],
+                opt_prefix_index_single_scan: self.opt_prefix_index_single_scan,
+            };
+            let mut access_refs: Vec<&Expression> = Vec::with_capacity(new_conditions.len());
+            let mut remained_count = 0usize;
+            for cond in &new_conditions {
+                let (is_access_cond, should_reserve) = checker.check(cond.as_ref());
+                if !is_access_cond {
+                    remained_count += 1;
+                    continue;
+                }
+                access_refs.push(cond.as_ref());
+                if should_reserve {
+                    remained_count += 1;
+                }
+            }
+            let prev_skip_reason = self.skip_plan_cache_reason.clone();
+            let (built_ranges, built_access_count, built_remained_count) =
+                self.build_cnf_col0_index_range_refs(&access_refs)?;
+            let can_skip_best_item = !built_ranges.is_empty()
+                && !built_ranges
+                    .iter()
+                    .all(|r| r.is_point(self.regard_null_as_point))
+                && (self.skip_plan_cache_reason.is_none() || prev_skip_reason.is_some());
+            if can_skip_best_item {
+                res.ranges = built_ranges;
+                res.access_cond_count = built_access_count;
+                res.remained_cond_count = remained_count + built_remained_count;
+                return Ok(res);
+            }
+            self.skip_plan_cache_reason = prev_skip_reason;
+        }
         res.ranges = ranges;
         res.access_conds = access_conds;
         res.remained_conds = filter_conds;
@@ -1579,6 +1723,7 @@ impl RangeDetacher<'_> {
                 skip_plan_cache_reason: None,
                 fix_44389: self.fix_44389,
                 fix_54337: self.fix_54337,
+                ranges_only: false,
             };
             let tail_res = {
                 // The tail detacher owns its simplified condition set; the
@@ -1725,7 +1870,8 @@ impl RangeDetacher<'_> {
                 if res.ranges.is_empty() {
                     continue;
                 }
-                if res.access_conds.is_empty() {
+                let access_count = res.access_cond_count();
+                if access_count == 0 {
                     return Ok((
                         super::points::full_range(),
                         Vec::new(),
@@ -1734,7 +1880,7 @@ impl RangeDetacher<'_> {
                         -1,
                     ));
                 }
-                if !res.remained_conds.is_empty() {
+                if res.remained_cond_count() > 0 {
                     has_residual = true;
                 }
                 total_mem += ranges_mem_estimate(&res.ranges);
@@ -1749,24 +1895,26 @@ impl RangeDetacher<'_> {
                         -1,
                     ));
                 }
-                let access_len = res.access_conds.len() as i64;
-                // Move the arm's access conds into the compose: the clone this
-                // replaces ran once per DNF arm per EXECUTE on the rebuild path.
-                if let Some(composed) = tidb_expr::simple_expr::compose_cnf_condition(
-                    std::mem::take(&mut res.access_conds),
-                ) {
-                    new_access_items.push(composed);
-                }
-                if i == 0 {
-                    column_values = res.column_values;
-                } else {
-                    for j in 0..column_values.len() {
-                        if column_values[j].is_none() {
-                            continue;
-                        }
-                        let other = res.column_values.get(j).cloned().flatten();
-                        if !is_same_value(&column_values[j], &other) {
-                            column_values[j] = None;
+                let access_len = access_count as i64;
+                if !self.ranges_only {
+                    // Move the arm's access conds into the compose: the clone this
+                    // replaces ran once per DNF arm per EXECUTE on the rebuild path.
+                    if let Some(composed) = tidb_expr::simple_expr::compose_cnf_condition(
+                        std::mem::take(&mut res.access_conds),
+                    ) {
+                        new_access_items.push(composed);
+                    }
+                    if i == 0 {
+                        column_values = res.column_values;
+                    } else {
+                        for j in 0..column_values.len() {
+                            if column_values[j].is_none() {
+                                continue;
+                            }
+                            let other = res.column_values.get(j).cloned().flatten();
+                            if !is_same_value(&column_values[j], &other) {
+                                column_values[j] = None;
+                            }
                         }
                     }
                 }
@@ -1827,13 +1975,15 @@ impl RangeDetacher<'_> {
                         -1,
                     ));
                 }
-                new_access_items.push((*item).clone());
-                if i == 0 {
-                    column_values[0] = extract_value_info(item);
-                } else if column_values[0].is_some() {
-                    let val_info = extract_value_info(item);
-                    if !is_same_value(&column_values[0], &val_info) {
-                        column_values[0] = None;
+                if !self.ranges_only {
+                    new_access_items.push((*item).clone());
+                    if i == 0 {
+                        column_values[0] = extract_value_info(item);
+                    } else if column_values[0].is_some() {
+                        let val_info = extract_value_info(item);
+                        if !is_same_value(&column_values[0], &val_info) {
+                            column_values[0] = None;
+                        }
                     }
                 }
                 if min_access_conds == -1 || min_access_conds > 1 {
@@ -1842,8 +1992,12 @@ impl RangeDetacher<'_> {
             }
         }
         let total_ranges = super::ranger::union_ranges(total_ranges, self.merge_consecutive)?;
-        let access = tidb_expr::simple_expr::compose_dnf_condition(new_access_items)
-            .map_or_else(Vec::new, |composed| vec![composed]);
+        let access = if self.ranges_only {
+            Vec::new()
+        } else {
+            tidb_expr::simple_expr::compose_dnf_condition(new_access_items)
+                .map_or_else(Vec::new, |composed| vec![composed])
+        };
         Ok((
             total_ranges,
             access,
@@ -1870,11 +2024,18 @@ impl RangeDetacher<'_> {
                     res.is_dnf_cond = true;
                     if min_access_conds != -1 {
                         res.min_access_conds_for_dnf_cond = min_access_conds;
+                        if self.ranges_only {
+                            res.access_cond_count = 1;
+                        }
                     }
                     // A DNF with an uncomputable part pushes WHOLE as
                     // filter.
                     if has_residual {
-                        res.remained_conds = all_conds.to_vec();
+                        if self.ranges_only {
+                            res.remained_cond_count = all_conds.len();
+                        } else {
+                            res.remained_conds = all_conds.to_vec();
+                        }
                     }
                     return Ok(res);
                 }
@@ -2064,6 +2225,7 @@ fn detach_cond_and_build_range(
         skip_plan_cache_reason: None,
         fix_44389: options.fix_44389,
         fix_54337: options.fix_54337,
+        ranges_only: options.ranges_only,
     };
     let mut res = detacher.detach_cond_and_build_range_for_cols(conditions)?;
     res.skip_plan_cache_reason = detacher.skip_plan_cache_reason;

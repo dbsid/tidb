@@ -143,9 +143,9 @@ pub(crate) fn run_insert_stmt_with_physical_and_visits(
     let planned = match built {
         Some(planned) => planned,
         None => {
-            let expressions = match physical {
+            let expressions = match &*physical {
                 tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) =>
-                    root.insert_expressions.take(),
+                    root.insert_expressions.clone(),
                 _ => None,
             };
             let expressions = match expressions {
