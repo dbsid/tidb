@@ -187,8 +187,9 @@ fn default_evaluator_using<'a>(
                 format!("Table '{database}.{table}' doesn't exist"),
             ))
         })?;
-        let meta = super::dml::column_metadata(entry)
-            .into_iter()
+        let meta_all = super::dml::column_metadata(entry);
+        let meta = meta_all
+            .iter()
             .find(|meta| meta.name.go_lower_eq(column))
             .ok_or_else(|| {
                 // Go `ErrUnknownColumn.GenWithStackByArgs(colName, "field_list")`.
@@ -197,7 +198,7 @@ fn default_evaluator_using<'a>(
         let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
         chunk.set_num_virtual_rows(1);
         let value =
-            super::dml::materialize_column_default(&meta, default_use, ctx, chunk.get_row(0))
+            super::dml::materialize_column_default(meta, default_use, ctx, chunk.get_row(0))
                 .map_err(|error| match error {
                     crate::DriverError::Exec(crate::ExecError::Eval(error)) => error,
                     // Go `table.ErrNoDefaultValue.GenWithStackByArgs(colName)`.
@@ -220,7 +221,7 @@ fn default_evaluator_using<'a>(
                 })?;
         Ok(Expression::Constant(tidb_expr::constant::Constant::new(
             value,
-            meta.field_type,
+            meta.field_type.clone(),
         )))
     }
 }

@@ -76,9 +76,28 @@ pub(crate) struct PointLock {
     pub(crate) temporary_tables: tidb_tblctx::temporary_table::TemporaryTables,
     /// The session's statement ctx values `newLockCtx` reads.
     pub(crate) kv_context: Option<tidb_kv::StatementKvContextCell>,
+    /// Deferred `(ctx, table_id)` to register `(0, 0)` table delta at execution time.
+    pub(crate) table_delta: Option<PointTableDeltaSink>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PointTableDeltaSink(pub(crate) crate::StmtContext, pub(crate) i64);
+
+impl std::fmt::Debug for PointTableDeltaSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PointTableDeltaSink").field(&self.1).finish()
+    }
 }
 
 impl PointLock {
+    /// Registers the table in `TxnCtx.TableDeltaMap` when the locking point
+    /// executor actually runs (never at `EXPLAIN` or `LIMIT 0` build time).
+    #[inline]
+    pub(crate) fn record_table_delta(&self) {
+        if let Some(PointTableDeltaSink(ctx, table_id)) = &self.table_delta {
+            ctx.update_delta_for_table(*table_id, 0, 0);
+        }
+    }
     /// Go `doLockKeys` for a point read, publishing the lock wait around it.
     pub(crate) fn lock(
         &self,
@@ -87,8 +106,21 @@ impl PointLock {
         only_if_exists: bool,
     ) -> Result<(), ExecError> {
         // Go `doLockKeys`: "Skip the temporary table keys."
-        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(&self.temporary_tables, keys.to_vec());
-        let keys = keys.as_slice();
+        let filtered;
+        let keys = if self
+            .temporary_tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
+            keys
+        } else {
+            filtered = tidb_tblctx::temporary_table::filter_temporary_table_keys(
+                &self.temporary_tables,
+                keys.to_vec(),
+            );
+            filtered.as_slice()
+        };
         if keys.is_empty() {
             return Ok(());
         }

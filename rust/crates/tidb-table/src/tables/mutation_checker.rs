@@ -16,15 +16,13 @@
 //! `AddRecord` / `UpdateRecord` staged, read back from its memory-buffer
 //! stage, must agree with the row it wrote (`tidb_enable_mutation_checker`).
 
-use std::collections::HashMap;
-
 use tidb_charset::Collation;
 use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_kv::storage::{StagingHandle, TableStorage};
 use tidb_kv::Key;
 use tidb_tablecodec::table_key::{decode_index_id, decode_row_key, decode_table_id};
 use tidb_tablecodec::{
-    cut_datum_by_prefix_len, decode_column_value, decode_index_handle, decode_index_kv_refs,
+    cut_datum_by_prefix_len, decode_column_value, decode_index_handle, decode_index_kv_refs, index_value_needs_restored_columns,
     decode_current_temp_index_value, is_record_key, temp_index_key_to_index_key,
     temp_index_value_is_untouched, HandleStatus, INDEX_ID_MASK,
 };
@@ -65,19 +63,27 @@ impl TableCommon {
         }
         let (index_mutations, row_insertion) =
             collect_table_mutations_from_buffer_stage(physical_table_id, store, sh)?;
-        // Go `t.Indices()`: the public indexes and the ones a DDL is adding
-        // or dropping.
-        let index_id_to_info: HashMap<i64, &Index> = self
-            .indexes()
+        if index_mutations.is_empty() {
+            return Ok(());
+        }
+        let is_common_handle = self.meta().read().is_common_handle;
+        if !row_insertion.key.is_empty() {
+            self.check_handle_consistency(&row_insertion, &index_mutations, is_common_handle)?;
+        }
+        self.check_index_keys(zone, row_to_insert, row_to_remove, &index_mutations, is_common_handle)
+    }
+
+    /// Go `t.Indices()` lookup without allocating a per-row `HashMap`:
+    /// searches the public indexes and any DDL non-public indexes linearly.
+    #[inline]
+    fn find_checked_index(&self, idx_id: i64, is_common_handle: bool) -> Option<&Index> {
+        self.indexes()
             .iter()
             .chain(self.nonpublic_indexes.iter().map(|nonpublic| &nonpublic.index))
-            .filter(|index| !(index.read().primary && self.meta().read().is_common_handle))
-            .map(|index| (index.read().id, index))
-            .collect();
-        if !row_insertion.key.is_empty() {
-            self.check_handle_consistency(&row_insertion, &index_mutations, &index_id_to_info)?;
-        }
-        self.check_index_keys(zone, row_to_insert, row_to_remove, &index_mutations, &index_id_to_info)
+            .find(|index| {
+                let info = index.read();
+                info.id == idx_id && !(info.primary && is_common_handle)
+            })
     }
 
     /// Go `checkHandleConsistency`: a PUT of an index implies the PUT of the
@@ -87,17 +93,23 @@ impl TableCommon {
         &self,
         row_insertion: &Mutation,
         index_mutations: &[Mutation],
-        index_id_to_info: &HashMap<i64, &Index>,
+        is_common_handle: bool,
     ) -> Result<(), KvTableError> {
-        let insertion_handle = decode_row_key(&row_insertion.key)
-            .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
+        let mut insertion_handle = None;
         for m in index_mutations {
             if m.value.is_empty() {
                 continue;
             }
+            let insertion_handle = match &insertion_handle {
+                Some(h) => h,
+                None => insertion_handle.insert(
+                    decode_row_key(&row_insertion.key)
+                        .map_err(|error| KvTableError::Decode(format!("{error:?}")))?,
+                ),
+            };
             let idx_id = m.index_id & INDEX_ID_MASK;
-            let index = index_id_to_info
-                .get(&idx_id)
+            let index = self
+                .find_checked_index(idx_id, is_common_handle)
                 .ok_or_else(|| KvTableError::Decode("index not found".to_owned()))?;
             let columns_len = index.read().columns.len();
             let index_handle = if idx_id != m.index_id {
@@ -151,13 +163,13 @@ impl TableCommon {
         row_to_insert: Option<&[Datum]>,
         row_to_remove: Option<&[Datum]>,
         index_mutations: &[Mutation],
-        index_id_to_info: &HashMap<i64, &Index>,
+        is_common_handle: bool,
     ) -> Result<(), KvTableError> {
         let use_new_collate = self.use_new_collation;
         for m in index_mutations {
             let idx_id = m.index_id & INDEX_ID_MASK;
-            let index = index_id_to_info
-                .get(&idx_id)
+            let index = self
+                .find_checked_index(idx_id, is_common_handle)
                 .ok_or_else(|| KvTableError::Decode("index not found".to_owned()))?;
             let mut is_tmp_idx_val_and_deleted = false;
             let value = if idx_id != m.index_id {
@@ -178,7 +190,11 @@ impl TableCommon {
             if value.is_empty() && self.index_needs_restored_data(index) {
                 continue;
             }
-            let row_col_infos = self.build_rowcodec_col_info_for_index_columns(index);
+            let row_col_infos = if index_value_needs_restored_columns(value) {
+                self.build_rowcodec_col_info_for_index_columns(index)
+            } else {
+                Vec::new()
+            };
             let decoded_index_values = decode_index_kv_refs(
                 use_new_collate,
                 &m.key,
@@ -191,11 +207,15 @@ impl TableCommon {
             let mut index_data = Vec::with_capacity(decoded_index_values.len());
             for (position, encoded) in decoded_index_values.iter().enumerate() {
                 let offset = index.column_offsets[position];
-                let field_type = self.columns[offset].read().field_type.array_type();
-                index_data.push(
-                    decode_column_value(encoded, &field_type, Some(zone))
-                        .map_err(|error| KvTableError::Decode(format!("{error:?}")))?,
-                );
+                let col_guard = self.columns[offset].read();
+                let datum = if col_guard.field_type.is_array() {
+                    let elem_ft = col_guard.field_type.array_type();
+                    decode_column_value(encoded, &elem_ft, Some(zone))
+                } else {
+                    decode_column_value(encoded, &col_guard.field_type, Some(zone))
+                }
+                .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
+                index_data.push(datum);
             }
             // An add-index backfill state.
             let input = if value.is_empty() || is_tmp_idx_val_and_deleted {
@@ -223,16 +243,29 @@ impl TableCommon {
             let offset = index.column_offsets[position];
             let column = self.columns[offset].read();
             let length = info.columns.get(position).map_or(tidb_datatype::UNSPECIFIED_LENGTH, |column| column.read().length);
-            let mut decoded_mutation_datum = decoded.clone();
-            let Some(mut expected_datum) = input.get(offset).cloned() else {
+            let Some(expected_ref) = input.get(offset) else {
                 continue;
             };
-            cut_datum_by_prefix_len(&mut expected_datum, length, &column.field_type);
-            cut_datum_by_prefix_len(&mut decoded_mutation_datum, length, &column.field_type);
-            let collator = get_collator_with_collate(use_new_collate, &decoded_mutation_datum);
+            let (expected_owned, decoded_owned);
+            let (expected_datum, decoded_mutation_datum) = if length == tidb_datatype::UNSPECIFIED_LENGTH {
+                (expected_ref, decoded)
+            } else {
+                expected_owned = {
+                    let mut d = expected_ref.clone();
+                    cut_datum_by_prefix_len(&mut d, length, &column.field_type);
+                    d
+                };
+                decoded_owned = {
+                    let mut d = decoded.clone();
+                    cut_datum_by_prefix_len(&mut d, length, &column.field_type);
+                    d
+                };
+                (&expected_owned, &decoded_owned)
+            };
+            let collator = get_collator_with_collate(use_new_collate, decoded_mutation_datum);
             let comparison = compare_index_and_val(
-                &expected_datum,
-                &decoded_mutation_datum,
+                expected_datum,
+                decoded_mutation_datum,
                 collator,
                 column.field_type.is_array() && matches!(expected_datum, Datum::Json(_)),
             )?;

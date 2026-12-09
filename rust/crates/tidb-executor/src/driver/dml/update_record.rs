@@ -144,7 +144,8 @@ impl<'a> UpdateRecords<'a> {
         let level = generation.null_level(ctx);
         // Go `updateRecord` checks every column of the written row, the
         // hidden ones where DDL placed them included.
-        for (value, column) in new.iter_mut().zip(super::stored_column_metadata(entry)) {
+        let stored_meta = super::stored_column_metadata(entry);
+        for (value, column) in new.iter_mut().zip(stored_meta.iter()) {
             crate::bad_null::handle_bad_null(value, &column.field_type, &column.name, level, ctx)?;
         }
         // Go `updateRecord`'s `checkRowForExchangePartition`, and
@@ -162,12 +163,11 @@ impl<'a> UpdateRecords<'a> {
             }
         }
         let entry = catalog
-            .get_rows_mut_in(database, name)
+            .get_in(database, name)
             .expect("the update target still exists");
         let result = match entry {
             TableEntry::Kv(kv) => {
                 let handle = id;
-                let kv = std::sync::Arc::make_mut(kv);
                 // The table layer currently relies on statement rollback for
                 // index-write failures. An ignored duplicate must not dirty
                 // that stage or undo earlier successful rows.

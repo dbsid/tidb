@@ -443,10 +443,25 @@ pub fn open_query_meta_stmt_with_physical(
             physical_builder::open_query(query, physical, catalog, ctx)
         }
         None => {
-            let mut physical = compile_query_plan(query, catalog, current_db, ctx)?;
-            physical_builder::open_query(query, &mut physical, catalog, ctx)
+            let mut physical = std::sync::Arc::new(compile_query_plan(query, catalog, current_db, ctx)?);
+            physical_builder::open_query_shared(query, &mut physical, catalog, ctx)
         }
     }
+}
+
+/// Like [`open_query_meta_stmt_with_physical`], taking a shared `Arc<PhysicalPlan>`
+/// so first execution of a cached plan avoids `PhysicalPlan::deep_clone()`.
+pub fn open_query_meta_stmt_with_shared_physical(
+    query: &QueryStmt,
+    physical: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    validate_sequences: bool,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<RecordSet, DriverError> {
+    if validate_sequences {
+        validate_query_sequence_names(query, ctx)?;
+    }
+    physical_builder::open_query_shared(query, physical, catalog, ctx)
 }
 
 /// Go `Compiler.Compile` for a query: the preprocessor's checks
@@ -836,7 +851,7 @@ fn visit_executor_rows_writing<C: ?Sized>(
     memory: &crate::StatementMemory,
     dml: &physical_builder::DmlExec,
     state: &mut C,
-    mut visit: impl FnMut(&mut C, Vec<Datum>) -> Result<(), DriverError>,
+    mut visit: impl FnMut(&mut C, tidb_chunk::row::Row<'_>, Vec<Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let result = (|| {
         dml.open(|| exec.open())?;
@@ -854,7 +869,9 @@ fn visit_executor_rows_writing<C: ?Sized>(
                 mem_usage_of_chk = req.memory_usage();
                 dml.mem_tracker.consume_checked(mem_usage_of_chk)?;
                 for r in 0..req.num_rows() {
-                    visit(state, req.get_row(r).get_datum_row(types))?;
+                    let row = req.get_row(r);
+                    let datums = row.get_datum_row(types);
+                    visit(state, row, datums)?;
                 }
                 // Go `UpdateExec.exec` / `DeleteExec.deleteSingleTableByChunk`'s
                 // `txn.MayFlush()` after the rows it wrote.

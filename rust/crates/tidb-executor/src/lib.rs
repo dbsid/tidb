@@ -273,18 +273,18 @@ pub(crate) fn txn_may_flush(ctx: &StmtContext) -> Result<(), DriverError> {
 pub trait WithStatementStore {
     /// See [`with_statement_store`].
     fn with_statement_store<R>(
-        &mut self,
+        &self,
         ctx: &StmtContext,
-        f: impl FnOnce(&mut TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+        f: impl FnOnce(&TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
     ) -> R;
 }
 
 impl WithStatementStore for TableCommon {
     #[track_caller]
     fn with_statement_store<R>(
-        &mut self,
+        &self,
         ctx: &StmtContext,
-        f: impl FnOnce(&mut TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+        f: impl FnOnce(&TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
     ) -> R {
         with_statement_store(ctx, self, f)
     }
@@ -295,8 +295,8 @@ impl WithStatementStore for TableCommon {
 #[track_caller]
 pub fn with_statement_store<R>(
     ctx: &StmtContext,
-    table: &mut TableCommon,
-    f: impl FnOnce(&mut TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+    table: &TableCommon,
+    f: impl FnOnce(&TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
 ) -> R {
     match ctx.txn_store() {
         Some(mut store) => f(table, &mut *store),

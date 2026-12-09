@@ -136,7 +136,7 @@ pub(crate) fn run_insert_stmt_with_physical_and_visits(
         let mut compiled = compile_insert_plan(insert, catalog, current_db, ctx)?;
         return run_compiled_insert(insert, catalog, current_db, ctx, &mut compiled);
     };
-    resolve_insert_target(insert, catalog, current_db, ctx)?;
+    let target_layout = resolve_insert_target_cached(insert, catalog, current_db, ctx)?;
     let optimize = super::start_optimize_region();
     // A cache hit's plan, or EXPLAIN ANALYZE's completed build.
     let check_visits = built.is_some();
@@ -145,7 +145,7 @@ pub(crate) fn run_insert_stmt_with_physical_and_visits(
         None => {
             let expressions = match physical {
                 tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) =>
-                    root.insert_expressions.take(),
+                    root.insert_expressions.clone(),
                 _ => None,
             };
             let expressions = match expressions {
@@ -161,7 +161,7 @@ pub(crate) fn run_insert_stmt_with_physical_and_visits(
         tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     }
     optimize.end();
-    execute_insert_plan(insert, catalog, current_db, ctx, physical, &planned)
+    execute_insert_plan(insert, catalog, current_db, ctx, physical, &planned, Some(target_layout))
 }
 
 /// Go `Compiler.Compile` for an INSERT: `buildInsert`'s target resolution,
@@ -177,7 +177,7 @@ pub fn compile_insert_plan(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<CompiledInsert, DriverError> {
-    resolve_insert_target(insert, catalog, current_db, ctx)?;
+    let target_layout = resolve_insert_target(insert, catalog, current_db, ctx)?;
     let optimize = super::start_optimize_region();
     // Go `Optimize`'s warm-up: an INSERT has no fast plan (`optimize.go:361`).
     ctx.advise_txn_warmup();
@@ -185,7 +185,11 @@ pub fn compile_insert_plan(
     crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
     tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     optimize.end();
-    Ok(CompiledInsert { physical, planned })
+    Ok(CompiledInsert {
+        physical,
+        planned,
+        target_layout: Some(target_layout),
+    })
 }
 
 /// An INSERT's final plan and the planner's expressions over its target, as
@@ -193,6 +197,7 @@ pub fn compile_insert_plan(
 pub struct CompiledInsert {
     physical: tidb_planner_core_operator_physicalop::PhysicalPlan,
     planned: PlannedInsert,
+    target_layout: Option<InsertTargetLayout>,
 }
 
 /// Go `ExecStmt.Exec` for a compiled INSERT: the executor over the final
@@ -208,7 +213,16 @@ pub fn run_compiled_insert(
     ctx: &crate::StmtContext,
     compiled: &mut CompiledInsert,
 ) -> Result<(u64, Option<u64>), DriverError> {
-    execute_insert_plan(insert, catalog, current_db, ctx, &mut compiled.physical, &compiled.planned)
+    let target_layout = compiled.target_layout.take().map(std::sync::Arc::new);
+    execute_insert_plan(
+        insert,
+        catalog,
+        current_db,
+        ctx,
+        &mut compiled.physical,
+        &compiled.planned,
+        target_layout,
+    )
 }
 
 fn execute_insert_plan(
@@ -218,6 +232,7 @@ fn execute_insert_plan(
     ctx: &crate::StmtContext,
     plan: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
     planned: &PlannedInsert,
+    target_layout: Option<std::sync::Arc<InsertTargetLayout>>,
 ) -> Result<(u64, Option<u64>), DriverError> {
     let mut physical_plan = Some(plan);
     if let Some(plan) = physical_plan.as_deref_mut() {
@@ -241,6 +256,7 @@ fn execute_insert_plan(
         .map(|plan| super::physical_builder::DmlExec::new_insert(plan, ctx));
     let (physical_source, fk_site, _, _) = dml_execution_parts(physical_plan, "Insert")?;
     let dml = dml.as_ref().expect("dml_execution_parts found the root");
+    let mut target_layout = target_layout;
     dml.next(|| {
         run_insert_rows(
             insert,
@@ -252,6 +268,7 @@ fn execute_insert_plan(
             Some(fk_site),
             None,
             Some(dml),
+            target_layout.take(),
         )
     })
 }
@@ -485,6 +502,7 @@ fn build_dml_visit_info(
 
 
 
+#[derive(Clone)]
 struct InsertTargetLayout {
     database: String,
     table_name: String,
@@ -509,6 +527,15 @@ pub(super) const WRITE_ROW_ID_REFUSED: &str =
 /// source is executed. Go plans the target and rejects a view, sequence,
 /// unknown field or generated target before opening the source executor; a
 /// source with user-variable or sequence side effects must not run first.
+fn resolve_insert_target_cached(
+    insert: &tidb_ast::InsertStmt,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> Result<std::sync::Arc<InsertTargetLayout>, DriverError> {
+    Ok(std::sync::Arc::new(resolve_insert_target(insert, catalog, current_db, ctx)?))
+}
+
 fn resolve_insert_target(
     insert: &tidb_ast::InsertStmt,
     catalog: &SessionExtendedInfoSchema,
@@ -554,7 +581,7 @@ fn resolve_insert_target(
     if extra_handle_offset.is_some() && !ctx.allow_write_row_id() {
         return Err(DriverError::unsupported(WRITE_ROW_ID_REFUSED));
     }
-    let mut column_meta = column_metadata(table);
+    let mut column_meta = column_metadata(table).to_vec();
     // The pseudo-column carries the same shape as a stored one so every
     // per-target lookup below stays indexed the same way. It is never
     // generated, and its "default" is the NULL that means "allocate a
@@ -751,6 +778,7 @@ pub fn check_and_insert_one_batch(
         None,
         Some((rows, &mut counts)),
         None,
+        None,
     )?;
     Ok((counts, first_allocated))
 }
@@ -766,6 +794,7 @@ fn run_insert_rows(
     fk_site: Option<FkTriggerSite<'_>>,
     load: Option<(LoadDataRows<'_>, &mut LoadDataCounts)>,
     dml: Option<&super::physical_builder::DmlExec>,
+    resolved_target: Option<std::sync::Arc<InsertTargetLayout>>,
 ) -> Result<(u64, Option<u64>), DriverError> {
     let (mut load_rows, mut load_counts) = match load {
         Some((rows, counts)) => (Some(rows), Some(counts)),
@@ -780,7 +809,15 @@ fn run_insert_rows(
         return Err(DriverError::unsupported("partitions are not supported yet"));
     }
 
-    let target_layout = resolve_insert_target(insert, catalog, current_db, ctx)?;
+    let target_layout: std::sync::Arc<InsertTargetLayout> = match resolved_target {
+        Some(layout) => {
+            if layout.extra_handle_offset.is_some() && !ctx.allow_write_row_id() {
+                return Err(DriverError::unsupported(WRITE_ROW_ID_REFUSED));
+            }
+            layout
+        }
+        None => resolve_insert_target_cached(insert, catalog, current_db, ctx)?,
+    };
     let (planned_lists, planned_on_duplicate, actual_col_len, planned_generated) = match planned {
         Some(planned) => (
             planned.lists.as_slice(),
@@ -843,13 +880,14 @@ fn run_insert_rows(
         target_offsets,
         generated_targets,
         column_meta,
-    } = target_layout;
+    } = target_layout.as_ref();
+    let extra_handle_offset = *extra_handle_offset;
     // EXCHANGE PARTITION's write-only state restricts the rows, against the
     // other table (resolved before the target is borrowed for the write).
     let exchange_check =
         exchange_partition::exchange_partition_check(catalog, &database, &table_name)?;
     let TableEntry::Kv(kv) = catalog
-        .get_rows_mut_in(&database, &table_name)
+        .get_in(&database, &table_name)
         .ok_or(DriverError::unsupported("table not found in catalog"))?
     else {
         unreachable!("the INSERT target was validated before reading its source")
@@ -891,7 +929,7 @@ fn run_insert_rows(
     let visible_offsets = kv.visible_offsets().to_vec();
     let visible_position =
         |stored: usize| visible_offsets.iter().position(|offset| *offset == stored);
-    let stored_meta: Vec<ColumnDefaultMeta> = kv.columns().iter().map(kv_column_metadata).collect();
+    let stored_meta = kv.stored_column_defaults();
     let mut first_allocated: Option<u64> = None;
 
     // A source query supplies already-evaluated values; a VALUES list
@@ -1105,7 +1143,7 @@ fn run_insert_rows(
             }
         }
         let TableEntry::Kv(kv) = catalog
-            .get_rows_mut_in(&database, &table_name)
+            .get_in(&database, &table_name)
             .ok_or(DriverError::unsupported("table not found in catalog"))?
         else {
             unreachable!("the INSERT target was validated before reading its source")
@@ -1389,7 +1427,6 @@ fn run_insert_rows(
         let mem_usage_of_rows = estimated(&new_rows) + estimated(&source_extras);
         mem_tracker.consume_checked(mem_usage_of_rows).map_err(DriverError::from)?;
         {
-            let kv = std::sync::Arc::make_mut(kv);
             if let Some(auto_offset) = auto_random_offset {
                 for (index, supplied) in &auto_random_rows {
                     if *supplied
@@ -1620,12 +1657,12 @@ fn run_insert_rows(
         // operators, and those write the DEPENDENT tables the statement never
         // named -- reachable only from the catalog, not from this table.
         fn target<'a>(
-            catalog: &'a mut SessionExtendedInfoSchema,
+            catalog: &'a SessionExtendedInfoSchema,
             database: &str,
             table_name: &str,
-        ) -> &'a mut tidb_table::tables::TableCommon {
-            match catalog.get_rows_mut_in(database, table_name) {
-                Some(TableEntry::Kv(kv)) => std::sync::Arc::make_mut(kv),
+        ) -> &'a tidb_table::tables::TableCommon {
+            match catalog.get_in(database, table_name) {
+                Some(TableEntry::Kv(kv)) => kv.as_ref(),
                 _ => unreachable!("INSERT through a view is refused above"),
             }
         }
@@ -2546,12 +2583,12 @@ fn apply_on_duplicate(
     updates: &mut UpdateRecords<'_>,
     ctx: &crate::StmtContext,
 ) -> Result<OnDuplicateApplied, DriverError> {
-    let Some(TableEntry::Kv(table)) = catalog.get_rows_mut_in(database, target_table_name) else {
+    let Some(TableEntry::Kv(table)) = catalog.get_in(database, target_table_name) else {
         unreachable!("ODKU targets a byte-backed table")
     };
     let auto_increment_offset = table.auto_increment_column_offset();
     let mut store = crate::statement_store(ctx);
-    let Some(existing) = std::sync::Arc::make_mut(table)
+    let Some(existing) = table
         .get_row_by_handle(&mut *store, handle, &ctx.session_zone())
         .map_err(|e| kv_read_error("row read failed", e))?
     else {
@@ -3164,6 +3201,15 @@ fn run_update_with_physical(
     // instead see the whole statement snapshot first.
     if writes_stored_columns {
         let mut row_index = 0usize;
+        let row_evaluator = UpdateRowEvaluator {
+            field_types: &field_types,
+            stored_meta: &stored_meta,
+            visible_offsets: &visible_offsets,
+            set_exprs: &set_exprs,
+            ctx,
+            on_update_now: &on_update_now,
+            stored_handle_slot,
+        };
         stream_physical_write_rows(
             physical,
             catalog,
@@ -3172,21 +3218,13 @@ fn run_update_with_physical(
             ctx,
             dml,
             None,
-            |catalog, row, physical_field_types| {
+            false,
+            |catalog, row, physical_row, _| {
                 let handle = extra_handle_value(&row.id);
-                let mut new_row = UpdateRowEvaluator {
-                    field_types: &field_types,
-                    stored_meta: &stored_meta,
-                    visible_offsets: &visible_offsets,
-                    set_exprs: &set_exprs,
-                    ctx,
-                    on_update_now: &on_update_now,
-                    stored_handle_slot,
-                }
-                .compute(
+                let mut new_row = row_evaluator.compute_with_chunk_row(
                     &row.stored,
                     handle,
-                    Some((&row.output, physical_field_types)),
+                    Some(physical_row),
                     &mut matched,
                 )?;
                 collect_stats.before_write();
@@ -3337,17 +3375,20 @@ impl UpdateRowEvaluator<'_> {
         physical_input: Option<(&[Datum], &[FieldType])>,
         matched: &mut u64,
     ) -> Result<Vec<Datum>, DriverError> {
-        let mut evaluated: Vec<Datum> =
-            self.visible_offsets.iter().map(|offset| row[*offset].clone()).collect();
-        if self.stored_handle_slot.is_some() {
-            evaluated.push(handle.map_or(Datum::Null, Datum::Int));
-        }
-        let sql_row = evaluated.as_slice();
-        let chunk = row_chunk(sql_row, self.field_types)?;
         let physical_chunk = physical_input
             .map(|(values, field_types)| row_chunk(values, field_types))
             .transpose()?;
         let physical_row = physical_chunk.as_ref().map(|chunk| chunk.get_row(0));
+        self.compute_with_chunk_row(row, handle, physical_row, matched)
+    }
+
+    fn compute_with_chunk_row(
+        &self,
+        row: &[Datum],
+        handle: Option<i64>,
+        physical_row: Option<tidb_chunk::row::Row<'_>>,
+        matched: &mut u64,
+    ) -> Result<Vec<Datum>, DriverError> {
         // Matched rows include unchanged rows; the record owner separately
         // counts touched and affected rows.
         let row_index = *matched as usize;
@@ -3385,8 +3426,16 @@ impl UpdateRowEvaluator<'_> {
                 self.ctx,
             )?;
         }
-        self.on_update_now
-            .apply(row, &mut new_row, self.ctx, chunk.get_row(0))?;
+        if !self.on_update_now.is_empty() {
+            let mut evaluated: Vec<Datum> =
+                self.visible_offsets.iter().map(|offset| row[*offset].clone()).collect();
+            if self.stored_handle_slot.is_some() {
+                evaluated.push(handle.map_or(Datum::Null, Datum::Int));
+            }
+            let chunk = row_chunk(&evaluated, self.field_types)?;
+            self.on_update_now
+                .apply(row, &mut new_row, self.ctx, chunk.get_row(0))?;
+        }
         Ok(new_row)
     }
 }
@@ -3638,7 +3687,8 @@ fn run_delete_with_physical(
         ctx,
         dml,
         delete_col_pos,
-        |catalog, row, _| {
+        false,
+        |catalog, row, _, _| {
             processed_rows += 1;
             // Go `DeleteExec.removeRow`'s `AddAffectedRows(1)`.
             if records.write(
@@ -3707,17 +3757,15 @@ impl PhysicalWriteShape {
         name: &str,
         pruning: Option<&tidb_planner_core_operator_physicalop::DeleteColPos>,
     ) -> Result<Self, DriverError> {
-        let field_types = physical
+        let schema = physical
             .schema()
-            .ok_or_else(|| DriverError::unsupported("a physical write child has no schema"))?
-            .columns
-            .iter()
-            .map(|column| {
-                column.ret_type.clone().ok_or_else(|| {
-                    DriverError::unsupported("a physical write child has an untyped column")
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .ok_or_else(|| DriverError::unsupported("a physical write child has no schema"))?;
+        let mut field_types = Vec::with_capacity(schema.columns.len());
+        for column in &schema.columns {
+            field_types.push(column.ret_type.clone().ok_or_else(|| {
+                DriverError::unsupported("a physical write child has an untyped column")
+            })?);
+        }
         let table = catalog.get_in(database, name).ok_or_else(|| {
             DriverError::from(
                 tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
@@ -3760,7 +3808,12 @@ impl PhysicalWriteShape {
         }
     }
 
-    fn row(&self, row: Vec<Datum>, ctx: &crate::StmtContext) -> Result<PhysicalWriteRow, DriverError> {
+    fn row(
+        &self,
+        mut row: Vec<Datum>,
+        ctx: &crate::StmtContext,
+        keep_output: bool,
+    ) -> Result<PhysicalWriteRow, DriverError> {
         let table = &self.table;
         if row.len() < self.expected_width {
             return Err(DriverError::unsupported(format!(
@@ -3807,21 +3860,35 @@ impl PhysicalWriteShape {
         };
         // A pruned column is NULL here: removing a record reads only the
         // handle's and the indexes' columns.
-        let stored = match &self.kept {
-            None => row[..self.stored_width].to_vec(),
-            Some(kept) => {
-                let mut stored = vec![Datum::Null; self.stored_width];
-                for (position, offset) in kept.iter().enumerate() {
-                    stored[*offset] = row[position].clone();
+        let (stored, output) = if !keep_output {
+            let stored = match &self.kept {
+                None => {
+                    row.truncate(self.stored_width);
+                    row
                 }
-                stored
-            }
+                Some(kept) => {
+                    let mut stored = vec![Datum::Null; self.stored_width];
+                    for (position, offset) in kept.iter().enumerate() {
+                        stored[*offset] = std::mem::replace(&mut row[position], Datum::Null);
+                    }
+                    stored
+                }
+            };
+            (stored, Vec::new())
+        } else {
+            let stored = match &self.kept {
+                None => row[..self.stored_width].to_vec(),
+                Some(kept) => {
+                    let mut stored = vec![Datum::Null; self.stored_width];
+                    for (position, offset) in kept.iter().enumerate() {
+                        stored[*offset] = row[position].clone();
+                    }
+                    stored
+                }
+            };
+            (stored, row)
         };
-        Ok(PhysicalWriteRow {
-            id,
-            stored,
-            output: row,
-        })
+        Ok(PhysicalWriteRow { id, stored, output })
     }
 }
 
@@ -3846,7 +3913,8 @@ fn execute_physical_write_rows(
         ctx,
         dml,
         pruning,
-        |_, row, _| {
+        true,
+        |_, row, _, _| {
             rows.push(row);
             Ok(())
         },
@@ -3881,7 +3949,13 @@ fn stream_physical_write_rows(
     ctx: &crate::StmtContext,
     dml: &super::physical_builder::DmlExec,
     pruning: Option<&tidb_planner_core_operator_physicalop::DeleteColPos>,
-    mut apply: impl FnMut(&mut SessionExtendedInfoSchema, PhysicalWriteRow, &[FieldType]) -> Result<(), DriverError>,
+    keep_output: bool,
+    mut apply: impl FnMut(
+        &mut SessionExtendedInfoSchema,
+        PhysicalWriteRow,
+        tidb_chunk::row::Row<'_>,
+        &[FieldType],
+    ) -> Result<(), DriverError>,
 ) -> Result<Vec<FieldType>, DriverError> {
     let shape = PhysicalWriteShape::new(physical, catalog, database, name, pruning)?;
     super::physical_builder::execute_dml_source_writing(
@@ -3889,9 +3963,9 @@ fn stream_physical_write_rows(
         catalog,
         ctx,
         dml,
-        |catalog, row| {
-            let row = shape.row(row, ctx)?;
-            apply(catalog, row, &shape.field_types)
+        |catalog, physical_row, row| {
+            let row = shape.row(row, ctx, keep_output)?;
+            apply(catalog, row, physical_row, &shape.field_types)
         },
     )?;
     Ok(shape.field_types)
@@ -3909,17 +3983,7 @@ pub(crate) fn row_chunk(
     row: &[Datum],
     field_types: &[FieldType],
 ) -> Result<tidb_chunk::chunk::Chunk, DriverError> {
-    let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(field_types, 1);
-    for (i, value) in row.iter().take(field_types.len()).enumerate() {
-        chunk.append_datum(i, value);
-    }
-    // A row SHORTER than the schema (a partially built one) still has to
-    // present every column, or a reference to a trailing one reads off the
-    // end.
-    for i in row.len()..field_types.len() {
-        chunk.append_datum(i, &Datum::Null);
-    }
-    Ok(chunk)
+    Ok(tidb_chunk::chunk::Chunk::new_single_row_for_datums(field_types, row))
 }
 
 /// The integer a record handle reports as `_tidb_rowid`.

@@ -202,7 +202,7 @@ pub(crate) fn run_multi_update(
                 .iter()
                 .map(|column| (column.read().name.original().to_owned(), column.read().field_type.clone()))
                 .collect(),
-            default_meta: super::dml::stored_column_metadata(entry),
+            default_meta: super::dml::stored_column_metadata(entry).to_vec(),
             generated_columns: kv
                 .columns()
                 .iter()
@@ -331,7 +331,7 @@ pub(crate) fn run_multi_update(
         catalog,
         ctx,
         dml,
-        |catalog, row| {
+        |catalog, _physical_row, row| {
             let row = split(row)?;
         let ids = &row.ids;
         let chunk = row_chunk(&row.raw, &field_types)?;

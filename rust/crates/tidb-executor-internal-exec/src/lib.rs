@@ -185,8 +185,8 @@ impl RowCount {
 /// remain deferred.
 #[derive(Clone)]
 pub struct ExecutorMeta {
-    schema: Schema,
-    ret_field_types: Vec<FieldType>,
+    schema: Arc<Schema>,
+    ret_field_types: Arc<[FieldType]>,
     id: i64,
     init_cap: usize,
     max_chunk_size: usize,
@@ -218,7 +218,7 @@ impl ExecutorMeta {
     /// unconditionally, so a nil there is already a bug at this point.
     #[must_use]
     pub fn new(schema: Schema, id: i64, init_cap: usize, max_chunk_size: usize) -> Self {
-        let ret_field_types = schema
+        let ret_field_types: Vec<FieldType> = schema
             .columns
             .iter()
             .map(|c| {
@@ -227,6 +227,26 @@ impl ExecutorMeta {
                     .expect("executor schema column must have a result type")
             })
             .collect();
+        ExecutorMeta {
+            schema: Arc::new(schema),
+            ret_field_types: ret_field_types.into(),
+            id,
+            init_cap,
+            max_chunk_size,
+            alloc_pool: None,
+        }
+    }
+
+    /// Zero-clone constructor sharing the plan's `Arc<Schema>` and cached
+    /// `Arc<[FieldType]>`.
+    #[must_use]
+    pub fn from_shared(
+        schema: Arc<Schema>,
+        ret_field_types: Arc<[FieldType]>,
+        id: i64,
+        init_cap: usize,
+        max_chunk_size: usize,
+    ) -> Self {
         ExecutorMeta {
             schema,
             ret_field_types,

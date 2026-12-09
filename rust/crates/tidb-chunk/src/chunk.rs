@@ -105,6 +105,50 @@ impl Chunk {
         Chunk::new(fields, capacity, capacity)
     }
 
+    /// Builds a 1-row chunk pre-sized for `row`'s variable-length byte payloads
+    /// so appending VARCHAR/BLOB/JSON values does zero `SharedBytes` reallocs.
+    pub fn new_single_row_for_datums(fields: &[FieldType], row: &[Datum]) -> Self {
+        let columns = fields
+            .iter()
+            .enumerate()
+            .map(|(i, field_type)| {
+                let col = match crate::column::get_fixed_len(field_type) {
+                    crate::column::VAR_ELEM_LEN => {
+                        let byte_len = match row.get(i) {
+                            Some(Datum::String(s)) => s.bytes().len(),
+                            Some(Datum::Bytes(b) | Datum::Raw(b)) => b.len(),
+                            Some(Datum::BinaryLiteral(l) | Datum::Bit(l)) => l.as_bytes().len(),
+                            Some(Datum::Json(v)) => v.value().len() + 1,
+                            Some(Datum::Enum(v, _)) => v.name().len() + 8,
+                            Some(Datum::Set(v, _)) => v.name().len() + 8,
+                            Some(Datum::VectorFloat32(v)) => v.serialized_size(),
+                            _ => 0,
+                        };
+                        Column::new_var_len_column_with_bytes(1, byte_len.max(4))
+                    }
+                    elem_len => Column::new_fixed_len_column(elem_len as usize, 1),
+                };
+                ColumnSlot::new(col)
+            })
+            .collect();
+        let mut chunk = Chunk {
+            sel: None,
+            columns,
+            columns_initialized: true,
+            num_virtual_rows: 0,
+            capacity: 1,
+            required_rows: 1,
+            in_complete_chunk: false,
+        };
+        for (i, value) in row.iter().take(fields.len()).enumerate() {
+            chunk.append_datum(i, value);
+        }
+        for i in row.len()..fields.len() {
+            chunk.append_datum(i, &Datum::Null);
+        }
+        chunk
+    }
+
     /// Go `NewEmptyChunk`: columns typed for `fields` with no preallocation.
     pub fn new_empty_chunk(fields: &[FieldType]) -> Self {
         Chunk {

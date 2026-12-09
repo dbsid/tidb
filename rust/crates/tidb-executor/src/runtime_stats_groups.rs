@@ -12,25 +12,34 @@
 //! The executor stats Go hands `RuntimeStatsColl.RegisterStats` from an
 //! executor's `Close`, as groups of the plan's `RootRuntimeStats`.
 
+use std::sync::Arc;
+
 use tidb_execdetails::RuntimeStats;
 use tidb_executor_internal_exec::Executor;
 
 /// Go `executor.runtimeStatsWithSnapshot`: a point reader's snapshot RPCs.
 pub(crate) struct RuntimeStatsWithSnapshot {
-    snapshot: Option<tikv_client::SnapshotRuntimeStats>,
+    snapshot: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
 }
 
 impl RuntimeStatsWithSnapshot {
+    #[allow(dead_code)]
     pub(crate) fn new(snapshot: &tikv_client::SnapshotRuntimeStats) -> Self {
         Self {
-            snapshot: Some(snapshot.clone()),
+            snapshot: Some(Arc::new(snapshot.clone())),
+        }
+    }
+
+    pub(crate) fn from_arc(snapshot: Arc<tikv_client::SnapshotRuntimeStats>) -> Self {
+        Self {
+            snapshot: Some(snapshot),
         }
     }
 }
 
 impl RuntimeStats for RuntimeStatsWithSnapshot {
     fn string(&self) -> String {
-        self.snapshot.as_ref().map(ToString::to_string).unwrap_or_default()
+        self.snapshot.as_deref().map(ToString::to_string).unwrap_or_default()
     }
 
     fn merge(&mut self, other: &dyn RuntimeStats) {
@@ -41,14 +50,25 @@ impl RuntimeStats for RuntimeStatsWithSnapshot {
             return;
         };
         match &self.snapshot {
-            Some(mine) => mine.merge(theirs),
-            None => self.snapshot = Some(theirs.clone()),
+            Some(mine) => {
+                if Arc::ptr_eq(mine, theirs) {
+                    return;
+                }
+                if Arc::strong_count(mine) > 1 {
+                    let cloned = (**mine).clone();
+                    cloned.merge(theirs);
+                    self.snapshot = Some(Arc::new(cloned));
+                } else {
+                    mine.merge(theirs);
+                }
+            }
+            None => self.snapshot = Some(Arc::new((**theirs).clone())),
         }
     }
 
     fn clone_box(&self) -> Box<dyn RuntimeStats> {
         Box::new(Self {
-            snapshot: self.snapshot.clone(),
+            snapshot: self.snapshot.as_deref().map(|s| Arc::new(s.clone())),
         })
     }
 

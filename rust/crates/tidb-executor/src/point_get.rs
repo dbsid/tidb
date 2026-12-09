@@ -108,7 +108,7 @@ pub(crate) fn append_point_row(
 pub struct PointGetExecutor {
     meta: ExecutorMeta,
     /// Go `tblInfo` with its columns and indexes.
-    table: TableCommon,
+    table: std::sync::Arc<TableCommon>,
     /// The snapshot this reader reads (Go's `txn` / `snapshot`).
     store: Box<dyn tidb_kv::storage::TableStorage>,
     /// Go `handle`, set by a handle plan.
@@ -126,7 +126,7 @@ pub struct PointGetExecutor {
     /// The statement's row-decode flags and time zone (Go `rowDecoder`'s).
     decode_context: tidb_table::tables::RowDecodeContext,
     /// Compiled output slots for the direct Row V2 path.
-    projection: Option<tidb_table::tables::PreparedPointGetRowDecoder>,
+    projection: Option<std::sync::Arc<tidb_table::tables::PreparedPointGetRowDecoder>>,
     /// Go `done`.
     done: bool,
     produced: tidb_executor_internal_exec::RowCount,
@@ -137,7 +137,7 @@ impl PointGetExecutor {
     #[must_use]
     pub(crate) fn new_by_handle(
         meta: ExecutorMeta,
-        table: TableCommon,
+        table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         handle: TableHandle,
         output_columns: Vec<HandleOutputColumn>,
@@ -150,7 +150,7 @@ impl PointGetExecutor {
     #[must_use]
     pub(crate) fn new_by_unique_index(
         meta: ExecutorMeta,
-        table: TableCommon,
+        table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         index_id: i64,
         index_values: Vec<Datum>,
@@ -162,17 +162,35 @@ impl PointGetExecutor {
 
     fn new(
         meta: ExecutorMeta,
-        table: TableCommon,
+        table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         handle: Option<TableHandle>,
         idx: Option<(i64, Vec<Datum>)>,
         output_columns: Vec<HandleOutputColumn>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        let projection = output_columns.iter().map(|output| match output {
-            HandleOutputColumn::Stored(offset) => Some(*offset),
-            _ => None,
-        }).collect::<Option<Vec<_>>>().and_then(|offsets| table.point_row_projection(&offsets));
+        let projection = if output_columns.len() <= 32 {
+            let mut buf = [0usize; 32];
+            let mut all_stored = true;
+            for (slot, output) in buf.iter_mut().zip(output_columns.iter()) {
+                if let HandleOutputColumn::Stored(offset) = output {
+                    *slot = *offset;
+                } else {
+                    all_stored = false;
+                    break;
+                }
+            }
+            all_stored.then(|| table.point_row_projection(&buf[..output_columns.len()])).flatten()
+        } else {
+            output_columns
+                .iter()
+                .map(|output| match output {
+                    HandleOutputColumn::Stored(offset) => Some(*offset),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .and_then(|offsets| table.point_row_projection(&offsets))
+        };
         Self {
             meta,
             table,
@@ -347,19 +365,26 @@ impl Executor for PointGetExecutor {
         if std::mem::replace(&mut self.done, true) {
             return Ok(());
         }
+        if let Some(lock) = self.lock.as_ref() {
+            lock.record_table_delta();
+        }
         let mut idx_key = None;
         let handle = match self.idx.clone() {
             None => {
                 // Go: a handle read of a partition the running DDL hides
                 // (`IDsInDDLToIgnore`) finds no row.
-                let ignored = ids_in_ddl_to_ignore(&self.table);
+                let ignored = if self.table.partition().is_some() {
+                    ids_in_ddl_to_ignore(&self.table)
+                } else {
+                    Vec::new()
+                };
                 if !ignored.is_empty() {
                     let kept: Vec<i64> =
                         self.table.record_physical_ids().into_iter().filter(|id| !ignored.contains(id)).collect();
                     if kept.is_empty() {
                         return Ok(());
                     }
-                    self.table.restrict_read_to_partitions(&kept);
+                    std::sync::Arc::make_mut(&mut self.table).restrict_read_to_partitions(&kept);
                 }
                 self.handle.clone().ok_or_else(|| ExecError::unsupported("a point get lost its retained handle"))?
             }
@@ -374,9 +399,12 @@ impl Executor for PointGetExecutor {
         // Go `getAndLock`: "Lock the key before get in RR isolation, then get
         // will get the value from the cache"; read committed locks the key
         // only if it exists (`lockKeyIfExists`).
-        let record_keys = self.table.record_lock_keys(std::slice::from_ref(&handle), None);
-        if let (Some(lock), Some(keys)) = (self.lock.clone(), record_keys.as_ref()) {
-            lock.lock(&mut *self.store, keys, lock.read_committed)?;
+        let mut record_keys = None;
+        if let Some(lock) = self.lock.as_ref() {
+            record_keys = self.table.record_lock_keys(std::slice::from_ref(&handle), None);
+            if let Some(keys) = record_keys.as_ref() {
+                lock.lock(&mut *self.store, keys, lock.read_committed)?;
+            }
         }
         let value = self
             .table

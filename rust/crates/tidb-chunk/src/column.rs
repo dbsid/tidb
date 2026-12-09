@@ -214,14 +214,22 @@ impl Column {
     /// always present so slicing `data` is uniform.
     #[must_use]
     pub fn new_var_len_column(capacity: usize) -> Self {
-        let mut offsets = Vec::with_capacity(capacity + 1);
-        offsets.go_push(0);
         let get_data_cap = ESTIMATED_ELEM_LEN
             .checked_mul(capacity)
             .expect("variable-length column capacity overflow");
+        Self::new_var_len_column_with_bytes(capacity, get_data_cap)
+    }
+
+    /// Variable-length column with an explicit initial byte capacity for `data`,
+    /// avoiding repeated `SharedBytes` reallocations when the caller already
+    /// knows the row's byte lengths (e.g., single-row DML evaluation chunks).
+    #[must_use]
+    pub fn new_var_len_column_with_bytes(capacity: usize, data_cap: usize) -> Self {
+        let mut offsets = Vec::with_capacity(capacity + 1);
+        offsets.go_push(0);
         Column {
             elem_buf: None,
-            data: SharedBytes::with_capacity(get_data_cap),
+            data: SharedBytes::with_capacity(data_cap),
             null_bitmap: ColumnBuffer::with_capacity((capacity + 7) >> 3),
             offsets: offsets.into(),
             length: 0,

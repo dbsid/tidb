@@ -52,7 +52,7 @@ pub fn count_stmt_node(
 #[derive(Debug)]
 pub struct StmtNodeCount {
     type_label: &'static str,
-    resource_group: String,
+    resource_group: std::borrow::Cow<'static, str>,
     /// Go `getStmtDbLabel`, when `status.record-qps-by-db` or
     /// `status.record-db-label` asks for it.
     db_labels: Option<BTreeSet<String>>,
@@ -70,34 +70,78 @@ pub fn stmt_node_count(
         return None;
     }
     let status = &tidb_config::config_tree::config::get_global_config().status;
+    let resource_group = if resource_group == "default" {
+        std::borrow::Cow::Borrowed("default")
+    } else if resource_group.is_empty() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        std::borrow::Cow::Owned(resource_group.to_owned())
+    };
     Some(StmtNodeCount {
         type_label: stmt.label(),
-        resource_group: resource_group.to_owned(),
+        resource_group,
         db_labels: (status.record_qps_by_db || status.record_db_label)
             .then(|| get_stmt_db_label(stmt, current_db, table_exists)),
     })
 }
 
+fn inc_default_statement_total(type_label: &'static str) -> bool {
+    use std::sync::LazyLock;
+    macro_rules! fast_stmt {
+        ($($name:ident => $label:literal),+ $(,)?) => {{
+            $(
+                static $name: LazyLock<tidb_metrics::Counter> = LazyLock::new(|| {
+                    tidb_metrics::executor::STATEMENT_TOTAL.with_label_values(&["", "default", $label])
+                });
+            )+
+            match type_label {
+                $($label => { $name.inc(); true })+
+                _ => false,
+            }
+        }};
+    }
+    fast_stmt!(
+        SELECT => "Select",
+        INSERT => "Insert",
+        UPDATE => "Update",
+        DELETE => "Delete",
+        BEGIN => "Begin",
+        COMMIT => "Commit",
+        ROLLBACK => "Rollback",
+        SET => "Set",
+        EXECUTE => "Execute",
+        REPLACE => "Replace",
+        SHOW => "Show",
+    )
+}
+
 impl StmtNodeCount {
     /// Charges Go `CountStmtNode`'s counters.
     pub fn record(self) {
-        let record_qps_by_db = tidb_config::config_tree::config::get_global_config().status.record_qps_by_db;
         match &self.db_labels {
-            Some(db_labels) if record_qps_by_db => {
-                for db_label in db_labels {
-                    tidb_metrics::executor::DB_STATEMENT_TOTAL
-                        .with_label_values(&[db_label.as_str(), self.type_label])
-                        .inc();
-                }
-            }
             Some(db_labels) => {
-                for db_label in db_labels {
-                    tidb_metrics::executor::STATEMENT_TOTAL
-                        .with_label_values(&[db_label.as_str(), &self.resource_group, self.type_label])
-                        .inc();
+                let record_qps_by_db =
+                    tidb_config::config_tree::config::get_global_config().status.record_qps_by_db;
+                if record_qps_by_db {
+                    for db_label in db_labels {
+                        tidb_metrics::executor::DB_STATEMENT_TOTAL
+                            .with_label_values(&[db_label.as_str(), self.type_label])
+                            .inc();
+                    }
+                } else {
+                    for db_label in db_labels {
+                        tidb_metrics::executor::STATEMENT_TOTAL
+                            .with_label_values(&[db_label.as_str(), &self.resource_group, self.type_label])
+                            .inc();
+                    }
                 }
             }
             None => {
+                if self.resource_group.as_ref() == "default"
+                    && inc_default_statement_total(self.type_label)
+                {
+                    return;
+                }
                 tidb_metrics::executor::STATEMENT_TOTAL
                     .with_label_values(&["", &self.resource_group, self.type_label])
                     .inc();

@@ -16,19 +16,7 @@
 
 use super::*;
 
-/// Everything both omission and explicit DEFAULT need from `ColumnInfo`.
-/// Keeping the flags beside the stored default prevents INSERT, UPDATE and
-/// ON DUPLICATE from growing subtly different nil-default implementations.
-#[derive(Clone, Debug)]
-pub(crate) struct ColumnDefaultMeta {
-    pub(crate) default_value: Option<tidb_table::column_default::ColumnDefault>,
-    pub(crate) not_null: bool,
-    pub(crate) no_default_value: bool,
-    pub(crate) name: String,
-    pub(crate) field_type: tidb_datatype::FieldType,
-    pub(crate) column_info_version: u64,
-    pub(crate) generated: bool,
-}
+pub(crate) use tidb_table::tables::ColumnDefaultMeta;
 
 /// INSERT's top-level DEFAULT additionally runs
 /// `CheckNoDefaultValueForInsert`; defaults inside UPDATE/ON DUPLICATE and
@@ -39,16 +27,11 @@ pub(crate) enum DefaultUse {
     Expression,
 }
 
-/// Captures the default-bearing metadata once per statement. INSERT omission,
-/// INSERT's explicit `DEFAULT`, and UPDATE's explicit `DEFAULT` must all read
-/// the same facts rather than grow separate default implementations.
-pub(crate) fn column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMeta> {
+/// Returns the cached default-bearing metadata for visible columns without
+/// re-locking each column `RwLock` or cloning `FieldType`/`String` per statement.
+pub(crate) fn column_metadata(table: &TableEntry) -> std::sync::Arc<[ColumnDefaultMeta]> {
     match table {
-        TableEntry::Kv(kv) => kv
-            .visible_columns()
-            .into_iter()
-            .map(|(_, column)| kv_column_metadata(column))
-            .collect(),
+        TableEntry::Kv(kv) => kv.visible_column_defaults(),
         // Writes through either object are refused before row evaluation.
         TableEntry::View(view) => view
             .columns
@@ -62,36 +45,25 @@ pub(crate) fn column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMeta> {
                 column_info_version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
                 generated: false,
             })
-            .collect(),
-        TableEntry::Sequence(_) => Vec::new(),
+            .collect::<Vec<_>>()
+            .into(),
+        TableEntry::Sequence(_) => Vec::new().into(),
     }
 }
 
 /// [`column_metadata`] over every column of the stored row, hidden ones
 /// included, in `TableInfo.Columns` order: what a write indexes by a stored
 /// offset reads.
-pub(crate) fn stored_column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMeta> {
+pub(crate) fn stored_column_metadata(table: &TableEntry) -> std::sync::Arc<[ColumnDefaultMeta]> {
     match table {
-        TableEntry::Kv(kv) => kv.columns().iter().map(kv_column_metadata).collect(),
+        TableEntry::Kv(kv) => kv.stored_column_defaults(),
         _ => column_metadata(table),
     }
 }
 
 /// [`ColumnDefaultMeta`] of one stored column.
 pub(crate) fn kv_column_metadata(column: &tidb_table::column::Column) -> ColumnDefaultMeta {
-    ColumnDefaultMeta {
-        default_value: column.default_value.clone(),
-        not_null: column
-            .read().field_type
-            .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
-        no_default_value: column
-            .read().field_type
-            .has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE),
-        name: column.read().name.original().to_owned(),
-        field_type: column.read().field_type.clone(),
-        column_info_version: column.read().version,
-        generated: column.generated.is_some(),
-    }
+    ColumnDefaultMeta::from_column(column)
 }
 
 /// The implicit clock assignments for one update target, prepared once per
@@ -106,6 +78,12 @@ pub(crate) struct PreparedOnUpdateNow {
 }
 
 impl PreparedOnUpdateNow {
+    /// Returns true when no column has `ON UPDATE CURRENT_TIMESTAMP`.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.columns.is_empty()
+    }
+
     pub(crate) fn new(
         metadata: &[ColumnDefaultMeta],
         explicitly_assigned: impl IntoIterator<Item = usize>,

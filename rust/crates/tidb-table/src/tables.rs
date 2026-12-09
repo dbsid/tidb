@@ -482,6 +482,116 @@ impl std::ops::DerefMut for TableAllocator {
 }
 
 /// A table whose rows live as TiKV-format bytes in a sorted key/value map.
+/// Precomputed column default and nullability metadata cached on
+/// [`TableCommon`] so DML does not lock every column `RwLock` and clone
+/// `FieldType`/`String`/`ColumnDefault` on every statement or row.
+#[derive(Clone, Debug)]
+pub struct ColumnDefaultMeta {
+    /// Compiled default value, when declared.
+    pub default_value: Option<crate::column_default::ColumnDefault>,
+    /// Whether `NOT_NULL` flag is set.
+    pub not_null: bool,
+    /// Whether `NO_DEFAULT_VALUE` flag is set.
+    pub no_default_value: bool,
+    /// Original column name.
+    pub name: String,
+    /// Column field type.
+    pub field_type: FieldType,
+    /// Column info version.
+    pub column_info_version: u64,
+    /// Whether the column is a generated column.
+    pub generated: bool,
+}
+
+impl ColumnDefaultMeta {
+    /// Extracts default metadata from one stored column.
+    #[must_use]
+    pub fn from_column(column: &crate::column::Column) -> Self {
+        let info = column.read();
+        Self {
+            default_value: column.default_value.clone(),
+            not_null: info
+                .field_type
+                .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
+            no_default_value: info
+                .field_type
+                .has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE),
+            name: info.name.original().to_owned(),
+            field_type: info.field_type.clone(),
+            column_info_version: info.version,
+            generated: column.generated.is_some(),
+        }
+    }
+}
+
+/// Lock-free primary slot + small RwLock overflow for cached `PreparedPointGetRowDecoder`
+/// projections keyed by output column offset slices on an immutable `TableCommon`.
+#[derive(Default, Debug)]
+struct PointRowProjectionCache {
+    first: std::sync::OnceLock<(Box<[usize]>, Option<std::sync::Arc<PreparedPointGetRowDecoder>>)>,
+    rest: std::sync::RwLock<Vec<(Box<[usize]>, Option<std::sync::Arc<PreparedPointGetRowDecoder>>)>>,
+}
+
+impl PointRowProjectionCache {
+    fn get_or_insert_with(
+        &self,
+        offsets: &[usize],
+        build: impl FnOnce() -> Option<PreparedPointGetRowDecoder>,
+    ) -> Option<std::sync::Arc<PreparedPointGetRowDecoder>> {
+        let mut build = Some(build);
+        if let Some((first_offsets, first_decoder)) = self.first.get() {
+            if first_offsets.as_ref() == offsets {
+                return first_decoder.as_ref().map(std::sync::Arc::clone);
+            }
+        } else {
+            let built = (build.take().expect("build unused"))().map(std::sync::Arc::new);
+            let entry = self
+                .first
+                .get_or_init(|| (offsets.to_vec().into_boxed_slice(), built.as_ref().map(std::sync::Arc::clone)));
+            if entry.0.as_ref() == offsets {
+                return entry.1.as_ref().map(std::sync::Arc::clone);
+            }
+            // Lost the race on `first`; reuse `built` in `rest` below.
+            let mut rest = self
+                .rest
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (cached_offsets, decoder) in rest.iter() {
+                if cached_offsets.as_ref() == offsets {
+                    return decoder.as_ref().map(std::sync::Arc::clone);
+                }
+            }
+            rest.push((offsets.to_vec().into_boxed_slice(), built.as_ref().map(std::sync::Arc::clone)));
+            return built;
+        }
+        {
+            let rest = self
+                .rest
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (cached_offsets, decoder) in rest.iter() {
+                if cached_offsets.as_ref() == offsets {
+                    return decoder.as_ref().map(std::sync::Arc::clone);
+                }
+            }
+        }
+        let built = (build.take().expect("build unused"))().map(std::sync::Arc::new);
+        let mut rest = self
+            .rest
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (cached_offsets, decoder) in rest.iter() {
+            if cached_offsets.as_ref() == offsets {
+                return decoder.as_ref().map(std::sync::Arc::clone);
+            }
+        }
+        rest.push((offsets.to_vec().into_boxed_slice(), built.as_ref().map(std::sync::Arc::clone)));
+        built
+    }
+}
+
+type CachedV2RowDecoderMeta = Option<std::sync::Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>;
+
 #[derive(Clone, Debug)]
 pub struct TableCommon {
     /// Go `table.Table.Meta()`: the `TableInfo` this table was loaded from
@@ -495,6 +605,16 @@ pub struct TableCommon {
     /// `(row count, average row length, data length, index length)` from Go
     /// `TableSizeStats.EstimateDataLength` for this catalog image.
     storage_statistics: (u64, u64, u64, u64),
+    /// Precomputed DML column default metadata for all stored columns.
+    cached_stored_column_defaults: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<[ColumnDefaultMeta]>>>,
+    /// Precomputed DML column default metadata for visible columns.
+    cached_visible_column_defaults: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<[ColumnDefaultMeta]>>>,
+    /// Precomputed `(column_id, offset)` table sorted by `column_id` for O(1)/O(log N) lookup.
+    cached_column_id_offsets: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<[(i64, usize)]>>>,
+    /// Cached `PreparedPointGetRowDecoder` projections keyed by output offset slices.
+    cached_point_row_projections: std::sync::Arc<PointRowProjectionCache>,
+    /// Precomputed Row V2 `ColumnInfo` + handle IDs for ordinary public tables (`PointRowDecoder`).
+    cached_v2_row_decoder_meta: std::sync::Arc<std::sync::OnceLock<CachedV2RowDecoderMeta>>,
     /// Per-physical-partition values used by Go
     /// `information_schema.PARTITIONS`. The logical table's aggregate stays
     /// in `storage_statistics`; these entries retain each partition's own
@@ -656,19 +776,14 @@ pub enum PointReadValues {
 /// Decoder metadata belongs to one reader's immutable table/statement image,
 /// like Go NewRowDecoder. Mixed old/new rows initialize each path at most once.
 pub struct PointRowDecoder {
-    ordinary_columns: bool,
-    v2: Option<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>,
+    v2: Option<std::sync::Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>,
     general: Option<RowDecoder>,
 }
 
 impl PointRowDecoder {
     pub fn new(table: &TableCommon) -> Self {
         Self {
-            ordinary_columns: !table
-                .public_columns
-                .iter()
-                .any(|column| column.generated.is_some()),
-            v2: None,
+            v2: table.v2_row_decoder_meta(),
             general: None,
         }
     }
@@ -680,37 +795,9 @@ impl PointRowDecoder {
         entry: &[u8],
         context: &RowDecodeContext,
     ) -> Result<Vec<Datum>, KvTableError> {
-        if tidb_rowcodec::is_new_format(entry) && self.ordinary_columns {
-            let (columns, handle_column_ids) = self.v2.get_or_insert_with(|| {
-                let columns = table
-                    .public_columns
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, column)| tidb_rowcodec::ColumnInfo {
-                        id: column.read().id,
-                        is_pk_handle: table.pk_handle_offset == Some(offset),
-                        virtual_generated: false,
-                        field_type: column.read().field_type.clone(),
-                    })
-                    .collect();
-                let ids = table
-                    .pk_handle_offset
-                    .into_iter()
-                    .chain(
-                        table
-                            .common_handle_offsets
-                            .iter()
-                            .copied()
-                            .zip(&table.common_handle_prefix_lengths)
-                            .filter(|(_, length)| {
-                                **length == tidb_datatype::UNSPECIFIED_LENGTH
-                            })
-                            .map(|(offset, _)| offset),
-                    )
-                    .filter_map(|offset| table.public_columns.get(offset).map(|column| column.read().id))
-                    .collect();
-                (columns, ids)
-            });
+        if tidb_rowcodec::is_new_format(entry) {
+            if let Some(v2) = self.v2.as_ref() {
+                let (columns, handle_column_ids) = &**v2;
             let codec_handle = match handle {
                 TableHandle::Int(value) => tidb_rowcodec::Handle::Int(*value),
                 TableHandle::Common(encoded) => {
@@ -745,8 +832,9 @@ impl PointRowDecoder {
                     ..tidb_rowcodec::DecodeRowOptions::default()
                 },
             )
-            .map(|row| row.values)
-            .map_err(|error| KvTableError::Decode(format!("{error:?}")));
+                .map(|row| row.values)
+                .map_err(|error| KvTableError::Decode(format!("{error:?}")));
+            }
         }
         if self.general.is_none() {
             self.general = Some(RowDecoder::for_table_read(
@@ -1009,6 +1097,11 @@ impl TableCommon {
     /// Go `ResetColumnsCache`: the column lists derived from
     /// [`Self::columns`].
     pub fn reset_columns_cache(&mut self) {
+        self.cached_stored_column_defaults = std::sync::Arc::new(std::sync::OnceLock::new());
+        self.cached_visible_column_defaults = std::sync::Arc::new(std::sync::OnceLock::new());
+        self.cached_column_id_offsets = std::sync::Arc::new(std::sync::OnceLock::new());
+        self.cached_point_row_projections = std::sync::Arc::new(PointRowProjectionCache::default());
+        self.cached_v2_row_decoder_meta = std::sync::Arc::new(std::sync::OnceLock::new());
         self.hidden_offsets.clear();
         let visible_offsets = reset_offsets(&mut self.visible_offsets, self.columns.len());
         let writable_offsets = reset_offsets(&mut self.writable_offsets, self.columns.len());
@@ -1297,6 +1390,11 @@ impl TableCommon {
             meta,
             table_id,
             storage_statistics: (0, 0, 0, 0),
+            cached_stored_column_defaults: std::sync::Arc::new(std::sync::OnceLock::new()),
+            cached_visible_column_defaults: std::sync::Arc::new(std::sync::OnceLock::new()),
+            cached_column_id_offsets: std::sync::Arc::new(std::sync::OnceLock::new()),
+            cached_point_row_projections: std::sync::Arc::new(PointRowProjectionCache::default()),
+            cached_v2_row_decoder_meta: std::sync::Arc::new(std::sync::OnceLock::new()),
             partition_storage_statistics: std::collections::BTreeMap::new(),
             public_columns,
             columns,
@@ -1336,9 +1434,102 @@ impl TableCommon {
         self.storage_statistics = statistics;
     }
 
+    /// Resolves a stored column offset by `column_id` without per-column `RwLock` scans.
+    #[must_use]
+    pub fn column_offset_by_id(&self, column_id: i64) -> Option<usize> {
+        let map = self.cached_column_id_offsets.get_or_init(|| {
+            let mut pairs: Vec<(i64, usize)> = self
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(offset, column)| (column.read().id, offset))
+                .collect();
+            pairs.sort_unstable_by_key(|&(id, _)| id);
+            pairs.into()
+        });
+        if column_id > 0 {
+            let guess = (column_id - 1) as usize;
+            if let Some(&(id, offset)) = map.get(guess) {
+                if id == column_id {
+                    return Some(offset);
+                }
+            }
+        }
+        map.binary_search_by_key(&column_id, |&(id, _)| id)
+            .ok()
+            .map(|idx| map[idx].1)
+    }
+
+    /// Cached Row V2 decoder metadata for tables with ordinary (non-generated) public columns.
+    #[must_use]
+    pub(crate) fn v2_row_decoder_meta(
+        &self,
+    ) -> Option<std::sync::Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>> {
+        self.cached_v2_row_decoder_meta
+            .get_or_init(|| {
+                if self.public_columns.iter().any(|column| column.generated.is_some()) {
+                    return None;
+                }
+                let columns = self
+                    .public_columns
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, column)| {
+                        let info = column.read();
+                        tidb_rowcodec::ColumnInfo {
+                            id: info.id,
+                            is_pk_handle: self.pk_handle_offset == Some(offset),
+                            virtual_generated: false,
+                            field_type: info.field_type.clone(),
+                        }
+                    })
+                    .collect();
+                let ids = self
+                    .pk_handle_offset
+                    .into_iter()
+                    .chain(
+                        self.common_handle_offsets
+                            .iter()
+                            .copied()
+                            .zip(&self.common_handle_prefix_lengths)
+                            .filter(|(_, length)| **length == tidb_datatype::UNSPECIFIED_LENGTH)
+                            .map(|(offset, _)| offset),
+                    )
+                    .filter_map(|offset| self.public_columns.get(offset).map(|column| column.read().id))
+                    .collect();
+                Some(std::sync::Arc::new((columns, ids)))
+            })
+            .as_ref()
+            .map(std::sync::Arc::clone)
+    }
+
+    /// Cached default metadata for every stored column in `TableInfo.Columns` order.
+    #[must_use]
+    pub fn stored_column_defaults(&self) -> std::sync::Arc<[ColumnDefaultMeta]> {
+        std::sync::Arc::clone(self.cached_stored_column_defaults.get_or_init(|| {
+            self.columns
+                .iter()
+                .map(ColumnDefaultMeta::from_column)
+                .collect::<Vec<_>>()
+                .into()
+        }))
+    }
+
+    /// Cached default metadata for every visible column in public order.
+    #[must_use]
+    pub fn visible_column_defaults(&self) -> std::sync::Arc<[ColumnDefaultMeta]> {
+        std::sync::Arc::clone(self.cached_visible_column_defaults.get_or_init(|| {
+            self.visible_columns()
+                .into_iter()
+                .map(|(_, column)| ColumnDefaultMeta::from_column(column))
+                .collect::<Vec<_>>()
+                .into()
+        }))
+    }
+
     /// Go `TableSizeStats.EstimateDataLength` for this catalog image.
     #[must_use]
-    pub const fn storage_statistics(&self) -> (u64, u64, u64, u64) {
+    pub fn storage_statistics(&self) -> (u64, u64, u64, u64) {
         self.storage_statistics
     }
 
@@ -2617,7 +2808,7 @@ impl TableCommon {
     /// before a clustered one does, and the `1467` it reports is the
     /// allocator's own rule rather than a second bound.
     pub fn handle_of_row(
-        &mut self,
+        &self,
         row: &[Datum],
         zone: &SessionTimeZone,
         reserve_auto_id: u64,
@@ -3268,7 +3459,7 @@ impl TableCommon {
     /// `getDuplicateError`): the key's values, a prefix column cut to its
     /// prefix.
     pub fn row_conflicts(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         ctx: &dyn tidb_exprctx::Columns,
@@ -3280,7 +3471,7 @@ impl TableCommon {
     /// (`getKeysNeedCheckOneRow`); its candidate handle key also includes an
     /// explicitly supplied heap ID.
     pub fn row_conflicts_with_row_id(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -3290,7 +3481,7 @@ impl TableCommon {
     }
 
     fn row_conflicts_reported_as(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -3395,7 +3586,7 @@ impl TableCommon {
     /// of its handle (a clustered handle, or an explicitly supplied heap ID)
     /// and the key of every distinct unique-index entry it would file.
     fn insert_check_keys(
-        &mut self,
+        &self,
         row: &[Datum],
         row_id: Option<i64>,
         ctx: &dyn tidb_exprctx::Columns,
@@ -3440,7 +3631,7 @@ impl TableCommon {
     /// unique keys, filling the snapshot cache the rows' own duplicate
     /// checks then read. Returns the entries found.
     pub fn prefetch_unique_indices(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         rows: &[(&[Datum], Option<i64>)],
         ctx: &dyn tidb_exprctx::Columns,
@@ -3466,7 +3657,7 @@ impl TableCommon {
     /// unique keys point at, which an ON DUPLICATE KEY UPDATE or a REPLACE
     /// reads next.
     pub fn prefetch_conflicted_old_rows(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         rows: &[(&[Datum], Option<i64>)],
         values: &std::collections::HashMap<Key, Vec<u8>>,
@@ -3521,7 +3712,7 @@ impl TableCommon {
     /// staged key from an earlier statement is included by `batch_get`, so an
     /// explicit transaction falls back rather than hiding a duplicate.
     pub fn all_clustered_insert_keys_absent(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         rows: &[Vec<Datum>],
         ctx: &dyn tidb_exprctx::Columns,
@@ -4023,7 +4214,7 @@ impl TableCommon {
     /// record key from the next handle and the value through the v2 row format,
     /// exactly the bytes a TiKV-backed table would store.
     pub fn insert_row(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         ctx: &dyn tidb_exprctx::Columns,
@@ -4044,7 +4235,7 @@ impl TableCommon {
     /// serves a run of ids and both `SHARD_ROW_ID_BITS` and `AUTO_RANDOM`
     /// draw from it. Ignored when the table declares no shard bits.
     pub fn insert_row_with_row_id(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -4065,7 +4256,7 @@ impl TableCommon {
     /// mark; distinct secondary entries use the same policy. Each deferred
     /// key retains its own absence check and duplicate diagnostic.
     pub fn insert_row_with_row_id_checked(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -4097,10 +4288,10 @@ impl TableCommon {
     /// to this table's store when the statement is part of a transaction
     /// (see [`tidb_kv::storage::TableStorage::attach_txn_staging`]).
     fn with_txn_staging<T>(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         ctx: &dyn tidb_tblctx::MutateContext,
-        write: impl FnOnce(&mut Self, &mut dyn TableStorage) -> Result<T, KvTableError>,
+        write: impl FnOnce(&Self, &mut dyn TableStorage) -> Result<T, KvTableError>,
     ) -> Result<T, KvTableError> {
         // Go `addTemporaryTable` + `checkTempTableSize` before the write, and
         // `defer handleTempTableSize(tmpTable, txn.Size(), txn)` after it.
@@ -4154,7 +4345,7 @@ impl TableCommon {
     /// The batch proof helper refuses secondary-index tables; their ordinary
     /// insert path chooses record and index duplicate checking together.
     pub fn insert_row_with_row_id_checked_without_primary_duplicate_check(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -4189,7 +4380,7 @@ impl TableCommon {
     /// `optimizeDupKeyCheckForNormalInsert`). The system-table writers
     /// (`tidb_syssession::system_row_write`) write through this.
     pub fn add_record_with_record_id(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         record_id: Option<i64>,
@@ -4218,7 +4409,7 @@ impl TableCommon {
     /// primary key itself); `None` for a table whose rows live under an
     /// allocated `_tidb_rowid`.
     pub fn clustered_handle_of_row(
-        &mut self,
+        &self,
         row: &[Datum],
         zone: &SessionTimeZone,
     ) -> Result<Option<TableHandle>, KvTableError> {
@@ -4233,7 +4424,7 @@ impl TableCommon {
     /// memBuffer.Cleanup(sh)`, and `memBuffer.Release(sh)` once the record and
     /// its indexes are written (and, with the mutation checker on, checked).
     fn insert_row_in(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -4265,7 +4456,7 @@ impl TableCommon {
     }
 
     fn add_record_staged(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -4459,7 +4650,7 @@ impl TableCommon {
     /// The row stored under `handle`, decoded, or `None` when absent -- the
     /// single read a point-get plan performs.
     pub fn get_row_by_handle_with_context(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         context: &RowDecodeContext,
@@ -4467,24 +4658,32 @@ impl TableCommon {
         self.read_row(store, handle, context)
     }
 
-    /// Compiles the projection used to write an ordinary point row directly to a chunk.
-    pub fn point_row_projection(&self, offsets: &[usize]) -> Option<PreparedPointGetRowDecoder> {
-        if self.has_nonpublic_columns() || self.columns().iter().any(|column| column.generated.is_some()) {
-            return None;
-        }
-        let projection = PreparedPointGetRowDecoder::new_with_handle_prefixes(
-            self.columns(),
-            self.pk_handle_offset,
-            &self.common_handle_offsets,
-            &self.common_handle_prefix_lengths,
-            offsets,
-        ).ok()?;
-        projection.can_append_projected_row().then_some(projection)
+    /// Compiles and caches the projection used to write an ordinary point row directly to a chunk.
+    pub fn point_row_projection(
+        &self,
+        offsets: &[usize],
+    ) -> Option<std::sync::Arc<PreparedPointGetRowDecoder>> {
+        self.cached_point_row_projections.get_or_insert_with(offsets, || {
+            if self.has_nonpublic_columns()
+                || self.columns().iter().any(|column| column.generated.is_some())
+            {
+                return None;
+            }
+            let projection = PreparedPointGetRowDecoder::new_with_handle_prefixes(
+                self.columns(),
+                self.pk_handle_offset,
+                &self.common_handle_offsets,
+                &self.common_handle_prefix_lengths,
+                offsets,
+            )
+            .ok()?;
+            projection.can_append_projected_row().then_some(projection)
+        })
     }
 
     /// The row stored under `handle`, decoded, or `None` when absent.
     pub fn read_row(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         context: &RowDecodeContext,
@@ -4508,7 +4707,7 @@ impl TableCommon {
     /// row back under the same record key when the handle column did not
     /// change).
     pub fn update_row_with_context(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         row: &[Datum],
@@ -4521,7 +4720,7 @@ impl TableCommon {
     /// second point read. The statement owns decoding, transaction policy,
     /// staged writes and table statistics, as Go's table mutation context does.
     pub fn update_row_with_old_context(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
@@ -4534,7 +4733,7 @@ impl TableCommon {
 
     /// Go `UpdateRecord`'s staging, as [`Self::insert_row_in`]'s.
     fn update_row_in(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
@@ -4551,7 +4750,7 @@ impl TableCommon {
     }
 
     fn update_record_staged(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
@@ -4861,7 +5060,7 @@ impl TableCommon {
 
     /// Removes the row stored under `handle` using the statement's write policy.
     pub fn delete_row_with_context(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4871,7 +5070,7 @@ impl TableCommon {
     }
 
     fn delete_row_in(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4886,7 +5085,7 @@ impl TableCommon {
     }
 
     fn delete_row_staged(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4928,7 +5127,7 @@ impl TableCommon {
     /// derives its record key and index entries from the retained input row;
     /// no second storage read is needed.
     pub fn delete_row_with_old_context(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],
@@ -4939,7 +5138,7 @@ impl TableCommon {
     }
 
     fn delete_old_row_in(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],
@@ -4955,7 +5154,7 @@ impl TableCommon {
     }
 
     fn delete_old_row_staged(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],
@@ -5056,16 +5255,12 @@ fn routing_error(error: crate::partition_routing::RoutingError) -> KvTableError 
         crate::partition_routing::RoutingError::NoPartitionForValue(value) => {
             KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
                 &crate::table_errors::ERR_NO_PARTITION_FOR_GIVEN_VALUE
-                    .gen_with_stack_by_args(&[value.into()]),
+                    .fast_gen_by_args(&[value.into()]),
             ))
         }
         crate::partition_routing::RoutingError::ValueOverflowsBigint(value) => {
             KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
-                &tidb_datatype::types_errors::ERR_OVERFLOW.gen_with_stack(format!(
-                    "constant {} overflows {}",
-                    (value),
-                    "bigint"
-                )),
+                &tidb_datatype::types_errors::ERR_OVERFLOW.fast_gen("constant %s overflows %s", &[value.into(), "bigint".into()]),
             ))
         }
         crate::partition_routing::RoutingError::Eval(error) => KvTableError::PartitionEval(error),
@@ -5141,15 +5336,14 @@ pub fn convert_failure(column: &str, target: &FieldType, value: &Datum) -> KvTab
     if source_is_string && numeric_target {
         return KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
-                .gen_with_stack_by_args(&["DOUBLE".into(), text.into()]),
+                .fast_gen_by_args(&["DOUBLE".into(), text.into()]),
         ));
     }
     KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
-        &tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack(format!(
-            "Data truncated for column '{}', value is '{}'",
-            (column.to_owned()),
-            (text)
-        )),
+        &tidb_datatype::types_errors::ERR_TRUNCATED.fast_gen(
+            "Data truncated for column '%s', value is '%s'",
+            &[column.into(), text.into()],
+        ),
     ))
 }
 

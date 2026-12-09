@@ -584,12 +584,17 @@ impl TableReaderExecutor {
         let [ts] = table_scans[..] else {
             return Err(ExecError::Internal("TableReader should only contain 1 table scan".into()));
         };
-        let table = ts
-            .table
-            .as_ref()
-            .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))?
-            .read()
-            .clone();
+        let (is_common_handle, dummy) = {
+            let table = ts
+                .table
+                .as_ref()
+                .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))?
+                .read();
+            (
+                table.is_common_handle,
+                table.temp_table_type != tidb_model::TempTableType::NONE,
+            )
+        };
         let store = ctx
             .txn_store()
             .ok_or_else(|| ExecError::Internal("the table reader has no store".into()))?;
@@ -625,7 +630,7 @@ impl TableReaderExecutor {
             table_plan: table_plan.clone(),
             plan_ids,
             physical_table_id: ts.physical_table_id,
-            is_common_handle: table.is_common_handle,
+            is_common_handle,
             ranges: ts.ranges.clone(),
             range_rebuild: crate::driver::physical_builder::correlated_table_range_rebuilder(ts, ctx),
             partitions: None,
@@ -648,7 +653,7 @@ impl TableReaderExecutor {
             dag_size: 0,
             // Go: a temporary table's reader is a dummy; its rows are the
             // union scan's.
-            dummy: table.temp_table_type != tidb_model::TempTableType::NONE,
+            dummy,
         })
     }
 

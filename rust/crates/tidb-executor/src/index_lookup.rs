@@ -306,8 +306,12 @@ pub struct IndexLookUpExecutor {
     /// Go `cancelFunc` of `workerCtx`, which an index worker waiting for
     /// adaptive admission listens on.
     worker_cancel: Option<tidb_gocontext::CancelFunc>,
-    /// Go `pool`, present between the first Next and Close.
+    /// Go `pool`, present between the first Next and Close when multi-batch
+    /// pipelining is active.
     workers: Option<Arc<LookupWorkerPool>>,
+    /// Whether `start_workers` has run for the current `open` cycle (true for
+    /// both inline single-batch execution and worker-pool pipelining).
+    started: bool,
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's rows over (`setDummy`).
     dummy: bool,
@@ -605,6 +609,7 @@ impl IndexLookUpExecutor {
             report_adaptive_limit_stats: false,
             worker_cancel: None,
             workers: None,
+            started: false,
             dummy,
         }))
     }
@@ -687,6 +692,9 @@ impl IndexLookUpExecutor {
         self.shared.mem_tracker.attach_to(&self.stmt_mem_tracker);
         // Go `open`'s `e.finished = make(chan struct{})`.
         self.shared.finished.store(false, Ordering::Release);
+        self.started = false;
+        self.result_ch = None;
+        self.result_curr = None;
         *self.shared.index_cop_count_and_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (0, 0);
         Ok(())
     }
@@ -878,6 +886,210 @@ impl IndexLookUpExecutor {
             Some(controller) => controller.suggested_batch_size(max_batch_size),
             None => self.calculate_batch_size(init_batch_size, max_batch_size),
         };
+        // Go `startIndexWorker`: the index worker's tracker, which its
+        // requests charge (`SetMemTracker(tracker)`).
+        let index_mem_tracker = tidb_memory::Tracker::new(tidb_memory::LABEL_FOR_INDEX_WORKER, -1);
+        index_mem_tracker.attach_to(&self.shared.mem_tracker);
+        let try_inline_single_batch = !self.index_look_up_push_down
+            && adaptive_limit_controller.is_none()
+            && !need_merge
+            && kv_ranges.len() == 1
+            && !self.partition_table_mode
+            && self.shared.check_index_value.is_none();
+
+        if try_inline_single_batch {
+            let mut index_worker = IndexWorker {
+                shared: Arc::clone(&self.shared),
+                meta: self.meta.clone(),
+                statement,
+                dag,
+                kv_ranges,
+                table_ids: self.table_ids.clone(),
+                index_types,
+                by_items,
+                need_merge,
+                desc: self.desc,
+                index_plan_ids: self.index_plan_ids.clone(),
+                index_root_plan_id: self.index_root_plan_id,
+                idx_net_data_size: self.idx_net_data_size,
+                pushed_limit: self.pushed_limit,
+                batch_size,
+                max_batch_size,
+                scanned_keys: 0,
+                mem_tracker: index_mem_tracker,
+                next_task_id: 0,
+                partition_table_mode: self.partition_table_mode,
+                index_paging: self.index_paging,
+                index_look_up_push_down: self.index_look_up_push_down,
+                tbl_scan_idx_for_rewrite_partition_id,
+                ctx: tidb_gocontext::Context::background(),
+                adaptive_limit_controller: None,
+                pending_handles: Vec::new(),
+                pending_handles_mem_usage: 0,
+            };
+            let kv_range = index_worker.kv_ranges.pop().expect("checked len == 1");
+            let result = index_worker.select_result(0, kv_range, 1)?;
+            let mut source = SelectResultExec::new(
+                index_worker.index_meta(),
+                result,
+                Arc::clone(&index_worker.shared),
+            );
+            let max_chunk_size = index_worker.meta.max_chunk_size();
+            let init_chk_cap = index_worker.batch_size.min(max_chunk_size).max(1);
+            let mut chk = index_worker.meta.new_chunk_with_capacity(
+                &index_worker.index_types,
+                init_chk_cap,
+                max_chunk_size,
+            );
+            let handle_offsets = index_worker.handle_offsets();
+            let start = std::time::Instant::now();
+            let (handles, handles_cap, idx_rows, exhausted) = match index_worker
+                .extract_task_handles_with_eof(&mut source, &mut chk, &handle_offsets)
+            {
+                Ok(extracted) => extracted,
+                Err(error) => {
+                    let _ = source.close();
+                    index_worker.release_pending_handles();
+                    return Err(error);
+                }
+            };
+            let finish_fetch = std::time::Instant::now();
+            if handles.is_empty() {
+                let _ = source.close();
+                index_worker.release_pending_handles();
+                self.started = true;
+                return Ok(());
+            }
+            if exhausted {
+                // Match Go `fetchHandles`'s trailing empty-batch check when
+                // `EXPLAIN ANALYZE` records per-`Next` loop counts.
+                if !index_worker.reached_pushed_limit() {
+                    if let Some(basic) = self
+                        .shared
+                        .stats
+                        .as_ref()
+                        .and_then(|stats| stats.index_scan_basic.as_ref())
+                    {
+                        let eof_started = std::time::Instant::now();
+                        let _ = source.next(&mut chk);
+                        basic.record_next(eof_started.elapsed(), chk.num_rows() as i64);
+                    }
+                }
+                // Close the index source before charging table lookup memory
+                // (matching Go's order when the index scan is finished).
+                let _ = source.close();
+                index_worker.release_pending_handles();
+                if let Some(stats) = self.shared.stats.as_ref() {
+                    stats.stats.record_index_task(
+                        finish_fetch - start,
+                        finish_fetch - start,
+                        std::time::Duration::ZERO,
+                    );
+                }
+                let table_plans: Vec<&PhysicalPlan> = self.shared.table_plans.iter().collect();
+                let mut table_request = crate::builder_utils::construct_dag_req(
+                    &self.shared.ctx,
+                    &index_worker.statement,
+                    &table_plans,
+                    tidb_kv::store_type::StoreType::TiKv,
+                )
+                .map_err(crate::builder_utils::plan_exec_error)?;
+                table_request.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
+                let task_id = index_worker.next_task_id;
+                let handle_count = handles.len();
+                let table_started = std::time::Instant::now();
+                let rows = execute_table_task_inner(
+                    &self.shared,
+                    &table_request,
+                    task_id,
+                    handles,
+                    handles_cap,
+                    None,
+                    idx_rows,
+                )?;
+                if let Some(stats) = self.shared.stats.as_ref() {
+                    stats
+                        .table_task_recorder()
+                        .record_table_task(table_started, rows.order.len());
+                    stats.stats.record_next_wait(
+                        finish_fetch - start,
+                        std::time::Duration::ZERO,
+                        table_started.elapsed(),
+                    );
+                }
+                self.result_curr = Some(ResultTask {
+                    rows,
+                    cursor: 0,
+                    adaptive_limit_reservation: 0,
+                    handles: handle_count,
+                });
+                self.started = true;
+                return Ok(());
+            }
+            // Multi-batch scan: spin up the worker pool, dispatch batch 1
+            // immediately, and continue draining `source` in the index worker.
+            let (worker_ctx, worker_cancel) =
+                tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+            self.worker_cancel = Some(worker_cancel);
+            index_worker.ctx = worker_ctx;
+            let (result_tx, result_rx) = sync_channel::<TaskDone>(LOOKUP_TABLE_TASK_CHANNEL_SIZE);
+            self.result_ch = Some(result_rx);
+            let table_plans: Vec<&PhysicalPlan> = self.shared.table_plans.iter().collect();
+            let mut table_request = match crate::builder_utils::construct_dag_req(
+                &self.shared.ctx,
+                &index_worker.statement,
+                &table_plans,
+                tidb_kv::store_type::StoreType::TiKv,
+            ) {
+                Ok(req) => req,
+                Err(err) => {
+                    let _ = source.close();
+                    index_worker.release_pending_handles();
+                    return Err(crate::builder_utils::plan_exec_error(err));
+                }
+            };
+            table_request.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
+            let workers = LookupWorkerPool::new(self.index_lookup_concurrency, false);
+            let sender = LookupTaskSender {
+                results: result_tx,
+                workers: Arc::clone(&workers),
+                shared: Arc::clone(&self.shared),
+                table_request: Arc::new(table_request),
+            };
+            let finish_build = std::time::Instant::now();
+            let (done_tx, done_rx) = sync_channel(1);
+            let handle_count = handles.len();
+            let task = LookupTask {
+                id: index_worker.next_task_id,
+                handles,
+                handles_cap,
+                partition: None,
+                idx_rows,
+                done: done_tx,
+            };
+            index_worker.next_task_id += 1;
+            let done = TaskDone {
+                rows: done_rx,
+                adaptive_limit_reservation: 0,
+                handles: handle_count,
+            };
+            let _ = sender.dispatch(task, done);
+            if let Some(stats) = self.shared.stats.as_ref() {
+                stats.stats.record_index_task(
+                    finish_fetch - start,
+                    start.elapsed(),
+                    finish_build.elapsed(),
+                );
+            }
+            let worker = move || {
+                index_worker.run_remaining_source(source, chk, handle_offsets, &sender);
+            };
+            workers.submit(worker);
+            self.workers = Some(workers);
+            self.started = true;
+            return Ok(());
+        }
+
         // Go `e.workerCtx, e.cancelFunc = context.WithCancel(ctx)`.
         let (worker_ctx, worker_cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         self.worker_cancel = Some(worker_cancel);
@@ -901,10 +1113,6 @@ impl IndexLookUpExecutor {
             shared: Arc::clone(&self.shared),
             table_request: Arc::new(table_request),
         };
-        // Go `startIndexWorker`: the index worker's tracker, which its
-        // requests charge (`SetMemTracker(tracker)`).
-        let index_mem_tracker = tidb_memory::Tracker::new(tidb_memory::LABEL_FOR_INDEX_WORKER, -1);
-        index_mem_tracker.attach_to(&self.shared.mem_tracker);
         let index_worker = IndexWorker {
             shared: Arc::clone(&self.shared),
             meta: self.meta.clone(),
@@ -939,6 +1147,7 @@ impl IndexLookUpExecutor {
         };
         workers.submit(worker);
         self.workers = Some(workers);
+        self.started = true;
         Ok(())
     }
 
@@ -1178,6 +1387,31 @@ impl IndexWorker {
         for mut source in results {
             let _ = source.close();
         }
+        self.release_pending_handles();
+    }
+
+    fn run_remaining_source(
+        mut self,
+        mut source: SelectResultExec,
+        mut chk: Chunk,
+        handle_offsets: Vec<usize>,
+        sender: &LookupTaskSender,
+    ) {
+        let fail = |error: ExecError| {
+            let (done_tx, done_rx) = sync_channel(1);
+            let _ = done_tx.send(Err(error));
+            let _ = sender.publish(done_rx.into());
+        };
+        if let Err(error) = self.fetch_handles(
+            &mut source,
+            None,
+            &mut chk,
+            &handle_offsets,
+            |task, done| sender.dispatch(task, done),
+        ) {
+            fail(error);
+        }
+        let _ = source.close();
         self.release_pending_handles();
     }
 
@@ -1593,6 +1827,17 @@ impl IndexWorker {
         chk: &mut Chunk,
         handle_offsets: &[usize],
     ) -> Result<(Vec<Handle>, usize, Option<Chunk>), ExecError> {
+        let (handles, handles_cap, ret_chk, _) =
+            self.extract_task_handles_with_eof(source, chk, handle_offsets)?;
+        Ok((handles, handles_cap, ret_chk))
+    }
+
+    fn extract_task_handles_with_eof(
+        &mut self,
+        source: &mut dyn Executor,
+        chk: &mut Chunk,
+        handle_offsets: &[usize],
+    ) -> Result<(Vec<Handle>, usize, Option<Chunk>, bool), ExecError> {
         // A SelectResult may return more rows than requested. Excess handles
         // are charged once per extraction on every return path.
         let mut pending_handles_mem_usage = 0;
@@ -1609,7 +1854,7 @@ impl IndexWorker {
         chk: &mut Chunk,
         handle_offsets: &[usize],
         pending_handles_mem_usage: &mut i64,
-    ) -> Result<(Vec<Handle>, usize, Option<Chunk>), ExecError> {
+    ) -> Result<(Vec<Handle>, usize, Option<Chunk>, bool), ExecError> {
         let mut handles = Vec::new();
         // Go `retChk`: under `checkIndexValue`, every index row read.
         let mut ret_chk: Option<Chunk> = None;
@@ -1625,7 +1870,7 @@ impl IndexWorker {
             let mut required_rows = self.batch_size - handles.len();
             if let Some(limit) = self.pushed_limit {
                 if limit.offset + limit.count <= self.scanned_keys {
-                    return Ok((handles, handles_cap, ret_chk));
+                    return Ok((handles, handles_cap, ret_chk, true));
                 }
                 let left = limit.offset + limit.count - self.scanned_keys;
                 required_rows = required_rows.min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -1638,7 +1883,7 @@ impl IndexWorker {
                 basic.record_next(started.elapsed(), chk.num_rows() as i64);
             }
             if chk.num_rows() == 0 {
-                return Ok((handles, handles_cap, ret_chk));
+                return Ok((handles, handles_cap, ret_chk, true));
             }
             if handles_cap == 0 {
                 handles_cap = chk.num_rows();
@@ -1650,7 +1895,7 @@ impl IndexWorker {
                         continue;
                     }
                     if self.scanned_keys > limit.offset + limit.count {
-                        return Ok((handles, handles_cap, ret_chk));
+                        return Ok((handles, handles_cap, ret_chk, true));
                     }
                 }
                 let handle = get_handle(&self.shared, chk.get_row(i), handle_offsets, GetHandleType::FromIndex)?;
@@ -1667,7 +1912,8 @@ impl IndexWorker {
             }
         }
         self.batch_size = (self.batch_size * 2).min(self.max_batch_size);
-        Ok((handles, handles_cap, ret_chk))
+        let exhausted = self.reached_pushed_limit();
+        Ok((handles, handles_cap, ret_chk, exhausted))
     }
 }
 
@@ -1733,7 +1979,19 @@ fn execute_table_task(
     table_request: &tidb_proto::tipb::DagRequest,
     task: LookupTask,
 ) -> Result<TaskRows, ExecError> {
-    let LookupTask { id, mut handles, handles_cap, partition, idx_rows, done: _ } = task;
+    let LookupTask { id, handles, handles_cap, partition, idx_rows, done: _ } = task;
+    execute_table_task_inner(shared, table_request, id, handles, handles_cap, partition, idx_rows)
+}
+
+fn execute_table_task_inner(
+    shared: &Shared,
+    table_request: &tidb_proto::tipb::DagRequest,
+    id: i64,
+    mut handles: Vec<Handle>,
+    handles_cap: usize,
+    partition: Option<i64>,
+    idx_rows: Option<Chunk>,
+) -> Result<TaskRows, ExecError> {
     // Go `buildTableTask` under `checkIndexValue`: each handle's first index
     // position, and the later positions of a repeated one, taken in the
     // index's order before the table reader sorts the handles.
@@ -2130,7 +2388,7 @@ impl Executor for IndexLookUpExecutor {
             req.reset();
             return Ok(());
         }
-        if self.workers.is_none() {
+        if !self.started {
             self.start_workers(req.required_rows())?;
         }
         req.reset();

@@ -1487,6 +1487,15 @@ pub fn decode_index_kv(
     Ok(results.into_iter().map(Cow::into_owned).collect())
 }
 
+/// Returns whether decoding `value` with [`decode_index_kv_refs`] (and
+/// `HandleStatus::NotNeeded`) will actually read the `columns` slice for
+/// restored column values.
+#[inline]
+#[must_use]
+pub fn index_value_needs_restored_columns(value: &[u8]) -> bool {
+    value.len() > MAX_OLD_ENCODE_VALUE_LEN && split_index_value_ref(value).restored_values.is_some()
+}
+
 /// Decodes index columns and an optional handle, borrowing unchanged encoded fields.
 pub fn decode_index_kv_refs<'a>(
     use_new_collation: bool,
