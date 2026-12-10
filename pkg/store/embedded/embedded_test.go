@@ -21,7 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 )
 
 func TestConfigArgs(t *testing.T) {
@@ -98,4 +100,52 @@ func TestEffectiveSyncWaitUS(t *testing.T) {
 	defer cancelExp()
 	_, _, _, exp = effectiveSyncWaitUS(ctxExp, 2000, 5*time.Millisecond, now)
 	require.True(t, exp)
+}
+
+func TestWaitPendingPrewriteSafetyContracts(t *testing.T) {
+	// 1. Timeout bounds wait when ctx has no deadline (F-09).
+	s := &Store{calls: &calls.Pending{}, stopCh: make(chan struct{})}
+	tok, ch := s.calls.Add()
+	var resp tikv.LocalDirectPrewriteResp
+	handled, err := s.waitPendingPrewrite(context.Background(), tok, ch, 25*time.Millisecond, &resp)
+	require.True(t, handled)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, tikv.ErrLocalStoreUnavailable)
+	// Abandoned call has no waiter left; late callback drops cleanly.
+	require.Nil(t, s.calls.Take(tok))
+	require.Zero(t, s.calls.InFlight())
+
+	// 2. Store stop during pending wait MUST NOT return ErrLocalStoreUnavailable (F-01).
+	s2 := &Store{calls: &calls.Pending{}, stopCh: make(chan struct{})}
+	tok2, ch2 := s2.calls.Add()
+	close(s2.stopCh)
+	handled, err = s2.waitPendingPrewrite(context.Background(), tok2, ch2, time.Second, &resp)
+	require.True(t, handled)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, tikv.ErrLocalStoreUnavailable)
+	require.Nil(t, s2.calls.Take(tok2))
+	require.Zero(t, s2.calls.InFlight())
+
+	// 3. Post-proposal codeUnavailable / codeWouldBlock MUST NOT fall back (F-01).
+	for _, code := range []int32{codeUnavailable, codeWouldBlock, codeError} {
+		s3 := &Store{calls: &calls.Pending{}, stopCh: make(chan struct{})}
+		tok3, ch3 := s3.calls.Add()
+		s3.calls.Take(tok3) <- calls.Result{Code: code, Data: []byte("raft error")}
+		handled, err = s3.waitPendingPrewrite(context.Background(), tok3, ch3, time.Second, &resp)
+		require.True(t, handled)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, tikv.ErrLocalStoreUnavailable)
+		require.Zero(t, s3.calls.InFlight())
+	}
+
+	// 4. codePrewriteOK populates resp cleanly.
+	s4 := &Store{calls: &calls.Pending{}, stopCh: make(chan struct{})}
+	tok4, ch4 := s4.calls.Add()
+	s4.calls.Take(tok4) <- calls.Result{Code: codePrewriteOK, Meta: [8]uint64{42, 100, 50, 40, 10, 1, 1, 8}}
+	resp = tikv.LocalDirectPrewriteResp{}
+	handled, err = s4.waitPendingPrewrite(context.Background(), tok4, ch4, time.Second, &resp)
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.EqualValues(t, 42, resp.OnePcCommitTS)
+	require.Zero(t, s4.calls.InFlight())
 }

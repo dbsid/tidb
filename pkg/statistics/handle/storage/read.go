@@ -18,6 +18,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -1080,17 +1081,26 @@ func convertBoundFromBlob(ctx types.Context, blob types.Datum, tp *types.FieldTy
 	return blob.ConvertTo(ctx, tp)
 }
 
-var statsBatchPartitionLimit = 256
+const defaultStatsBatchPartitionLimit = 256
+
+var statsBatchPartitionLimit atomic.Int64
+
+func getStatsBatchPartitionLimit() int {
+	if v := int(statsBatchPartitionLimit.Load()); v > 0 {
+		return v
+	}
+	return defaultStatsBatchPartitionLimit
+}
 
 // SetStatsBatchPartitionLimitForTest overrides the per-query partition batch
 // size in tests and returns a function that restores the previous value.
 func SetStatsBatchPartitionLimitForTest(limit int) func() {
-	old := statsBatchPartitionLimit
+	old := statsBatchPartitionLimit.Load()
 	if limit > 0 {
-		statsBatchPartitionLimit = limit
+		statsBatchPartitionLimit.Store(int64(limit))
 	}
 	return func() {
-		statsBatchPartitionLimit = old
+		statsBatchPartitionLimit.Store(old)
 	}
 }
 
@@ -1129,7 +1139,7 @@ func StatsMetaCountAndModifyCountBatch(
 	sctx sessionctx.Context,
 	tableIDs []int64,
 ) (totalCount, totalModifyCount int64, err error) {
-	batchLimit := statsBatchPartitionLimit
+	batchLimit := getStatsBatchPartitionLimit()
 	for start := 0; start < len(tableIDs); start += batchLimit {
 		end := min(start+batchLimit, len(tableIDs))
 		sql := "select count, modify_count from mysql.stats_meta where table_id in (" + formatInt64List(tableIDs[start:end]) + ")"
@@ -1159,7 +1169,7 @@ func PartitionHistPresenceBatch(
 		Existing:    make(map[[2]int64]struct{}, len(tableIDs)*4),
 		HasCMSketch: make(map[[2]int64]struct{}),
 	}
-	batchLimit := statsBatchPartitionLimit
+	batchLimit := getStatsBatchPartitionLimit()
 	for start := 0; start < len(tableIDs); start += batchLimit {
 		end := min(start+batchLimit, len(tableIDs))
 		sql := "select table_id, hist_id, cm_sketch is not null from mysql.stats_histograms where table_id in (" +
@@ -1192,7 +1202,7 @@ func FMSketchBatchFromStorage(
 	histID int64,
 	onChunk func(chunkPartIDs []int64, fmByPart map[int64]*statistics.FMSketch) error,
 ) error {
-	batchLimit := statsBatchPartitionLimit
+	batchLimit := getStatsBatchPartitionLimit()
 	for start := 0; start < len(tableIDs); start += batchLimit {
 		end := min(start+batchLimit, len(tableIDs))
 		chunkIDs := tableIDs[start:end]
@@ -1231,7 +1241,7 @@ func CMSketchBatchFromStorage(
 		return nil
 	}
 	histIDList := formatInt64List(histIDs)
-	batchLimit := statsBatchPartitionLimit
+	batchLimit := getStatsBatchPartitionLimit()
 	for start := 0; start < len(tableIDs); start += batchLimit {
 		end := min(start+batchLimit, len(tableIDs))
 		chunkIDs := tableIDs[start:end]
@@ -1291,7 +1301,7 @@ func LoadHistogramsBatch(
 		boundTp = types.NewFieldType(mysql.TypeBlob)
 	}
 
-	batchLimit := statsBatchPartitionLimit
+	batchLimit := getStatsBatchPartitionLimit()
 	for start := 0; start < len(tableIDs); start += batchLimit {
 		end := min(start+batchLimit, len(tableIDs))
 		chunkIDs := tableIDs[start:end]
@@ -1396,7 +1406,7 @@ func TopNBatchFromStorage(
 	if len(tableIDs) == 0 {
 		return res, nil
 	}
-	batchLimit := statsBatchPartitionLimit
+	batchLimit := getStatsBatchPartitionLimit()
 	for start := 0; start < len(tableIDs); start += batchLimit {
 		end := min(start+batchLimit, len(tableIDs))
 		query := statsSelectPrefix(kv.PriorityHigh) + "table_id, value, count from mysql.stats_top_n where table_id in (" +

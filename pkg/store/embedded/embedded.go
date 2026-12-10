@@ -927,7 +927,7 @@ func (s *Store) CallBatchGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, r
 // PessimisticLock synchronously over the zero-protobuf C ABI. When handled is
 // false, the caller falls back to the protobuf local path.
 func (s *Store) CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.PessimisticLockRequest) (*kvrpcpb.PessimisticLockResponse, bool, error) {
-	if req == nil || len(req.Mutations) == 0 || !canUseFastContext(reqCtx) {
+	if req == nil || len(req.Mutations) == 0 || req.Force || !canUseFastContext(reqCtx) {
 		return nil, false, nil
 	}
 	if len(req.Mutations) > 1 {
@@ -1308,7 +1308,7 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 		return false, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return true, errors.WithStack(err)
+		return true, tikv.WrapLocalPreSubmitError(errors.WithStack(err))
 	}
 	if s.stopped.Load() {
 		return true, tikv.ErrLocalStoreUnavailable
@@ -1330,7 +1330,7 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 	if !ok {
 		syncBufPool.Put(sc)
 		s.leaveSync()
-		return true, errors.WithStack(context.DeadlineExceeded)
+		return true, tikv.WrapLocalPreSubmitError(errors.WithStack(context.DeadlineExceeded))
 	}
 	c := &sc.cCtx
 	*c = C.tikv_embed_ctx_t{
@@ -1386,39 +1386,11 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 			C.tikv_embed_free(heapOut, outLen)
 		}
 		syncBufPool.Put(sc)
-		select {
-		case r := <-ch:
-			calls.Release(ch)
-			switch r.Code {
-			case codePrewriteOK:
-				if r.Meta[0] == 0 {
-					return true, errors.Errorf("embedded TiKV async prewrite returned zero commit_ts")
-				}
-				*resp = tikv.LocalDirectPrewriteResp{
-					OnePcCommitTS:         r.Meta[0],
-					TotalRPCWallTimeNs:    r.Meta[1],
-					ProcessWallTimeNs:     r.Meta[2],
-					WaitWallTimeNs:        r.Meta[3],
-					GetSnapshotNanos:      r.Meta[4],
-					TotalVersions:         r.Meta[5],
-					ProcessedVersions:     r.Meta[6],
-					ProcessedVersionsSize: r.Meta[7],
-				}
-				return true, nil
-			case codeWouldBlock:
-				return false, nil
-			case codeUnavailable:
-				return true, tikv.ErrLocalStoreUnavailable
-			default:
-				return true, errors.Errorf("embedded TiKV async prewrite failed (code %d): %s", int(r.Code), r.Data)
-			}
-		case <-ctx.Done():
-			s.calls.Abandon(token)
-			return true, errors.WithStack(ctx.Err())
-		case <-s.stopCh:
-			s.calls.Abandon(token)
-			return true, tikv.ErrLocalStoreUnavailable
+		waitTimeout := tikv.ReadTimeoutShort
+		if maxExecMs > 0 {
+			waitTimeout = time.Duration(maxExecMs) * time.Millisecond
 		}
+		return s.waitPendingPrewrite(ctx, token, ch, waitTimeout, resp)
 	case codeOK:
 		s.calls.NoCallback(token)
 		meta := sc.meta
@@ -1684,7 +1656,60 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 		return errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV")
 	case <-s.stopCh:
 		s.calls.Abandon(token)
-		return tikv.ErrLocalStoreUnavailable
+		// The request was already dispatched (`codePending`); do not return
+		// ErrLocalStoreUnavailable because a write may already be in Raft.
+		return errors.New("embedded TiKV stopped while request in flight")
+	}
+}
+
+func (s *Store) waitPendingPrewrite(
+	ctx context.Context,
+	token uint64,
+	ch chan calls.Result,
+	waitTimeout time.Duration,
+	resp *tikv.LocalDirectPrewriteResp,
+) (bool, error) {
+	var timer <-chan time.Time
+	if waitTimeout > 0 {
+		t := time.NewTimer(waitTimeout)
+		defer t.Stop()
+		timer = t.C
+	}
+	select {
+	case r := <-ch:
+		calls.Release(ch)
+		switch r.Code {
+		case codePrewriteOK:
+			if r.Meta[0] == 0 {
+				return true, errors.Errorf("embedded TiKV async prewrite returned zero commit_ts")
+			}
+			*resp = tikv.LocalDirectPrewriteResp{
+				OnePcCommitTS:         r.Meta[0],
+				TotalRPCWallTimeNs:    r.Meta[1],
+				ProcessWallTimeNs:     r.Meta[2],
+				WaitWallTimeNs:        r.Meta[3],
+				GetSnapshotNanos:      r.Meta[4],
+				TotalVersions:         r.Meta[5],
+				ProcessedVersions:     r.Meta[6],
+				ProcessedVersionsSize: r.Meta[7],
+			}
+			return true, nil
+		default:
+			// Once `codePending` was returned, Raft proposal has already been
+			// submitted; never map any post-proposal completion (including
+			// `codeWouldBlock` or `codeUnavailable`) to fallback or
+			// ErrLocalStoreUnavailable so 2PC marks ErrResultUndetermined.
+			return true, errors.Errorf("embedded TiKV async prewrite failed after proposal (code %d): %s", int(r.Code), r.Data)
+		}
+	case <-timer:
+		s.calls.Abandon(token)
+		return true, errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV prewrite")
+	case <-ctx.Done():
+		s.calls.Abandon(token)
+		return true, errors.WithStack(ctx.Err())
+	case <-s.stopCh:
+		s.calls.Abandon(token)
+		return true, errors.New("embedded TiKV stopped while 1PC prewrite in flight")
 	}
 }
 

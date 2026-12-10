@@ -760,6 +760,9 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 				return spec.ValBuf, nil
 			}
 		}
+		if err := sessVars.SQLKiller.HandleSignal(); err != nil {
+			return nil, err
+		}
 		getCtx := ctx
 		var cancel context.CancelFunc
 		if maxExecutionTime := sessVars.GetMaxExecutionTime(); maxExecutionTime > 0 {
