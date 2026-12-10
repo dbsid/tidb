@@ -48,20 +48,23 @@ func copyCBytes(ptr *C.uint8_t, n C.size_t) ([]byte, bool) {
 	return dst, true
 }
 
-// tidbOneEmbedDone is the borrowed-buffer completion callback of
-// tikv_embed_submit (installed via tikv_embed_set_done_v2). It runs on a TiKV
-// thread: it copies the response into Go memory and hands the copy to the
-// waiting caller without blocking. Rust owns and drops resp after this returns.
+// tidbOneEmbedDone is the completion callback of tikv_embed_submit and
+// tikv_embed_prewrite_submit. It runs on a TiKV thread (or synchronously on
+// the calling thread when wait_us == 0 and the future resolves on its first
+// poll): it copies any payload bytes needed into Go memory and hands the
+// result to the waiting caller without blocking.
 //
 //export tidbOneEmbedDone
 func tidbOneEmbedDone(token C.uint64_t, code C.int32_t, resp *C.uint8_t, respLen C.size_t) {
-	ch := pending.Take(uint64(token))
-	if ch != nil {
-		data, ok := copyCBytes(resp, respLen)
-		if !ok {
-			ch <- calls.Result{Code: codeError, Data: []byte("embedded TiKV response exceeds maximum slice length")}
+	var payload []byte
+	if resp != nil && respLen > 0 {
+		if uint64(respLen) > uint64(math.MaxInt) {
+			if ch := pending.Take(uint64(token)); ch != nil {
+				ch <- calls.Result{Code: codeError, Data: []byte("embedded TiKV response exceeds maximum slice length")}
+			}
 			return
 		}
-		ch <- calls.Result{Code: int32(code), Data: data}
+		payload = unsafe.Slice((*byte)(unsafe.Pointer(resp)), int(respLen))
 	}
+	dispatchCompletion(pending, uint64(token), int32(code), payload)
 }

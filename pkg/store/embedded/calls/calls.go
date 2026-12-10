@@ -25,6 +25,7 @@ import (
 type Result struct {
 	Code int32
 	Data []byte
+	Meta [8]uint64
 }
 
 const shards = 64
@@ -44,16 +45,32 @@ type shard struct {
 
 func (p *Pending) shard(token uint64) *shard { return &p.shards[token%shards] }
 
+var chanPool = sync.Pool{
+	New: func() any {
+		return make(chan Result, 1)
+	},
+}
+
+// Release returns an empty channel obtained from Add back to the pool after
+// its single Result has been received. Never call Release on an abandoned
+// channel whose callback may still send to it.
+func Release(ch chan Result) {
+	if ch == nil || cap(ch) != 1 || len(ch) != 0 {
+		return
+	}
+	chanPool.Put(ch)
+}
+
 // Add registers a call before it is submitted and returns its token and the
 // channel that receives its result.
-func (p *Pending) Add() (uint64, <-chan Result) {
+func (p *Pending) Add() (uint64, chan Result) {
 	token, ch, _ := p.AddIfBelow(0)
 	return token, ch
 }
 
-// AddIfBelow atomically reserves an in-flight slot if max <= 0 or InFlight() < max.
-// Returns (0, nil, false) when the cap is reached.
-func (p *Pending) AddIfBelow(maxInFlight int64) (uint64, <-chan Result, bool) {
+// AddIfBelow atomically reserves an in-flight slot if maxInFlight <= 0 or
+// InFlight() < maxInFlight. Returns (0, nil, false) when the cap is reached.
+func (p *Pending) AddIfBelow(maxInFlight int64) (uint64, chan Result, bool) {
 	if maxInFlight > 0 {
 		for {
 			cur := p.inFlight.Load()
@@ -68,7 +85,7 @@ func (p *Pending) AddIfBelow(maxInFlight int64) (uint64, <-chan Result, bool) {
 		p.inFlight.Add(1)
 	}
 	token := p.next.Add(1)
-	ch := make(chan Result, 1)
+	ch := chanPool.Get().(chan Result)
 	s := p.shard(token)
 	s.mu.Lock()
 	if s.waiters == nil {
@@ -93,8 +110,9 @@ func (p *Pending) remove(token uint64) chan Result {
 // NoCallback removes a call for which no callback will come: TiKV did not
 // accept it, or answered it synchronously.
 func (p *Pending) NoCallback(token uint64) {
-	if p.remove(token) != nil {
+	if ch := p.remove(token); ch != nil {
 		p.inFlight.Add(-1)
+		chanPool.Put(ch)
 	}
 }
 
