@@ -539,7 +539,7 @@ func main() {
 	startEmbeddedTiKV()
 	storage, dom, externalWorkloadManager, err := createStoreDDLOwnerMgrAndDomain(keyspaceName)
 	if err != nil {
-		stopEmbeddedTiKV()
+		_ = stopEmbeddedTiKV()
 		terror.MustNil(err)
 	}
 	repository.SetupRepository(dom)
@@ -563,15 +563,18 @@ func main() {
 		svr.Close()
 		resourcemanager.InstanceResourceManager.Stop()
 		cleanup(svr, storage, dom)
-		stopEmbeddedTiKV()
+		stopErr := stopEmbeddedTiKV()
 		cpuprofile.StopCPUProfiler()
 		executor.Stop()
 		exitCode = exitCodeForSignal(sig)
+		if stopErr != nil && exitCode == exitCodeOK {
+			exitCode = exitCodeErr
+		}
 		close(exited)
 	})
 	topsql.SetupTopProfiling(keyspace.GetKeyspaceNameBytesBySettings(), svr, dom)
 	if err := svr.Run(dom); err != nil {
-		stopEmbeddedTiKV()
+		_ = stopEmbeddedTiKV()
 		terror.MustNil(err)
 	}
 	<-exited
@@ -600,6 +603,9 @@ func exitAfterKeyspaceActivate(svr *server.Server, storage kv.Storage, dom *doma
 	svr.Close()
 	resourcemanager.InstanceResourceManager.Stop()
 	cleanup(svr, storage, dom)
+	if err := stopEmbeddedTiKV(); err != nil {
+		exitCode = exitCodeErr
+	}
 	cpuprofile.StopCPUProfiler()
 	executor.Stop()
 	if err := syncLog(); err != nil {

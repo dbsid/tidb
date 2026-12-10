@@ -126,8 +126,17 @@ func TestWaitPendingPrewriteSafetyContracts(t *testing.T) {
 	require.Nil(t, s2.calls.Take(tok2))
 	require.Zero(t, s2.calls.InFlight())
 
-	// 3. Post-proposal codeUnavailable / codeWouldBlock MUST NOT fall back (F-01).
-	for _, code := range []int32{codeUnavailable, codeWouldBlock, codeError} {
+	// 3. Guaranteed-uncommitted codeWouldBlock falls back cleanly (`C-01`),
+	// while post-proposal codeUnavailable / codeError MUST NOT fall back (`F-01`).
+	sWb := &Store{calls: &calls.Pending{}, stopCh: make(chan struct{})}
+	tokWb, chWb := sWb.calls.Add()
+	sWb.calls.Take(tokWb) <- calls.Result{Code: codeWouldBlock}
+	handled, err = sWb.waitPendingPrewrite(context.Background(), tokWb, chWb, time.Second, &resp)
+	require.False(t, handled)
+	require.NoError(t, err)
+	require.Zero(t, sWb.calls.InFlight())
+
+	for _, code := range []int32{codeUnavailable, codeError} {
 		s3 := &Store{calls: &calls.Pending{}, stopCh: make(chan struct{})}
 		tok3, ch3 := s3.calls.Add()
 		s3.calls.Take(tok3) <- calls.Result{Code: code, Data: []byte("raft error")}
@@ -148,4 +157,16 @@ func TestWaitPendingPrewriteSafetyContracts(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 42, resp.OnePcCommitTS)
 	require.Zero(t, s4.calls.InFlight())
+}
+
+func TestTryEnterSyncFencedByStopped(t *testing.T) {
+	s := &Store{calls: &calls.Pending{}, stopCh: make(chan struct{})}
+	require.True(t, s.tryEnterSync())
+	require.EqualValues(t, 1, s.syncInFlight.Load())
+	s.leaveSync()
+	require.Zero(t, s.syncInFlight.Load())
+
+	s.stopped.Store(true)
+	require.False(t, s.tryEnterSync())
+	require.Zero(t, s.syncInFlight.Load())
 }

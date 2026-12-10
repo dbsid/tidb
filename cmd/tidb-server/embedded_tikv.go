@@ -48,6 +48,7 @@ var (
 	embeddedTiKVSyncWait    *time.Duration
 	embeddedTiKVStore       *embedded.Store
 	embeddedTiKVStopOnce    sync.Once
+	embeddedTiKVStopErr     error
 )
 
 func registerEmbeddedTiKVFlags(fset *flag.FlagSet) {
@@ -116,14 +117,16 @@ func startEmbeddedTiKV() {
 }
 
 // stopEmbeddedTiKV stops the embedded TiKV after TiDB has closed its storage.
-func stopEmbeddedTiKV() {
+func stopEmbeddedTiKV() error {
 	embeddedTiKVStopOnce.Do(func() {
 		if embeddedTiKVStore == nil {
 			return
 		}
 		tikv.SetDefaultLocalStore(nil)
 		if err := embeddedTiKVStore.Stop(true, *embeddedTiKVStopTimeout); err != nil {
-			logutil.BgLogger().Warn("embedded TiKV did not stop cleanly", zap.Error(err))
+			embeddedTiKVStopErr = err
+			logutil.BgLogger().Error("embedded TiKV did not stop cleanly", zap.Error(err))
 		}
 	})
+	return embeddedTiKVStopErr
 }

@@ -21,7 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/meta_storagepb"
+	"github.com/pingcap/kvproto/pkg/tikvpb"
+	pingcaperrors "github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
@@ -32,11 +35,13 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/pingcap/tidb/pkg/util/topsql"
@@ -44,6 +49,7 @@ import (
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/pingcap/tidb/pkg/util/topsql/stmtstats"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/util"
 	"github.com/tikv/pd/client/opt"
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
@@ -617,4 +623,125 @@ func TestSpecUpdateChangedCheckAndPureExpr(t *testing.T) {
 	require.False(t, isPureSpecExpr(castNow))
 	require.False(t, allUpdateAssignmentsPure([]*expression.Assignment{{Expr: deferredNow}}))
 	require.True(t, allUpdateAssignmentsPure([]*expression.Assignment{{Expr: deferredCastConst}}))
+}
+
+type stubLocalStoreForInternalTest struct{}
+
+func (stubLocalStoreForInternalTest) IsLocal(string, uint64) bool { return false }
+func (stubLocalStoreForInternalTest) Call(context.Context, []byte, *tikvpb.BatchCommandsResponse_Response, time.Duration) error {
+	return tikv.ErrLocalStoreUnavailable
+}
+
+type stubOracleFuture struct{}
+
+func (stubOracleFuture) Wait() (uint64, error) { return 100, nil }
+
+type stubPartitionedTable struct {
+	table.PartitionedTable
+	meta *model.TableInfo
+	cols []*table.Column
+}
+
+func (t *stubPartitionedTable) Meta() *model.TableInfo         { return t.meta }
+func (t *stubPartitionedTable) Cols() []*table.Column          { return t.cols }
+func (t *stubPartitionedTable) GetPartitionColumnNames() []ast.CIStr {
+	return []ast.CIStr{ast.NewCIStr("p")}
+}
+
+type stubErrChildExec struct {
+	exec.BaseExecutor
+	err   error
+	calls int
+}
+
+func (e *stubErrChildExec) Next(context.Context, *chunk.Chunk) error {
+	e.calls++
+	return e.err
+}
+
+func TestSpeculativeUpdateTimeoutAndPartitionReorgGuards(t *testing.T) {
+	// C-03: Child executor `max_execution_time` `context.DeadlineExceeded`
+	// (when parent `ctx.Err() == nil`) MUST NOT be swallowed by the F-10
+	// speculative schema-decode fallback in `UpdateExec.updateRows`.
+	sctx := mock.NewContext()
+	ftInt := types.NewFieldType(mysql.TypeLonglong)
+	childSchema := expression.NewSchema(&expression.Column{Index: 0, RetType: ftInt})
+	child := &stubErrChildExec{
+		BaseExecutor: exec.NewBaseExecutor(sctx, childSchema, 1),
+		err:          pingcaperrors.WithStack(context.DeadlineExceeded),
+	}
+	ptExec := &PointGetExecutor{
+		BaseExecutor:     exec.NewBaseExecutor(sctx, childSchema, 1),
+		speculativeMaxTS: true,
+	}
+	updExec := &UpdateExec{
+		BaseExecutor:              exec.NewBaseExecutor(sctx, expression.NewSchema(), 2, child),
+		specPointGet:              ptExec,
+		allAssignmentsAreConstant: true,
+		memTracker:                memory.NewTracker(2, -1),
+	}
+	_, err := updExec.updateRows(context.Background())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, 1, child.calls)
+	require.True(t, ptExec.speculativeMaxTS, "timeout must not trigger fallbackToRealTxnSnapshot")
+
+	// C-06: `canDeferUpdateTxnActivation` must allow steady-state partitioned
+	// tables (`DDLState == StateNone`, no `AddingDefinitions`/`DroppingDefinitions`),
+	// and reject tables undergoing online partition reorganization DDL.
+	topsqlstate.DisableTopSQL()
+	tikv.SetDefaultLocalStore(stubLocalStoreForInternalTest{})
+	t.Cleanup(func() { tikv.SetDefaultLocalStore(nil) })
+
+	require.NoError(t, sctx.PrepareTSFuture(context.Background(), stubOracleFuture{}, "global"))
+	sv := sctx.GetSessionVars()
+	sv.SetStatusFlag(mysql.ServerStatusAutocommit, true)
+	sv.SetInTxn(false)
+	sv.TxnCtx.IsPessimistic = false
+	sv.Enable1PC = true
+	sv.RetryLimit = 10
+	sv.DiskFullOpt = kvrpcpb.DiskFullOpt_NotAllowedOnFull
+
+	pkType := types.NewFieldType(mysql.TypeLonglong)
+	pkType.SetFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+	valType := types.NewFieldType(mysql.TypeLonglong)
+	colID := &model.ColumnInfo{ID: 1, Offset: 0, Name: ast.NewCIStr("id"), State: model.StatePublic, FieldType: *pkType}
+	colP := &model.ColumnInfo{ID: 2, Offset: 1, Name: ast.NewCIStr("p"), State: model.StatePublic, FieldType: *valType}
+	colV := &model.ColumnInfo{ID: 3, Offset: 2, Name: ast.NewCIStr("v"), State: model.StatePublic, FieldType: *valType}
+	tblMeta := &model.TableInfo{
+		ID:           100,
+		PKIsHandle:   true,
+		Columns:      []*model.ColumnInfo{colID, colP, colV},
+		Partition:    &model.PartitionInfo{Enable: true, DDLState: model.StateNone},
+	}
+	tbl := &stubPartitionedTable{
+		meta: tblMeta,
+		cols: []*table.Column{
+			{ColumnInfo: colID},
+			{ColumnInfo: colP},
+			{ColumnInfo: colV},
+		},
+	}
+	assignV := &expression.Assignment{
+		Col:  &expression.Column{Index: 2, RetType: valType},
+		Expr: &expression.Constant{Value: types.NewIntDatum(99), RetType: valType},
+	}
+	updPlan := &physicalop.Update{
+		SelectPlan:               &physicalop.PointGetPlan{TblInfo: tblMeta},
+		OrderedList:              []*expression.Assignment{assignV},
+		VirtualAssignmentsOffset: 1,
+		TblColPosInfos:           physicalop.TblColPosInfoSlice{{TblID: 100, Start: 0, End: 3}},
+	}
+
+	require.True(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+
+	tblMeta.Partition.DDLState = model.StateWriteReorganization
+	require.False(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+
+	tblMeta.Partition.DDLState = model.StateNone
+	tblMeta.Partition.AddingDefinitions = []model.PartitionDefinition{{ID: 201}}
+	require.False(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+
+	tblMeta.Partition.AddingDefinitions = nil
+	tblMeta.Partition.DroppingDefinitions = []model.PartitionDefinition{{ID: 202}}
+	require.False(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
 }

@@ -3573,6 +3573,11 @@ func canDeferUpdateTxnActivation(sctx sessionctx.Context, v *physicalop.Update, 
 	}
 	var partColNames []ast.CIStr
 	if meta.Partition != nil {
+		if meta.Partition.DDLState != model.StateNone ||
+			len(meta.Partition.AddingDefinitions) > 0 ||
+			len(meta.Partition.DroppingDefinitions) > 0 {
+			return false
+		}
 		pt, ok := tbl.(table.PartitionedTable)
 		if !ok {
 			return false

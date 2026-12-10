@@ -17,6 +17,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	stderrors "errors"
 	"fmt"
 	"runtime/trace"
 	"slices"
@@ -465,6 +466,10 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 			// inspect specCommitTS >= txn.StartTS(). Fall back cleanly to the
 			// real txn.StartTS() snapshot when not cancelled or killed.
 			if ctx.Err() == nil &&
+				!stderrors.Is(err, context.Canceled) &&
+				!stderrors.Is(err, context.DeadlineExceeded) &&
+				errors.Cause(err) != context.Canceled &&
+				errors.Cause(err) != context.DeadlineExceeded &&
 				e.Ctx().GetSessionVars().SQLKiller.HandleSignal() == nil &&
 				txn == nil &&
 				e.specPointGet != nil &&
