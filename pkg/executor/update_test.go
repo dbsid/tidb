@@ -15,18 +15,24 @@
 package executor_test
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 )
 
 func TestPessimisticUpdatePKLazyCheck(t *testing.T) {
@@ -362,4 +368,57 @@ func TestSpeculativeUpdateEdgeCasesAndPipelinedBulkHint(t *testing.T) {
 		tk1.MustQuery("select id, v from t_bulk where id = 1 union all select id, v from t_bulk where id = 2").
 			Sort().Check(testkit.Rows("1 20", "2 30"))
 	}
+}
+
+type noopLocalStoreForSpecTest struct{}
+
+func (noopLocalStoreForSpecTest) IsLocal(string, uint64) bool { return false }
+func (noopLocalStoreForSpecTest) Call(context.Context, []byte, *tikvpb.BatchCommandsResponse_Response, time.Duration) error {
+	return tikv.ErrLocalStoreUnavailable
+}
+
+func TestSpeculativeUpdateNextDecodeErrorFallback(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tikv.SetDefaultLocalStore(noopLocalStoreForSpecTest{})
+	t.Cleanup(func() { tikv.SetDefaultLocalStore(nil) })
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_set_v1 (id int primary key, s set('a'))")
+	tk.MustExec("insert into t_set_v1 values (1, 'a')")
+	// Table with extended SET definition simulates a newer row written after an
+	// instant `MODIFY COLUMN s SET('a','b')` DDL.
+	tk.MustExec("create table t_set_v2 (id int primary key, s set('a','b'))")
+	tk.MustExec("insert into t_set_v2 values (1, 'b')")
+
+	is := domain.GetDomain(tk.Session()).InfoSchema()
+	tblV1, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_set_v1"))
+	require.NoError(t, err)
+	tblV2, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_set_v2"))
+	require.NoError(t, err)
+
+	// Read the encoded V2 row bytes (SET value 'b' = bitmask 2) directly from KV.
+	v2Key := tablecodec.EncodeRowKeyWithHandle(tblV2.Meta().ID, kv.IntHandle(1))
+	v2Entry, err := store.GetSnapshot(kv.MaxVersion).Get(context.Background(), v2Key)
+	require.NoError(t, err)
+	require.NotEmpty(t, v2Entry.Value)
+
+	// Inject the V2 row bytes into LastPointGetSpec for t_set_v1 so the
+	// speculative MaxVersion read hits `1265 Data truncated` inside
+	// PointGetExecutor.Next -> DecodeRowValToChunk, exercising F-10 fallback.
+	v1Key := tablecodec.EncodeRowKeyWithHandle(tblV1.Meta().ID, kv.IntHandle(1))
+	sv := tk.Session().GetSessionVars()
+	sv.LastPointGetSpec.Valid = true
+	sv.LastPointGetSpec.TblID = tblV1.Meta().ID
+	sv.LastPointGetSpec.TblUpdateTS = tblV1.Meta().UpdateTS
+	sv.LastPointGetSpec.TblRevision = tblV1.Meta().Revision
+	sv.LastPointGetSpec.CommitTS = 1<<60
+	sv.LastPointGetSpec.KeyBuf = append(sv.LastPointGetSpec.KeyBuf[:0], v1Key...)
+	sv.LastPointGetSpec.ValBuf = append(sv.LastPointGetSpec.ValBuf[:0], v2Entry.Value...)
+
+	// Must fall back cleanly to txn.StartTS() snapshot (where id=1 has s='a')
+	// instead of surfacing spurious `1265 Data truncated`.
+	tk.MustExec("update t_set_v1 set s = '' where id = 1")
+	tk.MustQuery("show warnings").Check(testkit.Rows())
+	tk.MustQuery("select id, s from t_set_v1 where id = 1").Check(testkit.Rows("1 "))
 }

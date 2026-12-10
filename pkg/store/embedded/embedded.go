@@ -422,8 +422,14 @@ func (s *Store) syncLimit() int64 {
 }
 
 func (s *Store) tryEnterSync() bool {
+	if s.stopped.Load() {
+		return false
+	}
 	limit := s.syncLimit()
 	for {
+		if s.stopped.Load() {
+			return false
+		}
 		cur := s.syncInFlight.Load()
 		if cur >= limit {
 			return false
@@ -432,6 +438,10 @@ func (s *Store) tryEnterSync() bool {
 			return false
 		}
 		if s.syncInFlight.CompareAndSwap(cur, cur+1) {
+			if s.stopped.Load() {
+				s.syncInFlight.Add(-1)
+				return false
+			}
 			return true
 		}
 	}
@@ -927,7 +937,7 @@ func (s *Store) CallBatchGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, r
 // PessimisticLock synchronously over the zero-protobuf C ABI. When handled is
 // false, the caller falls back to the protobuf local path.
 func (s *Store) CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.PessimisticLockRequest) (*kvrpcpb.PessimisticLockResponse, bool, error) {
-	if req == nil || len(req.Mutations) == 0 || !canUseFastContext(reqCtx) {
+	if req == nil || len(req.Mutations) == 0 || req.Force || !canUseFastContext(reqCtx) {
 		return nil, false, nil
 	}
 	if len(req.Mutations) > 1 {
@@ -1308,7 +1318,7 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 		return false, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return true, errors.WithStack(err)
+		return true, tikv.WrapLocalPreSubmitError(errors.WithStack(err))
 	}
 	if s.stopped.Load() {
 		return true, tikv.ErrLocalStoreUnavailable
@@ -1330,7 +1340,7 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 	if !ok {
 		syncBufPool.Put(sc)
 		s.leaveSync()
-		return true, errors.WithStack(context.DeadlineExceeded)
+		return true, tikv.WrapLocalPreSubmitError(errors.WithStack(context.DeadlineExceeded))
 	}
 	c := &sc.cCtx
 	*c = C.tikv_embed_ctx_t{
@@ -1386,39 +1396,11 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 			C.tikv_embed_free(heapOut, outLen)
 		}
 		syncBufPool.Put(sc)
-		select {
-		case r := <-ch:
-			calls.Release(ch)
-			switch r.Code {
-			case codePrewriteOK:
-				if r.Meta[0] == 0 {
-					return true, errors.Errorf("embedded TiKV async prewrite returned zero commit_ts")
-				}
-				*resp = tikv.LocalDirectPrewriteResp{
-					OnePcCommitTS:         r.Meta[0],
-					TotalRPCWallTimeNs:    r.Meta[1],
-					ProcessWallTimeNs:     r.Meta[2],
-					WaitWallTimeNs:        r.Meta[3],
-					GetSnapshotNanos:      r.Meta[4],
-					TotalVersions:         r.Meta[5],
-					ProcessedVersions:     r.Meta[6],
-					ProcessedVersionsSize: r.Meta[7],
-				}
-				return true, nil
-			case codeWouldBlock:
-				return false, nil
-			case codeUnavailable:
-				return true, tikv.ErrLocalStoreUnavailable
-			default:
-				return true, errors.Errorf("embedded TiKV async prewrite failed (code %d): %s", int(r.Code), r.Data)
-			}
-		case <-ctx.Done():
-			s.calls.Abandon(token)
-			return true, errors.WithStack(ctx.Err())
-		case <-s.stopCh:
-			s.calls.Abandon(token)
-			return true, tikv.ErrLocalStoreUnavailable
-		}
+		// Bound pending wait by ReadTimeoutShort (matching client-go prewrite.go)
+		// while `ctx.Done()` enforces any shorter caller deadline. This preserves
+		// the 10s post-proposal grace window beyond MaxWriteExecutionTime (20s)
+		// and avoids int64 overflow or unbounded waits on large maxExecMs.
+		return s.waitPendingPrewrite(ctx, token, ch, tikv.ReadTimeoutShort, resp)
 	case codeOK:
 		s.calls.NoCallback(token)
 		meta := sc.meta
@@ -1622,6 +1604,10 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 	if !ok {
 		return tikv.ErrLocalStoreUnavailable
 	}
+	if s.stopped.Load() {
+		s.calls.NoCallback(token)
+		return tikv.ErrLocalStoreUnavailable
+	}
 	var reqPtr *C.uint8_t
 	if len(req) > 0 {
 		reqPtr = (*C.uint8_t)(unsafe.Pointer(&req[0]))
@@ -1684,16 +1670,76 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 		return errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV")
 	case <-s.stopCh:
 		s.calls.Abandon(token)
-		return tikv.ErrLocalStoreUnavailable
+		// The request was already dispatched (`codePending`); do not return
+		// ErrLocalStoreUnavailable because a write may already be in Raft.
+		return errors.New("embedded TiKV stopped while request in flight")
+	}
+}
+
+func (s *Store) waitPendingPrewrite(
+	ctx context.Context,
+	token uint64,
+	ch chan calls.Result,
+	waitTimeout time.Duration,
+	resp *tikv.LocalDirectPrewriteResp,
+) (bool, error) {
+	var timer <-chan time.Time
+	if waitTimeout > 0 {
+		t := time.NewTimer(waitTimeout)
+		defer t.Stop()
+		timer = t.C
+	}
+	select {
+	case r := <-ch:
+		calls.Release(ch)
+		switch r.Code {
+		case codePrewriteOK:
+			if r.Meta[0] == 0 {
+				return true, errors.Errorf("embedded TiKV async prewrite returned zero commit_ts")
+			}
+			*resp = tikv.LocalDirectPrewriteResp{
+				OnePcCommitTS:         r.Meta[0],
+				TotalRPCWallTimeNs:    r.Meta[1],
+				ProcessWallTimeNs:     r.Meta[2],
+				WaitWallTimeNs:        r.Meta[3],
+				GetSnapshotNanos:      r.Meta[4],
+				TotalVersions:         r.Meta[5],
+				ProcessedVersions:     r.Meta[6],
+				ProcessedVersionsSize: r.Meta[7],
+			}
+			return true, nil
+		case codeWouldBlock:
+			// Guaranteed-uncommitted pre-apply Raft/region rejection
+			// (`EpochNotMatch`, `NotLeader`, `ServerIsBusy`, etc.): zero MVCC
+			// writes can commit on any replica, so safely fall back (`handled = false`)
+			// to standard `client-go` retry/backoff without marking
+			// `ErrResultUndetermined` (`C-01`).
+			return false, nil
+		default:
+			// Potentially committed post-submission failures (`codeError`,
+			// `codeUnavailable`, etc.) MUST NOT fall back or return
+			// ErrLocalStoreUnavailable so 2PC marks ErrResultUndetermined (`F-01`).
+			return true, errors.Errorf("embedded TiKV async prewrite failed after proposal (code %d): %s", int(r.Code), r.Data)
+		}
+	case <-timer:
+		s.calls.Abandon(token)
+		return true, errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV prewrite")
+	case <-ctx.Done():
+		s.calls.Abandon(token)
+		return true, errors.WithStack(ctx.Err())
+	case <-s.stopCh:
+		s.calls.Abandon(token)
+		return true, errors.New("embedded TiKV stopped while 1PC prewrite in flight")
 	}
 }
 
 // HealthFeedback returns the local store's health feedback and how long to
 // wait before asking again. It implements tikv.LocalHealthReporter.
 func (s *Store) HealthFeedback() (*kvrpcpb.HealthFeedback, time.Duration, error) {
-	if s.stopped.Load() {
+	if !s.tryEnterSync() {
 		return nil, 0, tikv.ErrLocalStoreUnavailable
 	}
+	defer s.leaveSync()
 	var (
 		out      *C.uint8_t
 		outLen   C.size_t
@@ -1725,8 +1771,30 @@ func (s *Store) Stop(graceful bool, timeout time.Duration) error {
 	if s.stopCh != nil {
 		s.stopOnce.Do(func() { close(s.stopCh) })
 	}
-	if rc := C.tikv_embed_stop(C.bool(graceful), C.uint64_t(durationMillis(timeout))); rc != codeOK {
-		return errors.Errorf("stop embedded TiKV: code %d", int(rc))
+	var deadline time.Time
+	hasDeadline := timeout > 0
+	if hasDeadline {
+		deadline = time.Now().Add(timeout)
+	}
+	for s.syncInFlight.Load() > 0 {
+		if hasDeadline && !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rem := timeout
+	if hasDeadline {
+		rem = time.Until(deadline)
+		if rem < 0 {
+			rem = 0
+		}
+	}
+	rc := C.tikv_embed_stop(C.bool(graceful), C.uint64_t(durationMillis(rem)))
+	if rc != codeOK {
+		return errors.Errorf("stop embedded TiKV: code %d (syncInFlight=%d)", int(rc), s.syncInFlight.Load())
+	}
+	if inflight := s.syncInFlight.Load(); inflight > 0 {
+		return errors.Errorf("stop embedded TiKV: %d sync calls still in flight after %s", inflight, timeout)
 	}
 	return nil
 }
