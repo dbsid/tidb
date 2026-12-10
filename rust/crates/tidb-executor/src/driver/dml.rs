@@ -888,7 +888,18 @@ fn run_insert_rows(
     let auto_random_offset = kv.auto_random().map(|spec| spec.offset);
     // Until generation makes it a stored row, a row holds the visible
     // columns, where an auto-id column sits at its visible position.
-    let visible_offsets = kv.visible_offsets().to_vec();
+    let mut visible_offsets_stack = [0usize; 32];
+    let visible_offsets_heap: Vec<usize>;
+    let visible_offsets: &[usize] = {
+        let src = kv.visible_offsets();
+        if src.len() <= visible_offsets_stack.len() {
+            visible_offsets_stack[..src.len()].copy_from_slice(src);
+            &visible_offsets_stack[..src.len()]
+        } else {
+            visible_offsets_heap = src.to_vec();
+            &visible_offsets_heap[..]
+        }
+    };
     let visible_position =
         |stored: usize| visible_offsets.iter().position(|offset| *offset == stored);
     let stored_meta: Vec<ColumnDefaultMeta> = kv.columns().iter().map(kv_column_metadata).collect();
@@ -967,7 +978,7 @@ fn run_insert_rows(
                 .iter()
                 .map(|assignment| visible_offsets[assignment.offset]),
         )?,
-        visible_offsets: visible_offsets.clone(),
+        visible_offsets: visible_offsets.to_vec(),
         assignments: on_duplicate_assignments,
         extra_handle: extra_handle_offset.is_some(),
         selected_partitions: insert_partition_ids.clone(),
@@ -1006,7 +1017,11 @@ fn run_insert_rows(
     // VALUES list a non-expression default is computed (and its 1364
     // warning raised) once, then reused for every later row.
     let cache_defaults = insert.source.is_none() && insert.rows.len() > 1;
-    let mut default_cache: Vec<Option<Datum>> = vec![None; column_list.len()];
+    let mut default_cache: Vec<Option<Datum>> = if cache_defaults {
+        vec![None; column_list.len()]
+    } else {
+        Vec::new()
+    };
     let mem_tracker = insert_mem_tracker(dml, ctx);
     // Go `e.rowCount`: the rows of the batches already executed.
     let mut row_base = 0usize;
@@ -1141,14 +1156,22 @@ fn run_insert_rows(
                 Some(_) => value_rows.get(index).map_or(0, Vec::len),
                 None => insert.rows[index].len(),
             };
-            let mut row = vec![Datum::Null; column_list.len()];
-            let mut assigned = vec![false; column_list.len()];
+            let col_len = column_list.len();
+            let mut row = vec![Datum::Null; col_len];
+            let mut assigned_stack = [false; 32];
+            let mut assigned_heap: Vec<bool>;
+            let assigned: &mut [bool] = if col_len <= assigned_stack.len() {
+                &mut assigned_stack[..col_len]
+            } else {
+                assigned_heap = vec![false; col_len];
+                &mut assigned_heap[..]
+            };
             if let Some(buffer) = eval_buffer.as_mut() {
                 set_value_for_ref_column(
                     &column_meta,
                     extra_handle_offset,
                     &mut row,
-                    &mut assigned,
+                    assigned,
                     ctx,
                     eval_chunk.get_row(0),
                 )?;
@@ -1157,7 +1180,14 @@ fn run_insert_rows(
             // Go `evalRow` and `getRow` cast each value as it is produced, in the
             // statement's column order; the cast value is what a later
             // expression of the row reads.
-            let mut cast_done = vec![false; column_list.len()];
+            let mut cast_done_stack = [false; 32];
+            let mut cast_done_heap: Vec<bool>;
+            let cast_done: &mut [bool] = if col_len <= cast_done_stack.len() {
+                &mut cast_done_stack[..col_len]
+            } else {
+                cast_done_heap = vec![false; col_len];
+                &mut cast_done_heap[..]
+            };
             for (position, &offset) in target_offsets.iter().enumerate().take(width) {
                 let value = match source_rows.as_ref() {
                     Some(_) if load_row.is_some() => load_row.as_ref().unwrap()[position].clone(),
@@ -1267,7 +1297,7 @@ fn run_insert_rows(
                             Some(tidb_table::column_default::ColumnDefault::Computed(computed))
                                 if computed.is_expr()
                         );
-                    row[offset] = match &default_cache[offset] {
+                    row[offset] = match default_cache.get(offset).and_then(Option::as_ref) {
                         Some(value) if cacheable => value.clone(),
                         _ => {
                             let value =
@@ -3163,6 +3193,42 @@ fn run_update_with_physical(
     // writes. Assignments that read the catalog (a correlated subquery)
     // instead see the whole statement snapshot first.
     if writes_stored_columns {
+        let row_evaluator = UpdateRowEvaluator {
+            field_types: &field_types,
+            stored_meta: &stored_meta,
+            visible_offsets: &visible_offsets,
+            set_exprs: &set_exprs,
+            ctx,
+            on_update_now: &on_update_now,
+            stored_handle_slot,
+        };
+        if let Some(()) = try_run_point_get_update_fast(
+            update,
+            physical,
+            catalog,
+            &database,
+            &name,
+            ctx,
+            dml,
+            partition_ids.as_deref(),
+            fk_triggers,
+            &mlogs,
+            &on_update_now,
+            &set_exprs,
+            &assigned_offsets,
+            &row_evaluator,
+            &collect_stats,
+            &mut records,
+            &mut updated_row_keys,
+            &mut matched,
+        )? {
+            drop(records);
+            record_write_cpu_work_in(dml, catalog, &database, &name, matched);
+            return Ok(UpdateWritten {
+                matched,
+                fk: fk.into_inner(),
+            });
+        }
         let mut row_index = 0usize;
         stream_physical_write_rows(
             physical,
@@ -3281,6 +3347,205 @@ fn run_update_with_physical(
 /// is entered in `updatedRowKeys`, whose growth -- and a new handle's own
 /// `ExtraMemSize` -- the executor's tracker is charged. A row `updateRecord`
 /// ignored, or whose duplicate key `IGNORE` downgraded, is not entered.
+fn expr_references_row(expr: &Expression) -> bool {
+    match expr {
+        Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {
+            true
+        }
+        Expression::Constant(_) => false,
+        Expression::ScalarFunction(func) => func.args.iter().any(expr_references_row),
+    }
+}
+
+struct PointStoreOptionsGuard {
+    store: Box<dyn tidb_kv::storage::TableStorage>,
+    restore: Option<tidb_kv::SnapshotReadOptions>,
+}
+
+impl Drop for PointStoreOptionsGuard {
+    fn drop(&mut self) {
+        if let Some(opts) = self.restore.take() {
+            self.store.set_snapshot_read_options(opts);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_run_point_get_update_fast(
+    update: &tidb_ast::UpdateStmt,
+    physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
+    catalog: &mut SessionExtendedInfoSchema,
+    database: &str,
+    name: &str,
+    ctx: &crate::StmtContext,
+    dml: &super::physical_builder::DmlExec,
+    partition_ids: Option<&[i64]>,
+    fk_triggers: &[FkTriggerNode],
+    mlogs: &MLogTables,
+    on_update_now: &PreparedOnUpdateNow,
+    set_exprs: &[(usize, Expression)],
+    assigned_offsets: &[usize],
+    row_evaluator: &UpdateRowEvaluator<'_>,
+    collect_stats: &CollectUpdateStats,
+    records: &mut update_record::UpdateRecords<'_>,
+    updated_row_keys: &mut tidb_kv::MemAwareHandleMap<bool>,
+    matched: &mut u64,
+) -> Result<Option<()>, DriverError> {
+    let tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(point) = physical else {
+        return Ok(None);
+    };
+    if point.index_id.is_some()
+        || point.partition.is_some()
+        || point.select_lock.is_some()
+        || partition_ids.is_some()
+        || !fk_triggers.is_empty()
+        || !mlogs.0.is_empty()
+        || !on_update_now.is_empty()
+        || super::physical_builder::point_lock(point.lock, point.select_lock, ctx).is_some()
+        || ctx.selected_lock_keys().is_some()
+        || ctx.top_profiling_registration().is_some()
+        || tidb_tracing::current_span().is_some()
+        || set_exprs.iter().any(|(_, expr)| expr_references_row(expr))
+        || tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertPointReplicaOption")
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let Some(physical_id) = super::physical_builder::point_partition_id(point, catalog, ctx)? else {
+        return Ok(None);
+    };
+    let Some(table) = catalog.physical_kv_table_by_id(physical_id) else {
+        return Ok(None);
+    };
+    if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE
+        || table.partition().is_some()
+        || table.has_nonpublic_columns()
+    {
+        return Ok(None);
+    }
+    let handles = super::physical_builder::point_handles(&table, &point.ranges, ctx)?;
+    if handles.len() != 1 {
+        return Ok(None);
+    }
+    let handle = handles.into_iter().next().expect("checked one handle");
+    ctx.drain_fold_warnings();
+
+    if let Some(txn_store) = ctx.txn_store() {
+        txn_store.stmt_read_ts()?;
+    }
+
+    let plan_id = i64::from(physical.base().base.id());
+    let stats_source = ctx.executor_runtime_stats_source().cloned();
+    let child_runtime_stats = stats_source
+        .as_ref()
+        .and_then(|source| source.for_executor(plan_id));
+    let snapshot_stats_arc = stats_source
+        .as_ref()
+        .map(|_| std::sync::Arc::new(tikv_client::SnapshotRuntimeStats::default()));
+
+    let outcome: Result<(), DriverError> = dml.next(|| {
+        ctx.statement_memory().check().map_err(ExecError::from)?;
+        crate::notify_before_executor_first_run(ctx)?;
+        let store = super::physical_builder::point_store(&table, ctx);
+        let snapshot_stats = super::physical_builder::configure_point_snapshot_read_on(
+            &*store,
+            ctx,
+            physical.point_avg_row_size(true),
+            snapshot_stats_arc.clone(),
+        );
+        // P1-7 fix: RAII guard guarantees `options_without_stats` is restored on
+        // `store` even if `stored_record`, `decode`, or `records.write` returns `Err`.
+        let mut store_guard = PointStoreOptionsGuard {
+            store,
+            restore: snapshot_stats
+                .as_ref()
+                .map(|s| s.options_without_stats.clone()),
+        };
+        let before = store_guard.store.point_rpc_counts();
+        let next_start = child_runtime_stats.as_ref().map(|_| std::time::Instant::now());
+
+        let mut rows_read = 0u64;
+        // Run the read/decode/write body inside a closure so CPU usages,
+        // index-usage reporting, snapshot stats, and fold warnings are flushed
+        // even when an error occurs.
+        let write_result: Result<(), DriverError> = (|| {
+            let stored_opt = table
+                .stored_record(&mut *store_guard.store, &handle)
+                .map_err(ExecError::from)?;
+            if let Some((_, bytes)) = stored_opt {
+                rows_read = 1;
+                table.note_keys_read(1).map_err(ExecError::from)?;
+                let decode_ctx = tidb_table::tables::RowDecodeContext::for_query(ctx);
+                let old_row = tidb_table::tables::PointRowDecoder::new(&table)
+                    .decode(&table, &handle, &bytes, &decode_ctx)
+                    .map_err(ExecError::from)?;
+                if let (Some(stats), Some(start)) = (&child_runtime_stats, next_start) {
+                    stats.record_next(start.elapsed(), 1);
+                    // P1-7 fix: record the trailing EOF check (`loops: 2` parity with Go).
+                    stats.record_next(std::time::Duration::ZERO, 0);
+                }
+                ctx.statement_memory().check().map_err(ExecError::from)?;
+
+                let mut new_row = row_evaluator.compute_constant_set(&old_row, matched)?;
+                collect_stats.before_write();
+                let outcome = records.write(
+                    catalog,
+                    database,
+                    name,
+                    &handle,
+                    &old_row,
+                    &mut new_row,
+                    None,
+                    update.ignore,
+                    GeneratedWrite::Update { row_index: 0 },
+                    assigned_offsets,
+                    ctx,
+                )?;
+                record_updated_row_key(updated_row_keys, &handle, outcome, dml)
+            } else {
+                if let (Some(stats), Some(start)) = (&child_runtime_stats, next_start) {
+                    stats.record_next(start.elapsed(), 0);
+                }
+                ctx.statement_memory().check().map_err(ExecError::from)?;
+                Ok(())
+            }
+        })();
+        ctx.drain_fold_warnings();
+
+        let kv_requests = match &snapshot_stats {
+            Some(snapshot) => {
+                if let Some(usages) = &snapshot.sql_cpu_usages {
+                    let process_time = snapshot.stats.time_detail().process_time;
+                    usages.merge_tikv_cpu_time(
+                        i64::try_from(process_time.as_nanos()).unwrap_or(i64::MAX),
+                    );
+                }
+                if let Some(opts) = store_guard.restore.take() {
+                    store_guard.store.set_snapshot_read_options(opts);
+                }
+                snapshot
+                    .stats
+                    .rpc_count(tikv_client::SnapshotRpcCommand::Get)
+            }
+            None => store_guard.store.point_rpc_counts().0.wrapping_sub(before.0),
+        };
+        let reporter =
+            tidb_executor_internal_exec::index_usage_reporter::IndexUsageReporter::new(
+                ctx.index_usage_collector(),
+            );
+        reporter.report_point_get_index_usage_for_handle(&table, None, kv_requests, rows_read);
+        if let (Some(source), Some(snap)) = (&stats_source, snapshot_stats_arc) {
+            source.register_stats(
+                plan_id,
+                Box::new(crate::runtime_stats_groups::RuntimeStatsWithSnapshot::new(&snap)),
+            );
+        }
+        write_result
+    });
+    outcome?;
+    Ok(Some(()))
+}
+
 fn record_updated_row_key(
     updated_row_keys: &mut tidb_kv::MemAwareHandleMap<bool>,
     id: &TableHandle,
@@ -3388,6 +3653,48 @@ impl UpdateRowEvaluator<'_> {
         self.on_update_now
             .apply(row, &mut new_row, self.ctx, chunk.get_row(0))?;
         Ok(new_row)
+    }
+
+    /// Fast evaluation path when `SET` expressions contain no column or subquery
+    /// references (`!expr_references_row`) and `on_update_now` is empty, avoiding
+    /// visible-column projection and per-statement evaluation `Chunk` allocation.
+    fn compute_constant_set(
+        &self,
+        row: &[Datum],
+        matched: &mut u64,
+    ) -> Result<Vec<Datum>, DriverError> {
+        thread_local! {
+            static DUMMY_ONE_ROW: tidb_chunk::chunk::Chunk = {
+                let mut c = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(
+                    &[FieldType::new(tidb_datatype::FieldTypeCode::LongLong)],
+                    1,
+                );
+                c.append_datum(0, &Datum::Null);
+                c
+            };
+        }
+        let row_index = *matched as usize;
+        *matched += 1;
+        let mut new_row = row.to_vec();
+        DUMMY_ONE_ROW.with(|dummy| {
+            let dummy_row = dummy.get_row(0);
+            for (offset, expr) in self.set_exprs {
+                let value = expr
+                    .eval(self.ctx, dummy_row)
+                    .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
+                if self.stored_handle_slot == Some(*offset) {
+                    continue;
+                }
+                new_row[*offset] = handle_update_error(
+                    value,
+                    &self.stored_meta[*offset].field_type,
+                    &self.stored_meta[*offset].name,
+                    row_index,
+                    self.ctx,
+                )?;
+            }
+            Ok(new_row)
+        })
     }
 }
 

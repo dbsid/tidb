@@ -152,10 +152,20 @@ impl RecordSet {
         })?;
         executor.next(req)?;
         self.memory.check()?;
-        if req.num_rows() == 0 {
+        if req.num_rows() == 0 || executor.is_exhausted() {
             self.found_rows = executor.found_rows();
         }
         Ok(())
+    }
+
+    /// Whether the underlying executor is already exhausted after producing
+    /// its final chunk (e.g. a single-row `PointGetExecutor` with no active
+    /// runtime-stats or trace wrapper).
+    #[must_use]
+    pub fn is_exhausted(&self) -> bool {
+        self.executor
+            .as_deref()
+            .is_some_and(tidb_executor_internal_exec::Executor::is_exhausted)
     }
 
     /// Go `recordSet.Next`'s `e.FoundRows()` after a successful EOF: the

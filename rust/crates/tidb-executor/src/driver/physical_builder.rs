@@ -573,6 +573,17 @@ impl Executor for SqlKillerCheckExec {
         Some(self.child.as_ref())
     }
 
+    fn is_exhausted(&self) -> bool {
+        // P1-7 / T116-4 fix: when runtime stats (`EXPLAIN ANALYZE`, slow-log
+        // plan stats), executor tracing, or an active `TRACE` span for
+        // `next_region` is present, do not short-circuit the trailing EOF
+        // `next()` call so Go's `loops: 2` counter and trace regions are preserved.
+        self.runtime_stats.is_none()
+            && self.trace.is_none()
+            && !(self.next_region.is_some() && tidb_tracing::current_span().is_some())
+            && self.child.is_exhausted()
+    }
+
     fn open(&mut self) -> Result<(), crate::ExecError> {
         let trace = self.trace.as_deref_mut();
         let _region = trace
@@ -4189,7 +4200,7 @@ fn point_range_values(
     Ok(&range.low_val)
 }
 
-fn point_handles(
+pub(super) fn point_handles(
     table: &crate::TableCommon,
     ranges: &tidb_ranger::types::Ranges,
     ctx: &crate::StmtContext,
@@ -4294,7 +4305,7 @@ fn unique_index_point_values(
 
 /// The physical table a point get reads, or `None` when Go's
 /// `PrunePartitions` turns it into a TableDual.
-fn point_partition_id(
+pub(super) fn point_partition_id(
     point: &PointGetPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
@@ -4727,7 +4738,7 @@ fn with_select_lock(
 /// `None` outside a pessimistic transaction's statement (which has no
 /// selected-lock owner) and for a plan that does not lock. A locking
 /// SELECT's own `NOWAIT` / `WAIT n` choose the wait.
-fn point_lock(
+pub(super) fn point_lock(
     lock: bool,
     select_lock: Option<(tidb_planner_core_operator_logicalop::SelectLockType, u64)>,
     ctx: &crate::StmtContext,
@@ -4759,7 +4770,7 @@ fn point_lock(
 
 /// Go `buildPointGet` / `buildBatchPointGet`: a cached table read inside
 /// its lease reads through `cacheTableSnapshot`.
-fn point_store(
+pub(super) fn point_store(
     table: &tidb_table::tables::TableCommon,
     ctx: &crate::StmtContext,
 ) -> Box<dyn tidb_kv::storage::TableStorage> {
@@ -4844,19 +4855,34 @@ fn build_point_get(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
+    inline_register_stats: bool,
 ) -> Result<Box<dyn Executor>, DriverError> {
     let Some(physical_id) = point_partition_id(point, catalog, ctx)? else {
-        return Ok(Box::new(TableDualExec::new(
+        let dual: Box<dyn Executor> = Box::new(TableDualExec::new(
             meta(ctx, plan, plan_schema(plan)?),
             0,
-        )));
+        ));
+        return Ok(if inline_register_stats {
+            register_snapshot_stats_on_close(dual, ctx, plan, snapshot_stats.as_ref())
+        } else {
+            dual
+        });
     };
     let table = catalog
         .physical_kv_table_by_id(physical_id)
         .ok_or_else(|| DriverError::unsupported("physical point-get table ID is absent"))?;
     let table = table_with_plan_index(table, point.index_id, ctx)?;
-    let snapshot_stats =
-        configure_point_snapshot_read(ctx, plan.point_avg_row_size(true), snapshot_stats);
+    let store = point_store(&table, ctx);
+    let register_stats = if inline_register_stats {
+        match (ctx.executor_runtime_stats_source(), snapshot_stats.as_ref()) {
+            (Some(source), Some(snap)) => {
+                Some((Arc::clone(source), i64::from(plan.base().base.id()), Arc::clone(snap)))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertPointReplicaOption") {
         let assert_scope = val.string();
         if ctx.replica_read().is_closest_read() && assert_scope != ctx.read_replica_scope() {
@@ -4884,11 +4910,17 @@ fn build_point_get(
             .partition
             .as_ref()
             .and_then(|partition| partition_ids_named(&table, &partition.names));
-        let child = Box::new(
+        let snapshot_stats = configure_point_snapshot_read_on(
+            &*store,
+            ctx,
+            plan.point_avg_row_size(true),
+            snapshot_stats,
+        );
+        return Ok(Box::new(
             PointGetExecutor::new_by_unique_index(
                 executor_meta,
-                (*table).clone(),
-                point_store(&table, ctx),
+                std::sync::Arc::unwrap_or_clone(table),
+                store,
                 index_id,
                 index_values.into_iter().next().expect("checked one key"),
                 output_columns,
@@ -4896,16 +4928,16 @@ fn build_point_get(
             )
             .with_partition_names(allowed)
             .with_lock(point_lock(point.lock, point.select_lock, ctx))
-            .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx))),
-        );
-        return Ok(wrap_point_index_usage(
-            child,
-            std::sync::Arc::unwrap_or_clone(table),
-            catalog,
-            ctx,
-            Some(index_id),
-            PointCommand::Get,
-            snapshot_stats,
+            .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx)))
+            .with_usage_and_stats(crate::point_get::PointGetUsageAndStats {
+                before: (0, 0),
+                reported: false,
+                collector: ctx.index_usage_collector().cloned(),
+                index_id: Some(index_id),
+                snapshot_stats,
+                snapshot_stats_released: false,
+                register_stats,
+            }),
         ));
     }
     let handles = point_handles(&table, &point.ranges, ctx)?;
@@ -4914,25 +4946,31 @@ fn build_point_get(
             "a physical PointGet does not retain exactly one key",
         ));
     }
-    let child = Box::new(
+    let snapshot_stats = configure_point_snapshot_read_on(
+        &*store,
+        ctx,
+        plan.point_avg_row_size(true),
+        snapshot_stats,
+    );
+    Ok(Box::new(
         PointGetExecutor::new_by_handle(
             executor_meta,
-            (*table).clone(),
-            point_store(&table, ctx),
+            std::sync::Arc::unwrap_or_clone(table),
+            store,
             handles.into_iter().next().expect("checked one handle"),
             output_columns,
             RowDecodeContext::for_query(ctx),
         )
-        .with_lock(point_lock(point.lock, point.select_lock, ctx)),
-    );
-    Ok(wrap_point_index_usage(
-        child,
-        std::sync::Arc::unwrap_or_clone(table),
-        catalog,
-        ctx,
-        None,
-        PointCommand::Get,
-        snapshot_stats,
+        .with_lock(point_lock(point.lock, point.select_lock, ctx))
+        .with_usage_and_stats(crate::point_get::PointGetUsageAndStats {
+            before: (0, 0),
+            reported: false,
+            collector: ctx.index_usage_collector().cloned(),
+            index_id: None,
+            snapshot_stats,
+            snapshot_stats_released: false,
+            register_stats,
+        }),
     ))
 }
 
@@ -5055,13 +5093,13 @@ fn build_batch_point_get(
 /// Go `snapshot.SetOption(kv.CollectRuntimeStats, snapshotStats)` beside the
 /// point reader's other snapshot options; the returned handle keeps the
 /// options to restore when the reader closes.
-fn configure_point_snapshot_read(
+pub(super) fn configure_point_snapshot_read_on(
+    store: &dyn tidb_kv::storage::TableStorage,
     ctx: &crate::StmtContext,
     avg_row_bytes: f64,
     snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
 ) -> Option<tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats> {
     let options = ctx.snapshot_read_options(avg_row_bytes);
-    let store = crate::statement_store(ctx);
     let Some(stats) = snapshot_stats else {
         store.set_snapshot_read_options(options);
         return None;
@@ -5077,6 +5115,16 @@ fn configure_point_snapshot_read(
     })
 }
 
+pub(super) fn configure_point_snapshot_read(
+    ctx: &crate::StmtContext,
+    avg_row_bytes: f64,
+    snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
+) -> Option<tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats> {
+    let store = crate::statement_store(ctx);
+    configure_point_snapshot_read_on(&*store, ctx, avg_row_bytes, snapshot_stats)
+}
+
+#[allow(dead_code)]
 fn wrap_point_index_usage(
     child: Box<dyn Executor>,
     table: tidb_table::tables::TableCommon,
@@ -6535,6 +6583,9 @@ fn build_with_state(
             // Go `buildPointGet`'s `b.getSnapshot()`.
             get_snapshot_ts(ctx)?;
             let snapshot_stats = state.point_snapshot_runtime_stats();
+            if point.select_lock.is_none() || ctx.selected_lock_keys().is_none() {
+                return build_point_get(plan, point, catalog, ctx, snapshot_stats, true);
+            }
             with_select_lock(
                 plan,
                 point.select_lock,
@@ -6542,7 +6593,7 @@ fn build_with_state(
                 catalog,
                 ctx,
                 |plan| {
-                    let executor = build_point_get(plan, point, catalog, ctx, snapshot_stats.clone())?;
+                    let executor = build_point_get(plan, point, catalog, ctx, snapshot_stats.clone(), false)?;
                     Ok(register_snapshot_stats_on_close(executor, ctx, plan, snapshot_stats.as_ref()))
                 },
             )
@@ -8281,6 +8332,96 @@ use super::*;
     /// `limitExec.Close` from when the close began, under the span the
     /// executor was opened in; a quick close records none.
     #[test]
+    fn sql_killer_check_exec_is_exhausted_respects_runtime_stats_and_trace() {
+        use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource as _;
+
+        struct ExhaustedLeaf {
+            meta: tidb_executor_internal_exec::ExecutorMeta,
+        }
+        impl Executor for ExhaustedLeaf {
+            fn is_exhausted(&self) -> bool {
+                true
+            }
+            fn open(&mut self) -> Result<(), crate::ExecError> {
+                Ok(())
+            }
+            fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> {
+                req.reset();
+                Ok(())
+            }
+            fn close(&mut self) -> Result<(), crate::ExecError> {
+                Ok(())
+            }
+            fn schema(&self) -> &Schema {
+                self.meta.schema()
+            }
+            fn ret_field_types(&self) -> &[FieldType] {
+                self.meta.ret_field_types()
+            }
+            fn init_cap(&self) -> usize {
+                1
+            }
+            fn max_chunk_size(&self) -> usize {
+                1
+            }
+            fn new_chunk(&self) -> Chunk {
+                self.meta.new_chunk()
+            }
+        }
+
+        let make_leaf = || {
+            Box::new(ExhaustedLeaf {
+                meta: tidb_executor_internal_exec::ExecutorMeta::new(
+                    Schema::new(Vec::new()),
+                    42,
+                    1,
+                    1,
+                ),
+            })
+        };
+
+        let fast_exec = SqlKillerCheckExec {
+            child: make_leaf(),
+            memory: crate::StatementMemory::default(),
+            runtime_stats: None,
+            next_region: None,
+            trace: None,
+            top_profiling: None,
+        };
+        assert!(
+            fast_exec.is_exhausted(),
+            "without runtime_stats or trace, exhausted child must short-circuit trailing next()"
+        );
+
+        let coll = tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None);
+        let stats_exec = SqlKillerCheckExec {
+            child: make_leaf(),
+            memory: crate::StatementMemory::default(),
+            runtime_stats: coll.for_executor(42),
+            next_region: None,
+            trace: None,
+            top_profiling: None,
+        };
+        assert!(
+            !stats_exec.is_exhausted(),
+            "with runtime_stats enabled, SqlKillerCheckExec must run trailing EOF next() for Go loops:2 parity"
+        );
+
+        let traced_exec = SqlKillerCheckExec {
+            child: make_leaf(),
+            memory: crate::StatementMemory::default(),
+            runtime_stats: None,
+            next_region: None,
+            trace: Some(Box::new(GoExecutorTrace::default())),
+            top_profiling: None,
+        };
+        assert!(
+            !traced_exec.is_exhausted(),
+            "with executor trace enabled, SqlKillerCheckExec must not skip trailing next()"
+        );
+    }
+
+    #[test]
     fn a_slow_limit_close_records_its_span() {
         struct SlowClose {
             meta: tidb_executor_internal_exec::ExecutorMeta,
@@ -9186,5 +9327,41 @@ use super::*;
         })
     }
 
+
+
+    #[test]
+    fn sql_killer_check_exec_is_not_exhausted_while_trace_span_active() {
+        struct ExhaustedChild(ExecutorMeta);
+        impl Executor for ExhaustedChild {
+            fn open(&mut self) -> Result<(), crate::ExecError> { Ok(()) }
+            fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> {
+                req.reset();
+                Ok(())
+            }
+            fn close(&mut self) -> Result<(), crate::ExecError> { Ok(()) }
+            fn schema(&self) -> &Schema { self.0.schema() }
+            fn ret_field_types(&self) -> &[FieldType] { self.0.ret_field_types() }
+            fn init_cap(&self) -> usize { self.0.init_cap() }
+            fn max_chunk_size(&self) -> usize { self.0.max_chunk_size() }
+            fn new_chunk(&self) -> Chunk { self.0.new_chunk() }
+            fn is_exhausted(&self) -> bool { true }
+        }
+
+        let exec = SqlKillerCheckExec {
+            child: Box::new(ExhaustedChild(ExecutorMeta::new(Schema::new(vec![]), 0, 32, 32))),
+            memory: crate::StatementMemory::default(),
+            runtime_stats: None,
+            next_region: Some("*executor.PointGetExec.Next"),
+            trace: None,
+            top_profiling: None,
+        };
+        assert!(exec.is_exhausted(), "without active TRACE span, exhausted child short-circuits");
+        let (span, _) = tidb_tracing::child_span_from_contxt(&tidb_tracing::TraceContext::default(), "trace_test");
+        let _guard = tidb_tracing::with_thread_span(Some(span));
+        assert!(
+            !exec.is_exhausted(),
+            "with active TRACE span and next_region, trailing EOF next() must not be skipped"
+        );
+    }
 
 }

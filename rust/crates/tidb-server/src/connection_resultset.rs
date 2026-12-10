@@ -277,6 +277,9 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
                 write_binary_payload(sink, &payload, false)?;
                 rows_written += 1;
             }
+            if source.try_finish_exhausted() {
+                break;
+            }
             source
                 .next_chunk(chunk)
                 .map_err(|error| binary_failure(error, sink, false))?;

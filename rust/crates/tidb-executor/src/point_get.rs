@@ -104,6 +104,25 @@ pub(crate) fn append_point_row(
     Ok(())
 }
 
+/// Inline index-usage and snapshot-stats registration state for
+/// `PointGetExecutor`, eliminating separate `PointIndexUsageExec` and
+/// `RegisterStatsOnClose` wrapper boxes and duplicate `point_store` allocations.
+pub(crate) struct PointGetUsageAndStats {
+    pub(crate) before: (u64, u64),
+    pub(crate) reported: bool,
+    pub(crate) collector:
+        Option<std::sync::Arc<tidb_stats_handle_usage_indexusage::StmtIndexUsageCollector>>,
+    pub(crate) index_id: Option<i64>,
+    pub(crate) snapshot_stats:
+        Option<tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats>,
+    pub(crate) snapshot_stats_released: bool,
+    pub(crate) register_stats: Option<(
+        std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+        i64,
+        std::sync::Arc<tikv_client::SnapshotRuntimeStats>,
+    )>,
+}
+
 /// Go `PointGetExecutor`.
 pub struct PointGetExecutor {
     meta: ExecutorMeta,
@@ -127,6 +146,8 @@ pub struct PointGetExecutor {
     decode_context: tidb_table::tables::RowDecodeContext,
     /// Compiled output slots for the direct Row V2 path.
     projection: Option<tidb_table::tables::PreparedPointGetRowDecoder>,
+    /// Inline index-usage & snapshot-stats state (replaces wrapper executors).
+    usage_and_stats: Option<PointGetUsageAndStats>,
     /// Go `done`.
     done: bool,
     produced: tidb_executor_internal_exec::RowCount,
@@ -185,9 +206,18 @@ impl PointGetExecutor {
             output_columns,
             decode_context,
             projection,
+            usage_and_stats: None,
             done: false,
             produced: tidb_executor_internal_exec::RowCount::default(),
         }
+    }
+
+    /// Attaches inline index-usage reporting and snapshot runtime-stats
+    /// registration so `PointGetExecutor` does not need separate wrapper boxes.
+    #[must_use]
+    pub(crate) fn with_usage_and_stats(mut self, usage_and_stats: PointGetUsageAndStats) -> Self {
+        self.usage_and_stats = Some(usage_and_stats);
+        self
     }
 
     /// Go `partitionNames`: a global index entry whose row lives elsewhere
@@ -334,8 +364,28 @@ impl PointGetExecutor {
     }
 }
 
+impl Drop for PointGetExecutor {
+    fn drop(&mut self) {
+        // P1-7 fix: if an error or panic drops `PointGetExecutor` before `close()`,
+        // restore `options_without_stats` so the session's shared `TableStorage`
+        // never retains a stale per-operator `SnapshotRuntimeStats` handle.
+        if let Some(u) = &mut self.usage_and_stats {
+            if let Some(snapshot) = &u.snapshot_stats {
+                if !std::mem::replace(&mut u.snapshot_stats_released, true) {
+                    self.store
+                        .set_snapshot_read_options(snapshot.options_without_stats.clone());
+                }
+            }
+        }
+    }
+}
+
 impl Executor for PointGetExecutor {
     fn open(&mut self) -> Result<(), ExecError> {
+        if let Some(u) = &mut self.usage_and_stats {
+            u.before = self.store.point_rpc_counts();
+            u.reported = false;
+        }
         self.done = false;
         self.produced.set(0);
         Ok(())
@@ -412,8 +462,62 @@ impl Executor for PointGetExecutor {
         Ok(())
     }
 
+    fn is_exhausted(&self) -> bool {
+        self.done
+    }
+
     fn close(&mut self) -> Result<(), ExecError> {
         self.done = true;
+        if let Some(u) = &mut self.usage_and_stats {
+            let kv_requests = match &u.snapshot_stats {
+                Some(snapshot) => {
+                    if let Some(usages) = &snapshot.sql_cpu_usages {
+                        let process_time = snapshot.stats.time_detail().process_time;
+                        usages.merge_tikv_cpu_time(
+                            i64::try_from(process_time.as_nanos()).unwrap_or(i64::MAX),
+                        );
+                    }
+                    if !std::mem::replace(&mut u.snapshot_stats_released, true) {
+                        self.store
+                            .set_snapshot_read_options(snapshot.options_without_stats.clone());
+                    }
+                    snapshot
+                        .stats
+                        .rpc_count(tikv_client::SnapshotRpcCommand::Get)
+                }
+                None => self.store.point_rpc_counts().0.wrapping_sub(u.before.0),
+            };
+            if !std::mem::replace(&mut u.reported, true) {
+                let rows = self.produced.get();
+                let reporter =
+                    tidb_executor_internal_exec::index_usage_reporter::IndexUsageReporter::new(
+                        u.collector.as_ref(),
+                    );
+                match u.index_id {
+                    Some(index_id) => reporter.report_point_for_table(
+                        &self.table,
+                        None,
+                        index_id,
+                        kv_requests,
+                        rows,
+                    ),
+                    None => reporter.report_point_get_index_usage_for_handle(
+                        &self.table,
+                        None,
+                        kv_requests,
+                        rows,
+                    ),
+                }
+            }
+            if let Some((source, plan_id, snap)) = u.register_stats.take() {
+                source.register_stats(
+                    plan_id,
+                    Box::new(crate::runtime_stats_groups::RuntimeStatsWithSnapshot::new(
+                        &snap,
+                    )),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -445,3 +549,94 @@ impl Executor for PointGetExecutor {
 /// A point get refuses every offer by taking the fail-closed defaults: its
 /// key is fixed by the statement text and nothing is scanned.
 impl tidb_executor_internal_exec::table_access::TableAccess for PointGetExecutor {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tidb_kv::storage::{MemTableStorage, StorageError, StorageIterator, TableStorage};
+    use tidb_kv::{Key, SnapshotReadOptions};
+
+    #[derive(Debug)]
+    struct OptionsTrackingStore {
+        inner: MemTableStorage,
+        restored_calls: Arc<AtomicUsize>,
+    }
+
+    impl TableStorage for OptionsTrackingStore {
+        fn set_snapshot_read_options(&self, options: SnapshotReadOptions) {
+            if options.runtime_stats.is_none() {
+                self.restored_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
+            self.inner.get(key)
+        }
+        fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
+            self.inner.set(key, value)
+        }
+        fn delete(&mut self, key: Key) -> Result<(), StorageError> {
+            self.inner.delete(key)
+        }
+        fn iter(
+            &mut self,
+            start: Option<&Key>,
+            upper_bound: Option<&Key>,
+        ) -> Result<Box<dyn StorageIterator>, StorageError> {
+            self.inner.iter(start, upper_bound)
+        }
+        fn key_count(&self) -> usize {
+            self.inner.key_count()
+        }
+        fn clear(&mut self) {
+            self.inner.clear();
+        }
+        fn clone_box(&self) -> Box<dyn TableStorage> {
+            Box::new(Self {
+                inner: self.inner.clone(),
+                restored_calls: Arc::clone(&self.restored_calls),
+            })
+        }
+    }
+
+    #[test]
+    fn point_get_drop_restores_snapshot_read_options_without_close() {
+        let restored = Arc::new(AtomicUsize::new(0));
+        let store = Box::new(OptionsTrackingStore {
+            inner: MemTableStorage::new(),
+            restored_calls: Arc::clone(&restored),
+        });
+        let exec = PointGetExecutor::new_by_handle(
+            ExecutorMeta::new(Schema::new(Vec::new()), 1, 1, 1),
+            TableCommon::with_collation(1, Vec::new(), true),
+            store,
+            TableHandle::Int(1),
+            Vec::new(),
+            tidb_table::tables::RowDecodeContext::for_query(&crate::StmtContext::default()),
+        )
+        .with_usage_and_stats(PointGetUsageAndStats {
+            before: (0, 0),
+            reported: false,
+            collector: None,
+            index_id: None,
+            snapshot_stats: Some(
+                tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats {
+                    stats: Arc::new(tikv_client::SnapshotRuntimeStats::default()),
+                    options_without_stats: SnapshotReadOptions::default(),
+                    sql_cpu_usages: None,
+                },
+            ),
+            snapshot_stats_released: false,
+            register_stats: None,
+        });
+        drop(exec);
+        assert_eq!(
+            restored.load(Ordering::SeqCst),
+            1,
+            "dropping PointGetExecutor without close() must still restore options_without_stats"
+        );
+    }
+}

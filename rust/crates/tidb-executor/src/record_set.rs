@@ -194,6 +194,29 @@ impl StatementRecordSet {
         self.last_error.get_or_insert(error);
     }
 
+    /// Finalizes EOF accounting without another `next()` call when the root
+    /// executor already knows it has no further rows (e.g. `PointGetExecutor`).
+    pub fn try_finish_exhausted<S: RecordSetSession>(&mut self, session: &mut S) -> bool {
+        if self.exhausted {
+            return true;
+        }
+        if !self.finished && self.retained.is_none() && self.query.record_set.is_exhausted() {
+            self.exhausted = true;
+            self.query.context.record_statement_ru_root_eof();
+            if let Some(total) = self
+                .query
+                .record_set
+                .found_rows()
+                .or_else(|| self.query.context.found_rows())
+            {
+                self.found_rows = total;
+            }
+            session.set_found_rows(self.found_rows);
+            return true;
+        }
+        false
+    }
+
     /// Fills a reusable chunk and transfers warnings from this execution.
     pub fn next<S: RecordSetSession>(&mut self, session: &mut S, req: &mut Chunk) -> Result<(), DriverError> {
         let retained = self.retained.is_some();

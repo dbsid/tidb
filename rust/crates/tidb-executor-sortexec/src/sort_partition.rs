@@ -385,6 +385,20 @@ impl SortPartition {
         self.mem_tracker.consume(consumed)
     }
 
+    /// Moves all materialized in-memory chunks from `other` into `self` without
+    /// copying row data, used by `ParallelSort` to combine tiny worker batches
+    /// for an inline single-thread sort.
+    pub(crate) fn append_chunks_from(&mut self, other: Self) {
+        debug_assert!(self.in_disk.is_none() && other.in_disk.is_none());
+        for chunk in other.chunks {
+            let chunk_index = self.chunks.len();
+            self.rows
+                .extend((0..chunk.num_rows()).map(|row_index| (chunk_index, row_index)));
+            self.chunks.push(chunk);
+        }
+        self.sorted = false;
+    }
+
     /// Go `sortPartition.sortNoLock`: order the rows this partition holds.
     ///
     pub fn sort<C: Columns>(

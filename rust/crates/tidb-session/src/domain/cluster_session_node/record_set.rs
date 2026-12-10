@@ -207,6 +207,9 @@ impl<'s> ClusterServerSession<'s> {
 }
 
 impl ResultSetSource for ClusterRecordSet<'_> {
+    fn try_finish_exhausted(&mut self) -> bool {
+        self.state.try_finish_exhausted(&mut *self.owner.session)
+    }
     fn statement_status(&self) -> Option<StatementStatus<'_>> {
         let session = &self.owner.session;
         Some(StatementStatus {

@@ -261,7 +261,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         self.num_of_spilled_chks = 0;
         self.executed = false;
         self.is_child_drained = false;
-        let mut data_in_disk = DataInDiskByChunks::new(self.child_field_types.clone(), "", self.memory.spill_storage());
+        let data_in_disk = DataInDiskByChunks::new(self.child_field_types.clone(), "", self.memory.spill_storage());
         let tmp_chk_for_spill = self.stmt_child().new_chunk();
         self.tmp_chk_for_spill = tmp_chk_for_spill;
         if self.track_aggregate_memory_usage && self.memory.tmp_storage_on_oom() {
@@ -303,7 +303,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let (final_output_sender, final_output_ch) = bounded(final_concurrency + partial_concurrency + 1);
         let (input_sender, input_ch) = bounded::<HashAggInput>(partial_concurrency);
         let (finish_sender, finish_rx) = bounded::<()>(1);
-        let partial_input: Vec<(Sender<Option<Chunk>>, Receiver<Option<Chunk>>)> = (0..partial_concurrency).map(|_| bounded(1)).collect();
+        let partial_input: Vec<(Sender<Option<Chunk>>, Receiver<Option<Chunk>>)> = (0..partial_concurrency).map(|_| bounded(2)).collect();
         let partial_output: Vec<(Sender<AggPartialResultMapper>, Receiver<AggPartialResultMapper>)> =
             (0..final_concurrency).map(|_| bounded(partial_concurrency)).collect();
 
@@ -438,8 +438,216 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let Some(pending) = self.parallel.as_mut().and_then(|parallel| parallel.pending.take()) else {
             return;
         };
-        let PendingWorkers { input_ch, partial_input_chs, final_output_sender, finish_rx, partial_workers, final_workers, partial_states, inflight_chunk_sync } = pending;
+        let PendingWorkers { input_ch, partial_input_chs, final_output_sender, finish_rx, mut partial_workers, final_workers, partial_states, inflight_chunk_sync } = pending;
         let spill_helper = Arc::clone(self.spill_helper.as_ref().expect("the parallel path has its spill helper"));
+        let max_chunk_size = self.meta.max_chunk_size();
+
+        // Peek and coalesce small inputs (up to `max_chunk_size` rows) on the
+        // caller's thread before waking worker lanes. Small OLTP queries (e.g.
+        // `SELECT DISTINCT` over a narrow 100-row range split across
+        // `init_chunk_size=32` chunks) finish on the connection thread without
+        // waking up to 11 OS threads while preserving identical partial/final
+        // execution, memory accounting, failpoints, and runtime stats.
+        struct PoppedInputGuard<'a> {
+            input: Option<HashAggInput>,
+            charged: i64,
+            tracker: &'a Arc<Tracker>,
+        }
+        impl<'a> PoppedInputGuard<'a> {
+            fn new(input: HashAggInput, tracker: &'a Arc<Tracker>) -> Self {
+                let charged = input.chk.memory_usage();
+                Self {
+                    input: Some(input),
+                    charged,
+                    tracker,
+                }
+            }
+            fn chk_mut(&mut self) -> &mut Chunk {
+                &mut self.input.as_mut().expect("active HashAggInput").chk
+            }
+            fn chk(&self) -> &Chunk {
+                &self.input.as_ref().expect("active HashAggInput").chk
+            }
+            fn sync_charge(&mut self) -> Result<(), ExecError> {
+                let new_mem = self.chk().memory_usage();
+                let delta = new_mem - self.charged;
+                self.charged += delta;
+                self.tracker.consume(delta).map_err(Into::into)
+            }
+            fn into_inner(mut self) -> HashAggInput {
+                let input = self.input.take().expect("active HashAggInput");
+                self.charged = 0;
+                input
+            }
+        }
+        impl Drop for PoppedInputGuard<'_> {
+            fn drop(&mut self) {
+                if self.charged != 0 {
+                    let _ = self.tracker.consume(-self.charged);
+                }
+            }
+        }
+
+        let mut pre_fetched: Vec<HashAggInput> = Vec::new();
+        let mut inline_complete = false;
+        let mut inline_failed = false;
+        let mut child_box = self.child.take().expect("the executor owns its child before the parallel run");
+        if partial_workers.len() >= 2 && max_chunk_size > 1 && finish_rx.is_empty() {
+            let output_for_recover = final_output_sender.clone();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Ok(raw_first) = input_ch.try_recv() {
+                    let mut first = PoppedInputGuard::new(raw_first, &self.mem_tracker);
+                    match child_box.next(first.chk_mut()) {
+                        Err(error) => {
+                            let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+                            inline_failed = true;
+                        }
+                        Ok(()) if first.chk().num_rows() == 0 => {
+                            inline_complete = true;
+                        }
+                        Ok(()) => {
+                            tidb_failpoint::eval(
+                                "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
+                            );
+                            if let Err(stop) = first.sync_charge() {
+                                let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(stop), give_back_ch: None });
+                                inline_failed = true;
+                            } else if spill_helper.check_error() {
+                                inline_failed = true;
+                            } else if !spill_helper.check_need_spill() && first.chk().num_rows() < max_chunk_size {
+                                if let Ok(raw_probe) = input_ch.try_recv() {
+                                    let mut probe = PoppedInputGuard::new(raw_probe, &self.mem_tracker);
+                                    loop {
+                                        match child_box.next(probe.chk_mut()) {
+                                            Err(error) => {
+                                                let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+                                                inline_failed = true;
+                                                break;
+                                            }
+                                            Ok(()) if probe.chk().num_rows() == 0 => {
+                                                drop(probe);
+                                                pre_fetched.push(first.into_inner());
+                                                inline_complete = true;
+                                                break;
+                                            }
+                                            Ok(()) => {
+                                                tidb_failpoint::eval(
+                                                    "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
+                                                );
+                                                if let Err(stop) = probe.sync_charge() {
+                                                    let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(stop), give_back_ch: None });
+                                                    inline_failed = true;
+                                                    break;
+                                                }
+                                                if spill_helper.check_error() {
+                                                    inline_failed = true;
+                                                    break;
+                                                }
+                                                // `Chunk::append_range_from` ignores `other.sel()` and
+                                                // indexes `self.columns[0]` when `self.sel.is_some()`.
+                                                // Only coalesce chunks without selection vectors.
+                                                if !spill_helper.check_need_spill()
+                                                    && first.chk().sel().is_none()
+                                                    && probe.chk().sel().is_none()
+                                                    && first.chk().num_rows().saturating_add(probe.chk().num_rows()) < max_chunk_size
+                                                {
+                                                    let probe_rows = probe.chk().num_rows();
+                                                    first.chk_mut().append_range_from(probe.chk(), 0, probe_rows);
+                                                    probe.chk_mut().reset();
+                                                    if let Err(stop) = probe.sync_charge().and_then(|()| first.sync_charge()) {
+                                                        let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(stop), give_back_ch: None });
+                                                        inline_failed = true;
+                                                        break;
+                                                    }
+                                                    if spill_helper.check_error() {
+                                                        inline_failed = true;
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
+                                                pre_fetched.push(first.into_inner());
+                                                pre_fetched.push(probe.into_inner());
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    pre_fetched.push(first.into_inner());
+                                }
+                            } else {
+                                pre_fetched.push(first.into_inner());
+                            }
+                        }
+                    }
+                }
+            }));
+            if let Err(payload) = panicked {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "panic in HashAggExec".to_owned());
+                let _ = output_for_recover.send(AfFinalResult {
+                    chk: None,
+                    err: Some(ExecError::internal(message)),
+                    give_back_ch: None,
+                });
+                inline_failed = true;
+            }
+        }
+
+        if inline_failed {
+            self.child = Some(child_box);
+            for item in pre_fetched.drain(..) {
+                let _ = self.mem_tracker.consume(-item.chk.memory_usage());
+            }
+            for worker in &partial_workers {
+                let _ = self.mem_tracker.consume(-worker.chk.memory_usage());
+            }
+            while let Ok(input) = input_ch.try_recv() {
+                let _ = self.mem_tracker.consume(-input.chk.memory_usage());
+            }
+            drop(partial_input_chs);
+            drop(partial_workers);
+            drop(final_workers);
+            drop(final_output_sender);
+            return;
+        }
+
+        if inline_complete && !spill_helper.check_need_spill() && spill_helper.is_no_spill() {
+            self.child = Some(child_box);
+            let partial_start = Instant::now();
+            if let Some(first) = pre_fetched.pop() {
+                inflight_chunk_sync.add();
+                let _ = first.give_back_ch.send(Some(first.chk));
+            }
+            for partial_input_ch in partial_input_chs {
+                let _ = partial_input_ch.send(None);
+            }
+            if !partial_workers.is_empty() {
+                let worker0 = partial_workers.remove(0);
+                for unused in &partial_workers {
+                    let _ = self.mem_tracker.consume(-unused.chk.memory_usage());
+                }
+                drop(partial_workers);
+                worker0.run();
+            }
+            while let Ok(input) = input_ch.try_recv() {
+                let _ = self.mem_tracker.consume(-input.chk.memory_usage());
+            }
+            if let Some(stats) = &self.stats {
+                stats.add_partial_wall_time(partial_start);
+            }
+            let final_start = Instant::now();
+            for worker in final_workers {
+                worker.run();
+            }
+            if let Some(stats) = &self.stats {
+                stats.add_final_wall_time(final_start);
+            }
+            drop(final_output_sender);
+            return;
+        }
 
         // Go `fetchChildData`.
         let (child_tx, child_rx) = bounded::<Box<dyn Executor>>(1);
@@ -449,7 +657,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         // The fetcher's hold on the child: however the fetcher ends, the
         // child goes back.
         let fetcher_child = GiveBack::new(
-            self.child.take().expect("the executor owns its child before the parallel run"),
+            child_box,
             move |child| {
                 let _ = child_tx.send(child);
             },
@@ -500,45 +708,54 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             move || {
                 let _span = tidb_tracing::with_thread_span(span);
                 let output = final_output_sender.clone();
-                recover_hash_agg(&output, || loop {
-                    let mut input = select! {
-                        recv(finish_rx) -> _ => break,
-                        recv(input_ch) -> input => match input {
-                            Ok(input) => input,
-                            Err(_) => break,
-                        },
-                    };
-                    let m_size = input.chk.memory_usage();
-                    let result = fetcher_child.get_mut().next(&mut input.chk);
-                    if let Err(error) = result {
-                        let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
-                        let _ = mem_tracker.consume(-m_size);
-                        break;
+                recover_hash_agg(&output, || {
+                    for input in pre_fetched {
+                        inflight_chunk_sync.add();
+                        let _ = input.give_back_ch.send(Some(input.chk));
+                        if spill_helper.check_need_spill() {
+                            inflight_chunk_sync.wait();
+                            spill();
+                        }
                     }
-                    if input.chk.num_rows() == 0 {
-                        let _ = mem_tracker.consume(-m_size);
-                        break;
+                    if inline_complete {
+                        return;
                     }
-                    tidb_failpoint::eval(
-                        "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
-                    );
-                    // Go `recoveryHashAgg`: a kill met here is the fetcher's
-                    // error on `finalOutputCh`.
-                    if let Err(stop) = mem_tracker.consume(input.chk.memory_usage() - m_size) {
-                        let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(stop.into()), give_back_ch: None });
-                        break;
-                    }
-                    inflight_chunk_sync.add();
-                    let _ = input.give_back_ch.send(Some(input.chk));
-                    // Go `spillIfNeed`.
-                    if spill_helper.check_error() {
-                        let _ = mem_tracker.consume(-m_size);
-                        break;
-                    }
-                    if spill_helper.check_need_spill() {
-                        // Wait for every partial worker to finish its chunk.
-                        inflight_chunk_sync.wait();
-                        spill();
+                    loop {
+                        let mut input = select! {
+                            recv(finish_rx) -> _ => break,
+                            recv(input_ch) -> input => match input {
+                                Ok(input) => input,
+                                Err(_) => break,
+                            },
+                        };
+                        let m_size = input.chk.memory_usage();
+                        let result = fetcher_child.get_mut().next(&mut input.chk);
+                        if let Err(error) = result {
+                            let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+                            let _ = mem_tracker.consume(-m_size);
+                            break;
+                        }
+                        if input.chk.num_rows() == 0 {
+                            let _ = mem_tracker.consume(-m_size);
+                            break;
+                        }
+                        tidb_failpoint::eval(
+                            "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
+                        );
+                        if let Err(stop) = mem_tracker.consume(input.chk.memory_usage() - m_size) {
+                            let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(stop.into()), give_back_ch: None });
+                            break;
+                        }
+                        inflight_chunk_sync.add();
+                        let _ = input.give_back_ch.send(Some(input.chk));
+                        if spill_helper.check_error() {
+                            let _ = mem_tracker.consume(-m_size);
+                            break;
+                        }
+                        if spill_helper.check_need_spill() {
+                            inflight_chunk_sync.wait();
+                            spill();
+                        }
                     }
                 });
                 // Wait for every partial worker to finish its chunk.
@@ -1653,5 +1870,327 @@ mod finalization_error_tests {
         }
         assert_eq!(spill_files_in(&dir), 0, "util.CheckNoLeakFiles");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for [T2-P0-1] and [T2-P1-1]:
+    /// 1. `max_chunk_size = 1, final_concurrency = 1` and `groups == max_chunk_size`
+    ///    must never deadlock on `final_result_holder_ch` (`bounded(1)`).
+    /// 2. Unused `partial_workers[1..]` and inline panic/error paths must not leak
+    ///    `mem_tracker` bytes or run workers after an error.
+    #[test]
+    fn test_inline_hashagg_no_deadlock_on_full_chunk_and_zero_memory_leak() {
+        let build_custom = |child: KeyValueRows,
+                            memory: tidb_variable::mem_quota::StatementMemory,
+                            max_chunk_size: usize,
+                            final_concurrency: usize| {
+            let int_type = FieldType::new(FieldTypeCode::LongLong);
+            let key = Expression::Column(tidb_expr::column::Column::new(0, int_type.clone()));
+            let mut value_column = tidb_expr::column::Column::new(1, int_type);
+            value_column.index = 1;
+            let value = Expression::Column(value_column);
+            let mut partial_agg_funcs = Vec::new();
+            let mut final_agg_funcs = Vec::new();
+            let mut out_types = Vec::new();
+            for (i, name) in ["sum", "count"].iter().enumerate() {
+                let desc = tidb_expression_aggregation::AggFuncDesc::new(
+                    &NoColumns,
+                    name,
+                    vec![value.clone()],
+                    false,
+                )
+                .unwrap();
+                out_types.push(desc.base.ret_type.clone());
+                let (partial_desc, final_desc) = desc.split(&[i]);
+                partial_agg_funcs.push(
+                    tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &partial_desc, i)
+                        .unwrap(),
+                );
+                final_agg_funcs.push(
+                    tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &final_desc, i)
+                        .unwrap(),
+                );
+            }
+            let schema = Schema::new(
+                out_types
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, ft)| tidb_expr::column::Column::new(idx as i64, ft.clone()))
+                    .collect(),
+            );
+            let custom_meta = ExecutorMeta::new(schema, 0, max_chunk_size, max_chunk_size);
+            HashAggExec::new(
+                custom_meta,
+                Box::new(child),
+                NoColumns,
+                memory,
+                HashAggExecBuild {
+                    partial_agg_funcs,
+                    final_agg_funcs,
+                    group_by_items: vec![key],
+                    default_val: None,
+                    is_unparallel_exec: false,
+                    has_distinct: false,
+                    partial_concurrency: 4,
+                    final_concurrency,
+                    track_aggregate_memory_usage: true,
+                    enable_parallel_hashagg_spill: false,
+                },
+            )
+        };
+
+        for (rows, ndv, max_chk, final_conc) in [
+            (1usize, 1i32, 1usize, 1usize),
+            (5, 5, 1, 1),
+            (4, 4, 4, 1),
+            (3, 3, 4, 1),
+            (10, 10, 32, 2),
+        ] {
+            let mem = tidb_variable::mem_quota::StatementMemory::new(
+                64 << 20,
+                tidb_vardef::OomAction::Cancel,
+                0,
+            );
+            let src = KeyValueRows::generate(rows, ndv, max_chk);
+            let mut exec = build_custom(src, mem.clone(), max_chk, final_conc);
+            exec.open().unwrap();
+            let mut total_out = 0usize;
+            loop {
+                let mut chk = exec.new_chunk();
+                exec.next(&mut chk).unwrap();
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                total_out += chk.num_rows();
+            }
+            assert!(total_out >= 1 && total_out <= rows);
+            exec.close().unwrap();
+            assert_eq!(mem.stmt_tracker().bytes_consumed(), 0);
+        }
+
+        // Panic during inline prefetch (first chunk and probe chunk) must return Err cleanly and leak 0 tracker bytes.
+        for fp_spec in [
+            "panic(\"inline_prefetch_panic\")",
+            "1*return->panic(\"inline_prefetch_probe_panic\")",
+        ] {
+            let mem = tidb_variable::mem_quota::StatementMemory::new(
+                64 << 20,
+                tidb_vardef::OomAction::Cancel,
+                0,
+            );
+            let src = KeyValueRows::generate(6, 6, 4);
+            let mut exec = build_custom(src, mem.clone(), 32, 2);
+            exec.open().unwrap();
+            let _panic_fp = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
+                fp_spec,
+            );
+            let mut chk = exec.new_chunk();
+            assert!(exec.next(&mut chk).is_err());
+            drop(_panic_fp);
+            exec.close().unwrap();
+            assert_eq!(mem.stmt_tracker().bytes_consumed(), 0);
+        }
+    }
+
+    /// Regression test for [T116-1]:
+    /// Inline coalescing must not ignore `probe.chk().sel()` (which would copy
+    /// filtered-out physical rows) and must not panic on 0-column chunks with `sel: Some(...)`.
+    #[test]
+    fn test_inline_hashagg_preserves_selection_vector_and_zero_col_chunks() {
+        struct SelectedChunks {
+            meta: ExecutorMeta,
+            chunks: Vec<Chunk>,
+            cursor: usize,
+        }
+        impl Executor for SelectedChunks {
+            fn open(&mut self) -> Result<(), ExecError> {
+                self.cursor = 0;
+                Ok(())
+            }
+            fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+                req.reset();
+                if self.cursor < self.chunks.len() {
+                    *req = self.chunks[self.cursor].clone();
+                    self.cursor += 1;
+                }
+                Ok(())
+            }
+            fn close(&mut self) -> Result<(), ExecError> {
+                Ok(())
+            }
+            fn schema(&self) -> &Schema {
+                self.meta.schema()
+            }
+            fn ret_field_types(&self) -> &[FieldType] {
+                self.meta.ret_field_types()
+            }
+            fn init_cap(&self) -> usize {
+                self.meta.init_cap()
+            }
+            fn max_chunk_size(&self) -> usize {
+                self.meta.max_chunk_size()
+            }
+            fn new_chunk(&self) -> Chunk {
+                self.meta.new_chunk()
+            }
+        }
+
+        // Case 1: 2-column chunks with selection vectors filtering out rows 0..2 and keeping only [2, 4].
+        let int_type = FieldType::new(FieldTypeCode::LongLong);
+        let ft = vec![int_type.clone(), int_type.clone()];
+        let mut c1 = Chunk::new(&ft, 5, 5);
+        for (k, v) in [(1, 1000), (1, 2000), (1, 10), (1, 3000), (1, 20)] {
+            c1.append_int64(0, k);
+            c1.append_int64(1, v);
+        }
+        c1.set_sel(Some(vec![2, 4])); // selected values: 10 + 20 = 30
+
+        let mut c2 = Chunk::new(&ft, 5, 5);
+        for (k, v) in [(1, 4000), (1, 5000), (1, 30), (1, 6000), (1, 40)] {
+            c2.append_int64(0, k);
+            c2.append_int64(1, v);
+        }
+        c2.set_sel(Some(vec![2, 4])); // selected values: 30 + 40 = 70
+
+        let child_schema = Schema::new(vec![
+            tidb_expr::column::Column::new(0, int_type.clone()),
+            tidb_expr::column::Column::new(1, int_type.clone()),
+        ]);
+        let src = SelectedChunks {
+            meta: ExecutorMeta::new(child_schema, 0, 32, 32),
+            chunks: vec![c1, c2],
+            cursor: 0,
+        };
+        let mem = tidb_variable::mem_quota::StatementMemory::new(
+            64 << 20,
+            tidb_vardef::OomAction::Cancel,
+            0,
+        );
+        let key = Expression::Column(tidb_expr::column::Column::new(0, int_type.clone()));
+        let mut val_col = tidb_expr::column::Column::new(1, int_type.clone());
+        val_col.index = 1;
+        let desc = tidb_expression_aggregation::AggFuncDesc::new(
+            &NoColumns,
+            "sum",
+            vec![Expression::Column(val_col)],
+            false,
+        )
+        .unwrap();
+        let out_ft = desc.base.ret_type.clone();
+        let (partial_desc, final_desc) = desc.split(&[0]);
+        let partial = vec![
+            tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &partial_desc, 0).unwrap(),
+        ];
+        let final_funcs = vec![
+            tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &final_desc, 0).unwrap(),
+        ];
+        let out_schema = Schema::new(vec![tidb_expr::column::Column::new(0, out_ft)]);
+        let mut exec = HashAggExec::new(
+            ExecutorMeta::new(out_schema, 0, 32, 32),
+            Box::new(src),
+            NoColumns,
+            mem.clone(),
+            HashAggExecBuild {
+                partial_agg_funcs: partial,
+                final_agg_funcs: final_funcs,
+                group_by_items: vec![key],
+                default_val: None,
+                is_unparallel_exec: false,
+                has_distinct: false,
+                partial_concurrency: 2,
+                final_concurrency: 2,
+                track_aggregate_memory_usage: true,
+                enable_parallel_hashagg_spill: false,
+            },
+        );
+        exec.open().unwrap();
+        let mut out = exec.new_chunk();
+        let mut sums = Vec::new();
+        loop {
+            exec.next(&mut out).unwrap();
+            if out.num_rows() == 0 {
+                break;
+            }
+            for r in 0..out.num_rows() {
+                sums.push(String::from_utf8(out.get_row(r).get_my_decimal(0).to_string_bytes()).unwrap());
+            }
+        }
+        exec.close().unwrap();
+        assert_eq!(
+            sums,
+            vec!["100"],
+            "SUM over selected rows [10,20] + [30,40] must equal 100 (not filtered-out rows)"
+        );
+
+        // Case 2: 0-column chunks with `sel: Some(...)` (e.g. `SELECT COUNT(*) FROM t WHERE pred`).
+        let mut z1 = Chunk::new(&[], 0, 5);
+        z1.set_num_virtual_rows(5);
+        z1.set_sel(Some(vec![1, 3]));
+        let mut z2 = Chunk::new(&[], 0, 5);
+        z2.set_num_virtual_rows(5);
+        z2.set_sel(Some(vec![0, 2, 4]));
+
+        let src_zero = SelectedChunks {
+            meta: ExecutorMeta::new(Schema::new(vec![]), 0, 32, 32),
+            chunks: vec![z1, z2],
+            cursor: 0,
+        };
+        let count_desc = tidb_expression_aggregation::AggFuncDesc::new(
+            &NoColumns,
+            "count",
+            vec![Expression::Constant(tidb_expr::constant::Constant::new(
+                Datum::Int(1),
+                int_type.clone(),
+            ))],
+            false,
+        )
+        .unwrap();
+        let count_ft = count_desc.base.ret_type.clone();
+        let (partial_c, final_c) = count_desc.split(&[0]);
+        let mut exec_zero = HashAggExec::new(
+            ExecutorMeta::new(
+                Schema::new(vec![tidb_expr::column::Column::new(0, count_ft)]),
+                0,
+                32,
+                32,
+            ),
+            Box::new(src_zero),
+            NoColumns,
+            mem,
+            HashAggExecBuild {
+                partial_agg_funcs: vec![
+                    tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &partial_c, 0).unwrap(),
+                ],
+                final_agg_funcs: vec![
+                    tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &final_c, 0).unwrap(),
+                ],
+                group_by_items: vec![],
+                default_val: None,
+                is_unparallel_exec: false,
+                has_distinct: false,
+                partial_concurrency: 2,
+                final_concurrency: 2,
+                track_aggregate_memory_usage: true,
+                enable_parallel_hashagg_spill: false,
+            },
+        );
+        exec_zero.open().unwrap();
+        let mut out_zero = exec_zero.new_chunk();
+        let mut counts = Vec::new();
+        loop {
+            exec_zero.next(&mut out_zero).unwrap();
+            if out_zero.num_rows() == 0 {
+                break;
+            }
+            for r in 0..out_zero.num_rows() {
+                counts.push(out_zero.get_row(r).get_int64(0));
+            }
+        }
+        exec_zero.close().unwrap();
+        assert_eq!(
+            counts,
+            vec![5],
+            "COUNT(*) over 0-col selected chunks (2 + 3 rows) must equal 5 without panicking"
+        );
     }
 }

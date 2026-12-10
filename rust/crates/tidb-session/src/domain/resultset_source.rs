@@ -70,6 +70,13 @@ pub trait ResultSetSource {
         Err("result source does not produce chunks".into())
     }
 
+    /// Returns `true` (and runs EOF accounting) if the source is already known
+    /// to have no further chunks, allowing writers to skip a trailing empty
+    /// `next_chunk()` call.
+    fn try_finish_exhausted(&mut self) -> bool {
+        false
+    }
+
     /// Types of native chunk cells.
     fn field_types(&self) -> &[tidb_datatype::FieldType] {
         &[]
@@ -158,6 +165,10 @@ impl<S: ResultSetSource + ?Sized> ResultSetSource for PullTimedResultSetSource<'
         chunk: &mut tidb_chunk::chunk::Chunk,
     ) -> Result<(), tidb_terror::MysqlError> {
         self.timed(|inner| inner.next_chunk(chunk))
+    }
+
+    fn try_finish_exhausted(&mut self) -> bool {
+        self.inner.try_finish_exhausted()
     }
 
     fn field_types(&self) -> &[tidb_datatype::FieldType] {

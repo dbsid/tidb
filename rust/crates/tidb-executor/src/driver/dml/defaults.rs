@@ -106,6 +106,10 @@ pub(crate) struct PreparedOnUpdateNow {
 }
 
 impl PreparedOnUpdateNow {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.columns.is_empty()
+    }
+
     pub(crate) fn new(
         metadata: &[ColumnDefaultMeta],
         explicitly_assigned: impl IntoIterator<Item = usize>,

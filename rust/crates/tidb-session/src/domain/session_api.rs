@@ -614,6 +614,9 @@ struct ProcessTrackedResultSet<'a> {
 }
 
 impl ResultSetSource for ProcessTrackedResultSet<'_> {
+    fn try_finish_exhausted(&mut self) -> bool {
+        self.inner.try_finish_exhausted()
+    }
     fn statement_status(&self) -> Option<crate::domain::resultset_source::StatementStatus<'_>> {
         self.inner.statement_status()
     }
@@ -678,6 +681,9 @@ pub struct BoxedResultSetSource<'a> {
 }
 
 impl ResultSetSource for BoxedResultSetSource<'_> {
+    fn try_finish_exhausted(&mut self) -> bool {
+        self.inner.try_finish_exhausted()
+    }
     fn statement_status(&self) -> Option<crate::domain::resultset_source::StatementStatus<'_>> {
         self.inner.statement_status()
     }

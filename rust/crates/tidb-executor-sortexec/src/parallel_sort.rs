@@ -473,8 +473,33 @@ where
         }
     }
 
+    const INLINE_MERGE_MAX_ROWS: usize = 200;
+    if sorted_rows_in_disk.is_empty()
+        && active.len() > 1
+        && active.iter().all(|w| w.local_sorted_rows.is_empty())
+        && active.iter().map(|w| w.batch.num_rows()).sum::<usize>() <= INLINE_MERGE_MAX_ROWS
+        && tidb_failpoint::eval(FP_PARALLEL_SORT_RANDOM_FAIL).is_none()
+        && tidb_failpoint::eval(FP_SLOW_SOME_WORKERS).is_none()
+        && tidb_failpoint::eval(FP_ISSUE_59655).is_none()
+        && tidb_failpoint::eval(FP_ISSUE_63216).is_none()
+    {
+        let mut iter = active.into_iter();
+        let mut combined = iter.next().expect("active.len() > 1");
+        for other in iter {
+            combined.total_memory_usage += other.total_memory_usage;
+            combined.batch.append_chunks_from(other.batch);
+        }
+        active = vec![combined];
+    }
+
     let worker_results: Vec<Result<SortPartition, ExecError>> = if active.is_empty() {
         Vec::new()
+    } else if active.len() == 1 {
+        let mut worker = active.into_iter().next().expect("active.len() == 1");
+        vec![recover_worker_panic(|| {
+            worker.inject_fail_point_for_parallel_sort_worker(100);
+            worker.sort_local_rows(keys)
+        })]
     } else {
         tidb_goruntime::worker_pool::map(
             active.into_iter().map(|mut worker| {

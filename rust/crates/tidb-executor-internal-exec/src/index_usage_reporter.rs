@@ -260,6 +260,10 @@ impl PointIndexUsageExec {
 }
 
 impl Executor for PointIndexUsageExec {
+    fn is_exhausted(&self) -> bool {
+        self.child.is_exhausted()
+    }
+
     fn open(&mut self) -> Result<(), ExecError> {
         self.before = self.store.point_rpc_counts();
         self.rows = 0;
