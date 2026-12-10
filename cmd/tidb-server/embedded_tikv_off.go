@@ -23,4 +23,4 @@ func registerEmbeddedTiKVFlags(*flag.FlagSet) {}
 
 func startEmbeddedTiKV() {}
 
-func stopEmbeddedTiKV() {}
+func stopEmbeddedTiKV() error { return nil }

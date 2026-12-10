@@ -108,3 +108,24 @@ func TestInjectTracingClient(t *testing.T) {
 		require.Nil(t, resp)
 	}
 }
+
+type directLocalClientStub struct {
+	tikv.Client
+	store tikv.LocalStore
+}
+
+func (c *directLocalClientStub) DirectLocalStore() tikv.LocalStore { return c.store }
+
+type stubLocalStore struct{ tikv.LocalStore }
+
+func TestInjectTraceClientDirectLocalStore(t *testing.T) {
+	var nilClient *injectTraceClient
+	require.Nil(t, nilClient.DirectLocalStore())
+
+	plain := &injectTraceClient{Client: &mockTiKVClient{}}
+	require.Nil(t, plain.DirectLocalStore())
+
+	local := &stubLocalStore{}
+	wrapped := &injectTraceClient{Client: &directLocalClientStub{store: local}}
+	require.Same(t, local, wrapped.DirectLocalStore())
+}

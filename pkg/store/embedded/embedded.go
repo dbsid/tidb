@@ -196,8 +196,8 @@ import (
 )
 
 const (
-	syncScratchBufSize     = 16 * 1024
-	syncScratchKeysSize    = 16 * 1024
+	syncScratchBufSize  = 16 * 1024
+	syncScratchKeysSize = 16 * 1024
 )
 
 type syncCallScratch struct {
@@ -286,11 +286,59 @@ func prewriteSyncWaitUs(ctx context.Context) uint64 {
 	return waitUs
 }
 
-// Store is the in-process TiKV. It implements tikv.LocalStore.
+func compiledABIVersion() uint32 { return uint32(C.tikv_embed_abi_version()) }
+
+// durationMillis converts d to milliseconds, clamping negatives to 0 and
+// rounding positive sub-millisecond durations up to 1ms so callers do not
+// observe an accidental 0ms immediate timeout.
+func durationMillis(d time.Duration) uint64 {
+	d = clampNonNegativeDuration(d)
+	if d == 0 {
+		return 0
+	}
+	ms := d.Milliseconds()
+	if ms == 0 {
+		return 1
+	}
+	return uint64(ms)
+}
+
+// effectiveSyncWaitUS bounds the synchronous wait by ctx deadline and timeout.
+func effectiveSyncWaitUS(ctx context.Context, syncWaitUS int64, timeout time.Duration, now time.Time) (waitUS uint64, deadline time.Time, hasDeadline bool, expired bool) {
+	if timeout > 0 {
+		deadline = now.Add(timeout)
+		hasDeadline = true
+	}
+	if ctxDeadline, ok := ctx.Deadline(); ok {
+		if !hasDeadline || ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+			hasDeadline = true
+		}
+	}
+	if syncWaitUS <= 0 {
+		syncWaitUS = 0
+	}
+	if hasDeadline {
+		rem := deadline.Sub(now)
+		if rem <= 0 {
+			return 0, deadline, true, true
+		}
+		remUS := rem.Microseconds()
+		if remUS < syncWaitUS {
+			syncWaitUS = remUS
+		}
+	}
+	return uint64(syncWaitUS), deadline, hasDeadline, false
+}
+
+// Store is a handle to the in-process TiKV. It implements tikv.LocalStore
+// and tikv.LocalHealthReporter.
 type Store struct {
 	addr         string
 	storeID      uint64
 	stopped      atomic.Bool
+	stopOnce     sync.Once
+	stopCh       chan struct{}
 	calls        *calls.Pending
 	syncInFlight atomic.Int64
 	maxCalls     atomic.Int64
@@ -302,7 +350,7 @@ var _ tikv.LocalDirectGetStore = (*Store)(nil)
 var _ tikv.LocalDirectPrewriteStore = (*Store)(nil)
 
 // Start launches TiKV and blocks until it serves requests or readyTimeout
-// passes.
+// passes. Only one Store can run in a process.
 func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 	if got := uint32(C.tikv_embed_abi_version()); got != expectedABIVersion {
 		return nil, errors.Errorf("embedded TiKV ABI version mismatch: got %d, want %d", got, expectedABIVersion)
@@ -326,12 +374,16 @@ func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 	if rc := C.tikv_embed_start(argv, C.int32_t(len(cArgs))); rc != codeOK {
 		return nil, errors.Errorf("start embedded TiKV: code %d", int(rc))
 	}
-	switch rc := C.tikv_embed_wait_ready(C.uint64_t(clampNonNegativeDuration(readyTimeout).Milliseconds())); rc {
+	switch rc := C.tikv_embed_wait_ready(C.uint64_t(durationMillis(readyTimeout))); rc {
 	case codeOK:
 	case codeTimeout:
+		_ = C.tikv_embed_stop(C.bool(false), C.uint64_t(5000))
 		return nil, errors.Errorf("embedded TiKV is not ready after %s", readyTimeout)
+	case codeExited:
+		return nil, errors.New("embedded TiKV exited before becoming ready")
 	default:
-		return nil, errors.Errorf("embedded TiKV exited during startup: code %d", int(rc))
+		_ = C.tikv_embed_stop(C.bool(false), C.uint64_t(5000))
+		return nil, errors.Errorf("wait for embedded TiKV: code %d", int(rc))
 	}
 	addr := cfg.AdvertiseAddr
 	if addr == "" {
@@ -342,7 +394,7 @@ func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 	// Direct callback avoids the extra poller thread hop (~100-145us on 1PC
 	// prewrites) while keeping callback rate low (~4.5k/s/pod, zero Get storm).
 	C.tidbOneEmbedRegisterDone()
-	s := &Store{addr: addr, storeID: uint64(C.tikv_embed_store_id()), calls: pending}
+	s := &Store{addr: addr, storeID: uint64(C.tikv_embed_store_id()), calls: pending, stopCh: make(chan struct{})}
 	s.maxCalls.Store(DefaultMaxInFlight)
 	s.SetSyncWait(DefaultSyncWait)
 	return s, nil
@@ -372,8 +424,14 @@ func (s *Store) syncLimit() int64 {
 }
 
 func (s *Store) tryEnterSync() bool {
+	if s.stopped.Load() {
+		return false
+	}
 	limit := s.syncLimit()
 	for {
+		if s.stopped.Load() {
+			return false
+		}
 		cur := s.syncInFlight.Load()
 		if cur >= limit {
 			return false
@@ -382,6 +440,10 @@ func (s *Store) tryEnterSync() bool {
 			return false
 		}
 		if s.syncInFlight.CompareAndSwap(cur, cur+1) {
+			if s.stopped.Load() {
+				s.syncInFlight.Add(-1)
+				return false
+			}
 			return true
 		}
 	}
@@ -405,17 +467,7 @@ func (s *Store) IsLocal(addr string, storeID uint64) bool {
 	return addr == s.addr
 }
 
-func copyCBytes(ptr *C.uint8_t, n C.size_t) []byte {
-	if ptr == nil || n == 0 {
-		return nil
-	}
-	src := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(n))
-	dst := make([]byte, len(src))
-	copy(dst, src)
-	return dst
-}
-
-func copyAndFreeHeapOut(heapOut *C.uint8_t, outLen C.size_t) []byte {
+func copyAndFreeHeapOut(heapOut *C.uint8_t, outLen C.size_t) ([]byte, bool) {
 	defer C.tikv_embed_free(heapOut, outLen)
 	return copyCBytes(heapOut, outLen)
 }
@@ -429,7 +481,10 @@ func scratchSlice(sc *syncCallScratch, outLen C.size_t) ([]byte, bool) {
 
 func syncErrMessage(sc *syncCallScratch, heapOut *C.uint8_t, outLen C.size_t) string {
 	if heapOut != nil {
-		return string(copyAndFreeHeapOut(heapOut, outLen))
+		if b, ok := copyAndFreeHeapOut(heapOut, outLen); ok {
+			return string(b)
+		}
+		return fmt.Sprintf("embedded TiKV returned out-of-bounds heap error length %d", uint64(outLen))
 	}
 	if b, ok := scratchSlice(sc, outLen); ok {
 		return string(b)
@@ -553,7 +608,11 @@ func (s *Store) CallGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *k
 		var val []byte
 		if heapOut != nil {
 			syncBufPool.Put(sc)
-			val = copyAndFreeHeapOut(heapOut, outLen)
+			var ok bool
+			val, ok = copyAndFreeHeapOut(heapOut, outLen)
+			if !ok {
+				return nil, true, errors.Errorf("embedded TiKV returned out-of-bounds heap get value length %d", uint64(outLen))
+			}
 			if val == nil && meta.not_found == 0 {
 				val = []byte{}
 			}
@@ -705,7 +764,11 @@ func (s *Store) CallGetDirectSync(ctx context.Context, req *tikv.LocalDirectGetR
 		var val []byte
 		if heapOut != nil {
 			syncBufPool.Put(sc)
-			val = copyAndFreeHeapOut(heapOut, outLen)
+			var ok bool
+			val, ok = copyAndFreeHeapOut(heapOut, outLen)
+			if !ok {
+				return true, errors.Errorf("embedded TiKV returned out-of-bounds heap get value length %d", uint64(outLen))
+			}
 			if val == nil && meta.not_found == 0 {
 				val = []byte{}
 			}
@@ -812,7 +875,11 @@ func (s *Store) CallBatchGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, r
 		var raw []byte
 		if heapOut != nil {
 			syncBufPool.Put(sc)
-			raw = copyAndFreeHeapOut(heapOut, outLen)
+			var ok bool
+			raw, ok = copyAndFreeHeapOut(heapOut, outLen)
+			if !ok {
+				return nil, true, errors.Errorf("embedded TiKV returned out-of-bounds heap batch get length %d", uint64(outLen))
+			}
 		} else {
 			src, ok := scratchSlice(sc, outLen)
 			if !ok {
@@ -872,7 +939,7 @@ func (s *Store) CallBatchGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, r
 // PessimisticLock synchronously over the zero-protobuf C ABI. When handled is
 // false, the caller falls back to the protobuf local path.
 func (s *Store) CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.PessimisticLockRequest) (*kvrpcpb.PessimisticLockResponse, bool, error) {
-	if req == nil || len(req.Mutations) == 0 || !canUseFastContext(reqCtx) {
+	if req == nil || len(req.Mutations) == 0 || req.Force || !canUseFastContext(reqCtx) {
 		return nil, false, nil
 	}
 	if len(req.Mutations) > 1 {
@@ -928,7 +995,11 @@ func (s *Store) CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Con
 		var val []byte
 		if heapOut != nil {
 			syncBufPool.Put(sc)
-			val = copyAndFreeHeapOut(heapOut, outLen)
+			var ok bool
+			val, ok = copyAndFreeHeapOut(heapOut, outLen)
+			if !ok {
+				return nil, true, errors.Errorf("embedded TiKV returned out-of-bounds heap pessimistic lock length %d", uint64(outLen))
+			}
 			if val == nil && (meta.key_result_type == pessResValue || meta.key_result_type == pessResLockedWithConflict) && meta.not_found == 0 {
 				val = []byte{}
 			}
@@ -1067,7 +1138,11 @@ func (s *Store) callPessimisticLockBatchSync(ctx context.Context, reqCtx *kvrpcp
 		var raw []byte
 		if heapOut != nil {
 			syncBufPool.Put(sc)
-			raw = copyAndFreeHeapOut(heapOut, outLen)
+			var ok bool
+			raw, ok = copyAndFreeHeapOut(heapOut, outLen)
+			if !ok {
+				return nil, true, errors.Errorf("embedded TiKV returned out-of-bounds heap pessimistic lock batch length %d", uint64(outLen))
+			}
 		} else {
 			src, ok := scratchSlice(sc, outLen)
 			if !ok {
@@ -1169,7 +1244,11 @@ func (s *Store) CallCopSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *c
 		var data []byte
 		if heapOut != nil {
 			syncBufPool.Put(sc)
-			data = copyAndFreeHeapOut(heapOut, outLen)
+			var ok bool
+			data, ok = copyAndFreeHeapOut(heapOut, outLen)
+			if !ok {
+				return nil, true, errors.Errorf("embedded TiKV returned out-of-bounds heap cop response length %d", uint64(outLen))
+			}
 		} else {
 			if outLen > 0 {
 				src, ok := scratchSlice(sc, outLen)
@@ -1241,7 +1320,7 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 		return false, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return true, errors.WithStack(err)
+		return true, tikv.WrapLocalPreSubmitError(errors.WithStack(err))
 	}
 	if s.stopped.Load() {
 		return true, tikv.ErrLocalStoreUnavailable
@@ -1263,7 +1342,7 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 	if !ok {
 		syncBufPool.Put(sc)
 		s.leaveSync()
-		return true, errors.WithStack(context.DeadlineExceeded)
+		return true, tikv.WrapLocalPreSubmitError(errors.WithStack(context.DeadlineExceeded))
 	}
 	c := &sc.cCtx
 	*c = C.tikv_embed_ctx_t{
@@ -1282,7 +1361,12 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 		request_origin:            C.int32_t(req.RequestOrigin),
 		sync_log:                  boolToU8(req.SyncLog),
 	}
-	token, ch := s.calls.Add()
+	token, ch, ok := s.calls.AddIfBelow(s.maxCalls.Load())
+	if !ok {
+		syncBufPool.Put(sc)
+		s.leaveSync()
+		return false, nil
+	}
 	waitUs := prewriteSyncWaitUs(ctx)
 	var (
 		outLen  C.size_t
@@ -1314,36 +1398,11 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 			C.tikv_embed_free(heapOut, outLen)
 		}
 		syncBufPool.Put(sc)
-		select {
-		case r := <-ch:
-			calls.Release(ch)
-			switch r.Code {
-			case codePrewriteOK:
-				if r.Meta[0] == 0 {
-					return true, errors.Errorf("embedded TiKV async prewrite returned zero commit_ts")
-				}
-				*resp = tikv.LocalDirectPrewriteResp{
-					OnePcCommitTS:         r.Meta[0],
-					TotalRPCWallTimeNs:    r.Meta[1],
-					ProcessWallTimeNs:     r.Meta[2],
-					WaitWallTimeNs:        r.Meta[3],
-					GetSnapshotNanos:      r.Meta[4],
-					TotalVersions:         r.Meta[5],
-					ProcessedVersions:     r.Meta[6],
-					ProcessedVersionsSize: r.Meta[7],
-				}
-				return true, nil
-			case codeWouldBlock:
-				return false, nil
-			case codeUnavailable:
-				return true, tikv.ErrLocalStoreUnavailable
-			default:
-				return true, errors.Errorf("embedded TiKV async prewrite failed (code %d): %s", int(r.Code), r.Data)
-			}
-		case <-ctx.Done():
-			s.calls.Abandon(token)
-			return true, errors.WithStack(ctx.Err())
-		}
+		// Bound pending wait by ReadTimeoutShort (matching client-go prewrite.go)
+		// while `ctx.Done()` enforces any shorter caller deadline. This preserves
+		// the 10s post-proposal grace window beyond MaxWriteExecutionTime (20s)
+		// and avoids int64 overflow or unbounded waits on large maxExecMs.
+		return s.waitPendingPrewrite(ctx, token, ch, tikv.ReadTimeoutShort, resp)
 	case codeOK:
 		s.calls.NoCallback(token)
 		meta := sc.meta
@@ -1371,7 +1430,11 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 		var raw []byte
 		if heapOut != nil {
 			syncBufPool.Put(sc)
-			raw = copyAndFreeHeapOut(heapOut, outLen)
+			var ok bool
+			raw, ok = copyAndFreeHeapOut(heapOut, outLen)
+			if !ok {
+				return true, errors.Errorf("embedded TiKV returned out-of-bounds heap prewrite conflict length %d", uint64(outLen))
+			}
 		} else {
 			src, ok := scratchSlice(sc, outLen)
 			if !ok {
@@ -1473,7 +1536,10 @@ func (s *Store) callSync(req []byte, resp *tikvpb.BatchCommandsResponse_Response
 	case codeOK:
 		if heapOut != nil {
 			syncBufPool.Put(sc)
-			data := copyAndFreeHeapOut(heapOut, outLen)
+			data, ok := copyAndFreeHeapOut(heapOut, outLen)
+			if !ok {
+				return true, errors.Errorf("embedded TiKV returned out-of-bounds heap response length %d", uint64(outLen))
+			}
 			return true, resp.Unmarshal(data)
 		}
 		src, ok := scratchSlice(sc, outLen)
@@ -1522,10 +1588,28 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 	if s.stopped.Load() {
 		return tikv.ErrLocalStoreUnavailable
 	}
-	if max := s.maxCalls.Load(); max > 0 && s.InFlight() >= max {
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	if timeout < 0 {
+		return errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV")
+	}
+	waitUS, deadline, hasDeadline, expired := effectiveSyncWaitUS(ctx, s.syncWait.Load(), timeout, time.Now())
+	if expired {
+		return errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV")
+	}
+	maxCalls := s.maxCalls.Load()
+	if maxCalls > 0 && s.InFlight() >= maxCalls {
 		return tikv.ErrLocalStoreUnavailable
 	}
-	token, ch := s.calls.Add()
+	token, ch, ok := s.calls.AddIfBelow(maxCalls)
+	if !ok {
+		return tikv.ErrLocalStoreUnavailable
+	}
+	if s.stopped.Load() {
+		s.calls.NoCallback(token)
+		return tikv.ErrLocalStoreUnavailable
+	}
 	var reqPtr *C.uint8_t
 	if len(req) > 0 {
 		reqPtr = (*C.uint8_t)(unsafe.Pointer(&req[0]))
@@ -1534,18 +1618,20 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 		out    *C.uint8_t
 		outLen C.size_t
 	)
-	waitUS := max(s.syncWait.Load(), 0)
 	rc := C.tikv_embed_submit(reqPtr, C.size_t(len(req)), C.uint64_t(token), C.uint64_t(waitUS), &out, &outLen)
+	if out != nil {
+		defer C.tikv_embed_free(out, outLen)
+	}
 	switch rc {
 	case codePending:
 	case codeOK, codeError:
 		// Answered within the synchronous wait; no callback follows.
 		s.calls.NoCallback(token)
-		var data []byte
-		if out != nil {
-			// Copy into Go memory: kvproto decodes some byte fields
-			// (sharedbytes.SharedBytes) without copying.
-			data = copyAndFreeHeapOut(out, outLen)
+		// Copy into Go memory: kvproto decodes some byte fields
+		// (sharedbytes.SharedBytes) without copying.
+		data, copyOK := copyCBytes(out, outLen)
+		if !copyOK {
+			return errors.New("embedded TiKV response exceeds maximum slice length")
 		}
 		if rc != codeOK {
 			return errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), data)
@@ -1559,8 +1645,13 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 		return errors.Errorf("embedded TiKV rejected the request (code %d)", int(rc))
 	}
 	var timer <-chan time.Time
-	if timeout > 0 {
-		t := time.NewTimer(timeout)
+	if hasDeadline {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			s.calls.Abandon(token)
+			return errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV")
+		}
+		t := time.NewTimer(rem)
 		defer t.Stop()
 		timer = t.C
 	}
@@ -1579,17 +1670,78 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 	case <-timer:
 		s.calls.Abandon(token)
 		return errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV")
+	case <-s.stopCh:
+		s.calls.Abandon(token)
+		// The request was already dispatched (`codePending`); do not return
+		// ErrLocalStoreUnavailable because a write may already be in Raft.
+		return errors.New("embedded TiKV stopped while request in flight")
+	}
+}
+
+func (s *Store) waitPendingPrewrite(
+	ctx context.Context,
+	token uint64,
+	ch chan calls.Result,
+	waitTimeout time.Duration,
+	resp *tikv.LocalDirectPrewriteResp,
+) (bool, error) {
+	var timer <-chan time.Time
+	if waitTimeout > 0 {
+		t := time.NewTimer(waitTimeout)
+		defer t.Stop()
+		timer = t.C
+	}
+	select {
+	case r := <-ch:
+		calls.Release(ch)
+		switch r.Code {
+		case codePrewriteOK:
+			if r.Meta[0] == 0 {
+				return true, errors.Errorf("embedded TiKV async prewrite returned zero commit_ts")
+			}
+			*resp = tikv.LocalDirectPrewriteResp{
+				OnePcCommitTS:         r.Meta[0],
+				TotalRPCWallTimeNs:    r.Meta[1],
+				ProcessWallTimeNs:     r.Meta[2],
+				WaitWallTimeNs:        r.Meta[3],
+				GetSnapshotNanos:      r.Meta[4],
+				TotalVersions:         r.Meta[5],
+				ProcessedVersions:     r.Meta[6],
+				ProcessedVersionsSize: r.Meta[7],
+			}
+			return true, nil
+		case codeWouldBlock:
+			// Guaranteed-uncommitted pre-apply Raft/region rejection
+			// (`EpochNotMatch`, `NotLeader`, `ServerIsBusy`, etc.): zero MVCC
+			// writes can commit on any replica, so safely fall back (`handled = false`)
+			// to standard `client-go` retry/backoff without marking
+			// `ErrResultUndetermined` (`C-01`).
+			return false, nil
+		default:
+			// Potentially committed post-submission failures (`codeError`,
+			// `codeUnavailable`, etc.) MUST NOT fall back or return
+			// ErrLocalStoreUnavailable so 2PC marks ErrResultUndetermined (`F-01`).
+			return true, errors.Errorf("embedded TiKV async prewrite failed after proposal (code %d): %s", int(r.Code), r.Data)
+		}
+	case <-timer:
+		s.calls.Abandon(token)
+		return true, errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV prewrite")
+	case <-ctx.Done():
+		s.calls.Abandon(token)
+		return true, errors.WithStack(ctx.Err())
+	case <-s.stopCh:
+		s.calls.Abandon(token)
+		return true, errors.New("embedded TiKV stopped while 1PC prewrite in flight")
 	}
 }
 
 // HealthFeedback returns the local store's health feedback and how long to
-// wait before asking again. It implements the optional health feedback
-// interface of tikv.LocalStore; the gRPC batch-commands stream delivers the
-// same feedback for remote stores.
+// wait before asking again. It implements tikv.LocalHealthReporter.
 func (s *Store) HealthFeedback() (*kvrpcpb.HealthFeedback, time.Duration, error) {
-	if s.stopped.Load() {
+	if !s.tryEnterSync() {
 		return nil, 0, tikv.ErrLocalStoreUnavailable
 	}
+	defer s.leaveSync()
 	var (
 		out      *C.uint8_t
 		outLen   C.size_t
@@ -1604,7 +1756,11 @@ func (s *Store) HealthFeedback() (*kvrpcpb.HealthFeedback, time.Duration, error)
 	}
 	fb := &kvrpcpb.HealthFeedback{}
 	if out != nil && outLen > 0 {
-		if err := fb.Unmarshal(copyCBytes(out, outLen)); err != nil {
+		data, ok := copyCBytes(out, outLen)
+		if !ok {
+			return nil, 0, errors.New("embedded TiKV health feedback exceeds maximum slice length")
+		}
+		if err := fb.Unmarshal(data); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -1614,8 +1770,33 @@ func (s *Store) HealthFeedback() (*kvrpcpb.HealthFeedback, time.Duration, error)
 // Stop shuts TiKV down. Requests sent afterwards fall back to gRPC.
 func (s *Store) Stop(graceful bool, timeout time.Duration) error {
 	s.stopped.Store(true)
-	if rc := C.tikv_embed_stop(C.bool(graceful), C.uint64_t(clampNonNegativeDuration(timeout).Milliseconds())); rc != codeOK {
-		return errors.Errorf("stop embedded TiKV: code %d", int(rc))
+	if s.stopCh != nil {
+		s.stopOnce.Do(func() { close(s.stopCh) })
+	}
+	var deadline time.Time
+	hasDeadline := timeout > 0
+	if hasDeadline {
+		deadline = time.Now().Add(timeout)
+	}
+	for s.syncInFlight.Load() > 0 {
+		if hasDeadline && !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rem := timeout
+	if hasDeadline {
+		rem = time.Until(deadline)
+		if rem < 0 {
+			rem = 0
+		}
+	}
+	rc := C.tikv_embed_stop(C.bool(graceful), C.uint64_t(durationMillis(rem)))
+	if rc != codeOK {
+		return errors.Errorf("stop embedded TiKV: code %d (syncInFlight=%d)", int(rc), s.syncInFlight.Load())
+	}
+	if inflight := s.syncInFlight.Load(); inflight > 0 {
+		return errors.Errorf("stop embedded TiKV: %d sync calls still in flight after %s", inflight, timeout)
 	}
 	return nil
 }

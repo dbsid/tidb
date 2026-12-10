@@ -104,3 +104,21 @@ func TestPendingConcurrent(t *testing.T) {
 	wg.Wait()
 	require.EqualValues(t, 0, p.InFlight())
 }
+
+func TestPendingAddIfBelowAndUnderflowGuard(t *testing.T) {
+	var p Pending
+	t1, _, ok := p.AddIfBelow(2)
+	require.True(t, ok)
+	t2, _, ok := p.AddIfBelow(2)
+	require.True(t, ok)
+	_, _, ok = p.AddIfBelow(2)
+	require.False(t, ok)
+	require.EqualValues(t, 2, p.InFlight())
+
+	require.NotNil(t, p.Take(t1))
+	require.NotNil(t, p.Take(t2))
+	require.EqualValues(t, 0, p.InFlight())
+	// Duplicate/unknown Take must not make InFlight negative.
+	require.Nil(t, p.Take(999999))
+	require.EqualValues(t, 0, p.InFlight())
+}
