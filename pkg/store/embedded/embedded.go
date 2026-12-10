@@ -1386,11 +1386,11 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 			C.tikv_embed_free(heapOut, outLen)
 		}
 		syncBufPool.Put(sc)
-		waitTimeout := tikv.ReadTimeoutShort
-		if maxExecMs > 0 {
-			waitTimeout = time.Duration(maxExecMs) * time.Millisecond
-		}
-		return s.waitPendingPrewrite(ctx, token, ch, waitTimeout, resp)
+		// Bound pending wait by ReadTimeoutShort (matching client-go prewrite.go)
+		// while `ctx.Done()` enforces any shorter caller deadline. This preserves
+		// the 10s post-proposal grace window beyond MaxWriteExecutionTime (20s)
+		// and avoids int64 overflow or unbounded waits on large maxExecMs.
+		return s.waitPendingPrewrite(ctx, token, ch, tikv.ReadTimeoutShort, resp)
 	case codeOK:
 		s.calls.NoCallback(token)
 		meta := sc.meta

@@ -1095,10 +1095,10 @@ func getStatsBatchPartitionLimit() int {
 // SetStatsBatchPartitionLimitForTest overrides the per-query partition batch
 // size in tests and returns a function that restores the previous value.
 func SetStatsBatchPartitionLimitForTest(limit int) func() {
-	old := statsBatchPartitionLimit.Load()
-	if limit > 0 {
-		statsBatchPartitionLimit.Store(int64(limit))
+	if limit <= 0 {
+		return func() {}
 	}
+	old := statsBatchPartitionLimit.Swap(int64(limit))
 	return func() {
 		statsBatchPartitionLimit.Store(old)
 	}

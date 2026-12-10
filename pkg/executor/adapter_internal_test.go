@@ -563,8 +563,13 @@ func TestLastPointGetSpecAndPriorityToKV(t *testing.T) {
 	require.NoError(t, ResetContextOfStmt(sctx, &ast.SelectStmt{}))
 	require.False(t, sv.LastPointGetSpec.Valid)
 
-	// 4. Speculative PointGet checks SQLKiller before calling snapshot.Get (F-22).
+	// 4. Speculative PointGet checks SQLKiller before LastPointGetSpec cache hit AND before snapshot.Get (F-22, R-16).
+	sv.LastPointGetSpec.Valid = true
+	sv.LastPointGetSpec.KeyBuf = append(sv.LastPointGetSpec.KeyBuf[:0], "k_killed"...)
 	sv.SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
+	_, err = e.get(context.Background(), kv.Key("k_killed"))
+	require.Error(t, err)
+	sv.LastPointGetSpec.Valid = false
 	_, err = e.get(context.Background(), kv.Key("k_killed"))
 	require.Error(t, err)
 	sv.SQLKiller.Reset()
