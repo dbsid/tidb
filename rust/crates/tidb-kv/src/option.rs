@@ -418,6 +418,16 @@ impl StatementKvContextCell {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+
+    /// Borrows the current statement KV context under the cell lock without
+    /// cloning all fields when only a subset is needed.
+    pub fn inspect<R>(&self, f: impl FnOnce(&StatementKvContext) -> R) -> R {
+        let guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&guard)
+    }
 }
 
 impl PartialEq for StatementKvContextCell {

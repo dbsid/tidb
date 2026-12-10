@@ -107,6 +107,7 @@ pub fn mutation_options_from_flags(flags: KeyFlags) -> MutationOptions {
 /// Runs one call on a client transaction under the calling thread's span
 /// (Go's `ctx`), as [`TikvTxn::run`] does.
 pub(crate) fn run_kv_txn<'a, PdC: PdClient, F, T>(
+    runtime: &tokio::runtime::Runtime,
     kv_txn: &'a mut tikv_client::transaction::SyncTransaction<PdC>,
     operation: impl FnOnce(&'a mut Transaction<PdC>) -> F,
 ) -> tikv_client::Result<T>
@@ -114,7 +115,22 @@ where
     F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
 {
     let span = tidb_tracing::current_span();
-    kv_txn.block_on(move |transaction| tidb_kv::rpc::trace::with_span_ctx(span, operation(transaction)))
+    if span.is_some() {
+        tidb_kv::driver::tikv_store::block_on_transaction(
+            runtime,
+            tidb_kv::rpc::trace::with_span_ctx(span, operation(kv_txn.inner_mut())),
+        )
+    } else if std::mem::size_of::<F>() > 256 {
+        tidb_kv::driver::tikv_store::block_on_transaction(
+            runtime,
+            Box::pin(operation(kv_txn.inner_mut())),
+        )
+    } else {
+        tidb_kv::driver::tikv_store::block_on_transaction(
+            runtime,
+            operation(kv_txn.inner_mut()),
+        )
+    }
 }
 
 impl<PdC: PdClient> TikvTxn<PdC> {
@@ -142,7 +158,8 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     where
         F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
     {
-        run_kv_txn(&mut self.kv_txn, operation)
+        let runtime = self.runtime();
+        run_kv_txn(&runtime, &mut self.kv_txn, operation)
     }
 
     /// Number of keys staged in the transaction buffer.

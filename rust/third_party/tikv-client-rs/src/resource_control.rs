@@ -365,6 +365,8 @@ struct GlobalResourceControl {
     controller: Option<ResourceGroupControllerHandle>,
 }
 
+pub(crate) struct GlobalControllerBox(pub(crate) ResourceGroupControllerHandle);
+
 static GLOBAL_RESOURCE_CONTROL_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -373,46 +375,62 @@ fn global_resource_control() -> &'static RwLock<GlobalResourceControl> {
     RESOURCE_CONTROL.get_or_init(|| RwLock::new(GlobalResourceControl::default()))
 }
 
+pub(crate) fn global_controller_cache() -> &'static arc_swap::ArcSwapOption<GlobalControllerBox> {
+    static CACHE: OnceLock<arc_swap::ArcSwapOption<GlobalControllerBox>> = OnceLock::new();
+    CACHE.get_or_init(arc_swap::ArcSwapOption::empty)
+}
+
+fn publish_global_controller_cache(guard: &GlobalResourceControl) {
+    let active = guard
+        .enabled
+        .then(|| {
+            guard
+                .controller
+                .as_ref()
+                .map(|c| Arc::new(GlobalControllerBox(c.clone())))
+        })
+        .flatten();
+    let is_active = active.is_some();
+    global_controller_cache().store(active);
+    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(is_active, std::sync::atomic::Ordering::Release);
+}
+
 /// Enables the process-wide source-compatible resource-control dispatch path.
 pub fn enable_resource_control() {
     let mut guard = global_resource_control().write().unwrap();
     guard.enabled = true;
-    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(
-        guard.controller.is_some(),
-        std::sync::atomic::Ordering::Release,
-    );
+    publish_global_controller_cache(&guard);
 }
 
 /// Disables the process-wide source-compatible resource-control dispatch path.
 pub fn disable_resource_control() {
     let mut guard = global_resource_control().write().unwrap();
     guard.enabled = false;
-    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    publish_global_controller_cache(&guard);
 }
 
 /// Installs the controller used by enabled process-wide resource control.
 pub fn set_resource_control_interceptor(controller: ResourceGroupControllerHandle) {
     let mut guard = global_resource_control().write().unwrap();
     guard.controller = Some(controller);
-    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(guard.enabled, std::sync::atomic::Ordering::Release);
+    publish_global_controller_cache(&guard);
 }
 
 /// Removes the controller used by process-wide resource control.
 pub fn unset_resource_control_interceptor() {
     let mut guard = global_resource_control().write().unwrap();
     guard.controller = None;
-    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    publish_global_controller_cache(&guard);
 }
 
 pub(crate) fn global_controller() -> Option<ResourceGroupControllerHandle> {
     if !GLOBAL_RESOURCE_CONTROL_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    let resource_control = global_resource_control().read().unwrap();
-    resource_control
-        .enabled
-        .then(|| resource_control.controller.clone())
-        .flatten()
+    global_controller_cache()
+        .load()
+        .as_ref()
+        .map(|boxed| boxed.0.clone())
 }
 
 pub(crate) struct SelectedResourceControl {
@@ -450,6 +468,90 @@ pub(crate) fn select(
         controller: controller.clone(),
         request: request_info,
     })
+}
+
+/// Synchronous resource-control admission for direct h2c RPCs.
+/// Returns `Some(Ok(None))` when resource control is disabled/bypassed,
+/// `Some(Ok(Some(selected)))` when synchronously admitted, `Some(Err(e))` on
+/// immediate admission error, or `None` when async waiting is required.
+pub(crate) fn try_admit_direct_sync(
+    explicit: Option<&ResourceGroupControllerHandle>,
+    request: &mut dyn Request,
+    replica_number: i64,
+    predicted_read_bytes: u64,
+    ru_details: Option<&crate::RuDetails>,
+) -> Option<Result<Option<SelectedResourceControl>>> {
+    let selected = match explicit {
+        Some(c) => select(
+            c,
+            request,
+            replica_number,
+            AccessLocationType::Unknown,
+            predicted_read_bytes,
+        ),
+        None => {
+            if !GLOBAL_RESOURCE_CONTROL_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+                return Some(Ok(None));
+            }
+            let guard = global_controller_cache().load();
+            let Some(boxed) = guard.as_ref() else {
+                return Some(Ok(None));
+            };
+            select(
+                &boxed.0,
+                request,
+                replica_number,
+                AccessLocationType::Unknown,
+                predicted_read_bytes,
+            )
+        }
+    };
+    let Some(selected) = selected else {
+        return Some(Ok(None));
+    };
+    let wait_res = selected
+        .controller
+        .try_on_request_wait_sync(&selected.resource_group_name, selected.request.clone())?;
+    match wait_res {
+        Ok(result) => {
+            if let Some(ru) = ru_details {
+                ru.update(&result.consumption, result.wait_duration);
+            }
+            if let Some(ctx) = request.tikv_context_mut() {
+                if let Some(ctx) = ctx.as_mut() {
+                    let rc = ctx
+                        .resource_control_context
+                        .get_or_insert_with(kvrpcpb::ResourceControlContext::default);
+                    rc.penalty = result.penalty.map(Box::new);
+                    if rc.override_priority == 0 {
+                        rc.override_priority = result.priority;
+                    }
+                }
+            }
+            Some(Ok(Some(selected)))
+        }
+        Err(err) => Some(Err(err)),
+    }
+}
+
+pub(crate) fn settle_direct_sync(
+    selected: Option<SelectedResourceControl>,
+    response: &dyn std::any::Any,
+    ru_details: Option<&crate::RuDetails>,
+) -> Result<()> {
+    let Some(selected) = selected else {
+        return Ok(());
+    };
+    let response_info = ResponseInfo::from_dispatch_response(response);
+    let settlement = selected.controller.on_response_wait(
+        &selected.resource_group_name,
+        selected.request,
+        response_info,
+    )?;
+    if let Some(ru) = ru_details {
+        ru.update(&settlement.consumption, settlement.wait_duration);
+    }
+    Ok(())
 }
 
 fn scan_read_bytes(detail: &kvrpcpb::ScanDetailV2) -> u64 {

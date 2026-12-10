@@ -3,6 +3,8 @@
 mod batch;
 mod client;
 pub use client::connection_thread;
+#[allow(unused_imports)]
+pub(crate) use client::{direct_h2, ConnectionInfo};
 mod command;
 mod endpoint;
 mod errors;

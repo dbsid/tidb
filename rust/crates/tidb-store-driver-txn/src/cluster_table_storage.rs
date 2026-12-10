@@ -571,10 +571,14 @@ impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
 
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.consume()?;
-        let call = tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0;
         let (value, rpc_count) = self
             .opener
-            .snapshot_get_at_max_ts(key.as_bytes(), &call, &self.read_options())
+            .snapshot_get_at_max_ts_with_timeout(
+                key.as_bytes(),
+                &self.cancellation,
+                self.timeout,
+                &self.read_options(),
+            )
             .map_err(classify)?;
         self.get_rpc_count
             .fetch_add(rpc_count, std::sync::atomic::Ordering::AcqRel);
@@ -1544,7 +1548,10 @@ struct SessionSnapshot<S: StoreClient> {
 
 /// Go `KVTxn.GetSnapshot().Iter` over a committed reader.
 fn scan_committed<S: StoreClient>(
-    mut committed: tikv_client::transaction::SyncTransaction<S>,
+    (mut committed, runtime): (
+        tikv_client::transaction::SyncTransaction<S>,
+        Arc<tokio::runtime::Runtime>,
+    ),
     start: &[u8],
     end: &[u8],
     limit: Option<usize>,
@@ -1554,7 +1561,7 @@ fn scan_committed<S: StoreClient>(
         Included(start.to_vec()),
         if end.is_empty() { Unbounded } else { Excluded(end.to_vec()) },
     );
-    Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| {
+    Ok(crate::driver::tikv_transaction::run_kv_txn(&runtime, &mut committed, |transaction| {
             transaction.scan(range, limit.unwrap_or(u32::MAX as usize).min(u32::MAX as usize) as u32)
         })
         .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
@@ -1630,7 +1637,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
         &self,
         read_ts: u64,
         call: &tidb_gocontext::Context,
-    ) -> Result<tikv_client::transaction::SyncTransaction<S>, StorageError> {
+    ) -> Result<(tikv_client::transaction::SyncTransaction<S>, Arc<tokio::runtime::Runtime>), StorageError> {
         let options = self.settings().read_options.clone();
         let mut state = self
             .state
@@ -1829,8 +1836,8 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
     fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         let read_ts = self.statement_read_ts()?;
         let call = tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0;
-        let mut committed = self.committed_reader(read_ts, &call)?;
-        crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get(key.as_bytes().to_vec()))
+        let (mut committed, runtime) = self.committed_reader(read_ts, &call)?;
+        crate::driver::tikv_transaction::run_kv_txn(&runtime, &mut committed, |transaction| transaction.get(key.as_bytes().to_vec()))
             .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))
     }
 
@@ -1838,8 +1845,8 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         let read_ts = self.statement_read_ts()?;
         let call = tidb_gocontext::Context::with_deadline(&self.cancellation, Instant::now() + self.timeout).0;
-        let mut committed = self.committed_reader(read_ts, &call)?;
-        Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
+        let (mut committed, runtime) = self.committed_reader(read_ts, &call)?;
+        Ok(crate::driver::tikv_transaction::run_kv_txn(&runtime, &mut committed, |transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
             .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
             .into_iter()
             .map(|(key, entry)| (Vec::from(key), entry.value))

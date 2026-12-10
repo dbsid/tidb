@@ -1239,32 +1239,35 @@ fn serve_connection_work<F: QuerySessionFactory>(
     tracker: &Arc<ConnectionTracker>,
     connection: &WorkerConnectionConfig,
 ) {
-    let ConnectionWork {
-        stream,
-        peer_addr,
-        cancellation,
-        registration,
-    } = work;
-    let tls = connection
-        .tls
-        .as_ref()
-        .and_then(|manager| manager.current());
-    if let Err(error) = serve_mysql_connection_with_runtime(
-        stream,
-        peer_addr,
-        cancellation,
-        factory.as_ref(),
-        users.as_ref(),
-        tracker,
-        MysqlConnectionRuntime {
-            server_port: Some(connection.server_port),
-            max_allowed_packet: connection.max_allowed_packet,
-            tls: tls.as_ref(),
-            client_registration: Some(registration),
-        },
-    ) {
-        log_connection_error(&error, peer_addr);
-    }
+    tidb_kv::driver::tikv_store::register_connection_thread_lane_wrapper();
+    tikv_client::connection_thread::serve(|| {
+        let ConnectionWork {
+            stream,
+            peer_addr,
+            cancellation,
+            registration,
+        } = work;
+        let tls = connection
+            .tls
+            .as_ref()
+            .and_then(|manager| manager.current());
+        if let Err(error) = serve_mysql_connection_with_runtime(
+            stream,
+            peer_addr,
+            cancellation,
+            factory.as_ref(),
+            users.as_ref(),
+            tracker,
+            MysqlConnectionRuntime {
+                server_port: Some(connection.server_port),
+                max_allowed_packet: connection.max_allowed_packet,
+                tls: tls.as_ref(),
+                client_registration: Some(registration),
+            },
+        ) {
+            log_connection_error(&error, peer_addr);
+        }
+    });
 }
 
 /// Go's log line for a connection that ended in `error`: `onConn`'s

@@ -64,6 +64,36 @@ const ROUTE_CACHE_MISS_RETRIES: usize = 8;
 /// In raw mode, TiKV doesn't encode them.
 /// TiKV tells PD using its internal representation, whatever the encoding is.
 /// So if we use transactional APIs, keys in PD are encoded and PD does not know about the encoding stuff.
+/// Resolved cleartext-h2c-eligible TiKV leader route for zero-async
+/// synchronous RPCs on a connection thread.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct DirectLeaderRoute {
+    pub(crate) ver_id: RegionVerId,
+    pub(crate) epoch: metapb::RegionEpoch,
+    pub(crate) peer: metapb::Peer,
+    pub(crate) store_id: StoreId,
+    pub(crate) replica_number: i64,
+    pub(crate) address: String,
+    pub(crate) identity: Arc<crate::store::ConnectionInfo>,
+    pub(crate) max_decode: usize,
+    pub(crate) default_timeout: Duration,
+    pub(crate) estimated_wait: Duration,
+    pub(crate) rpc: crate::store::KvRpcClient,
+}
+
+impl DirectLeaderRoute {
+    /// Returns true when the leader store's estimated wait time currently exceeds
+    /// the caller's load-based replica-read `busy_threshold_ms`, so the caller
+    /// should fall back to `route_replica` for follower offload.
+    #[inline]
+    pub(crate) fn is_busy_for(&self, busy_threshold_ms: u32) -> bool {
+        !cfg!(feature = "nextgen")
+            && busy_threshold_ms > 0
+            && self.estimated_wait > Duration::from_millis(u64::from(busy_threshold_ms))
+    }
+}
+
 #[async_trait]
 pub trait PdClient: Send + Sync + 'static {
     type KvClient: KvClient + Send + Sync + 'static;
@@ -146,6 +176,35 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp>;
+
+    /// Cleartext PD leader target eligible for direct h2c `/pdpb.PD/Tso`.
+    fn direct_tso_target(
+        &self,
+    ) -> Option<Arc<crate::store::connection_thread::DirectTsoTarget>> {
+        None
+    }
+
+    /// Zero-async synchronous region + leader + cleartext h2c route lookup by encoded key.
+    fn try_direct_leader_for_key_sync(&self, _key: &[u8]) -> Option<DirectLeaderRoute> {
+        None
+    }
+
+    /// Zero-async synchronous region + leader + cleartext h2c route lookup by exact `RegionVerId`.
+    fn try_direct_leader_for_region_sync(
+        &self,
+        _region: &RegionVerId,
+    ) -> Option<DirectLeaderRoute> {
+        None
+    }
+
+    /// Synchronously applies leader update or cache invalidation after a direct
+    /// h2c response reports `region_error`.
+    fn on_direct_region_error_sync(
+        &self,
+        _ver_id: RegionVerId,
+        _err: &crate::proto::errorpb::Error,
+    ) {
+    }
 
     /// pd-client `GetTSAsync(ctx).Wait()`: unlike [`Self::get_timestamp`]'s
     /// `GetTS`, it reissues a request only after a leader change or a closed
@@ -1443,6 +1502,50 @@ where
     /// Returns the cached shared trait-object client for `address`.
     /// Every cached `PdRpcClient` connection attaches the region-cache event
     /// listener once on dial (mirroring client-go `NewKVStore`).
+    fn finish_direct_leader_route(
+        &self,
+        meta: crate::region_cache::CachedRegionLeaderMeta,
+    ) -> Option<DirectLeaderRoute> {
+        let address = &meta.store.address;
+        if address.is_empty() || address.starts_with("https://") {
+            return None;
+        }
+        let shared = self.try_shared_kv_client_with_listener_sync(address)?;
+        let rpc = shared.as_kv_rpc_client()?;
+        let (identity, max_decode, default_timeout) = rpc.direct_h2_target()?;
+        Some(DirectLeaderRoute {
+            ver_id: meta.ver_id,
+            epoch: meta.epoch,
+            store_id: meta.leader.store_id,
+            peer: meta.leader,
+            replica_number: meta.replica_number,
+            address: address.clone(),
+            identity,
+            max_decode,
+            default_timeout,
+            estimated_wait: meta.estimated_wait,
+            rpc: rpc.clone(),
+        })
+    }
+
+    fn try_shared_kv_client_with_listener_sync(
+        &self,
+        address: &str,
+    ) -> Option<Arc<dyn KvClient + Send + Sync>> {
+        if self.kv_client_closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self
+            .kv_client_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = guard.get(address)?;
+        if cached.client.is_idle() {
+            return None;
+        }
+        Some(Arc::clone(&cached.shared))
+    }
+
     async fn shared_kv_client_with_listener(
         &self,
         address: &str,
@@ -1796,6 +1899,36 @@ where
             stores.push(target);
         }
         Ok(stores)
+    }
+
+    fn direct_tso_target(
+        &self,
+    ) -> Option<Arc<crate::store::connection_thread::DirectTsoTarget>> {
+        self.pd.direct_tso_target()
+    }
+
+    fn try_direct_leader_for_key_sync(&self, key: &[u8]) -> Option<DirectLeaderRoute> {
+        if self.enable_forwarding || self.kv_client_closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let meta = self.region_cache.try_get_region_route_by_key_sync(key)?;
+        self.finish_direct_leader_route(meta)
+    }
+
+    fn try_direct_leader_for_region_sync(&self, region: &RegionVerId) -> Option<DirectLeaderRoute> {
+        if self.enable_forwarding || self.kv_client_closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let meta = self.region_cache.try_get_region_route_by_id_sync(region)?;
+        self.finish_direct_leader_route(meta)
+    }
+
+    fn on_direct_region_error_sync(
+        &self,
+        ver_id: RegionVerId,
+        err: &crate::proto::errorpb::Error,
+    ) {
+        self.region_cache.on_direct_region_error_sync(ver_id, err);
     }
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {

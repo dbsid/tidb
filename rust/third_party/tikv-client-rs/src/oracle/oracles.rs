@@ -184,6 +184,7 @@ struct LastTimestamp {
 struct PdOracleState {
     source: Arc<dyn PdTimestampSource>,
     last_timestamps: RwLock<HashMap<String, LastTimestamp>>,
+    global_last_ts: AtomicU64,
     configured_update_interval: Mutex<Duration>,
     adaptive_update_interval: Mutex<Duration>,
     adaptive_state: Mutex<AdaptiveState>,
@@ -242,6 +243,7 @@ impl PdOracle {
             state: Arc::new(PdOracleState {
                 source,
                 last_timestamps: RwLock::new(HashMap::new()),
+                global_last_ts: AtomicU64::new(0),
                 configured_update_interval: Mutex::new(options.update_interval),
                 adaptive_update_interval: Mutex::new(options.update_interval),
                 adaptive_state: Mutex::new(AdaptiveState::default()),
@@ -269,12 +271,26 @@ impl PdOracle {
         }
     }
 
+    /// Lock-free monotonic update of the global-scope watermark so read-timestamp
+    /// validation never mistakes a freshly-issued timestamp for a future timestamp.
+    #[inline]
+    pub(crate) fn record_direct_global_ts(&self, timestamp: u64) {
+        self.state
+            .global_last_ts
+            .fetch_max(timestamp, Ordering::Release);
+    }
+
     fn set_last_timestamp(&self, timestamp: u64, scope: &str) {
         let scope = if scope.is_empty() {
             super::GLOBAL_TXN_SCOPE
         } else {
             scope
         };
+        if scope == super::GLOBAL_TXN_SCOPE {
+            self.state
+                .global_last_ts
+                .fetch_max(timestamp, Ordering::Release);
+        }
         let current = LastTimestamp {
             timestamp,
             arrival: SystemTime::now(),
@@ -630,6 +646,45 @@ impl TimestampFuture for PdFuture {
 
 #[async_trait]
 impl ReadTimestampValidator for PdOracle {
+    fn try_validate_read_timestamp_sync(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        if !ENABLE_TS_VALIDATION.load(Ordering::Acquire) {
+            return Some(Ok(()));
+        }
+        if read_timestamp >= i64::MAX as u64 && read_timestamp < u64::MAX {
+            return Some(Err(Box::new(PdOracleError::InvalidReadTimestamp(
+                read_timestamp,
+            ))));
+        }
+        if read_timestamp == u64::MAX {
+            if is_stale_read {
+                return Some(Err(Box::new(super::LatestStaleReadError)));
+            }
+            return Some(Ok(()));
+        }
+        if is_stale_read {
+            return None;
+        }
+        let scope = Self::scope(option);
+        if scope == super::GLOBAL_TXN_SCOPE {
+            let global_last = self.state.global_last_ts.load(Ordering::Acquire);
+            if global_last > 0 && read_timestamp <= global_last {
+                return Some(Ok(()));
+            }
+        }
+        if self
+            .last_timestamp(scope)
+            .is_some_and(|last| read_timestamp <= last.timestamp)
+        {
+            return Some(Ok(()));
+        }
+        None
+    }
+
     async fn validate_read_timestamp(
         &self,
         read_timestamp: u64,
@@ -652,6 +707,12 @@ impl ReadTimestampValidator for PdOracle {
         }
 
         let scope = Self::scope(option);
+        if !is_stale_read && scope == super::GLOBAL_TXN_SCOPE {
+            let global_last = self.state.global_last_ts.load(Ordering::Acquire);
+            if global_last > 0 && read_timestamp <= global_last {
+                return Ok(());
+            }
+        }
         let mut retrying = false;
         loop {
             let last = self.last_timestamp(scope);
@@ -925,6 +986,15 @@ impl ReadTimestampValidator for LocalOracle {
         _option: &OracleOption,
     ) -> OracleResult<()> {
         Ok(())
+    }
+
+    fn try_validate_read_timestamp_sync(
+        &self,
+        _read_timestamp: u64,
+        _is_stale_read: bool,
+        _option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        Some(Ok(()))
     }
 }
 
@@ -1312,6 +1382,7 @@ mod tests {
             state: Arc::new(PdOracleState {
                 source,
                 last_timestamps: RwLock::new(HashMap::new()),
+                global_last_ts: AtomicU64::new(0),
                 configured_update_interval: Mutex::new(Duration::ZERO),
                 adaptive_update_interval: Mutex::new(Duration::ZERO),
                 adaptive_state: Mutex::new(AdaptiveState {
@@ -2892,4 +2963,20 @@ mod tests {
         oracle.close();
         ENABLE_TS_VALIDATION.store(false, Ordering::Release);
     }
+    #[tokio::test]
+    async fn global_last_ts_validates_non_stale_global_reads_lock_free() {
+        let source = Arc::new(GatePdSource::new());
+        let oracle = new_unseeded_pd_oracle_for_test(Arc::clone(&source));
+        oracle.record_direct_global_ts(500);
+        let opt = OracleOption {
+            txn_scope: super::super::GLOBAL_TXN_SCOPE.to_owned(),
+        };
+        oracle
+            .validate_read_timestamp(500, false, &opt)
+            .await
+            .unwrap();
+        assert_eq!(source.calls.load(Ordering::Acquire), 0);
+        oracle.close();
+    }
+
 }

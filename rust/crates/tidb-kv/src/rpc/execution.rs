@@ -148,8 +148,9 @@ pub fn wait_with_call<F: Future>(
 }
 
 fn blocking<T>(work: impl FnOnce() -> T) -> T {
-    if Handle::try_current()
-        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    if !tikv_client::connection_thread::is_active()
+        && Handle::try_current()
+            .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
     {
         tokio::task::block_in_place(work)
     } else {

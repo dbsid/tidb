@@ -1320,6 +1320,18 @@ static CATEGORY_ENABLED_CUSTOM: AtomicBool = AtomicBool::new(false);
 static TRACE_CONTROL_CUSTOM: AtomicBool = AtomicBool::new(false);
 static GRPC_TRACE_INJECTOR_CUSTOM: AtomicBool = AtomicBool::new(false);
 
+#[inline]
+pub(crate) fn has_custom_grpc_trace_injector() -> bool {
+    GRPC_TRACE_INJECTOR_CUSTOM.load(AtomicOrdering::Acquire)
+}
+
+#[inline]
+pub(crate) fn has_active_trace_context() -> bool {
+    ACTIVE_TRACE_CONTEXT
+        .try_with(|ctx| !ctx.is_empty())
+        .unwrap_or(false)
+}
+
 /// Replace the event handler; `None` restores the no-op implementation.
 pub fn set_trace_event_handler(handler: Option<TraceEventHandler>) {
     let is_custom = handler.is_some();

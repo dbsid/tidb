@@ -177,7 +177,7 @@ where
 fn send_coprocessor_request<PdC: tikv_client::PdClient>(
     store: &TikvStore<PdC>,
     backoffer: &CopBackoffer,
-    request: CoprocessorRequest,
+    mut request: CoprocessorRequest,
     region: (u64, u64, u64),
     timeout: Duration,
     kv_context: &tidb_kv::StatementKvContext,
@@ -189,6 +189,46 @@ fn send_coprocessor_request<PdC: tikv_client::PdClient>(
         conf_ver: region.1,
         ver: region.2,
     };
+    if tikv_client::connection_thread::in_serve()
+        && tidb_tracing::current_span().is_none()
+        && kv_context
+            .caller_context
+            .as_ref()
+            .is_none_or(|c| c.is_empty())
+    {
+        let bo_cancel = backoffer
+            .try_lock()
+            .ok()
+            .filter(|bo| {
+                !bo.cancellation().is_cancelled()
+                    && bo
+                        .rpc_interceptor()
+                        .is_none_or(|interceptor| interceptor.is_passthrough())
+            })
+            .map(|bo| bo.cancellation().clone());
+        if let Some(cancel_token) = bo_cancel {
+            let cancel_fn = || cancel_token.is_cancelled();
+            match store.store().try_send_cop_direct_sync(
+                request,
+                &region,
+                timeout,
+                stats.as_ref(),
+                predicted_read_bytes,
+                kv_context.exec_details.as_ref(),
+                kv_context.ru_details.as_ref(),
+                Some(&cancel_fn),
+            ) {
+                Ok(Ok((response, address))) => return Ok(NativeCopSend::Response(response, address)),
+                Ok(Err(tikv_client::Error::RegionError(error))) => {
+                    return Ok(NativeCopSend::RegionError(format!("{error:?}")));
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(recovered_request) => {
+                    request = recovered_request;
+                }
+            }
+        }
+    }
     let send = store
         .store()
         .send_req_ctx_with_stats(Arc::clone(backoffer), request, &region, timeout, stats, predicted_read_bytes);

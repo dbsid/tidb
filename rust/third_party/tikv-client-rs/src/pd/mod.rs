@@ -2,6 +2,9 @@ pub mod backoff;
 pub mod batch;
 pub mod circuitbreaker;
 mod client;
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub use client::DirectLeaderRoute;
 mod cluster;
 mod codec;
 pub mod connectionctx;

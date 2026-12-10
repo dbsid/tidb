@@ -155,6 +155,12 @@ pub trait RetryClientTrait {
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp>;
 
+    fn direct_tso_target(
+        &self,
+    ) -> Option<Arc<crate::store::connection_thread::DirectTsoTarget>> {
+        None
+    }
+
     /// pd-client `GetTSAsync(ctx).Wait()`.
     async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
         self.get_timestamp().await
@@ -412,6 +418,8 @@ pub struct RetryClient<Cl = Cluster> {
     router_client: std::sync::OnceLock<Arc<RouterClientSlot>>,
     /// pd-client `routerClientInitializer`.
     router_initializer: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    direct_tso_target:
+        Arc<arc_swap::ArcSwapOption<crate::store::connection_thread::DirectTsoTarget>>,
 }
 
 impl<Cl> RetryClient<Cl> {
@@ -433,6 +441,7 @@ impl<Cl> RetryClient<Cl> {
             router_discovery: tokio::sync::Mutex::new(None),
             router_client: std::sync::OnceLock::new(),
             router_initializer: tokio::sync::Mutex::new(None),
+            direct_tso_target: Arc::new(arc_swap::ArcSwapOption::empty()),
         }
     }
 }
@@ -600,7 +609,9 @@ impl RetryClient<Cluster> {
             .into_inner()
             .unwrap()
             .expect("successful PD initialization");
+        let direct_tso_target = cluster.direct_tso_target_slot();
         let mut client = Self::new_with_cluster(connection.security_manager(), timeout, cluster);
+        client.direct_tso_target = direct_tso_target;
         client.connection = connection;
         client.initial_keyspace = initial_keyspace;
         client.start_discovery().await;
@@ -1011,6 +1022,7 @@ impl RetryClient<Cluster> {
     /// Cancels requests/discovery, joins streams, and releases connections even
     /// while request handles are retained. A cancelled close can be resumed.
     pub async fn close(&self) {
+        self.direct_tso_target.store(None);
         self.cancellation.cancel();
         let mut worker = self.discovery_worker.lock().await;
         if let Some(handle) = worker.as_mut() {
@@ -1563,6 +1575,12 @@ impl RetryClientTrait for RetryClient<Cluster> {
                 .get_all_stores_allowing_router_service(self.timeout)
                 .map(|result| result.map(|resp| resp.stores))
         })
+    }
+
+    fn direct_tso_target(
+        &self,
+    ) -> Option<Arc<crate::store::connection_thread::DirectTsoTarget>> {
+        self.direct_tso_target.load_full()
     }
 
     /// pd-client `client.GetTS`: `getTSWithRetry` over `GetTSAsync(ctx).Wait()`.

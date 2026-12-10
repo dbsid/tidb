@@ -25,6 +25,7 @@ use crate::SecurityManager;
 use crate::{Error, Result};
 
 pub mod connection_thread;
+pub(crate) mod direct_h2;
 
 const READ_TIMEOUT_SHORT: Duration = Duration::from_secs(30);
 
@@ -1499,6 +1500,11 @@ pub trait KvClient {
     fn is_idle(&self) -> bool {
         false
     }
+
+    /// Downcast hook to concrete [`KvRpcClient`] for connection-thread direct h2c dispatch.
+    fn as_kv_rpc_client(&self) -> Option<&KvRpcClient> {
+        None
+    }
 }
 
 /// Receives store health information attached to BatchCommands responses.
@@ -1546,7 +1552,7 @@ impl StoreMetrics {
     }
 }
 
-struct ConnectionInfo {
+pub(crate) struct ConnectionInfo {
     address: String,
     version: u64,
     closed: Arc<AtomicBool>,
@@ -2208,6 +2214,73 @@ impl KvRpcClient {
         );
     }
 
+    pub(crate) fn direct_h2_target(&self) -> Option<(Arc<ConnectionInfo>, usize, Duration)> {
+        let connector = self.read_connector.as_deref()?;
+        if connector.security_mgr.tls_configured()
+            || connector.send_gzip_requests
+            || connector.batch_config.max_batch_size == 0
+            || self.open_tracing_enable
+        {
+            return None;
+        }
+        let identity = self.connection.load_full()?;
+        if identity.closed.load(Ordering::Acquire) || identity.idle.load(Ordering::Acquire) {
+            return None;
+        }
+        if identity.address.starts_with("https://") {
+            return None;
+        }
+        Some((
+            identity,
+            connector.grpc_max_decoding_message_size,
+            self.timeout,
+        ))
+    }
+
+    pub(crate) fn notify_health_feedback(&self, feedback: Option<&kvrpcpb::HealthFeedback>) {
+        if let Some(feedback) = feedback {
+            if let Some(listener) = self.event_listener.read().unwrap().as_ref() {
+                listener.on_health_feedback(feedback);
+            }
+        }
+    }
+
+    pub(crate) fn observe_direct_fields(
+        &self,
+        store_id: u64,
+        command: Option<crate::store::CommandType>,
+        stale: bool,
+        source: &str,
+        details: Option<&kvrpcpb::ExecDetailsV2>,
+        elapsed: Duration,
+    ) {
+        self.store_metrics_by_id(store_id)
+            .rpc
+            .observe_fields(command, stale, source, details, elapsed);
+    }
+
+    fn store_metrics_by_id(&self, store_id: u64) -> Arc<StoreMetrics> {
+        if let Some(metrics) = self.store_metrics.load_full() {
+            if metrics.rpc.store_id() == store_id {
+                return metrics;
+            }
+        }
+        let metrics = Arc::new(StoreMetrics::new(store_id));
+        self.store_metrics.store(Some(Arc::clone(&metrics)));
+        metrics
+    }
+
+    pub(crate) fn observe_direct_rpc(
+        &self,
+        request: &dyn Request,
+        response: Option<&dyn Any>,
+        elapsed: Duration,
+    ) {
+        self.store_metrics(request)
+            .rpc
+            .observe(request, response, elapsed);
+    }
+
     pub(crate) fn mark_connection_transient_failure(&self, index: usize) {
         self.set_connection_state(index, GrpcConnectionState::TransientFailure);
     }
@@ -2300,6 +2373,10 @@ impl KvClient for KvRpcClient {
             .load()
             .as_deref()
             .is_some_and(|connection| connection.idle.load(Ordering::Acquire))
+    }
+
+    fn as_kv_rpc_client(&self) -> Option<&KvRpcClient> {
+        Some(self)
     }
 
     fn close(&self) {

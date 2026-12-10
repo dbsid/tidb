@@ -69,6 +69,23 @@ impl<PdC: PdClient> UnionStore<PdC> {
         }
     }
 
+    /// Synchronous direct h2c single-key `Get` checking MemDB first, then
+    /// dispatching directly on the connection thread without building any Future.
+    pub fn try_get_direct_sync(
+        &self,
+        key: &[u8],
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Option<Result<Option<Value>>> {
+        match self.memdb.get(key) {
+            Ok(value) => return Some(Ok((!value.is_empty()).then_some(value))),
+            Err(StaticError::NotExist) => {}
+            Err(error) => return Some(Err(error.into())),
+        }
+        self.snapshot
+            .try_get_direct_sync(key, false, cancel)
+            .map(|res| res.map(|opt| opt.map(|entry| entry.value)))
+    }
+
     /// client-go `KVUnionStore.Get`.
     pub async fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
         let key = key.into();

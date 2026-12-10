@@ -48,6 +48,17 @@ pub trait ReadTimestampValidator: Send + Sync {
         is_stale_read: bool,
         option: &OracleOption,
     ) -> OracleResult<()>;
+
+    /// Synchronous fast-path check using cached oracle state without PD I/O.
+    /// Returns `None` when an async PD timestamp refresh is required.
+    fn try_validate_read_timestamp_sync(
+        &self,
+        _read_timestamp: u64,
+        _is_stale_read: bool,
+        _option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        None
+    }
 }
 
 /// Provides strictly ascending timestamps.

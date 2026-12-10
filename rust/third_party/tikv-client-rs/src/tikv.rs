@@ -1417,6 +1417,396 @@ impl<PdC: PdClient> KvStore<PdC> {
         .await
     }
 
+    /// Synchronous direct h2c PD TSO fetch on a connection thread (`connection_thread::serve`).
+    /// Returns `None` when the direct path is ineligible or errored so the caller can fall back
+    /// to [`Self::current_timestamp`].
+    pub fn try_get_timestamp_direct_sync(&self) -> Option<Timestamp> {
+        if !crate::connection_thread::in_serve()
+            || crate::util::any_failpoint_active()
+            || crate::trace::has_active_trace_context()
+        {
+            return None;
+        }
+        let oracle = self.inner.pd_oracle_if_default()?;
+        let target = self.pd_client().direct_tso_target()?;
+        let _stats = crate::stats::pd_stats("get_timestamp");
+        let ts = crate::store::connection_thread::try_direct_tso_sync(&target)?;
+        oracle.record_direct_global_ts(ts.version());
+        Some(ts)
+    }
+
+    /// Starts a pipelined direct h2c PD TSO request on the current connection thread,
+    /// writing the request bytes immediately so PD RTT overlaps with SQL planning.
+    /// Returns `None` when ineligible so the caller falls back to the async oracle future.
+    pub fn try_start_timestamp_direct_pipelined(&self) -> Option<DirectTsoFuture> {
+        if !crate::connection_thread::in_serve()
+            || crate::util::any_failpoint_active()
+            || crate::trace::has_active_trace_context()
+        {
+            return None;
+        }
+        let oracle = self.inner.pd_oracle_if_default()?;
+        let target = self.pd_client().direct_tso_target()?;
+        let pending = crate::store::connection_thread::try_direct_tso_send(&target)?;
+        Some(DirectTsoFuture { pending, oracle })
+    }
+
+    /// Zero-allocation synchronous direct h2c point `Get` at `u64::MAX` on a
+    /// connection thread, bypassing `KvSnapshot` construction, `RwLock`s,
+    /// `PointGet`, `RetryableMultiRegion`, `ResolveLock`, `Future`, and `block_on`.
+    ///
+    /// Returns `None` on any cache miss, region error, key lock, TLS endpoint,
+    /// active failpoint, custom trace context, or transport error so the caller
+    /// transparently falls back to the full `KvSnapshot::get` path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_get_at_max_ts_direct_sync(
+        &self,
+        key: &[u8],
+        timeout: Duration,
+        isolation_level: kvrpcpb::IsolationLevel,
+        busy_threshold_ms: u32,
+        resource_group_name: Option<&str>,
+        request_source_type: Option<&str>,
+        resource_group_tagger: Option<&dyn Fn(&mut dyn Request)>,
+        runtime_stats: Option<&crate::SnapshotRuntimeStats>,
+        exec_details: Option<&crate::util::ExecDetails>,
+        ru_details: Option<&crate::RuDetails>,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Option<Result<Option<Vec<u8>>>> {
+        if !crate::connection_thread::in_serve()
+            || crate::util::any_failpoint_active()
+            || crate::trace::has_active_trace_context()
+            || crate::trace::has_custom_grpc_trace_injector()
+            || crate::kv::STORE_LIMIT.load(std::sync::atomic::Ordering::Relaxed) > 0
+            || !matches!(self.inner.keyspace(), Keyspace::Disable)
+        {
+            return None;
+        }
+        if cancel.is_some_and(|c| c()) {
+            return Some(Err(crate::Error::ContextCanceled));
+        }
+        let route = self.pd_client().try_direct_leader_for_key_sync(key)?;
+        if route.is_busy_for(busy_threshold_ms) {
+            return None;
+        }
+        if !crate::store::connection_thread::ensure_direct_batch_ready(
+            &route.identity,
+            route.max_decode,
+        ) {
+            return None;
+        }
+        let route_ver_id = route.ver_id.clone();
+        let effective_timeout = if timeout.is_zero() || timeout == Duration::MAX {
+            READ_TIMEOUT_SHORT
+        } else {
+            timeout
+        };
+        let is_internal = request_source_type.is_some_and(|s| s.starts_with("internal"));
+        let request_source = match request_source_type {
+            Some(source_type) if !source_type.is_empty() => {
+                let mut rs = crate::RequestSource::default();
+                rs.internal = is_internal;
+                rs.source_type = source_type.to_owned();
+                rs.context_value()
+            }
+            _ => String::new(),
+        };
+        let mut ctx = kvrpcpb::Context {
+            region_id: route.ver_id.id,
+            region_epoch: Some(route.epoch),
+            peer: Some(route.peer),
+            isolation_level: isolation_level as i32,
+            busy_threshold_ms: if cfg!(feature = "nextgen") {
+                0
+            } else {
+                busy_threshold_ms
+            },
+            request_source: request_source.clone(),
+            max_execution_duration_ms: u64::try_from(effective_timeout.as_millis())
+                .unwrap_or(u64::MAX),
+            ..Default::default()
+        };
+        if let Some(name) = resource_group_name {
+            if !name.is_empty() {
+                ctx.resource_control_context = Some(kvrpcpb::ResourceControlContext {
+                    resource_group_name: name.to_owned(),
+                    ..Default::default()
+                });
+            }
+        }
+        let mut request = kvrpcpb::GetRequest {
+            context: Some(ctx),
+            key: key.to_vec(),
+            version: u64::MAX,
+            need_commit_ts: false,
+        };
+        if let Some(tagger) = resource_group_tagger {
+            tagger(&mut request);
+        }
+        let selected_rc = match crate::resource_control::try_admit_direct_sync(
+            None,
+            &mut request,
+            route.replica_number,
+            0,
+            ru_details,
+        )? {
+            Ok(sel) => sel,
+            Err(err) => return Some(Err(err)),
+        };
+
+        let _timer = crate::stats::snapshot_command_timer("get", is_internal);
+        let started = std::time::Instant::now();
+        let call_res = crate::store::connection_thread::call_direct_one_cancellable(
+            &route.identity,
+            route.max_decode,
+            crate::proto::tikvpb::batch_commands_request::request::Cmd::Get(request),
+            effective_timeout,
+            cancel,
+        );
+        let elapsed = started.elapsed();
+        let (mut resp, feedback) = match call_res {
+            Ok((
+                crate::proto::tikvpb::batch_commands_response::response::Cmd::Get(resp),
+                feedback,
+            )) => (resp, feedback),
+            Ok(_) => return None,
+            Err(crate::Error::ContextCanceled) => return Some(Err(crate::Error::ContextCanceled)),
+            Err(crate::Error::GrpcAPI(status))
+                if status.code() == tonic::Code::DeadlineExceeded =>
+            {
+                route.rpc.observe_direct_fields(
+                    route.store_id,
+                    Some(crate::store::CommandType::Get),
+                    false,
+                    &request_source,
+                    None,
+                    elapsed,
+                );
+                self.pd_client().on_direct_region_error_sync(
+                    route_ver_id,
+                    &crate::proto::errorpb::Error::default(),
+                );
+                return None;
+            }
+            Err(_) => return None,
+        };
+
+        route.rpc.notify_health_feedback(feedback.as_ref());
+        route.rpc.observe_direct_fields(
+            route.store_id,
+            Some(crate::store::CommandType::Get),
+            false,
+            &request_source,
+            resp.exec_details_v2.as_deref(),
+            elapsed,
+        );
+        if let Some(exec_details) = exec_details {
+            exec_details.add_wait_kv_response(elapsed);
+        }
+        if let Some(ru_details) = ru_details {
+            if !request_source.starts_with("internal") {
+                crate::config::update_tikv_ru_v2_from_exec_details_v2(
+                    resp.exec_details_v2.as_deref_mut(),
+                    1,
+                    0,
+                    Some(ru_details),
+                );
+            }
+        }
+        if let Some(stats) = runtime_stats {
+            let payload_bytes = if resp.not_found || resp.value.is_empty() {
+                0
+            } else {
+                resp.value.len() as u64
+            };
+            stats.record_direct_get(elapsed, resp.exec_details_v2.as_deref(), payload_bytes);
+        }
+        if let Err(err) =
+            crate::resource_control::settle_direct_sync(selected_rc, &resp, ru_details)
+        {
+            return Some(Err(err));
+        }
+        if let Some(region_err) = resp.region_error.as_ref() {
+            self.pd_client()
+                .on_direct_region_error_sync(route_ver_id, region_err);
+            return None;
+        }
+        if resp.error.is_some() {
+            return None;
+        }
+        if let Err(err) = self.runtime.safe_point.check_visibility(u64::MAX) {
+            return Some(Err(err));
+        }
+        // P1-3 fix: empty MVCC values in TiKV represent deleted/non-existent
+        // entries and must map to `None`, matching `KvSnapshot::get`.
+        Some(Ok(normalize_max_ts_get_value(resp.not_found, resp.value)))
+    }
+
+    /// Zero-clone, cancellable synchronous direct h2c Coprocessor dispatch for
+    /// a pinned region on a connection thread (P1-5 fix).
+    ///
+    /// Returns `Err(request)` (yielding back the original `coprocessor::Request`
+    /// without cloning its DAG/ranges payload) on any cache miss, region error,
+    /// TLS endpoint, active failpoint, or transient socket error so callers
+    /// transparently fall back to [`Self::send_req_ctx_with_stats`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_send_cop_direct_sync(
+        &self,
+        mut request: crate::proto::coprocessor::Request,
+        region: &crate::region::RegionVerId,
+        timeout: Duration,
+        stats: Option<&Arc<crate::RegionRequestRuntimeStats>>,
+        predicted_read_bytes: u64,
+        exec_details: Option<&Arc<crate::util::ExecDetails>>,
+        ru_details: Option<&Arc<crate::RuDetails>>,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> std::result::Result<
+        Result<(crate::proto::coprocessor::Response, Option<String>)>,
+        crate::proto::coprocessor::Request,
+    > {
+        if !crate::connection_thread::in_serve()
+            || crate::util::any_failpoint_active()
+            || crate::trace::has_active_trace_context()
+            || crate::trace::has_custom_grpc_trace_injector()
+            || crate::kv::STORE_LIMIT.load(std::sync::atomic::Ordering::Relaxed) > 0
+            || !matches!(self.inner.keyspace(), Keyspace::Disable)
+            || request
+                .context
+                .as_ref()
+                .is_some_and(|c| c.replica_read || c.stale_read)
+        {
+            return Err(request);
+        }
+        if cancel.is_some_and(|c| c()) {
+            return Ok(Err(crate::Error::ContextCanceled));
+        }
+        let Some(route) = self.pd_client().try_direct_leader_for_region_sync(region) else {
+            return Err(request);
+        };
+        let cop_busy_ms = request
+            .context
+            .as_ref()
+            .map_or(0, |c| c.busy_threshold_ms);
+        if route.is_busy_for(cop_busy_ms) {
+            return Err(request);
+        }
+        if !crate::store::connection_thread::ensure_direct_batch_ready(
+            &route.identity,
+            route.max_decode,
+        ) {
+            return Err(request);
+        }
+        let route_ver_id = route.ver_id.clone();
+        let ctx = request.context.get_or_insert_with(Default::default);
+        ctx.region_id = route.ver_id.id;
+        ctx.region_epoch = Some(route.epoch);
+        ctx.peer = Some(route.peer);
+        if ctx.max_execution_duration_ms == 0 {
+            ctx.max_execution_duration_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        }
+        let stale = ctx.stale_read;
+        let request_source = ctx.request_source.clone();
+        let selected_rc = match crate::resource_control::try_admit_direct_sync(
+            None,
+            &mut request,
+            route.replica_number,
+            predicted_read_bytes,
+            ru_details.map(|r| r.as_ref()),
+        ) {
+            Some(Ok(sel)) => sel,
+            Some(Err(err)) => return Ok(Err(err)),
+            None => return Err(request),
+        };
+        let started = std::time::Instant::now();
+        let call_res = crate::store::connection_thread::call_direct_one_recoverable_cancellable(
+            &route.identity,
+            route.max_decode,
+            crate::proto::tikvpb::batch_commands_request::request::Cmd::Coprocessor(request),
+            timeout,
+            cancel,
+        );
+        let elapsed = started.elapsed();
+        match call_res {
+            Ok((
+                crate::proto::tikvpb::batch_commands_request::request::Cmd::Coprocessor(_orig_req),
+                crate::proto::tikvpb::batch_commands_response::response::Cmd::Coprocessor(mut resp),
+                feedback,
+            )) => {
+                route.rpc.notify_health_feedback(feedback.as_ref());
+                route.rpc.observe_direct_fields(
+                    route.store_id,
+                    Some(crate::store::CommandType::Coprocessor),
+                    stale,
+                    &request_source,
+                    resp.exec_details_v2.as_deref(),
+                    elapsed,
+                );
+                if let Some(exec_details) = exec_details {
+                    exec_details.add_wait_kv_response(elapsed);
+                }
+                if let Some(ru_details) = ru_details {
+                    if !request_source.starts_with("internal") {
+                        crate::config::update_tikv_ru_v2_from_exec_details_v2(
+                            resp.exec_details_v2.as_deref_mut(),
+                            1,
+                            0,
+                            Some(ru_details.as_ref()),
+                        );
+                    }
+                }
+                if let Some(stats) = stats {
+                    stats.record_rpc(crate::store::CommandType::Coprocessor, elapsed);
+                }
+                if let Err(err) = crate::resource_control::settle_direct_sync(
+                    selected_rc,
+                    &resp,
+                    ru_details.map(|r| r.as_ref()),
+                ) {
+                    return Ok(Err(err));
+                }
+                if let Some(region_err) = resp.region_error.take() {
+                    self.pd_client()
+                        .on_direct_region_error_sync(route_ver_id, &region_err);
+                    return Ok(Err(Error::RegionError(region_err)));
+                }
+                Ok(Ok((resp, Some(route.address))))
+            }
+            Ok((
+                crate::proto::tikvpb::batch_commands_request::request::Cmd::Coprocessor(orig_req),
+                _,
+                _,
+            )) => Err(orig_req),
+            Ok(_) => unreachable!("sent Coprocessor command"),
+            Err((call_err, orig_cmd)) => {
+                let crate::proto::tikvpb::batch_commands_request::request::Cmd::Coprocessor(
+                    orig_req,
+                ) = orig_cmd
+                else {
+                    unreachable!("sent Coprocessor command");
+                };
+                match call_err.into_error() {
+                    Error::ContextCanceled => Ok(Err(Error::ContextCanceled)),
+                    Error::GrpcAPI(status) if status.code() == tonic::Code::DeadlineExceeded => {
+                        route.rpc.observe_direct_fields(
+                            route.store_id,
+                            Some(crate::store::CommandType::Coprocessor),
+                            stale,
+                            &request_source,
+                            None,
+                            elapsed,
+                        );
+                        self.pd_client().on_direct_region_error_sync(
+                            route_ver_id,
+                            &crate::proto::errorpb::Error::default(),
+                        );
+                        Err(orig_req)
+                    }
+                    _ => Err(orig_req),
+                }
+            }
+        }
+    }
+
     /// [`Self::send_req_ctx`] recording every physical RPC in `stats`
     /// (client-go `RegionRequestSender.Stats`), with the caller's
     /// `tikvrpc.Request.PredictedReadBytes` resource-control hint.
@@ -3603,5 +3993,40 @@ mod tests {
         crate::unset_resource_control_interceptor();
         assert!(result.is_err(), "admission was refused");
         assert_eq!(*predicted.lock().unwrap(), [4096]);
+    }
+
+    #[test]
+    fn max_ts_direct_get_normalizes_empty_mvcc_value_to_none() {
+        assert_eq!(super::normalize_max_ts_get_value(true, Vec::new()), None);
+        assert_eq!(super::normalize_max_ts_get_value(true, b"stale".to_vec()), None);
+        assert_eq!(super::normalize_max_ts_get_value(false, Vec::new()), None);
+        assert_eq!(
+            super::normalize_max_ts_get_value(false, b"live".to_vec()),
+            Some(b"live".to_vec())
+        );
+    }
+}
+
+#[inline]
+fn normalize_max_ts_get_value(not_found: bool, value: Vec<u8>) -> Option<Vec<u8>> {
+    (!not_found && !value.is_empty()).then_some(value)
+}
+
+/// Handle to a pipelined direct h2c PD TSO request created by
+/// [`KvStore::try_start_timestamp_direct_pipelined`].
+pub struct DirectTsoFuture {
+    pending: crate::store::connection_thread::DirectTsoPending,
+    oracle: Arc<crate::oracle::oracles::PdOracle>,
+}
+
+impl DirectTsoFuture {
+    /// Reads the pipelined PD TSO response synchronously on the originating
+    /// connection thread. Returns `None` if unavailable so the caller falls back
+    /// to a normal PD timestamp fetch.
+    pub fn wait_direct(&mut self) -> Option<Timestamp> {
+        let _stats = crate::stats::pd_stats("get_timestamp");
+        let ts = crate::store::connection_thread::try_direct_tso_recv(&mut self.pending)?;
+        self.oracle.record_direct_global_ts(ts.version());
+        Some(ts)
     }
 }

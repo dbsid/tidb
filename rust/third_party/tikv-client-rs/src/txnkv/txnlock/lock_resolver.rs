@@ -1952,6 +1952,12 @@ struct ReadLockState {
 }
 
 impl ReadLockContext {
+    #[inline]
+    pub(crate) fn has_hints(&self) -> bool {
+        let state = self.state.read().unwrap();
+        !state.resolved.is_empty() || !state.committed.is_empty()
+    }
+
     pub(crate) fn add_resolved(&self, txn_id: u64) {
         self.state.write().unwrap().resolved.insert(txn_id);
     }

@@ -98,3 +98,17 @@ mod tests {
         );
     }
 }
+
+/// Returns `true` when failpoint evaluation is active in this build/process.
+/// Compiles to a constant `false` in release builds without the `failpoints` feature.
+#[inline]
+pub(crate) fn any_failpoint_active() -> bool {
+    #[cfg(not(any(test, feature = "failpoints")))]
+    {
+        false
+    }
+    #[cfg(any(test, feature = "failpoints"))]
+    {
+        !fail::list().is_empty()
+    }
+}

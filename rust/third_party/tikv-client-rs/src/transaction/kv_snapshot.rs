@@ -254,6 +254,310 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         }
     }
 
+    /// Synchronous direct h2c single-key `Get` on a connection thread
+    /// (`connection_thread::serve`). Avoids building any Future, Plan, or
+    /// Tokio/tonic/h2 state machine on cache hits.
+    ///
+    /// Returns `None` whenever the fast path is ineligible (TLS, failpoints,
+    /// non-passthrough interceptors, replica reads, region/lock error, cache miss)
+    /// so the caller transparently runs [`Self::get`] / [`Self::get_with_options`].
+    pub fn try_get_direct_sync(
+        &self,
+        key: &[u8],
+        return_commit_ts: bool,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Option<Result<Option<ValueEntry>>> {
+        if !crate::connection_thread::in_serve()
+            || crate::util::any_failpoint_active()
+            || crate::trace::has_active_trace_context()
+            || crate::trace::has_custom_grpc_trace_injector()
+            || crate::kv::STORE_LIMIT.load(std::sync::atomic::Ordering::Relaxed) > 0
+            || !matches!(self.keyspace, Keyspace::Disable)
+        {
+            return None;
+        }
+        let physical_key = Key::from(key.to_vec());
+
+        // Snapshot lightweight fields under `self.mu.read()` and drop the guard
+        // BEFORE blocking TCP dial, user tagger closures, timestamp validation,
+        // or resource-control admission (prevents writer stalls & reentrant deadlocks).
+        let (
+            snapshot_version,
+            internal,
+            read_timestamp_validator,
+            read_replica_scope,
+            timeout,
+            rg_name,
+            request_source,
+            priority,
+            not_fill_cache,
+            isolation_level,
+            busy_threshold_ms,
+            task_id,
+            resource_group_tag,
+            txn_tagger,
+            snap_tagger,
+            resource_control,
+            runtime_stats,
+            ru_details,
+            exec_details,
+            visibility_validator,
+        ) = {
+            let mu = self.read_mu();
+            let internal = mu.request_source.is_internal();
+            if let Some(entry) = mu.cache.get(&physical_key, return_commit_ts) {
+                drop(mu);
+                let _timer = crate::stats::snapshot_command_timer("get", internal);
+                return Some(Ok(entry));
+            }
+            let busy_threshold_ms = if cfg!(feature = "nextgen") {
+                0
+            } else {
+                mu.replica_read_config.busy_threshold_ms
+            };
+            if mu
+                .rpc_interceptor
+                .as_ref()
+                .is_some_and(|i| !i.is_passthrough())
+                || !matches!(
+                    mu.replica_read_config.read_type,
+                    crate::kv::ReplicaReadType::Leader
+                )
+                || mu.replica_read_config.stale_read
+                || !mu.replica_read_config.labels.is_empty()
+                || !mu.replica_read_config.stores.is_empty()
+                || mu.replica_read_adjuster.is_some()
+                || mu.read_lock_context.has_hints()
+                || mu
+                    .caller_context
+                    .as_ref()
+                    .is_some_and(|ctx| !ctx.is_empty())
+                || mu.variables.killed.load(std::sync::atomic::Ordering::Relaxed) != 0
+            {
+                return None;
+            }
+            let raw_timeout = mu.read_timeout.unwrap_or(crate::tikv::READ_TIMEOUT_SHORT);
+            let timeout = if raw_timeout.is_zero() || raw_timeout == Duration::MAX {
+                crate::tikv::READ_TIMEOUT_SHORT
+            } else {
+                raw_timeout
+            };
+            let rg_name = mu
+                .snapshot_resource_group_name
+                .clone()
+                .or_else(|| mu.resource_group_name.clone());
+            (
+                mu.timestamp.version(),
+                internal,
+                mu.read_timestamp_validator.clone(),
+                mu.read_replica_scope.clone(),
+                timeout,
+                rg_name,
+                mu.request_source.context_value(),
+                mu.priority,
+                mu.not_fill_cache,
+                mu.isolation_level,
+                busy_threshold_ms,
+                mu.task_id,
+                mu.resource_group_tag.clone(),
+                mu.transaction_resource_group_tagger.clone(),
+                mu.resource_group_tagger.clone(),
+                mu.resource_control.clone(),
+                mu.runtime_stats.clone(),
+                mu.ru_details.clone(),
+                mu.exec_details.clone(),
+                mu.visibility_validator.clone(),
+            )
+        };
+
+        if crate::oracle::oracles::ENABLE_TS_VALIDATION
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if let Some(validator) = &read_timestamp_validator {
+                let oracle_opt = crate::oracle::OracleOption {
+                    txn_scope: read_replica_scope,
+                };
+                match validator.try_validate_read_timestamp_sync(
+                    snapshot_version,
+                    false,
+                    &oracle_opt,
+                ) {
+                    Some(Ok(())) => {}
+                    _ => return None,
+                }
+            }
+        }
+        if cancel.is_some_and(|c| c()) {
+            return Some(Err(crate::Error::ContextCanceled));
+        }
+        let route = self.rpc.try_direct_leader_for_key_sync(key)?;
+        if route.is_busy_for(busy_threshold_ms) {
+            return None;
+        }
+        if !crate::store::connection_thread::ensure_direct_batch_ready(
+            &route.identity,
+            route.max_decode,
+        ) {
+            return None;
+        }
+        let mut ctx = kvrpcpb::Context {
+            region_id: route.ver_id.id,
+            region_epoch: Some(route.epoch.clone()),
+            peer: Some(route.peer.clone()),
+            priority: priority.to_pb(),
+            not_fill_cache,
+            isolation_level: isolation_level as i32,
+            busy_threshold_ms,
+            task_id,
+            request_source: request_source.clone(),
+            max_execution_duration_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            ..Default::default()
+        };
+        if let Some(name) = rg_name.as_deref() {
+            if !name.is_empty() {
+                ctx.resource_control_context = Some(kvrpcpb::ResourceControlContext {
+                    resource_group_name: name.to_owned(),
+                    ..Default::default()
+                });
+            }
+        }
+        let mut request = kvrpcpb::GetRequest {
+            context: Some(ctx),
+            key: key.to_vec(),
+            version: snapshot_version,
+            need_commit_ts: return_commit_ts,
+        };
+        if let Some(tag) = resource_group_tag {
+            request.context.as_mut().unwrap().resource_group_tag = tag;
+        } else if let Some(tagger) = &txn_tagger {
+            tagger(&mut request);
+        } else if let Some(tagger) = &snap_tagger {
+            request.context.as_mut().unwrap().resource_group_tag =
+                tagger(crate::transaction::SnapshotRequestType::Get);
+        }
+        let selected_rc = match crate::resource_control::try_admit_direct_sync(
+            resource_control.as_ref(),
+            &mut request,
+            route.replica_number,
+            0,
+            ru_details.as_deref(),
+        )? {
+            Ok(sel) => sel,
+            Err(err) => return Some(Err(err)),
+        };
+
+        let _timer = crate::stats::snapshot_command_timer("get", internal);
+        let started = std::time::Instant::now();
+        let call_res = crate::store::connection_thread::call_direct_one_cancellable(
+            &route.identity,
+            route.max_decode,
+            crate::proto::tikvpb::batch_commands_request::request::Cmd::Get(request),
+            timeout,
+            cancel,
+        );
+        let elapsed = started.elapsed();
+        let (mut resp, feedback) = match call_res {
+            Ok((
+                crate::proto::tikvpb::batch_commands_response::response::Cmd::Get(resp),
+                feedback,
+            )) => (resp, feedback),
+            Ok(_) => return None,
+            Err(crate::Error::ContextCanceled) => return Some(Err(crate::Error::ContextCanceled)),
+            Err(crate::Error::GrpcAPI(status))
+                if status.code() == tonic::Code::DeadlineExceeded =>
+            {
+                route.rpc.observe_direct_fields(
+                    route.store_id,
+                    Some(crate::store::CommandType::Get),
+                    false,
+                    &request_source,
+                    None,
+                    elapsed,
+                );
+                self.rpc.on_direct_region_error_sync(
+                    route.ver_id.clone(),
+                    &crate::proto::errorpb::Error::default(),
+                );
+                return None;
+            }
+            Err(_) => return None,
+        };
+
+        route.rpc.notify_health_feedback(feedback.as_ref());
+        route.rpc.observe_direct_fields(
+            route.store_id,
+            Some(crate::store::CommandType::Get),
+            false,
+            &request_source,
+            resp.exec_details_v2.as_deref(),
+            elapsed,
+        );
+        if let Some(exec_details) = &exec_details {
+            exec_details.add_wait_kv_response(elapsed);
+        }
+        if let Some(ru_details) = &ru_details {
+            if !request_source.starts_with("internal") {
+                crate::config::update_tikv_ru_v2_from_exec_details_v2(
+                    resp.exec_details_v2.as_deref_mut(),
+                    1,
+                    0,
+                    Some(ru_details.as_ref()),
+                );
+            }
+        }
+        if let Some(stats) = &runtime_stats {
+            let payload_bytes = if resp.not_found || resp.value.is_empty() {
+                0
+            } else {
+                resp.value.len() as u64
+            };
+            stats.record_direct_get(elapsed, resp.exec_details_v2.as_deref(), payload_bytes);
+        }
+
+        if let Err(err) =
+            crate::resource_control::settle_direct_sync(selected_rc, &resp, ru_details.as_deref())
+        {
+            return Some(Err(err));
+        }
+
+        if let Some(region_err) = resp.region_error.as_ref() {
+            self.rpc
+                .on_direct_region_error_sync(route.ver_id.clone(), region_err);
+            return None;
+        }
+        if resp.error.is_some() {
+            return None;
+        }
+
+        if let Some(validator) = visibility_validator {
+            match validator.try_check_visibility_sync(snapshot_version) {
+                Some(Ok(())) => {}
+                Some(Err(err)) => return Some(Err(err)),
+                None => return None,
+            }
+        }
+
+        let entry = (!resp.not_found && !resp.value.is_empty())
+            .then(|| ValueEntry::new(resp.value, resp.commit_ts));
+        if snapshot_version != u64::MAX {
+            self.write_mu()
+                .cache
+                .update_point(physical_key, entry.clone());
+        }
+        if let Err(err) = crate::transaction::transaction::ensure_snapshot_commit_ts(
+            return_commit_ts,
+            entry.as_ref(),
+        ) {
+            return Some(Err(err));
+        }
+        Some(Ok(entry.map(|mut entry| {
+            if !return_commit_ts {
+                entry.commit_ts = 0;
+            }
+            entry
+        })))
+    }
+
     /// client-go `KVSnapshot.Get`: the value of `key` at the snapshot's
     /// version, from the snapshot's cache or else read from TiKV, resolving
     /// the locks the read meets. A read at `u64::MAX` is never cached.

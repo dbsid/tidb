@@ -674,9 +674,68 @@ pub struct TxnInfo {
 }
 
 impl TxnInfo {
+    /// Fast allocation-minimal JSON marshaller for clean commits with no error
+    /// or fallback flags, matching `serde_json::to_string` byte-for-byte.
+    #[must_use]
+    pub(crate) fn marshal_clean(
+        txn_scope: &str,
+        start_ts: u64,
+        commit_ts: u64,
+        txn_commit_mode: &str,
+    ) -> String {
+        use std::fmt::Write as _;
+        let is_plain = |s: &str| !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\');
+        if is_plain(txn_scope) && is_plain(txn_commit_mode) {
+            let mut out = String::with_capacity(160);
+            let _ = write!(
+                out,
+                "{{\"txn_scope\":\"{}\",\"start_ts\":{},\"commit_ts\":{},\"txn_commit_mode\":\"{}\",\"async_commit_fallback\":false,\"one_pc_fallback\":false,\"pipelined\":false,\"flush_wait_ms\":0}}",
+                txn_scope,
+                start_ts,
+                commit_ts,
+                txn_commit_mode,
+            );
+            return out;
+        }
+        TxnInfo {
+            txn_scope: txn_scope.to_owned(),
+            start_ts,
+            commit_ts,
+            txn_commit_mode: txn_commit_mode.to_owned(),
+            async_commit_fallback: false,
+            one_pc_fallback: false,
+            err_msg: String::new(),
+            pipelined: false,
+            flush_wait_ms: 0,
+        }
+        .marshal()
+    }
+
     /// Go `json.Marshal(info)`.
     #[must_use]
     pub fn marshal(&self) -> String {
+        use std::fmt::Write as _;
+        let is_plain = |s: &str| !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\');
+        if self.err_msg.is_empty()
+            && is_plain(&self.txn_scope)
+            && is_plain(&self.txn_commit_mode)
+        {
+            let mut out = String::with_capacity(168);
+            let _ = write!(
+                out,
+                "{{\"txn_scope\":\"{}\",\"start_ts\":{},\"commit_ts\":{},\"txn_commit_mode\":\"{}\",\"async_commit_fallback\":{},\"one_pc_fallback\":{},\"pipelined\":{},\"flush_wait_ms\":{}",
+                self.txn_scope,
+                self.start_ts,
+                self.commit_ts,
+                self.txn_commit_mode,
+                self.async_commit_fallback,
+                self.one_pc_fallback,
+                self.pipelined,
+                self.flush_wait_ms,
+            );
+            out.push('}');
+            return out;
+        }
         serde_json::to_string(self).expect("TxnInfo marshals")
     }
 }
@@ -746,10 +805,21 @@ impl Default for CommitSettings {
 
 impl CommitSettings {
     fn decorate_request_context(&self, context: &mut kvrpcpb::Context, timeout: Duration) {
+        let request_source = self.request_source.context_value();
+        self.decorate_request_context_with_source(context, timeout, &request_source);
+    }
+
+    pub(crate) fn decorate_request_context_with_source(
+        &self,
+        context: &mut kvrpcpb::Context,
+        timeout: Duration,
+        request_source: &str,
+    ) {
         context.sync_log = self.force_sync_log;
         context.disk_full_opt = self.disk_full_option as i32;
         context.txn_source = self.transaction_source;
-        context.request_source = self.request_source.context_value();
+        context.request_source.clear();
+        context.request_source.push_str(request_source);
         context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
         if let Some(tag) = &self.resource_group_tag {
             context.resource_group_tag.clone_from(tag);
@@ -24724,4 +24794,34 @@ mod ownership_regressions {
             }
         }
     }
+    #[test]
+    fn txn_info_marshal_fast_path_matches_serde_json_byte_for_byte() {
+        for (scope, mode, wait_ms, err) in [
+            ("global", "1pc", 0, ""),
+            ("global", "async_commit", 42, ""),
+            ("dc\"1", "2pc", 5, ""),
+            ("global", "2pc", 0, "conflict"),
+        ] {
+            let info = TxnInfo {
+                txn_scope: scope.to_owned(),
+                start_ts: 1001,
+                commit_ts: 1002,
+                txn_commit_mode: mode.to_owned(),
+                async_commit_fallback: wait_ms > 0,
+                one_pc_fallback: false,
+                err_msg: err.to_owned(),
+                pipelined: false,
+                flush_wait_ms: wait_ms,
+            };
+            let expected = serde_json::to_string(&info).unwrap();
+            assert_eq!(info.marshal(), expected);
+            if wait_ms == 0 && err.is_empty() {
+                assert_eq!(
+                    TxnInfo::marshal_clean(scope, 1001, 1002, mode),
+                    expected
+                );
+            }
+        }
+    }
+
 }

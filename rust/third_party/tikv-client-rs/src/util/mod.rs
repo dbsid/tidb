@@ -21,6 +21,7 @@ pub use crate::trace::{
 pub use dns::{wrap_with_domain, CustomDnsDialer};
 pub use duration::format_duration;
 pub use execdetails::*;
+pub(crate) use failpoint::any_failpoint_active;
 pub(crate) use failpoint::failpoints_enabled;
 pub use failpoint::{enable_failpoints, eval_failpoint, eval_failpoint_async, FailpointValue, FailpointsDisabled};
 pub use misc::{

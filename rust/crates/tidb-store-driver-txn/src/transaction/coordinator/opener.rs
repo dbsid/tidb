@@ -275,6 +275,174 @@ where
         call: &tidb_gocontext::Context,
         options: &tidb_kv::SnapshotReadOptions,
     ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
+        self.snapshot_get_at_max_ts_inner(key, call, None, options)
+    }
+
+    /// Reads one point key at `u64::MAX` with a caller-supplied timeout,
+    /// avoiding allocating a `Context::with_deadline` child unless the direct
+    /// fast path falls back to the full snapshot path.
+    pub fn snapshot_get_at_max_ts_with_timeout(
+        &self,
+        key: &[u8],
+        cancellation: &tidb_gocontext::Context,
+        timeout: std::time::Duration,
+        options: &tidb_kv::SnapshotReadOptions,
+    ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
+        self.snapshot_get_at_max_ts_inner(key, cancellation, Some(timeout), options)
+    }
+
+    fn snapshot_get_at_max_ts_inner(
+        &self,
+        key: &[u8],
+        call: &tidb_gocontext::Context,
+        extra_timeout: Option<std::time::Duration>,
+        options: &tidb_kv::SnapshotReadOptions,
+    ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
+        use std::time::{Duration, Instant};
+        use tikv_client::ReplicaReadType;
+
+        if call.is_canceled() {
+            return Err(TikvTxn::<S>::client_read_error(
+                tikv_client::Error::ContextCanceled,
+            ));
+        }
+        let mode = match options.replica_read.raw() {
+            1 => ReplicaReadType::Follower,
+            2..=4 => ReplicaReadType::Mixed,
+            5 => ReplicaReadType::Learner,
+            6 => ReplicaReadType::PreferLeader,
+            _ => ReplicaReadType::Leader,
+        };
+        let isolation = if options.rc_check_ts {
+            tikv_client::proto::kvrpcpb::IsolationLevel::RcCheckTs
+        } else if options.weak_consistency {
+            tikv_client::proto::kvrpcpb::IsolationLevel::Rc
+        } else {
+            tikv_client::proto::kvrpcpb::IsolationLevel::Si
+        };
+        let busy_threshold_ms = if options.busy_threshold_ns > 0 {
+            u32::try_from(Duration::from_nanos(options.busy_threshold_ns as u64).as_millis())
+                .ok()
+                .filter(|threshold| *threshold != 0)
+                .unwrap_or_default()
+        } else {
+            0
+        };
+        if matches!(mode, ReplicaReadType::Leader)
+            && !options.is_staleness
+            && options.adaptive.is_none()
+            && tidb_tracing::current_span().is_none()
+            && options
+                .rpc_interceptor
+                .handle()
+                .is_none_or(|interceptor| interceptor.is_passthrough())
+            && tidb_kv::rpc::get_rpc_interceptor_from_ctx(call)
+                .is_none_or(|interceptor| interceptor.is_passthrough())
+        {
+            let ctx_info = match &options.kv_context {
+                Some(cell) => cell.inspect(|context| {
+                    let has_caller_context = context
+                        .caller_context
+                        .as_ref()
+                        .is_some_and(|c| !c.is_empty());
+                    if has_caller_context {
+                        None
+                    } else {
+                        Some((
+                            context.ru_details.clone(),
+                            context.exec_details.clone(),
+                            context.resource_group_tagger.clone(),
+                            context.request_source_type.clone(),
+                            context.resource_group_name.clone(),
+                        ))
+                    }
+                }),
+                None => Some((None, None, None, None, None)),
+            };
+            if let Some((ru_details, exec_details, tagger, source_type, ctx_rg)) = ctx_info {
+                let rg_name = options
+                    .resource_group_name
+                    .as_deref()
+                    .or(ctx_rg.as_deref())
+                    .or(self.resource_group_name.as_deref());
+                let stats_ref = options.runtime_stats.as_ref().map(|s| s.0.as_ref());
+                let before = stats_ref
+                    .map(|s| s.rpc_count(tikv_client::SnapshotRpcCommand::Get))
+                    .unwrap_or(0);
+                let tagger_fn = tagger.map(|t| {
+                    move |request: &mut dyn tikv_client::tikv::Request| {
+                        t().build(Some(&mut tidb_kv::ClientRequest(request)));
+                    }
+                });
+                let tagger_ref: Option<&dyn Fn(&mut dyn tikv_client::tikv::Request)> =
+                    tagger_fn.as_ref().map(|f| f as _);
+                let mut remaining = tidb_kv::rpc::time_until_deadline(call);
+                if let Some(t) = extra_timeout {
+                    remaining = remaining.min(t);
+                }
+                if remaining.is_zero() {
+                    return Err(TikvTxn::<S>::client_read_error(
+                        tikv_client::Error::StringError("context deadline exceeded".to_owned()),
+                    ));
+                }
+                let read_timeout = Duration::from_millis(options.read_timeout_ms);
+                let base_read_timeout = if read_timeout.is_zero() {
+                    tikv_client::tikv::READ_TIMEOUT_SHORT
+                } else {
+                    read_timeout
+                };
+                let effective_timeout = base_read_timeout.min(remaining);
+                let deadline_bound = remaining < base_read_timeout;
+                let direct_started = extra_timeout.map(|_| Instant::now());
+                let cancel = || call.is_canceled();
+                if let Some(res) = self.store.store().try_get_at_max_ts_direct_sync(
+                    key,
+                    effective_timeout,
+                    isolation,
+                    busy_threshold_ms,
+                    rg_name,
+                    source_type.as_deref(),
+                    tagger_ref,
+                    stats_ref,
+                    exec_details.as_deref(),
+                    ru_details.as_deref(),
+                    Some(&cancel),
+                ) {
+                    let res = match res {
+                        Err(tikv_client::Error::GrpcAPI(status))
+                            if deadline_bound && status.code() as i32 == 4 =>
+                        {
+                            Err(tikv_client::Error::StringError(
+                                "context deadline exceeded".to_owned(),
+                            ))
+                        }
+                        other => other,
+                    };
+                    let value = res.map_err(TikvTxn::<S>::client_read_error)?;
+                    let rpc_count = stats_ref
+                        .map(|s| {
+                            s.rpc_count(tikv_client::SnapshotRpcCommand::Get)
+                                .saturating_sub(before)
+                        })
+                        .unwrap_or(1);
+                    return Ok((value, rpc_count));
+                }
+                if let (Some(started), Some(t)) = (direct_started, extra_timeout) {
+                    if started.elapsed() >= t {
+                        return Err(TikvTxn::<S>::client_read_error(
+                            tikv_client::Error::StringError("context deadline exceeded".to_owned()),
+                        ));
+                    }
+                }
+            }
+        }
+        let deadline_ctx;
+        let call = if let Some(t) = extra_timeout {
+            deadline_ctx = tidb_gocontext::Context::with_deadline(call, Instant::now() + t).0;
+            &deadline_ctx
+        } else {
+            call
+        };
         let snapshot = self.max_ts_snapshot(options)?;
         let result = snapshot
             .snapshot_get(key, call)

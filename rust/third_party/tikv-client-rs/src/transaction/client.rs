@@ -136,6 +136,10 @@ impl crate::SnapshotVisibilityValidator for StoreVisibility {
     async fn check_visibility(&self, start_timestamp: u64) -> Result<()> {
         self.0.check_visibility(start_timestamp)
     }
+
+    fn try_check_visibility_sync(&self, start_timestamp: u64) -> Option<Result<()>> {
+        Some(self.0.check_visibility(start_timestamp))
+    }
 }
 
 impl Drop for PdReadTimestampValidator {
@@ -148,6 +152,22 @@ impl Drop for PdReadTimestampValidator {
 
 #[async_trait]
 impl ReadTimestampValidator for PdReadTimestampValidator {
+    fn try_validate_read_timestamp_sync(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> Option<std::result::Result<(), OracleError>> {
+        match self.store_oracle.installed() {
+            Some(oracle) => {
+                oracle.try_validate_read_timestamp_sync(read_timestamp, is_stale_read, option)
+            }
+            None => self
+                .oracle
+                .try_validate_read_timestamp_sync(read_timestamp, is_stale_read, option),
+        }
+    }
+
     async fn validate_read_timestamp(
         &self,
         read_timestamp: u64,
@@ -490,6 +510,16 @@ impl<PdC: PdClient> Client<PdC> {
     ///
     /// This is a simplified version of [GC in TiDB](https://docs.pingcap.com/tidb/stable/garbage-collection-overview).
     /// We skip the second step "delete ranges" which is an optimization for TiDB.
+    /// Returns the store's concrete [`PdOracle`] when no custom test/override
+    /// oracle has been installed via [`Self::set_oracle`].
+    #[inline]
+    pub(crate) fn pd_oracle_if_default(&self) -> Option<Arc<PdOracle>> {
+        if self.read_timestamp_validator.store_oracle.installed().is_some() {
+            return None;
+        }
+        Some(Arc::clone(&self.read_timestamp_validator.oracle))
+    }
+
     pub async fn gc(&self, safepoint: Timestamp) -> Result<bool> {
         let options = ResolveLocksOptions {
             batch_size: SCAN_LOCK_BATCH_SIZE,

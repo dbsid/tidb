@@ -513,6 +513,25 @@ impl SnapshotRuntimeStats {
         Self::merge_exec_detail(&mut inner, detail);
     }
 
+    pub(crate) fn record_direct_get(
+        &self,
+        duration: Duration,
+        detail: Option<&kvrpcpb::ExecDetailsV2>,
+        payload_bytes: u64,
+    ) {
+        let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
+        let stat = inner.rpc.entry(SnapshotRpcCommand::Get).or_default();
+        stat.count += 1;
+        stat.duration += duration;
+        let scan_detail = detail.and_then(|detail| detail.scan_detail_v2.as_ref());
+        inner
+            .point_response
+            .record_response(scan_detail, payload_bytes);
+        if let Some(detail) = detail {
+            Self::merge_exec_detail(&mut inner, detail);
+        }
+    }
+
     fn record_point_response(&self, detail: Option<&kvrpcpb::ExecDetailsV2>, payload_bytes: u64) {
         let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
         let scan_detail = detail.and_then(|detail| detail.scan_detail_v2.as_ref());

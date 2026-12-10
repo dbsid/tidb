@@ -36,6 +36,11 @@ pub const GET_MAX_BACKOFF_MS: u64 = 20_000;
 #[async_trait::async_trait]
 pub trait SnapshotVisibilityValidator: Send + Sync {
     async fn check_visibility(&self, start_timestamp: u64) -> Result<()>;
+
+    /// Synchronous visibility check when backed by an in-memory safe-point cache.
+    fn try_check_visibility_sync(&self, _start_timestamp: u64) -> Option<Result<()>> {
+        None
+    }
 }
 
 /// A read-only transaction which reads at the given timestamp.

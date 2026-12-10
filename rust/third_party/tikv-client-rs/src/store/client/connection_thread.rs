@@ -1,27 +1,89 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Experimental read transport owned by a synchronous SQL connection.
+//! Connection-owned synchronous HTTP/2 (`h2c`) and fallback read transport for
+//! synchronous SQL connections.
 
 use std::any::Any;
 use std::cell::{OnceCell, RefCell};
 use std::future::{poll_fn, Future};
 use std::rc::Rc;
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use tokio::runtime::{Builder, Handle, Runtime};
 
-use super::{ConnectionInfo, KvClient, KvRpcClient, TikvConnect};
-use crate::proto::kvrpcpb;
+use super::direct_h2::{DirectBatchClient, DirectCallError, DirectTsoClient};
+use super::{ConnectionInfo, KvClient, KvRpcClient, TikvConnect, TIKV_DIAL_TIMEOUT};
+use crate::proto::{kvrpcpb, pdpb, tikvpb};
 use crate::store::Request;
 use crate::{Error, Result};
+
+const MAX_DIRECT_BATCH_CLIENTS_PER_CONN: usize = 64;
+const DIRECT_TSO_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Cleartext PD leader target eligible for direct synchronous/pipelined `/pdpb.PD/Tso`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectTsoTarget {
+    pub address: String,
+    pub cluster_id: u64,
+    pub timeout: Duration,
+}
+
+/// Handle to an in-flight pipelined TSO request already written to the current
+/// connection thread's dedicated PD socket.
+///
+/// Safe to send across threads (falls back cleanly if awaited from another thread),
+/// and abandons its sequence number cleanly on drop without blocking.
+pub struct DirectTsoPending {
+    seq: u64,
+    thread_id: ThreadId,
+    address: String,
+    cluster_id: u64,
+    timeout: Duration,
+    cross_thread_abandoned: Arc<super::direct_h2::CrossThreadAbandonedTso>,
+    consumed: bool,
+}
+
+impl Drop for DirectTsoPending {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        if std::thread::current().id() != self.thread_id {
+            self.cross_thread_abandoned.push(self.seq);
+            return;
+        }
+        let _ = CONNECTION.try_with(|state| {
+            if let Ok(mut slot) = state.direct_tso.try_borrow_mut() {
+                if let Some(client) = slot.as_mut() {
+                    if client.address() == self.address && client.cluster_id() == self.cluster_id {
+                        client.abandon_seq(self.seq);
+                    }
+                }
+            }
+        });
+    }
+}
 
 #[derive(Default)]
 struct Connection {
     // Drop the last private pool before shutting down its reactor.
     pool: RefCell<Option<(Arc<ConnectionInfo>, Arc<KvRpcClient>)>>,
+    // Per-store persistent cleartext HTTP/2 BatchCommands connections.
+    direct_batch: RefCell<Vec<(Arc<ConnectionInfo>, DirectBatchClient)>>,
+    // Persistent cleartext HTTP/2 PD Tso connection for this SQL connection thread.
+    direct_tso: RefCell<Option<DirectTsoClient>>,
     runtime: OnceCell<Option<Rc<Runtime>>>,
+}
+
+impl Connection {
+    #[cfg(test)]
+    fn has_transport(&self) -> bool {
+        self.pool.borrow().is_some() || !self.direct_batch.borrow().is_empty()
+    }
 }
 
 tokio::task_local! {
@@ -75,6 +137,271 @@ fn read_reactor() -> Option<Handle> {
     READ_REACTOR.try_with(Clone::clone).ok()
 }
 
+fn with_direct_batch_client_ctx<C, T, E>(
+    identity: &Arc<ConnectionInfo>,
+    max_decode: usize,
+    ctx: C,
+    on_before_send: impl FnOnce(DirectCallError, C) -> E,
+    op: impl FnOnce(&mut DirectBatchClient, C) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    if identity.closed.load(Ordering::Acquire) {
+        return Err(on_before_send(
+            DirectCallError::BeforeSend(Error::StringError(
+                "direct_h2: shared connection pool closed".to_owned(),
+            )),
+            ctx,
+        ));
+    }
+    let mut ctx_slot = Some(ctx);
+    let inner = CONNECTION.try_with(|state| {
+        let ctx = ctx_slot.take().expect("ctx present");
+        let mut clients = match state.direct_batch.try_borrow_mut() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err((
+                    DirectCallError::BeforeSend(Error::StringError(
+                        "direct_h2: reentrant direct_batch borrow".to_owned(),
+                    )),
+                    ctx,
+                ));
+            }
+        };
+        let mut found_idx = None;
+        let mut stale_addr_idx = None;
+        for (idx, (owner, client)) in clients.iter().enumerate() {
+            if Arc::ptr_eq(owner, identity) {
+                if !client.is_closed() {
+                    found_idx = Some(idx);
+                } else {
+                    stale_addr_idx = Some(idx);
+                }
+                break;
+            }
+            if owner.address == identity.address {
+                stale_addr_idx = Some(idx);
+            }
+        }
+        let idx = if let Some(idx) = found_idx {
+            idx
+        } else {
+            if let Some(stale) = stale_addr_idx {
+                clients.swap_remove(stale);
+            } else if clients.len() >= MAX_DIRECT_BATCH_CLIENTS_PER_CONN {
+                clients.remove(0);
+            }
+            let client = match DirectBatchClient::connect(
+                &identity.address,
+                TIKV_DIAL_TIMEOUT,
+                max_decode,
+            ) {
+                Ok(c) => c,
+                Err(e) => return Err((DirectCallError::BeforeSend(e), ctx)),
+            };
+            clients.push((Arc::clone(identity), client));
+            clients.len() - 1
+        };
+
+        let res = op(&mut clients[idx].1, ctx);
+        if res.is_err() || clients[idx].1.is_closed() {
+            clients.swap_remove(idx);
+        }
+        Ok(res)
+    });
+    match inner {
+        Ok(Ok(res)) => res,
+        Ok(Err((err, ctx))) => Err(on_before_send(err, ctx)),
+        Err(_) => Err(on_before_send(
+            DirectCallError::BeforeSend(Error::StringError(
+                "direct_h2: not inside connection_thread::serve".to_owned(),
+            )),
+            ctx_slot.take().expect("ctx untouched when try_with fails"),
+        )),
+    }
+}
+
+fn with_direct_batch_client<T>(
+    identity: &Arc<ConnectionInfo>,
+    max_decode: usize,
+    op: impl FnOnce(&mut DirectBatchClient) -> std::result::Result<T, DirectCallError>,
+) -> std::result::Result<T, DirectCallError> {
+    with_direct_batch_client_ctx(identity, max_decode, (), |e, ()| e, |client, ()| op(client))
+}
+
+/// Ensures the thread-local direct h2c `BatchCommands` connection to `identity`
+/// is connected and live before charging resource-control request tokens.
+pub(crate) fn ensure_direct_batch_ready(identity: &Arc<ConnectionInfo>, max_decode: usize) -> bool {
+    with_direct_batch_client(identity, max_decode, |_| Ok(())).is_ok()
+}
+
+#[allow(dead_code)]
+pub(crate) fn call_direct_one(
+    identity: &Arc<ConnectionInfo>,
+    max_decode: usize,
+    cmd: tikvpb::batch_commands_request::request::Cmd,
+    timeout: Duration,
+) -> Result<(
+    tikvpb::batch_commands_response::response::Cmd,
+    Option<kvrpcpb::HealthFeedback>,
+)> {
+    call_direct_one_cancellable(identity, max_decode, cmd, timeout, None)
+}
+
+pub(crate) fn call_direct_one_cancellable(
+    identity: &Arc<ConnectionInfo>,
+    max_decode: usize,
+    cmd: tikvpb::batch_commands_request::request::Cmd,
+    timeout: Duration,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<(
+    tikvpb::batch_commands_response::response::Cmd,
+    Option<kvrpcpb::HealthFeedback>,
+)> {
+    if cancel.is_some_and(|c| c()) {
+        return Err(Error::ContextCanceled);
+    }
+    with_direct_batch_client(identity, max_decode, |client| {
+        client.call_one_tracked_cancellable(cmd, timeout, cancel)
+    })
+    .map_err(DirectCallError::into_error)
+}
+
+/// Executes one `BatchCommands` command on the connection thread's direct h2c
+/// socket and returns the original command back alongside either the response
+/// or the error without cloning the request payload.
+pub(crate) fn call_direct_one_recoverable_cancellable(
+    identity: &Arc<ConnectionInfo>,
+    max_decode: usize,
+    cmd: tikvpb::batch_commands_request::request::Cmd,
+    timeout: Duration,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> std::result::Result<
+    (
+        tikvpb::batch_commands_request::request::Cmd,
+        tikvpb::batch_commands_response::response::Cmd,
+        Option<kvrpcpb::HealthFeedback>,
+    ),
+    (
+        DirectCallError,
+        tikvpb::batch_commands_request::request::Cmd,
+    ),
+> {
+    if cancel.is_some_and(|c| c()) {
+        return Err((DirectCallError::BeforeSend(Error::ContextCanceled), cmd));
+    }
+    with_direct_batch_client_ctx(
+        identity,
+        max_decode,
+        cmd,
+        |err, cmd| (err, cmd),
+        |client, cmd| client.call_one_recoverable_cancellable(cmd, timeout, cancel),
+    )
+}
+
+/// Synchronously executes a pipelined batch of TiKV commands in ONE
+/// `BatchCommandsRequest` TCP write, distinguishing pre-send connect failures
+/// from post-send I/O errors.
+#[allow(dead_code)]
+pub(crate) fn call_direct_batch_tracked(
+    identity: &Arc<ConnectionInfo>,
+    max_decode: usize,
+    cmds: Vec<tikvpb::batch_commands_request::request::Cmd>,
+    timeout: Duration,
+) -> std::result::Result<
+    (
+        Vec<tikvpb::batch_commands_response::response::Cmd>,
+        Option<kvrpcpb::HealthFeedback>,
+    ),
+    DirectCallError,
+> {
+    with_direct_batch_client(identity, max_decode, |client| {
+        client.call_batch_tracked(cmds, timeout)
+    })
+}
+
+/// Sends a 1-timestamp PD `TsoRequest` onto the connection thread's dedicated
+/// cleartext HTTP/2 PD socket without blocking for PD's reply.
+pub(crate) fn try_direct_tso_send(target: &DirectTsoTarget) -> Option<DirectTsoPending> {
+    if !in_serve() {
+        return None;
+    }
+    let (seq, cross_thread_abandoned) = CONNECTION
+        .try_with(|state| {
+            let mut slot = state.direct_tso.try_borrow_mut().ok()?;
+            let need_connect = match slot.as_ref() {
+                Some(c) => {
+                    c.is_closed()
+                        || c.address() != target.address
+                        || c.cluster_id() != target.cluster_id
+                }
+                None => true,
+            };
+            if need_connect {
+                *slot = None;
+                let client = DirectTsoClient::connect(
+                    &target.address,
+                    target.cluster_id,
+                    DIRECT_TSO_DIAL_TIMEOUT,
+                )
+                .ok()?;
+                *slot = Some(client);
+            }
+            let client = slot.as_mut()?;
+            match client.send_request(target.timeout) {
+                Ok(seq) => Some((seq, client.cross_thread_abandoned())),
+                Err(_) => {
+                    *slot = None;
+                    None
+                }
+            }
+        })
+        .ok()
+        .flatten()?;
+    Some(DirectTsoPending {
+        seq,
+        thread_id: std::thread::current().id(),
+        address: target.address.clone(),
+        cluster_id: target.cluster_id,
+        timeout: target.timeout,
+        cross_thread_abandoned,
+        consumed: false,
+    })
+}
+
+/// Receives the timestamp for a previously pipelined [`DirectTsoPending`].
+pub(crate) fn try_direct_tso_recv(pending: &mut DirectTsoPending) -> Option<pdpb::Timestamp> {
+    if pending.consumed || std::thread::current().id() != pending.thread_id {
+        return None;
+    }
+    pending.consumed = true;
+    CONNECTION
+        .try_with(|state| {
+            let mut slot = state.direct_tso.try_borrow_mut().ok()?;
+            let client = slot.as_mut()?;
+            if client.is_closed()
+                || client.address() != pending.address
+                || client.cluster_id() != pending.cluster_id
+            {
+                *slot = None;
+                return None;
+            }
+            match client.recv_for_seq(pending.seq, pending.timeout) {
+                Ok(ts) => Some(ts),
+                Err(_) => {
+                    *slot = None;
+                    None
+                }
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+/// Synchronous single-call PD TSO fetch on the current connection thread.
+pub(crate) fn try_direct_tso_sync(target: &DirectTsoTarget) -> Option<pdpb::Timestamp> {
+    let mut pending = try_direct_tso_send(target)?;
+    try_direct_tso_recv(&mut pending)
+}
+
 // Enter the owner only while polling. An enter guard across a suspension
 // would also redirect unrelated tasks serviced by the same OS thread.
 async fn on_runtime<F: Future>(handle: &Handle, future: F) -> F::Output {
@@ -86,6 +413,24 @@ async fn on_runtime<F: Future>(handle: &Handle, future: F) -> F::Output {
     .await
 }
 
+fn is_connection_batch_request(request: &dyn Request) -> bool {
+    let any = request.as_any();
+    any.is::<kvrpcpb::GetRequest>()
+        || any.is::<kvrpcpb::BatchGetRequest>()
+        || any.is::<kvrpcpb::ScanRequest>()
+        || any.is::<kvrpcpb::PessimisticLockRequest>()
+        || any.is::<kvrpcpb::PessimisticRollbackRequest>()
+        || any.is::<kvrpcpb::PrewriteRequest>()
+        || any.is::<kvrpcpb::CommitRequest>()
+        || any.is::<kvrpcpb::BatchRollbackRequest>()
+        || any.is::<crate::proto::coprocessor::Request>()
+}
+
+/// Synchronous direct HTTP/2 dispatch for `KvRpcClient::dispatch` when running
+/// inside `connection_thread::serve` against a cleartext TiKV store.
+///
+/// Honors failpoints, `STORE_LIMIT`, active trace spans, custom gRPC metadata
+/// injectors, and forwarding headers (P1-5 fix).
 // Keep the optional transport's dial and batch futures off the ordinary
 // dispatch future. Other statements and clients pay no extra heap allocation.
 pub(super) fn dispatch_connection_read<'a>(
@@ -95,17 +440,7 @@ pub(super) fn dispatch_connection_read<'a>(
     forwarded_host: &'a str,
 ) -> Option<BoxFuture<'a, Result<Box<dyn Any>>>> {
     let reactor = read_reactor()?;
-    let any = request.as_any();
-    if !any.is::<kvrpcpb::GetRequest>()
-        && !any.is::<kvrpcpb::BatchGetRequest>()
-        && !any.is::<kvrpcpb::ScanRequest>()
-        && !any.is::<kvrpcpb::PessimisticLockRequest>()
-        && !any.is::<kvrpcpb::PessimisticRollbackRequest>()
-        && !any.is::<kvrpcpb::PrewriteRequest>()
-        && !any.is::<kvrpcpb::CommitRequest>()
-        && !any.is::<kvrpcpb::BatchRollbackRequest>()
-        && !any.is::<crate::proto::coprocessor::Request>()
-    {
+    if !is_connection_batch_request(request) {
         return None;
     }
     let connector = shared.read_connector.as_deref()?;
@@ -320,10 +655,10 @@ mod tests {
                 try_block_on(shared.handle(), get()).ok().unwrap();
                 try_block_on(shared.handle(), cop()).ok().unwrap();
             }
-            assert!(CONNECTION.with(|state| state.pool.borrow().is_some()));
+            assert!(CONNECTION.with(|state| state.has_transport()));
         });
         assert_eq!(threads.0.lock().unwrap()[2..], [caller; 4]);
-        serve(|| assert!(CONNECTION.with(|state| state.pool.borrow().is_none())));
+        serve(|| assert!(CONNECTION.with(|state| !state.has_transport())));
         client.close();
         shared.block_on(server.stop()).unwrap();
     }

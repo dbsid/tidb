@@ -952,8 +952,9 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
 /// Only synchronous RPC/recovery work hands its scheduler worker back. The
 /// ordinary async completion path neither parks a thread nor creates a job.
 pub(super) fn blocking<T>(work: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    if !tikv_client::connection_thread::is_active()
+        && tokio::runtime::Handle::try_current()
+            .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
     {
         tokio::task::block_in_place(work)
     } else {

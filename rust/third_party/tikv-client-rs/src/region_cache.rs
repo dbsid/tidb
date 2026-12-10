@@ -639,6 +639,15 @@ impl BatchLocateRegionMerger {
     }
 }
 
+pub(crate) struct CachedRegionLeaderMeta {
+    pub(crate) ver_id: RegionVerId,
+    pub(crate) epoch: metapb::RegionEpoch,
+    pub(crate) leader: metapb::Peer,
+    pub(crate) store: Arc<Store>,
+    pub(crate) replica_number: i64,
+    pub(crate) estimated_wait: Duration,
+}
+
 struct RegionCacheMap {
     /// RegionVerID -> Region. It stores the concrete region caches.
     /// RegionVerID is the unique identifer of a region *across time*.
@@ -665,6 +674,7 @@ struct CachedStore {
     health_check_running: AtomicBool,
     unreachable_since: StdMutex<Option<Instant>>,
     load_stats: StdMutex<StoreLoadStats>,
+    has_estimated_wait: AtomicBool,
     replica_flows: [AtomicU64; 2],
 }
 
@@ -915,6 +925,7 @@ impl CachedStore {
             health_check_running: AtomicBool::new(false),
             unreachable_since: StdMutex::new(None),
             load_stats: StdMutex::new(StoreLoadStats::default()),
+            has_estimated_wait: AtomicBool::new(false),
             replica_flows: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -981,16 +992,29 @@ impl CachedStore {
     }
 
     fn update_server_load(&self, estimated_wait_ms: u32, now: Instant) {
-        self.load_stats
-            .lock()
-            .unwrap()
-            .update(Duration::from_millis(u64::from(estimated_wait_ms)), now);
+        let mut stats = self.load_stats.lock().unwrap();
+        stats.update(Duration::from_millis(u64::from(estimated_wait_ms)), now);
+        self.has_estimated_wait
+            .store(estimated_wait_ms > 0, Ordering::Release);
     }
 
     /// client-go's optimistic estimate subtracts elapsed wall time from the
     /// last TiKV-provided server queue delay.
     fn estimated_wait(&self, now: Instant) -> Duration {
         self.load_stats.lock().unwrap().estimated_wait(now)
+    }
+
+    #[inline]
+    fn estimated_wait_fast(&self) -> Duration {
+        if !self.has_estimated_wait.load(Ordering::Acquire) {
+            return Duration::ZERO;
+        }
+        let stats = self.load_stats.lock().unwrap();
+        let wait = stats.estimated_wait(Instant::now());
+        if wait.is_zero() {
+            self.has_estimated_wait.store(false, Ordering::Release);
+        }
+        wait
     }
 
     fn update_liveness_metric(&self) {
@@ -1082,6 +1106,152 @@ impl<Client> RegionCache<Client> {
         self.region_cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn extract_cached_leader_snapshot(
+        region: &CachedRegion,
+    ) -> Option<(RegionVerId, metapb::RegionEpoch, metapb::Peer, Option<u32>, i64)> {
+        if !region.check_ttl(now_epoch_secs()) {
+            return None;
+        }
+        // Non-destructive check (P1-2 fix): preserve sync reload flags so the
+        // fallback `locate_key` / `get_region_by_id` path triggers the scheduled
+        // PD reload instead of silently treating a flagged region as fresh.
+        if region.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY) {
+            return None;
+        }
+        let leader = region.region.leader.as_ref()?;
+        if is_unroutable_peer(&region.region, leader) {
+            return None;
+        }
+        let epoch = region.region.region.region_epoch.as_ref()?.clone();
+        let ver_id = region.region.ver_id();
+        let replica_number = (region.region.region.peers.len() as i64).max(1);
+        let expected_store_epoch = region.store_epochs.get(&leader.store_id).copied();
+        Some((ver_id, epoch, leader.clone(), expected_store_epoch, replica_number))
+    }
+
+    fn resolve_cached_leader_store(
+        &self,
+        snapshot: (RegionVerId, metapb::RegionEpoch, metapb::Peer, Option<u32>, i64),
+    ) -> Option<CachedRegionLeaderMeta> {
+        let (ver_id, epoch, leader, expected_store_epoch, replica_number) = snapshot;
+        let stores = self
+            .store_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store_entry = stores.get(&leader.store_id)?;
+        if store_entry.resolve_state() != StoreResolveState::Resolved {
+            return None;
+        }
+        if StoreLiveness::from_encoded(store_entry.liveness.load(Ordering::Acquire))
+            != StoreLiveness::Reachable
+        {
+            return None;
+        }
+        if EndpointType::from_store(&store_entry.meta) != EndpointType::TiKv {
+            return None;
+        }
+        let current_epoch = store_entry.epoch.load(Ordering::Acquire);
+        if current_epoch != 0 && expected_store_epoch.is_some_and(|expected| expected != current_epoch)
+        {
+            return None;
+        }
+        let estimated_wait = store_entry.estimated_wait_fast();
+        Some(CachedRegionLeaderMeta {
+            ver_id,
+            epoch,
+            leader,
+            store: Arc::clone(&store_entry.meta),
+            replica_number,
+            estimated_wait,
+        })
+    }
+
+    pub(crate) fn try_get_region_route_by_key_sync(
+        &self,
+        key: &[u8],
+    ) -> Option<CachedRegionLeaderMeta> {
+        let snapshot = {
+            let regions = self.read_regions();
+            let (_, ver_id) = regions
+                .key_to_ver_id
+                .range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Included(key)))
+                .next_back()?;
+            let region = regions.ver_id_to_region.get(ver_id)?;
+            let start_ok = region.region.region.start_key.as_slice() <= key;
+            let end_ok = region.region.region.end_key.is_empty()
+                || key < region.region.region.end_key.as_slice();
+            if !start_ok || !end_ok {
+                return None;
+            }
+            Self::extract_cached_leader_snapshot(region)?
+        };
+        // `read_regions()` is dropped before locking `store_cache`, avoiding nested RwLocks.
+        self.resolve_cached_leader_store(snapshot)
+    }
+
+    pub(crate) fn try_get_region_route_by_id_sync(
+        &self,
+        ver_id: &RegionVerId,
+    ) -> Option<CachedRegionLeaderMeta> {
+        let snapshot = {
+            let regions = self.read_regions();
+            let cached_ver = regions.id_to_ver_id.get(&ver_id.id)?;
+            if cached_ver != ver_id {
+                return None;
+            }
+            let region = regions.ver_id_to_region.get(cached_ver)?;
+            Self::extract_cached_leader_snapshot(region)?
+        };
+        self.resolve_cached_leader_store(snapshot)
+    }
+
+    /// Synchronously updates or invalidates the cached region after a direct
+    /// h2c response returned a `regionpb::Error`, ensuring the async fallback
+    /// does not immediately resend to the same stale leader/epoch.
+    pub(crate) fn on_direct_region_error_sync(
+        &self,
+        ver_id: RegionVerId,
+        err: &crate::proto::errorpb::Error,
+    ) {
+        if err.server_is_busy.is_some()
+            || err.stale_command.is_some()
+            || err.max_timestamp_not_synced.is_some()
+            || err.read_index_not_ready.is_some()
+            || err.proposal_in_merging_mode.is_some()
+        {
+            return;
+        }
+        let mut cache = self.write_regions();
+        let Some(cached_region) = cache.ver_id_to_region.get_mut(&ver_id) else {
+            return;
+        };
+        if let Some(not_leader) = &err.not_leader {
+            if let Some(leader) = &not_leader.leader {
+                let is_known_peer = cached_region
+                    .region
+                    .region
+                    .peers
+                    .iter()
+                    .any(|peer| peer.id == leader.id && peer.store_id == leader.store_id);
+                if is_known_peer {
+                    cached_region.region.leader = Some(leader.clone());
+                } else {
+                    cached_region.invalidate(InvalidReason::StoreNotFound, true);
+                }
+            } else {
+                cached_region.invalidate(InvalidReason::NoLeader, true);
+            }
+        } else if err.epoch_not_match.is_some() {
+            cached_region.invalidate(InvalidReason::EpochNotMatch, true);
+        } else if err.region_not_found.is_some() {
+            cached_region.invalidate(InvalidReason::RegionNotFound, true);
+        } else if err.store_not_match.is_some() {
+            cached_region.invalidate(InvalidReason::StoreNotFound, true);
+        } else {
+            cached_region.invalidate(InvalidReason::Other, true);
+        }
     }
 
     pub fn new(inner_client: Arc<Client>) -> RegionCache<Client> {
@@ -9236,5 +9406,62 @@ mod test {
         let mut stores = cluster(metapb::StoreState::Offline);
         stores.push(store(5, "ks1b:3930", Some("KS1"), up));
         assert_eq!(addresses(super::reload_tiflash_compute_stores(stores, "KS1")), ["ks1b:3930"]);
+    }
+
+    #[tokio::test]
+    async fn try_get_region_route_preserves_need_reload_sync_flag() {
+        let client = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(client);
+        let region = RegionWithLeader {
+            region: metapb::Region {
+                id: 42,
+                start_key: b"a".to_vec(),
+                end_key: b"z".to_vec(),
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![metapb::Peer {
+                    id: 101,
+                    store_id: 7,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            leader: Some(metapb::Peer {
+                id: 101,
+                store_id: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cache.store_cache.write().unwrap().insert(
+            7,
+            CachedStore::new(metapb::Store {
+                id: 7,
+                address: "127.0.0.1:20160".to_owned(),
+                ..Default::default()
+            }),
+        );
+        assert!(cache.add_region(region.clone()).await);
+
+        // Fresh cached route succeeds by key and by RegionVerId.
+        let meta = cache
+            .try_get_region_route_by_key_sync(b"m")
+            .expect("fresh route present");
+        assert_eq!(meta.ver_id, region.ver_id());
+        assert_eq!(meta.store.address, "127.0.0.1:20160");
+        assert!(cache.try_get_region_route_by_id_sync(&region.ver_id()).is_some());
+
+        // Mark NEED_RELOAD_ON_ACCESS: direct lookup must return None WITHOUT clearing the flag!
+        cache.read_regions().ver_id_to_region[&region.ver_id()]
+            .set_sync_flags(NEED_RELOAD_ON_ACCESS);
+        assert!(cache.try_get_region_route_by_key_sync(b"m").is_none());
+        assert!(cache.try_get_region_route_by_id_sync(&region.ver_id()).is_none());
+        assert!(
+            cache.read_regions().ver_id_to_region[&region.ver_id()]
+                .has_sync_flags(NEED_RELOAD_ON_ACCESS),
+            "sync route probe must not clear NEED_RELOAD_ON_ACCESS"
+        );
     }
 }

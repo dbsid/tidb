@@ -56,6 +56,8 @@ pub struct Cluster {
     // is cancelled after publication. Requests never own client retirement.
     retired_tso: Vec<Arc<TsoClient>>,
     retired_tso_svc_discovery: Vec<Arc<TsoServiceDiscovery>>,
+    direct_tso_target:
+        Arc<arc_swap::ArcSwapOption<crate::store::connection_thread::DirectTsoTarget>>,
 }
 
 /// The current TSO client, shared with requests in flight.
@@ -220,6 +222,31 @@ impl Cluster {
 
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    pub(crate) fn direct_tso_target_slot(
+        &self,
+    ) -> Arc<arc_swap::ArcSwapOption<crate::store::connection_thread::DirectTsoTarget>> {
+        Arc::clone(&self.direct_tso_target)
+    }
+
+    fn make_direct_tso_target(
+        tls: bool,
+        pd_mode: bool,
+        endpoint: &str,
+        cluster_id: u64,
+        timeout: Duration,
+    ) -> Option<Arc<crate::store::connection_thread::DirectTsoTarget>> {
+        if tls || !pd_mode || endpoint.is_empty() || endpoint.starts_with("https://") {
+            return None;
+        }
+        Some(Arc::new(
+            crate::store::connection_thread::DirectTsoTarget {
+                address: endpoint.to_owned(),
+                cluster_id,
+                timeout,
+            },
+        ))
     }
 
     /// Go `GetKeyspaceID()`: the TSO route's keyspace (the null keyspace
@@ -1469,6 +1496,13 @@ impl Cluster {
                     }
                 }
                 self.tso_applied = Some((pdpb::ServiceMode::PdSvcMode, route.keyspace_id));
+                self.direct_tso_target.store(Self::make_direct_tso_target(
+                    self.connection.tls_configured(),
+                    true,
+                    &route.endpoint,
+                    self.id,
+                    timeout,
+                ));
                 self.route = route;
             }
             TsoProvider::Ms(pending) => {
@@ -1480,6 +1514,7 @@ impl Cluster {
                 self.retired_tso_svc_discovery
                     .extend(self.tso_svc_discovery.replace(svc_discovery));
                 self.tso_applied = Some((pdpb::ServiceMode::ApiSvcMode, keyspace_id));
+                self.direct_tso_target.store(None);
                 self.route = TsoRoute {
                     endpoint: String::new(),
                     keyspace_id,
@@ -1925,6 +1960,15 @@ impl Connection {
                 (None, None, Some((mode, keyspace_id)))
             }
         };
+        let direct_tso_target = Arc::new(arc_swap::ArcSwapOption::new(
+            Cluster::make_direct_tso_target(
+                self.tls_configured(),
+                tso_svc_discovery.is_none() && tso_client.is_some(),
+                &route.endpoint,
+                id,
+                timeout,
+            ),
+        ));
         let cluster = Cluster {
             connection: self.clone(),
             region_service: Arc::default(),
@@ -1942,6 +1986,7 @@ impl Connection {
             tso_hooks,
             retired_tso: Vec::new(),
             retired_tso_svc_discovery: Vec::new(),
+            direct_tso_target,
         };
         cluster.update_region_members();
         cluster.log_member_changes()?;

@@ -1291,8 +1291,20 @@ impl StoreRpcMetrics {
         let context = request.tikv_context();
         let stale = context.is_some_and(|context| context.stale_read);
         let source = context.map_or("", |context| context.request_source.as_str());
-        let internal = source.starts_with("internal");
         let command = crate::store::CommandType::from_request_label(request.label());
+        let details = response.and_then(crate::store::exec_details_v2);
+        self.observe_fields(command, stale, source, details, latency);
+    }
+
+    pub(crate) fn observe_fields(
+        &self,
+        command: Option<crate::store::CommandType>,
+        stale: bool,
+        source: &str,
+        details: Option<&crate::proto::kvrpcpb::ExecDetailsV2>,
+        latency: Duration,
+    ) {
+        let internal = source.starts_with("internal");
         let seconds = duration_to_sec(latency);
 
         self.send_request.observe(command, stale, internal, seconds);
@@ -1311,7 +1323,7 @@ impl StoreRpcMetrics {
                 .observe(command, stale, internal, seconds);
         }
 
-        let Some(details) = response.and_then(crate::store::exec_details_v2) else {
+        let Some(details) = details else {
             return;
         };
         let total_rpc_wall_time_ns = details
