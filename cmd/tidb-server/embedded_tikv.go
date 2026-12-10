@@ -21,6 +21,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
@@ -46,6 +47,8 @@ var (
 	embeddedTiKVMaxInFlight *int64
 	embeddedTiKVSyncWait    *time.Duration
 	embeddedTiKVStore       *embedded.Store
+	embeddedTiKVStopOnce    sync.Once
+	embeddedTiKVStopErr     error
 )
 
 func registerEmbeddedTiKVFlags(fset *flag.FlagSet) {
@@ -114,12 +117,16 @@ func startEmbeddedTiKV() {
 }
 
 // stopEmbeddedTiKV stops the embedded TiKV after TiDB has closed its storage.
-func stopEmbeddedTiKV() {
-	if embeddedTiKVStore == nil {
-		return
-	}
-	tikv.SetDefaultLocalStore(nil)
-	if err := embeddedTiKVStore.Stop(true, *embeddedTiKVStopTimeout); err != nil {
-		logutil.BgLogger().Warn("embedded TiKV did not stop cleanly", zap.Error(err))
-	}
+func stopEmbeddedTiKV() error {
+	embeddedTiKVStopOnce.Do(func() {
+		if embeddedTiKVStore == nil {
+			return
+		}
+		tikv.SetDefaultLocalStore(nil)
+		if err := embeddedTiKVStore.Stop(true, *embeddedTiKVStopTimeout); err != nil {
+			embeddedTiKVStopErr = err
+			logutil.BgLogger().Error("embedded TiKV did not stop cleanly", zap.Error(err))
+		}
+	})
+	return embeddedTiKVStopErr
 }

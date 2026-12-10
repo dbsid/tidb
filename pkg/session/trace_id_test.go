@@ -68,6 +68,7 @@ func TestResetStmtTraceIDSkipsWhenTracingDisabled(t *testing.T) {
 	cfg.Initialize()
 	fr, err := traceevent.StartHTTPFlightRecorder(eventCh, &cfg)
 	require.NoError(t, err)
+	t.Cleanup(func() { fr.Close() })
 	require.True(t, traceevent.IsFlightRecorderEnabled())
 
 	se.sessionVars.TxnCtx.StatementCount = 3

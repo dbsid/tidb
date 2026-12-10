@@ -744,6 +744,9 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 		(e.idxInfo == nil || isCommonHandleRead(e.tblInfo, e.idxInfo))
 
 	if e.speculativeMaxTS {
+		if err := sessVars.SQLKiller.HandleSignal(); err != nil {
+			return nil, err
+		}
 		spec := &sessVars.LastPointGetSpec
 		if spec.Valid {
 			spec.Valid = false

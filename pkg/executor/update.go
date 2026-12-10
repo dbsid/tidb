@@ -17,6 +17,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	stderrors "errors"
 	"fmt"
 	"runtime/trace"
 	"slices"
@@ -460,6 +461,27 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 		e.memTracker.Consume(-memUsageOfChk)
 		err := exec.Next(ctx, e.Children(0), chk)
 		if err != nil {
+			// A speculative MaxVersion read can decode a newer schema's row
+			// (e.g. concurrent instant SET column extension DDL) before we
+			// inspect specCommitTS >= txn.StartTS(). Fall back cleanly to the
+			// real txn.StartTS() snapshot when not cancelled or killed.
+			if ctx.Err() == nil &&
+				!stderrors.Is(err, context.Canceled) &&
+				!stderrors.Is(err, context.DeadlineExceeded) &&
+				errors.Cause(err) != context.Canceled &&
+				errors.Cause(err) != context.DeadlineExceeded &&
+				e.Ctx().GetSessionVars().SQLKiller.HandleSignal() == nil &&
+				txn == nil &&
+				e.specPointGet != nil &&
+				e.specPointGet.speculativeMaxTS {
+				e.Ctx().GetSessionVars().StmtCtx.TruncateWarnings(warnCountBeforeSpec)
+				if fbErr := e.specPointGet.fallbackToRealTxnSnapshot(); fbErr != nil {
+					return 0, fbErr
+				}
+				chk.Reset()
+				memUsageOfChk = 0
+				continue
+			}
 			return 0, err
 		}
 
