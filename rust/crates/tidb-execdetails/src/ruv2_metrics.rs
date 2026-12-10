@@ -84,6 +84,13 @@ impl RUV2Metrics {
         Self::default()
     }
 
+    /// Resets this metrics container in place for reuse across statements when
+    /// uniquely owned.
+    pub fn reset(&mut self) {
+        self.bypass.store(false, Ordering::Relaxed);
+        self.extra = OnceLock::new();
+    }
+
     /// Go `applyRawCounters`: writes `ru` into the metrics. The caller checks
     /// [`Self::bypass`].
     fn apply_raw_counters(&self, ru: &Ruv2) {

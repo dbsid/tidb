@@ -522,7 +522,7 @@ impl TxnManager {
             .with_temporary_tables(session.temporary_table_ids())
             .with_guarantee_linearizability(session.guarantee_linearizability())
             .with_kill_signal(session.kv_kill_signal())
-            .with_commit_wait_group(session.commit_wait_group())
+            .with_lifecycle_hooks(session.commit_lifecycle_hooks())
             .with_commit_hook(session.commit_hook())
     }
 
@@ -727,7 +727,7 @@ impl TxnManager {
             .with_guarantee_linearizability(session.guarantee_linearizability())
             .with_low_resolution_tso(session.vars().use_low_resolution_tso())
             .with_kill_signal(session.kv_kill_signal())
-            .with_commit_wait_group(session.commit_wait_group())
+            .with_lifecycle_hooks(session.commit_lifecycle_hooks())
             .with_commit_hook(session.commit_hook())
     }
 
@@ -1029,6 +1029,20 @@ impl TxnManager {
             session.finish_txn_fair_locking(true);
             return Ok(());
         };
+        // Go doCommitWithRetry: an implicit transaction that never activated
+        // (e.g. autocommit MaxTS PointGet) and staged no writes has nothing to
+        // commit; skip MDL/lease/temporary-table commit setup when no failpoints
+        // (such as `mockCommitErrorInNewTxn`) are active (P2-2 fix).
+        if !tidb_failpoint::has_active_failpoints()
+            && self.buffer.is_empty()
+            && transaction.start_ts_if_active().is_none()
+            && !session.has_pending_cached_or_temp_tables()
+        {
+            self.buffer.reset();
+            session.publish_table_delta();
+            session.finish_txn_fair_locking(true);
+            return Ok(());
+        }
         let pipelined = self.buffer.is_pipelined();
         if !pipelined {
             let skipped_mdl_table_ids = self.note_skipped_mdl_tables(hooks);

@@ -580,6 +580,8 @@ struct CachedStmtCtxSlots {
     entries: [Option<Arc<StmtContextData>>; 2],
     created: [bool; 2],
     last_slot: usize,
+    ruv2_metrics: [Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>; 2],
+    ruv2_slot_idx: usize,
 }
 
 impl Default for CachedStmtCtxSlots {
@@ -589,6 +591,8 @@ impl Default for CachedStmtCtxSlots {
             created: [false, false],
             // Start at 1 so the first statement acquires slot 0, then 1, then 0...
             last_slot: 1,
+            ruv2_metrics: [None, None],
+            ruv2_slot_idx: 0,
         }
     }
 }
@@ -640,6 +644,30 @@ impl CachedStmtCtx {
     #[must_use]
     pub fn ref_count(&self) -> &ReferenceCount {
         &self.pool.ref_count
+    }
+
+    /// Acquires a zeroed `RUV2Metrics` from the session's 2-slot cache while
+    /// keeping the previous statement's metrics untouched in the alternate slot
+    /// (`last_ruv2_metrics`), falling back to a fresh `Arc` if a slot is still
+    /// shared externally.
+    #[must_use]
+    pub fn acquire_ruv2_metrics(&self) -> Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics> {
+        let mut slots = self
+            .pool
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = slots.ruv2_slot_idx;
+        slots.ruv2_slot_idx = 1 - idx;
+        if let Some(slot) = slots.ruv2_metrics[idx].as_mut() {
+            if let Some(inner) = Arc::get_mut(slot) {
+                inner.reset();
+                return Arc::clone(slot);
+            }
+        }
+        let fresh = Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new());
+        slots.ruv2_metrics[idx] = Some(Arc::clone(&fresh));
+        fresh
     }
 
     /// Acquires a query `StmtContext` from the session's 2-slot cache
@@ -9730,6 +9758,21 @@ mod tests {
         let with_strings = query.clone().with_string_type_flags(strings);
         assert_eq!(with_strings.type_flags().bits(), 30 | 64 | 128 | 256);
         assert_eq!(query.type_flags().bits(), 30);
+    }
+
+    #[test]
+    fn cached_stmt_ctx_recycles_ruv2_metrics_two_slots() {
+        let cache = CachedStmtCtx::new();
+        let m0 = cache.acquire_ruv2_metrics();
+        let p0 = Arc::as_ptr(&m0);
+        m0.set_bypass(true);
+        let m1 = cache.acquire_ruv2_metrics();
+        let p1 = Arc::as_ptr(&m1);
+        assert_ne!(p0, p1);
+        drop(m0);
+        let m2 = cache.acquire_ruv2_metrics();
+        assert_eq!(Arc::as_ptr(&m2), p0, "uniquely-owned slot 0 must be recycled");
+        assert!(!m2.bypass(), "recycled RUV2Metrics must be reset");
     }
 
     #[test]
