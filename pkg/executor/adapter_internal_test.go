@@ -49,6 +49,8 @@ import (
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/pingcap/tidb/pkg/util/topsql/stmtstats"
 	"github.com/stretchr/testify/require"
+	"github.com/pingcap/tidb/pkg/util/execdetails"
+	clientkv "github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/util"
 	"github.com/tikv/pd/client/opt"
@@ -744,4 +746,92 @@ func TestSpeculativeUpdateTimeoutAndPartitionReorgGuards(t *testing.T) {
 	tblMeta.Partition.AddingDefinitions = nil
 	tblMeta.Partition.DroppingDefinitions = []model.PartitionDefinition{{ID: 202}}
 	require.False(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+
+	// Reset partition DDL and verify C-1 (partial index AffectColumn), H-1 (RetryLimit <= 0),
+	// and M-2 (StoreLimit, Binlog, TxnScope) rejection gates.
+	tblMeta.Partition.DroppingDefinitions = nil
+	require.True(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+
+	// C-1: Partial index referencing assigned column `v` via AffectColumn must be rejected.
+	tblMeta.Indices = []*model.IndexInfo{{
+		ID:                  1,
+		Name:                ast.NewCIStr("uk_p_partial"),
+		Unique:              true,
+		Columns:             []*model.IndexColumn{{Name: ast.NewCIStr("p"), Offset: 1}},
+		AffectColumn:        []*model.IndexColumn{{Name: ast.NewCIStr("v"), Offset: 2}},
+		ConditionExprString: "`v` = 1",
+	}}
+	require.False(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+
+	// C-1: Partial index with unpopulated AffectColumn must also be rejected defensively.
+	tblMeta.Indices = []*model.IndexInfo{{
+		ID:                  1,
+		Name:                ast.NewCIStr("uk_p_partial"),
+		Unique:              true,
+		Columns:             []*model.IndexColumn{{Name: ast.NewCIStr("p"), Offset: 1}},
+		ConditionExprString: "`v` = 1",
+	}}
+	require.False(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+
+	tblMeta.Indices = nil
+	require.True(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+
+	// H-1: Negative RetryLimit (-1) disables commit retries and must be rejected.
+	sv.RetryLimit = -1
+	require.False(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+	sv.RetryLimit = 10
+	require.True(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+
+	// M-2: StoreLimit > 0 must be rejected.
+	prevStoreLimit := clientkv.StoreLimit.Swap(100)
+	t.Cleanup(func() { clientkv.StoreLimit.Store(prevStoreLimit) })
+	require.False(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+	clientkv.StoreLimit.Store(0)
+	require.True(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+
+	// M-2: Active Binlog must be rejected.
+	sv.TxnCtx.Binlog = struct{}{}
+	require.False(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+	sv.TxnCtx.Binlog = nil
+	require.True(t, canDeferUpdateTxnActivation(sctx, updPlan, tbl))
+}
+
+type errOnlySnapshot struct {
+	kv.Snapshot
+	err error
+}
+
+func (s errOnlySnapshot) Get(context.Context, kv.Key, ...kv.GetOption) (kv.ValueEntry, error) {
+	return kv.ValueEntry{}, s.err
+}
+
+func TestSpeculativePointGetPropagatesNonNotExistErrorsAndStatsSubtract(t *testing.T) {
+	sctx := mock.NewContext()
+	sv := sctx.GetSessionVars()
+	wantErr := errors.New("resource group throttled")
+	txn, err := sctx.Txn(false)
+	require.NoError(t, err)
+	e := &PointGetExecutor{
+		BaseExecutor:     exec.NewBaseExecutor(sctx, nil, 1),
+		tblInfo:          &model.TableInfo{ID: 42, UpdateTS: 100, Revision: 1},
+		txn:              txn,
+		speculativeMaxTS: true,
+		snapshot:         errOnlySnapshot{err: wantErr},
+	}
+	sv.LastPointGetSpec.Valid = false
+
+	// M-6: Non-ErrNotExist error must propagate immediately even when ctx.Err() == nil.
+	_, err = e.get(context.Background(), kv.Key("k_throttle"))
+	require.ErrorIs(t, err, wantErr)
+	require.True(t, e.speculativeMaxTS, "must not fall back to real txn snapshot on non-ErrNotExist error")
+
+	// M-7: BasicRuntimeStats.SubtractDiscarded removes discarded pass without underflow.
+	var rs execdetails.BasicRuntimeStats
+	rs.Record(time.Millisecond, 1)
+	rs.Record(time.Millisecond, 1)
+	require.EqualValues(t, 2, rs.GetActRows())
+	rs.SubtractDiscarded(1, 1)
+	require.EqualValues(t, 1, rs.GetActRows())
+	rs.SubtractDiscarded(10, 10)
+	require.EqualValues(t, 0, rs.GetActRows())
 }

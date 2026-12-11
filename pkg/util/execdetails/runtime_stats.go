@@ -486,6 +486,21 @@ func (e *BasicRuntimeStats) GetActRows() int64 {
 	return e.rows.Load()
 }
 
+// SubtractDiscarded removes loop and row counts recorded for a discarded
+// speculative pass while preserving elapsed execution time.
+func (e *BasicRuntimeStats) SubtractDiscarded(loops int32, rows int64) {
+	if loops > 0 {
+		if next := e.loop.Add(-loops); next < 0 {
+			e.loop.Store(0)
+		}
+	}
+	if rows > 0 {
+		if next := e.rows.Add(-rows); next < 0 {
+			e.rows.Store(0)
+		}
+	}
+}
+
 // Clone implements the RuntimeStats interface.
 // BasicRuntimeStats shouldn't implement Clone interface because all executors with the same executor_id
 // should share the same BasicRuntimeStats, duplicated BasicRuntimeStats are easy to cause mistakes.

@@ -39,8 +39,9 @@ type Pending struct {
 }
 
 type shard struct {
-	mu      sync.Mutex
-	waiters map[uint64]chan Result
+	mu        sync.Mutex
+	waiters   map[uint64]chan Result
+	abandoned map[uint64]struct{}
 }
 
 func (p *Pending) shard(token uint64) *shard { return &p.shards[token%shards] }
@@ -118,24 +119,41 @@ func (p *Pending) NoCallback(token uint64) {
 
 // Abandon removes the waiter of a submitted call whose caller stopped
 // waiting. The call stays in flight until its callback arrives.
-func (p *Pending) Abandon(token uint64) { p.remove(token) }
+func (p *Pending) Abandon(token uint64) {
+	s := p.shard(token)
+	s.mu.Lock()
+	if _, ok := s.waiters[token]; ok {
+		delete(s.waiters, token)
+		if s.abandoned == nil {
+			s.abandoned = make(map[uint64]struct{})
+		}
+		s.abandoned[token] = struct{}{}
+	}
+	s.mu.Unlock()
+}
 
 // Take is called once by the completion callback of a submitted call. It
 // ends the call and returns the waiting channel, or nil if the caller gave
-// up; the callback then skips copying the response.
+// up; the callback then skips copying the response. Unknown or duplicate
+// tokens are ignored without corrupting InFlight.
 func (p *Pending) Take(token uint64) chan<- Result {
-	for {
-		cur := p.inFlight.Load()
-		if cur <= 0 {
-			break
-		}
-		if p.inFlight.CompareAndSwap(cur, cur-1) {
-			break
-		}
-	}
-	if ch := p.remove(token); ch != nil {
+	s := p.shard(token)
+	s.mu.Lock()
+	if ch, ok := s.waiters[token]; ok {
+		delete(s.waiters, token)
+		s.mu.Unlock()
+		p.inFlight.Add(-1)
 		return ch
 	}
+	if s.abandoned != nil {
+		if _, ok := s.abandoned[token]; ok {
+			delete(s.abandoned, token)
+			s.mu.Unlock()
+			p.inFlight.Add(-1)
+			return nil
+		}
+	}
+	s.mu.Unlock()
 	return nil
 }
 
