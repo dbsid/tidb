@@ -98,7 +98,9 @@ import (
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/pingcap/tipb/go-tipb"
 	clientkv "github.com/tikv/client-go/v2/kv"
+	clientconfig "github.com/tikv/client-go/v2/config"
 	"github.com/tikv/client-go/v2/tikv"
+	clienttrace "github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/txnkv"
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
 )
@@ -3520,18 +3522,31 @@ func allUpdateAssignmentsPure(list []*expression.Assignment) bool {
 // single-row clustered-PK PointGet UPDATE can overlap its speculative local
 // PointGet(MaxUint64, NeedCommitTS=true) with the already-in-flight PD TSO RPC
 // from AdviseWarmup, then validate commit_ts in local 1PC Prewrite.
+func hasDirectLocalPrewriteStore(sctx sessionctx.Context) bool {
+	if sctx != nil {
+		if ds, ok := sctx.GetStore().(interface{ HasDirectLocalPrewriteStore() bool }); ok {
+			return ds.HasDirectLocalPrewriteStore()
+		}
+	}
+	return tikv.HasDefaultLocalStore()
+}
+
 func canDeferUpdateTxnActivation(sctx sessionctx.Context, v *physicalop.Update, tbl table.Table) bool {
-	if !tikv.HasDefaultLocalStore() || tbl == nil || tbl.Meta() == nil {
+	if !hasDirectLocalPrewriteStore(sctx) || tbl == nil || tbl.Meta() == nil {
 		return false
 	}
 	sv := sctx.GetSessionVars()
 	if !sv.IsAutocommit() || sv.InTxn() || sv.TxnCtx.IsPessimistic ||
 		!sv.Enable1PC || sv.SnapshotTS != 0 || sv.StmtCtx.IsStaleness ||
 		sv.StmtCtx.WeakConsistency || sv.RetryInfo.Retrying || sv.InRestrictedSQL ||
-		sv.RetryLimit == 0 || sv.GetReplicaRead().IsFollowerRead() ||
+		sv.RetryLimit <= 0 || sv.GetReplicaRead().IsFollowerRead() ||
 		sv.BatchInsert || sv.BulkDMLEnabled || sv.StmtCtx.InExplainAnalyzeStmt ||
 		topsqlstate.TopSQLEnabled() || sv.StmtCtx.KvExecCounter != nil ||
-		sv.DiskFullOpt != kvrpcpb.DiskFullOpt_NotAllowedOnFull || sv.CDCWriteSource != 0 {
+		sv.DiskFullOpt != kvrpcpb.DiskFullOpt_NotAllowedOnFull || sv.CDCWriteSource != 0 ||
+		sv.TxnCtx.Binlog != nil || sv.CheckAndGetTxnScope() != kv.GlobalTxnScope ||
+		clientconfig.NextGen || clientkv.StoreLimit.Load() > 0 ||
+		clienttrace.IsCategoryEnabled(clienttrace.CategoryKVRequest) ||
+		clienttrace.IsCategoryEnabled(clienttrace.CategoryTxn2PC) {
 		return false
 	}
 	if sctx.GetPreparedTxnFuture() == nil {
@@ -3597,6 +3612,14 @@ func canDeferUpdateTxnActivation(sctx sessionctx.Context, v *physicalop.Update, 
 				if ic.Offset == colInfo.Offset {
 					return false
 				}
+			}
+			for _, ac := range idx.AffectColumn {
+				if ac.Offset == colInfo.Offset {
+					return false
+				}
+			}
+			if idx.ConditionExprString != "" && len(idx.AffectColumn) == 0 {
+				return false
 			}
 		}
 		for _, pc := range partColNames {

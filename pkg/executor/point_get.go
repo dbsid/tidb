@@ -46,7 +46,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
-	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
 )
@@ -747,6 +746,14 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 		if err := sessVars.SQLKiller.HandleSignal(); err != nil {
 			return nil, err
 		}
+		if ls, ok := e.Ctx().GetStore().(interface{ IsKeyCachedLocalLeaderForWrite([]byte) bool }); ok && !ls.IsKeyCachedLocalLeaderForWrite(key) {
+			sessVars.LastPointGetSpec.Valid = false
+			if fbErr := e.fallbackToRealTxnSnapshot(); fbErr != nil {
+				return nil, fbErr
+			}
+			e.done = true
+			return e.get(ctx, key)
+		}
 		spec := &sessVars.LastPointGetSpec
 		if spec.Valid {
 			spec.Valid = false
@@ -775,7 +782,7 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 			e.specCommitTS = entry.CommitTS
 			return entry.Value, nil
 		}
-		if specErr != nil && getCtx.Err() != nil {
+		if specErr != nil && !kv.ErrNotExist.Equal(specErr) {
 			return nil, specErr
 		}
 		if fbErr := e.fallbackToRealTxnSnapshot(); fbErr != nil {
@@ -802,7 +809,7 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 	}
 	canCacheSpecRead := e.allowSpecReadCache &&
 		canReuseValBuf &&
-		tikv.HasDefaultLocalStore() &&
+		hasDirectLocalPrewriteStore(e.Ctx()) &&
 		!sessVars.InTxn() &&
 		sessVars.IsAutocommit() &&
 		!e.isStaleness &&
