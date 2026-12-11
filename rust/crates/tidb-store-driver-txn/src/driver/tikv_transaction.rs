@@ -273,6 +273,17 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// commit timestamp for a transaction that wrote anything.
     /// Go `txn.KVTxn.Commit(ctx)`.
     pub fn kv_commit(&mut self) -> Result<Option<u64>, TikvTransactionError> {
+        if tidb_tracing::current_span().is_none() {
+            let commit_details = self.commit_details.clone();
+            let runtime = self.runtime();
+            if let Some(res) = self
+                .kv_txn
+                .inner_mut()
+                .try_commit_direct_sync(commit_details.as_ref(), Some(runtime.handle()))
+            {
+                return Ok(res?.map(|timestamp| timestamp.version()));
+            }
+        }
         let commit_details = self.commit_details.clone();
         Ok(self
             .run(move |transaction| async move {

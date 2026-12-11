@@ -9,7 +9,7 @@ mod command;
 mod endpoint;
 mod errors;
 #[cfg(test)]
-mod mockserver;
+pub(crate) mod mockserver;
 mod priority_queue;
 mod request;
 

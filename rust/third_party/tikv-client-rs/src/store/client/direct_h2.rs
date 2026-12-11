@@ -14,9 +14,10 @@
 //! transport error transparently falls back to the standard `tonic`/`h2` stack.
 
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{mpsc, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use prost::Message;
@@ -2256,6 +2257,258 @@ impl DirectTsoClient {
     }
 }
 
+const DIRECT_COMMIT_QUEUE_CAP: usize = 4096;
+const DIRECT_COMMIT_MAX_BATCH: usize = 24;
+const DIRECT_COMMIT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Background secondary / async-commit `CommitRequest` batch for one store.
+pub(crate) struct DirectCommitTask {
+    pub(crate) address: String,
+    pub(crate) store_id: u64,
+    pub(crate) store_rpc: super::KvRpcClient,
+    pub(crate) request_source: String,
+    pub(crate) max_decoding_message_size: usize,
+    pub(crate) timeout: Duration,
+    pub(crate) requests: Vec<kvrpcpb::CommitRequest>,
+    pub(crate) on_fallback: Option<Box<dyn FnOnce(Vec<kvrpcpb::CommitRequest>) + Send + 'static>>,
+}
+
+/// Per-store on-demand coalescing worker for background `Commit` RPCs (P1-4 fix):
+/// - Isolates each store address onto its own bounded channel + persistent `h2c`
+///   stream so a slow/unreachable store never causes Head-of-Line blocking for
+///   healthy stores.
+/// - Exits idle worker threads (and closes their TCP sockets) after 60s of
+///   inactivity under write-locked empty-queue verification so removed/scaled-in
+///   stores never leak file descriptors and zero tasks can be lost on race.
+/// - Records `CommandType::Commit` store RPC metrics and health feedback.
+pub(crate) struct DirectCommitWorker {
+    workers: StdRwLock<HashMap<String, mpsc::SyncSender<DirectCommitTask>>>,
+}
+
+impl DirectCommitWorker {
+    pub(crate) fn global() -> &'static Self {
+        static GLOBAL: OnceLock<DirectCommitWorker> = OnceLock::new();
+        GLOBAL.get_or_init(|| Self {
+            workers: StdRwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Non-blocking enqueue onto the target store's dedicated worker.
+    /// Returns `Err(task)` if the store's queue is full or thread creation fails.
+    pub(crate) fn try_submit(
+        &self,
+        mut task: DirectCommitTask,
+    ) -> std::result::Result<(), DirectCommitTask> {
+        {
+            let guard = self
+                .workers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(tx) = guard.get(&task.address) {
+                match tx.try_send(task) {
+                    Ok(()) => return Ok(()),
+                    Err(mpsc::TrySendError::Full(t)) => return Err(t),
+                    Err(mpsc::TrySendError::Disconnected(t)) => task = t,
+                }
+            }
+        }
+
+        let mut guard = self
+            .workers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tx) = guard.get(&task.address) {
+            match tx.try_send(task) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Full(t)) => return Err(t),
+                Err(mpsc::TrySendError::Disconnected(t)) => {
+                    guard.remove(&t.address);
+                    task = t;
+                }
+            }
+        }
+
+        let addr = task.address.clone();
+        let (tx, rx) = mpsc::sync_channel::<DirectCommitTask>(DIRECT_COMMIT_QUEUE_CAP);
+        let worker_addr = addr.clone();
+        match std::thread::Builder::new()
+            .name("tikv-direct-commit".to_owned())
+            .spawn(move || Self::run_store_loop(worker_addr, rx))
+        {
+            Ok(_) => {
+                if let Err(mpsc::TrySendError::Full(t) | mpsc::TrySendError::Disconnected(t)) =
+                    tx.try_send(task)
+                {
+                    return Err(t);
+                }
+                guard.insert(addr, tx);
+                Ok(())
+            }
+            Err(_) => Err(task),
+        }
+    }
+
+    fn run_store_loop(address: String, rx: mpsc::Receiver<DirectCommitTask>) {
+        let mut client: Option<DirectBatchClient> = None;
+        let mut batch: Vec<DirectCommitTask> = Vec::with_capacity(DIRECT_COMMIT_MAX_BATCH);
+
+        loop {
+            let first = match rx.recv_timeout(DIRECT_COMMIT_IDLE_TIMEOUT) {
+                Ok(task) => task,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let mut guard = Self::global()
+                        .workers
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match rx.try_recv() {
+                        Ok(task) => {
+                            drop(guard);
+                            task
+                        }
+                        Err(_) => {
+                            guard.remove(&address);
+                            break;
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+
+            batch.clear();
+            batch.push(first);
+            while batch.len() < DIRECT_COMMIT_MAX_BATCH {
+                match rx.try_recv() {
+                    Ok(t) => batch.push(t),
+                    Err(_) => break,
+                }
+            }
+            Self::process_store_batch(&address, &mut client, &mut batch);
+        }
+    }
+
+    fn process_store_batch(
+        address: &str,
+        client: &mut Option<DirectBatchClient>,
+        batch: &mut Vec<DirectCommitTask>,
+    ) {
+        let mut total_reqs = 0usize;
+        let mut max_decode = DEFAULT_MAX_DECODING_MESSAGE_SIZE;
+        let mut max_timeout = Duration::ZERO;
+        for task in batch.iter() {
+            total_reqs += task.requests.len();
+            if task.max_decoding_message_size > 0 {
+                max_decode = max_decode.max(task.max_decoding_message_size);
+            }
+            max_timeout = max_timeout.max(task.timeout);
+        }
+        if max_timeout.is_zero() {
+            max_timeout = Duration::from_secs(20);
+        }
+        if total_reqs == 0 {
+            batch.clear();
+            return;
+        }
+
+        if client.as_ref().is_none_or(DirectBatchClient::is_closed) {
+            *client = None;
+            match DirectBatchClient::connect(address, Duration::from_secs(5), max_decode) {
+                Ok(c) => *client = Some(c),
+                Err(_) => {
+                    for mut task in batch.drain(..) {
+                        if let Some(cb) = task.on_fallback.take() {
+                            cb(task.requests);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        let mut cmds = Vec::with_capacity(total_reqs);
+        let mut task_ranges: Vec<(usize, usize)> = Vec::with_capacity(batch.len());
+        for task in batch.iter() {
+            let start = cmds.len();
+            for req in &task.requests {
+                cmds.push(tikvpb::batch_commands_request::request::Cmd::Commit(
+                    req.clone(),
+                ));
+            }
+            task_ranges.push((start, cmds.len()));
+        }
+
+        let started = Instant::now();
+        let res = client
+            .as_mut()
+            .expect("connected above")
+            .call_batch_tracked(cmds, max_timeout);
+        let elapsed = started.elapsed();
+
+        match res {
+            Ok((responses, feedback)) => {
+                if let Some(first_task) = batch.first() {
+                    first_task
+                        .store_rpc
+                        .notify_health_feedback(feedback.as_ref());
+                }
+                let mut resp_slots: Vec<Option<tikvpb::batch_commands_response::response::Cmd>> =
+                    responses.into_iter().map(Some).collect();
+                for (mut task, (start, end)) in batch.drain(..).zip(task_ranges) {
+                    let mut failed_reqs = Vec::new();
+                    for (offset, req) in (start..end).zip(task.requests.into_iter()) {
+                        match resp_slots.get_mut(offset).and_then(Option::take) {
+                            Some(tikvpb::batch_commands_response::response::Cmd::Commit(cresp)) => {
+                                task.store_rpc.observe_direct_fields(
+                                    task.store_id,
+                                    Some(crate::store::CommandType::Commit),
+                                    false,
+                                    &task.request_source,
+                                    cresp.exec_details_v2.as_deref(),
+                                    elapsed,
+                                );
+                                if cresp.region_error.is_some() || cresp.error.is_some() {
+                                    failed_reqs.push(req);
+                                }
+                            }
+                            _ => {
+                                task.store_rpc.observe_direct_fields(
+                                    task.store_id,
+                                    Some(crate::store::CommandType::Commit),
+                                    false,
+                                    &task.request_source,
+                                    None,
+                                    elapsed,
+                                );
+                                failed_reqs.push(req);
+                            }
+                        }
+                    }
+                    if !failed_reqs.is_empty() {
+                        if let Some(cb) = task.on_fallback.take() {
+                            cb(failed_reqs);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                *client = None;
+                for mut task in batch.drain(..) {
+                    task.store_rpc.observe_direct_fields(
+                        task.store_id,
+                        Some(crate::store::CommandType::Commit),
+                        false,
+                        &task.request_source,
+                        None,
+                        elapsed,
+                    );
+                    if let Some(cb) = task.on_fallback.take() {
+                        cb(task.requests);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2713,6 +2966,119 @@ mod tests {
         }
 
         let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn direct_commit_worker_coalesces_per_store_and_falls_back_on_region_error() {
+        use crate::store::{KvConnect, TikvConnect};
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut server, _) = rt
+            .block_on(crate::store::mockserver::start_mock_tikv_service())
+            .unwrap();
+        let seen_commits = Arc::new(AtomicU64::new(0));
+        let seen_srv = Arc::clone(&seen_commits);
+        server.set_batch_commands_handler(Some(Arc::new(move |request| {
+            use tikvpb::batch_commands_request::request::Cmd as In;
+            use tikvpb::batch_commands_response::response::Cmd as Out;
+            let responses = request
+                .requests
+                .iter()
+                .map(|r| match r.cmd.as_ref().unwrap() {
+                    In::Commit(c) => {
+                        seen_srv.fetch_add(1, Ordering::SeqCst);
+                        let resp = if c.keys.iter().any(|k| k == b"region_err_key") {
+                            kvrpcpb::CommitResponse {
+                                region_error: Some(Box::new(crate::proto::errorpb::Error {
+                                    message: "not leader".to_owned(),
+                                    ..Default::default()
+                                })),
+                                ..Default::default()
+                            }
+                        } else {
+                            kvrpcpb::CommitResponse::default()
+                        };
+                        tikvpb::batch_commands_response::Response {
+                            cmd: Some(Out::Commit(resp)),
+                        }
+                    }
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect();
+            Ok(tikvpb::BatchCommandsResponse {
+                request_ids: request.request_ids,
+                responses,
+                ..Default::default()
+            })
+        })));
+
+        let addr = server.addr().unwrap().to_string();
+        let connector = TikvConnect::new(Arc::default(), Duration::from_secs(4), 1024 * 1024);
+        let rpc = rt.block_on(connector.connect(&addr)).unwrap();
+
+        let (done_ok_tx, done_ok_rx) = mpsc::channel::<usize>();
+        let (fb_tx, fb_rx) = mpsc::channel::<Vec<Vec<u8>>>();
+
+        DirectCommitWorker::global()
+            .try_submit(DirectCommitTask {
+                address: addr.clone(),
+                store_id: 1,
+                store_rpc: rpc.clone(),
+                request_source: "external_Commit".to_owned(),
+                max_decoding_message_size: 4 * 1024 * 1024,
+                timeout: Duration::from_secs(2),
+                requests: vec![kvrpcpb::CommitRequest {
+                    keys: vec![b"ok_key_1".to_vec()],
+                    start_version: 10,
+                    commit_version: 20,
+                    ..Default::default()
+                }],
+                on_fallback: Some(Box::new(move |failed| {
+                    let _ = done_ok_tx.send(failed.len());
+                })),
+            })
+            .ok()
+            .unwrap();
+
+        DirectCommitWorker::global()
+            .try_submit(DirectCommitTask {
+                address: addr,
+                store_id: 1,
+                store_rpc: rpc,
+                request_source: "external_Commit".to_owned(),
+                max_decoding_message_size: 8 * 1024 * 1024,
+                timeout: Duration::from_secs(10),
+                requests: vec![
+                    kvrpcpb::CommitRequest {
+                        keys: vec![b"ok_key_2".to_vec()],
+                        start_version: 11,
+                        commit_version: 21,
+                        ..Default::default()
+                    },
+                    kvrpcpb::CommitRequest {
+                        keys: vec![b"region_err_key".to_vec()],
+                        start_version: 11,
+                        commit_version: 21,
+                        ..Default::default()
+                    },
+                ],
+                on_fallback: Some(Box::new(move |failed| {
+                    let keys: Vec<Vec<u8>> = failed.into_iter().flat_map(|r| r.keys).collect();
+                    let _ = fb_tx.send(keys);
+                })),
+            })
+            .ok()
+            .unwrap();
+
+        let fallback_keys = fb_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(fallback_keys, vec![b"region_err_key".to_vec()]);
+        assert!(done_ok_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        assert_eq!(seen_commits.load(Ordering::SeqCst), 3);
+
+        rt.block_on(server.stop()).unwrap();
     }
 }
 

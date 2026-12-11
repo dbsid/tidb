@@ -316,12 +316,31 @@ impl PdOracle {
         } else {
             scope
         };
-        self.state
+        let mut entry = self
+            .state
             .last_timestamps
             .read()
             .unwrap()
             .get(scope)
-            .copied()
+            .copied();
+        if scope == super::GLOBAL_TXN_SCOPE {
+            let direct_ts = self.state.global_last_ts.load(Ordering::Acquire);
+            if direct_ts > 0 {
+                match &mut entry {
+                    Some(last) if direct_ts > last.timestamp => {
+                        last.timestamp = direct_ts;
+                    }
+                    None => {
+                        entry = Some(LastTimestamp {
+                            timestamp: direct_ts,
+                            arrival: SystemTime::now(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        entry
     }
 
     async fn fetch_timestamp(&self) -> OracleResult<u64> {
@@ -757,6 +776,10 @@ impl ReadTimestampValidator for PdOracle {
 
 #[async_trait]
 impl Oracle for PdOracle {
+    fn record_direct_global_ts(&self, timestamp: u64) {
+        PdOracle::record_direct_global_ts(self, timestamp);
+    }
+
     async fn get_timestamp(&self, option: &OracleOption) -> OracleResult<u64> {
         let timestamp = self.fetch_timestamp().await?;
         self.set_last_timestamp(timestamp, Self::scope(option));

@@ -112,6 +112,10 @@ pub trait Oracle: ReadTimestampValidator + Send + Sync {
 
     /// Get the minimum timestamp across all TSO keyspace groups.
     async fn get_all_tso_keyspace_group_min_timestamp(&self) -> OracleResult<u64>;
+
+    /// Monotonically advance the global-scope read-validation watermark after a
+    /// direct PD TSO fetch or commit without holding locks.
+    fn record_direct_global_ts(&self, _timestamp: u64) {}
 }
 
 /// A read-timestamp validator that always succeeds.
@@ -372,6 +376,35 @@ impl StoreOracle {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Returns true if a custom oracle has been installed via `set`.
+    #[inline]
+    pub(crate) fn has_installed_override(&self) -> bool {
+        self.installed
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Monotonically advance the underlying PD oracle global watermark (or fallback
+    /// `last_ts`) after a direct PD TSO fetch or direct commit.
+    #[inline]
+    pub(crate) fn record_direct_global_ts(&self, timestamp: u64) {
+        if timestamp == 0 {
+            return;
+        }
+        if let Some(pd_oracle) = &self.pd_oracle {
+            pd_oracle.record_direct_global_ts(timestamp);
+        } else {
+            let mut guard = self
+                .last_ts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none_or(|prev| timestamp > prev) {
+                *guard = Some(timestamp);
+            }
+        }
     }
 
     /// client-go `lr.store.GetOracle().GetLowResolutionTimestamp(ctx,

@@ -246,6 +246,23 @@ pub(crate) fn call_direct_one(
     call_direct_one_cancellable(identity, max_decode, cmd, timeout, None)
 }
 
+pub(crate) fn call_direct_one_tracked(
+    identity: &Arc<ConnectionInfo>,
+    max_decode: usize,
+    cmd: tikvpb::batch_commands_request::request::Cmd,
+    timeout: Duration,
+) -> std::result::Result<
+    (
+        tikvpb::batch_commands_response::response::Cmd,
+        Option<kvrpcpb::HealthFeedback>,
+    ),
+    DirectCallError,
+> {
+    with_direct_batch_client(identity, max_decode, |client| {
+        client.call_one_tracked_cancellable(cmd, timeout, None)
+    })
+}
+
 pub(crate) fn call_direct_one_cancellable(
     identity: &Arc<ConnectionInfo>,
     max_decode: usize,
