@@ -178,6 +178,7 @@ import "C"
 import (
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"sync"
@@ -367,7 +368,12 @@ func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 	}()
 	var argv **C.char
 	if len(cArgs) > 0 {
-		argv = &cArgs[0]
+		argv = (**C.char)(C.malloc(C.size_t(len(cArgs)) * C.size_t(unsafe.Sizeof(uintptr(0)))))
+		if argv == nil {
+			return nil, errors.New("start embedded TiKV: out of memory allocating argv")
+		}
+		defer C.free(unsafe.Pointer(argv))
+		copy(unsafe.Slice(argv, len(cArgs)), cArgs)
 	}
 	if rc := C.tikv_embed_start(argv, C.int32_t(len(cArgs))); rc != codeOK {
 		return nil, errors.Errorf("start embedded TiKV: code %d", int(rc))
@@ -445,6 +451,20 @@ func (s *Store) tryEnterSync() bool {
 			return true
 		}
 	}
+}
+
+// tryEnterCallCGO tracks an active CGO call in Store.Call so Stop() drains
+// in-flight C.tikv_embed_submit entries before calling C.tikv_embed_stop.
+func (s *Store) tryEnterCallCGO() bool {
+	if s.stopped.Load() {
+		return false
+	}
+	s.syncInFlight.Add(1)
+	if s.stopped.Load() {
+		s.syncInFlight.Add(-1)
+		return false
+	}
+	return true
 }
 
 func (s *Store) leaveSync() {
@@ -1476,14 +1496,20 @@ func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirec
 		s.calls.NoCallback(token)
 		msg := syncErrMessage(sc, heapOut, outLen)
 		syncBufPool.Put(sc)
-		return true, errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), msg)
+		err := errors.Errorf("embedded TiKV call failed (code %d): %s", int(rc), msg)
+		if waitUs == 0 {
+			// With waitUs == 0, synchronous codeError is only returned before
+			// any Raft proposal is submitted (e.g., ClusterIDMisMatch).
+			return true, tikv.WrapLocalPreSubmitError(err)
+		}
+		return true, err
 	default:
 		s.calls.NoCallback(token)
 		if heapOut != nil {
 			C.tikv_embed_free(heapOut, outLen)
 		}
 		syncBufPool.Put(sc)
-		return true, errors.Errorf("embedded TiKV rejected the request (code %d)", int(rc))
+		return true, tikv.WrapLocalPreSubmitError(errors.Errorf("embedded TiKV rejected the request (code %d)", int(rc)))
 	}
 }
 
@@ -1596,16 +1622,34 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 	if expired {
 		return errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV")
 	}
+	if waitUS > 0 {
+		if !s.tryEnterSync() {
+			if s.stopped.Load() {
+				return tikv.ErrLocalStoreUnavailable
+			}
+			// Cap synchronous wait to avoid exceeding syncLimit OS threads while
+			// still allowing non-blocking async submission.
+			waitUS = 0
+			if !s.tryEnterCallCGO() {
+				return tikv.ErrLocalStoreUnavailable
+			}
+		}
+	} else if !s.tryEnterCallCGO() {
+		return tikv.ErrLocalStoreUnavailable
+	}
 	maxCalls := s.maxCalls.Load()
 	if maxCalls > 0 && s.InFlight() >= maxCalls {
+		s.leaveSync()
 		return tikv.ErrLocalStoreUnavailable
 	}
 	token, ch, ok := s.calls.AddIfBelow(maxCalls)
 	if !ok {
+		s.leaveSync()
 		return tikv.ErrLocalStoreUnavailable
 	}
 	if s.stopped.Load() {
 		s.calls.NoCallback(token)
+		s.leaveSync()
 		return tikv.ErrLocalStoreUnavailable
 	}
 	var reqPtr *C.uint8_t
@@ -1617,6 +1661,7 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 		outLen C.size_t
 	)
 	rc := C.tikv_embed_submit(reqPtr, C.size_t(len(req)), C.uint64_t(token), C.uint64_t(waitUS), &out, &outLen)
+	s.leaveSync()
 	if out != nil {
 		defer C.tikv_embed_free(out, outLen)
 	}
@@ -1761,6 +1806,10 @@ func (s *Store) HealthFeedback() (*kvrpcpb.HealthFeedback, time.Duration, error)
 		if err := fb.Unmarshal(data); err != nil {
 			return nil, 0, err
 		}
+	}
+	const maxHealthIntervalMs = uint64(math.MaxInt64 / int64(time.Millisecond))
+	if uint64(interval) > maxHealthIntervalMs {
+		interval = C.uint64_t(maxHealthIntervalMs)
 	}
 	return fb, time.Duration(interval) * time.Millisecond, nil
 }
