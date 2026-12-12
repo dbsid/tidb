@@ -163,16 +163,33 @@ func IsNotTSOLeaderError(err error) bool {
 	}) != nil
 }
 
-// MustInitStorage initializes the kv.Storage for this instance.
-func MustInitStorage(keyspaceName string) kv.Storage {
-	defaultStore := mustInitStorage(keyspaceName)
+// InitDefaultAndSystemStorage initializes the default kv.Storage (and SYSTEM
+// storage on NextGen) and returns any error so callers can tear down embedded
+// components before exiting.
+func InitDefaultAndSystemStorage(keyspaceName string) (kv.Storage, error) {
+	defaultStore, err := InitStorage(keyspaceName)
+	if err != nil {
+		return nil, err
+	}
 	if kerneltype.IsNextGen() {
 		if kv.IsUserKS(defaultStore) {
-			systemStore = mustInitStorage(keyspace.System)
+			sysStore, err := InitStorage(keyspace.System)
+			if err != nil {
+				_ = defaultStore.Close()
+				return nil, err
+			}
+			systemStore = sysStore
 		} else {
 			systemStore = defaultStore
 		}
 	}
+	return defaultStore, nil
+}
+
+// MustInitStorage initializes the kv.Storage for this instance.
+func MustInitStorage(keyspaceName string) kv.Storage {
+	defaultStore, err := InitDefaultAndSystemStorage(keyspaceName)
+	terror.MustNil(err)
 	return defaultStore
 }
 

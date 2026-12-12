@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -543,18 +544,30 @@ func main() {
 		terror.MustNil(err)
 	}
 	repository.SetupRepository(dom)
-	if externalWorkloadManager != nil {
-		defer closeExternalWorkloadManager(storage, externalWorkloadManager)
+	var closeExtOnce sync.Once
+	closeExtWorkload := func() {
+		closeExtOnce.Do(func() {
+			if externalWorkloadManager != nil {
+				closeExternalWorkloadManager(storage, externalWorkloadManager)
+			}
+		})
 	}
-	svr := createServer(storage, dom)
+	svr := createServer(storage, dom, closeExtWorkload)
 	if standbyController != nil {
 		svr.StandbyController = standbyController
 		err = standbyController.PrepareForActivation(svr)
-		terror.MustNil(err)
+		if err != nil {
+			svr.Close()
+			resourcemanager.InstanceResourceManager.Stop()
+			closeExtWorkload()
+			cleanup(svr, storage, dom)
+			_ = stopEmbeddedTiKV()
+			terror.MustNil(err)
+		}
 		svr.StandbyController.OnServerCreated(svr)
 	}
 	if deploymode.IsStarter() && config.GetGlobalConfig().KeyspaceActivateMode {
-		exitAfterKeyspaceActivate(svr, storage, dom)
+		exitAfterKeyspaceActivate(svr, storage, dom, closeExtWorkload)
 	}
 
 	exited := make(chan struct{})
@@ -562,6 +575,7 @@ func main() {
 	signal.SetupSignalHandler(func(sig os.Signal) {
 		svr.Close()
 		resourcemanager.InstanceResourceManager.Stop()
+		closeExtWorkload()
 		cleanup(svr, storage, dom)
 		stopErr := stopEmbeddedTiKV()
 		cpuprofile.StopCPUProfiler()
@@ -574,6 +588,8 @@ func main() {
 	})
 	topsql.SetupTopProfiling(keyspace.GetKeyspaceNameBytesBySettings(), svr, dom)
 	if err := svr.Run(dom); err != nil {
+		closeExtWorkload()
+		cleanup(svr, storage, dom)
 		_ = stopEmbeddedTiKV()
 		terror.MustNil(err)
 	}
@@ -597,11 +613,14 @@ func exitCodeForSignal(sig os.Signal) int {
 	return exitCodeOK
 }
 
-func exitAfterKeyspaceActivate(svr *server.Server, storage kv.Storage, dom *domain.Domain) {
+func exitAfterKeyspaceActivate(svr *server.Server, storage kv.Storage, dom *domain.Domain, closeExtWorkload func()) {
 	logutil.BgLogger().Info("keyspace activation completed, exiting")
 	exitCode := exitCodeOK
 	svr.Close()
 	resourcemanager.InstanceResourceManager.Stop()
+	if closeExtWorkload != nil {
+		closeExtWorkload()
+	}
 	cleanup(svr, storage, dom)
 	if err := stopEmbeddedTiKV(); err != nil {
 		exitCode = exitCodeErr
@@ -687,7 +706,10 @@ func createStoreDDLOwnerMgrAndDomain(keyspaceName string) (kv.Storage, *domain.D
 	if config.GetGlobalConfig().Store == config.StoreTypeUniStore {
 		kv.StandAloneTiDB = true
 	}
-	storage := kvstore.MustInitStorage(keyspaceName)
+	storage, err := kvstore.InitDefaultAndSystemStorage(keyspaceName)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	if deploymode.IsStarter() && storage.GetCodec().GetAPIVersion() == kvrpcpb.APIVersion_V2 {
 		metricsutil.SetKeyspaceID(uint32(storage.GetCodec().GetKeyspaceID()))
 	}
@@ -710,7 +732,7 @@ func createStoreDDLOwnerMgrAndDomain(keyspaceName string) (kv.Storage, *domain.D
 	copr.GlobalMPPFailedStoreProber.Run()
 	mppcoordmanager.InstanceMPPCoordinatorManager.Run()
 	// Bootstrap a session to load information schema.
-	err := ddl.StartOwnerManager(context.Background(), storage)
+	err = ddl.StartOwnerManager(context.Background(), storage)
 	if err != nil {
 		closeExternalWorkloadManager(storage, externalWorkloadManager)
 		return nil, nil, nil, err
@@ -1285,13 +1307,17 @@ func printInfo() {
 	log.SetLevel(level)
 }
 
-func createServer(storage kv.Storage, dom *domain.Domain) *server.Server {
+func createServer(storage kv.Storage, dom *domain.Domain, closeExtWorkload func()) *server.Server {
 	cfg := config.GetGlobalConfig()
 	driver := server.NewTiDBDriver(storage)
 	svr, err := server.NewServer(cfg, driver)
 	// Both domain and storage have started, so we have to clean them before exiting.
 	if err != nil {
+		if closeExtWorkload != nil {
+			closeExtWorkload()
+		}
 		closeDDLOwnerMgrDomainAndStorage(storage, dom)
+		_ = stopEmbeddedTiKV()
 		log.Fatal("failed to create the server", zap.Error(err), zap.Stack("stack"))
 	}
 	svr.SetDomain(dom)

@@ -83,12 +83,14 @@ func TestPendingConcurrent(t *testing.T) {
 					continue
 				}
 				if i%4 == 1 {
-					p.Abandon(tok)
-					go func() {
+					wg.Add(1)
+					go func(tok uint64) {
+						defer wg.Done()
 						if w := p.Take(tok); w != nil {
 							w <- Result{}
 						}
-					}()
+					}(tok)
+					p.Abandon(tok)
 					continue
 				}
 				go func() {
@@ -118,7 +120,26 @@ func TestPendingAddIfBelowAndUnderflowGuard(t *testing.T) {
 	require.NotNil(t, p.Take(t1))
 	require.NotNil(t, p.Take(t2))
 	require.EqualValues(t, 0, p.InFlight())
-	// Duplicate/unknown Take must not make InFlight negative.
+	// Duplicate/unknown Take must not make InFlight negative or corrupt active calls.
 	require.Nil(t, p.Take(999999))
+	require.EqualValues(t, 0, p.InFlight())
+
+	t3, _, ok := p.AddIfBelow(2)
+	require.True(t, ok)
+	require.EqualValues(t, 1, p.InFlight())
+	// Unknown token must not decrement InFlight while t3 is active.
+	require.Nil(t, p.Take(999999))
+	require.EqualValues(t, 1, p.InFlight())
+	// Duplicate Take on an abandoned token must decrement only once.
+	t4, _, ok := p.AddIfBelow(2)
+	require.True(t, ok)
+	require.EqualValues(t, 2, p.InFlight())
+	p.Abandon(t4)
+	require.EqualValues(t, 2, p.InFlight())
+	require.Nil(t, p.Take(t4))
+	require.EqualValues(t, 1, p.InFlight())
+	require.Nil(t, p.Take(t4))
+	require.EqualValues(t, 1, p.InFlight())
+	require.NotNil(t, p.Take(t3))
 	require.EqualValues(t, 0, p.InFlight())
 }

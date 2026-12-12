@@ -567,6 +567,9 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 						e.specPointGet.specCommitTS >= txn.StartTS() ||
 						!e.anyAssignedColumnDefinitelyChanged(datumRow, newRow, colsInfo) {
 						e.Ctx().GetSessionVars().StmtCtx.TruncateWarnings(warnCountBeforeSpec)
+						if rs := e.specPointGet.RuntimeStats(); rs != nil {
+							rs.SubtractDiscarded(1, int64(chk.NumRows()))
+						}
 						e.specPointGet.resetToTxnSnapshot(txn)
 						retrySpec = true
 						break
