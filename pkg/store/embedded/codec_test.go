@@ -92,12 +92,13 @@ func TestCanUseFastContextAndCopRequest(t *testing.T) {
 	identityCtx.Keyspace = &kvrpcpb.Context_KeyspaceIdentity{}
 	require.False(t, canUseFastContext(identityCtx))
 
-	// Both unpaged and paged Coprocessor requests are supported in ABI v4.
-	copReq := &coprocessor.Request{Tp: 103}
+	// Both unpaged and paged Coprocessor requests (including non-zero SchemaVer,
+	// ConnectionId, and ConnectionAlias set by TiDB SQL executors) are supported.
+	copReq := &coprocessor.Request{Tp: 103, SchemaVer: 54, ConnectionId: 7, ConnectionAlias: "sess1"}
 	require.True(t, canUseFastCopRequest(ctx, copReq))
 	require.True(t, canUseFastCopRequest(v2Ctx, copReq))
 
-	pagedReq := &coprocessor.Request{Tp: 103, PagingSize: 64}
+	pagedReq := &coprocessor.Request{Tp: 103, SchemaVer: 54, PagingSize: 64}
 	require.True(t, canUseFastCopRequest(ctx, pagedReq))
 	require.True(t, canUseFastCopRequest(v2Ctx, pagedReq))
 
