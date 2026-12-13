@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
@@ -73,33 +74,30 @@ func TestDurationMillisSubMsClamping(t *testing.T) {
 	require.EqualValues(t, 250, durationMillis(250*time.Millisecond))
 }
 
-func TestEffectiveSyncWaitUS(t *testing.T) {
-	now := time.Now()
-	// No deadline: full syncWaitUS.
-	w, _, hasD, exp := effectiveSyncWaitUS(context.Background(), 2000, 0, now)
-	require.False(t, hasD)
-	require.False(t, exp)
-	require.EqualValues(t, 2000, w)
+func TestFillFastContextAPIV2AndKeyspace(t *testing.T) {
+	reqCtx := validFastContext()
+	reqCtx.ApiVersion = kvrpcpb.APIVersion_V2
+	reqCtx.Keyspace = &kvrpcpb.Context_KeyspaceId{KeyspaceId: 42}
+	reqCtx.KeyspaceName = "ks42"
+	reqCtx.RequestSource = "internal_txn"
+	reqCtx.ResourceControlContext = &kvrpcpb.ResourceControlContext{
+		ResourceGroupName: "rg1",
+		OverridePriority:  7,
+	}
+	apiVer, ksID, hasKsID, reqSrc, rgName, ok := inspectFastContextForTest(context.Background(), reqCtx)
+	require.True(t, ok)
+	require.Equal(t, "internal_txn", reqSrc)
+	require.Equal(t, "rg1", rgName)
+	require.EqualValues(t, int32(kvrpcpb.APIVersion_V2), apiVer)
+	require.True(t, hasKsID)
+	require.EqualValues(t, 42, ksID)
 
-	// Timeout shorter than syncWaitUS: clamped.
-	w, _, hasD, exp = effectiveSyncWaitUS(context.Background(), 2000, 500*time.Microsecond, now)
-	require.True(t, hasD)
-	require.False(t, exp)
-	require.EqualValues(t, 500, w)
-
-	// Context deadline earlier than timeout: clamped to ctx deadline.
-	ctx, cancel := context.WithDeadline(context.Background(), now.Add(300*time.Microsecond))
-	defer cancel()
-	w, _, hasD, exp = effectiveSyncWaitUS(ctx, 2000, 5*time.Millisecond, now)
-	require.True(t, hasD)
-	require.False(t, exp)
-	require.EqualValues(t, 300, w)
-
-	// Expired context deadline: marked expired.
-	ctxExp, cancelExp := context.WithDeadline(context.Background(), now.Add(-time.Millisecond))
-	defer cancelExp()
-	_, _, _, exp = effectiveSyncWaitUS(ctxExp, 2000, 5*time.Millisecond, now)
-	require.True(t, exp)
+	// Unset Keyspace leaves has_keyspace_id == false.
+	noKsCtx := validFastContext()
+	_, ksID, hasKsID, _, _, ok = inspectFastContextForTest(context.Background(), noKsCtx)
+	require.True(t, ok)
+	require.False(t, hasKsID)
+	require.EqualValues(t, 0, ksID)
 }
 
 func TestWaitPendingPrewriteSafetyContracts(t *testing.T) {
