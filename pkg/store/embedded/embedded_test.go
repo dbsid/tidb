@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
@@ -73,33 +75,30 @@ func TestDurationMillisSubMsClamping(t *testing.T) {
 	require.EqualValues(t, 250, durationMillis(250*time.Millisecond))
 }
 
-func TestEffectiveSyncWaitUS(t *testing.T) {
-	now := time.Now()
-	// No deadline: full syncWaitUS.
-	w, _, hasD, exp := effectiveSyncWaitUS(context.Background(), 2000, 0, now)
-	require.False(t, hasD)
-	require.False(t, exp)
-	require.EqualValues(t, 2000, w)
+func TestFillFastContextAPIV2AndKeyspace(t *testing.T) {
+	reqCtx := validFastContext()
+	reqCtx.ApiVersion = kvrpcpb.APIVersion_V2
+	reqCtx.Keyspace = &kvrpcpb.Context_KeyspaceId{KeyspaceId: 42}
+	reqCtx.KeyspaceName = "ks42"
+	reqCtx.RequestSource = "internal_txn"
+	reqCtx.ResourceControlContext = &kvrpcpb.ResourceControlContext{
+		ResourceGroupName: "rg1",
+		OverridePriority:  7,
+	}
+	apiVer, ksID, hasKsID, reqSrc, rgName, ok := inspectFastContextForTest(context.Background(), reqCtx)
+	require.True(t, ok)
+	require.Equal(t, "internal_txn", reqSrc)
+	require.Equal(t, "rg1", rgName)
+	require.EqualValues(t, int32(kvrpcpb.APIVersion_V2), apiVer)
+	require.True(t, hasKsID)
+	require.EqualValues(t, 42, ksID)
 
-	// Timeout shorter than syncWaitUS: clamped.
-	w, _, hasD, exp = effectiveSyncWaitUS(context.Background(), 2000, 500*time.Microsecond, now)
-	require.True(t, hasD)
-	require.False(t, exp)
-	require.EqualValues(t, 500, w)
-
-	// Context deadline earlier than timeout: clamped to ctx deadline.
-	ctx, cancel := context.WithDeadline(context.Background(), now.Add(300*time.Microsecond))
-	defer cancel()
-	w, _, hasD, exp = effectiveSyncWaitUS(ctx, 2000, 5*time.Millisecond, now)
-	require.True(t, hasD)
-	require.False(t, exp)
-	require.EqualValues(t, 300, w)
-
-	// Expired context deadline: marked expired.
-	ctxExp, cancelExp := context.WithDeadline(context.Background(), now.Add(-time.Millisecond))
-	defer cancelExp()
-	_, _, _, exp = effectiveSyncWaitUS(ctxExp, 2000, 5*time.Millisecond, now)
-	require.True(t, exp)
+	// Unset Keyspace leaves has_keyspace_id == false.
+	noKsCtx := validFastContext()
+	_, ksID, hasKsID, _, _, ok = inspectFastContextForTest(context.Background(), noKsCtx)
+	require.True(t, ok)
+	require.False(t, hasKsID)
+	require.EqualValues(t, 0, ksID)
 }
 
 func TestWaitPendingPrewriteSafetyContracts(t *testing.T) {
@@ -169,4 +168,44 @@ func TestTryEnterSyncFencedByStopped(t *testing.T) {
 	s.stopped.Store(true)
 	require.False(t, s.tryEnterSync())
 	require.Zero(t, s.syncInFlight.Load())
+}
+
+func TestWaitPendingCallFirstPollDrainAndBoundaryDeadline(t *testing.T) {
+	// 1. First-poll completion already buffered in ch MUST be delivered even if
+	// deadline expired or ctx canceled right before waitPendingCall runs.
+	s := &Store{calls: &calls.Pending{}, stopCh: make(chan struct{})}
+	tok, ch := s.calls.Add()
+	expected := &tikvpb.BatchCommandsResponse_Response{
+		Cmd: &tikvpb.BatchCommandsResponse_Response_Commit{
+			Commit: &kvrpcpb.CommitResponse{},
+		},
+	}
+	encoded, err := expected.Marshal()
+	require.NoError(t, err)
+	s.calls.Take(tok) <- calls.Result{Code: codeOK, Data: encoded}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var got tikvpb.BatchCommandsResponse_Response
+	err = s.waitPendingCall(canceledCtx, tok, ch, time.Now().Add(-time.Millisecond), true, &got)
+	require.NoError(t, err)
+	require.NotNil(t, got.GetCommit())
+	require.Zero(t, s.calls.InFlight())
+
+	// 2. Empty ch with already-expired deadline abandons token cleanly.
+	tok2, ch2 := s.calls.Add()
+	err = s.waitPendingCall(context.Background(), tok2, ch2, time.Now().Add(-time.Millisecond), true, &got)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, s.calls.Take(tok2))
+	require.Zero(t, s.calls.InFlight())
+
+	// 3. Store stop while call is pending MUST NOT return ErrLocalStoreUnavailable.
+	sStop := &Store{calls: &calls.Pending{}, stopCh: make(chan struct{})}
+	tok3, ch3 := sStop.calls.Add()
+	close(sStop.stopCh)
+	err = sStop.waitPendingCall(context.Background(), tok3, ch3, time.Time{}, false, &got)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, tikv.ErrLocalStoreUnavailable)
+	require.Nil(t, sStop.calls.Take(tok3))
+	require.Zero(t, sStop.calls.InFlight())
 }
