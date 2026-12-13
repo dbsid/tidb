@@ -642,4 +642,3 @@ func dispatchCompletion(p *calls.Pending, token uint64, code int32, payload []by
 	}
 	ch <- calls.Result{Code: code, Data: data}
 }
-
