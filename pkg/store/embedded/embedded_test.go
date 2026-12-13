@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
@@ -167,4 +168,44 @@ func TestTryEnterSyncFencedByStopped(t *testing.T) {
 	s.stopped.Store(true)
 	require.False(t, s.tryEnterSync())
 	require.Zero(t, s.syncInFlight.Load())
+}
+
+func TestWaitPendingCallFirstPollDrainAndBoundaryDeadline(t *testing.T) {
+	// 1. First-poll completion already buffered in ch MUST be delivered even if
+	// deadline expired or ctx canceled right before waitPendingCall runs.
+	s := &Store{calls: &calls.Pending{}, stopCh: make(chan struct{})}
+	tok, ch := s.calls.Add()
+	expected := &tikvpb.BatchCommandsResponse_Response{
+		Cmd: &tikvpb.BatchCommandsResponse_Response_Commit{
+			Commit: &kvrpcpb.CommitResponse{},
+		},
+	}
+	encoded, err := expected.Marshal()
+	require.NoError(t, err)
+	s.calls.Take(tok) <- calls.Result{Code: codeOK, Data: encoded}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var got tikvpb.BatchCommandsResponse_Response
+	err = s.waitPendingCall(canceledCtx, tok, ch, time.Now().Add(-time.Millisecond), true, &got)
+	require.NoError(t, err)
+	require.NotNil(t, got.GetCommit())
+	require.Zero(t, s.calls.InFlight())
+
+	// 2. Empty ch with already-expired deadline abandons token cleanly.
+	tok2, ch2 := s.calls.Add()
+	err = s.waitPendingCall(context.Background(), tok2, ch2, time.Now().Add(-time.Millisecond), true, &got)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, s.calls.Take(tok2))
+	require.Zero(t, s.calls.InFlight())
+
+	// 3. Store stop while call is pending MUST NOT return ErrLocalStoreUnavailable.
+	sStop := &Store{calls: &calls.Pending{}, stopCh: make(chan struct{})}
+	tok3, ch3 := sStop.calls.Add()
+	close(sStop.stopCh)
+	err = sStop.waitPendingCall(context.Background(), tok3, ch3, time.Time{}, false, &got)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, tikv.ErrLocalStoreUnavailable)
+	require.Nil(t, sStop.calls.Take(tok3))
+	require.Zero(t, sStop.calls.InFlight())
 }

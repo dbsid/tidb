@@ -143,9 +143,14 @@ func canUseFastContext(c *kvrpcpb.Context) bool {
 }
 
 func canUseFastCopRequest(reqCtx *kvrpcpb.Context, req *coprocessor.Request) bool {
+	// Note: TiDB populates SchemaVer (from InfoSchema.SchemaMetaVersion()),
+	// ConnectionId, and ConnectionAlias on every SQL Coprocessor request, while
+	// TiKV ignores SchemaVer (only schema-ful TiFlash consumes it). Allow
+	// non-zero SchemaVer here so real SQL TableReader/IndexReader queries take
+	// the synchronous fast path.
 	if req == nil || req.Tp != 103 ||
 		len(req.Tasks) != 0 || len(req.VersionedRanges) != 0 || len(req.TableShardInfos) != 0 ||
-		req.SchemaVer != 0 || req.IsTraceEnabled ||
+		req.IsTraceEnabled ||
 		len(req.Ranges) > 512 || !canUseFastContext(reqCtx) {
 		return false
 	}

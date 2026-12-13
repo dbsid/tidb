@@ -1405,6 +1405,28 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 		s.calls.NoCallback(token)
 		return errors.Errorf("embedded TiKV rejected the request (code %d)", int(rc))
 	}
+	return s.waitPendingCall(ctx, token, ch, deadline, hasDeadline, resp)
+}
+
+func (s *Store) waitPendingCall(
+	ctx context.Context,
+	token uint64,
+	ch chan calls.Result,
+	deadline time.Time,
+	hasDeadline bool,
+	resp *tikvpb.BatchCommandsResponse_Response,
+) error {
+	// Fast path: tikv_embed_submit polls the future once synchronously on the
+	// submitting thread, so completions that resolve on first poll are already
+	// buffered in ch before tikv_embed_submit returns codePending. Drain ch
+	// before timer setup or post-submit deadline check so we skip allocating a
+	// time.Timer and never discard an already-completed write response.
+	select {
+	case r := <-ch:
+		calls.Release(ch)
+		return unwrapCallResult(r, resp)
+	default:
+	}
 	var timer <-chan time.Time
 	if hasDeadline {
 		rem := time.Until(deadline)
@@ -1419,12 +1441,7 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 	select {
 	case r := <-ch:
 		calls.Release(ch)
-		if r.Code != codeOK {
-			return errors.Errorf("embedded TiKV call failed (code %d): %s", int(r.Code), r.Data)
-		}
-		// r.Data is Go memory: kvproto decodes some byte fields
-		// (sharedbytes.SharedBytes, e.g. coprocessor data) without copying.
-		return resp.Unmarshal(r.Data)
+		return unwrapCallResult(r, resp)
 	case <-ctx.Done():
 		s.calls.Abandon(token)
 		return errors.WithStack(ctx.Err())
@@ -1439,6 +1456,15 @@ func (s *Store) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommands
 	}
 }
 
+func unwrapCallResult(r calls.Result, resp *tikvpb.BatchCommandsResponse_Response) error {
+	if r.Code != codeOK {
+		return errors.Errorf("embedded TiKV call failed (code %d): %s", int(r.Code), r.Data)
+	}
+	// r.Data is Go memory: kvproto decodes some byte fields
+	// (sharedbytes.SharedBytes, e.g. coprocessor data) without copying.
+	return resp.Unmarshal(r.Data)
+}
+
 func (s *Store) waitPendingPrewrite(
 	ctx context.Context,
 	token uint64,
@@ -1446,6 +1472,12 @@ func (s *Store) waitPendingPrewrite(
 	waitTimeout time.Duration,
 	resp *tikv.LocalDirectPrewriteResp,
 ) (bool, error) {
+	select {
+	case r := <-ch:
+		calls.Release(ch)
+		return unwrapPrewriteResult(r, resp)
+	default:
+	}
 	var timer <-chan time.Time
 	if waitTimeout > 0 {
 		t := time.NewTimer(waitTimeout)
@@ -1455,35 +1487,7 @@ func (s *Store) waitPendingPrewrite(
 	select {
 	case r := <-ch:
 		calls.Release(ch)
-		switch r.Code {
-		case codePrewriteOK:
-			if r.Meta[0] == 0 {
-				return true, errors.Errorf("embedded TiKV async prewrite returned zero commit_ts")
-			}
-			*resp = tikv.LocalDirectPrewriteResp{
-				OnePcCommitTS:         r.Meta[0],
-				TotalRPCWallTimeNs:    r.Meta[1],
-				ProcessWallTimeNs:     r.Meta[2],
-				WaitWallTimeNs:        r.Meta[3],
-				GetSnapshotNanos:      r.Meta[4],
-				TotalVersions:         r.Meta[5],
-				ProcessedVersions:     r.Meta[6],
-				ProcessedVersionsSize: r.Meta[7],
-			}
-			return true, nil
-		case codeWouldBlock:
-			// Guaranteed-uncommitted pre-apply Raft/region rejection
-			// (`EpochNotMatch`, `NotLeader`, `ServerIsBusy`, etc.): zero MVCC
-			// writes can commit on any replica, so safely fall back (`handled = false`)
-			// to standard `client-go` retry/backoff without marking
-			// `ErrResultUndetermined` (`C-01`).
-			return false, nil
-		default:
-			// Potentially committed post-submission failures (`codeError`,
-			// `codeUnavailable`, etc.) MUST NOT fall back or return
-			// ErrLocalStoreUnavailable so 2PC marks ErrResultUndetermined (`F-01`).
-			return true, errors.Errorf("embedded TiKV async prewrite failed after proposal (code %d): %s", int(r.Code), r.Data)
-		}
+		return unwrapPrewriteResult(r, resp)
 	case <-timer:
 		s.calls.Abandon(token)
 		return true, errors.WithMessage(context.DeadlineExceeded, "wait embedded TiKV prewrite")
@@ -1493,6 +1497,38 @@ func (s *Store) waitPendingPrewrite(
 	case <-s.stopCh:
 		s.calls.Abandon(token)
 		return true, errors.New("embedded TiKV stopped while 1PC prewrite in flight")
+	}
+}
+
+func unwrapPrewriteResult(r calls.Result, resp *tikv.LocalDirectPrewriteResp) (bool, error) {
+	switch r.Code {
+	case codePrewriteOK:
+		if r.Meta[0] == 0 {
+			return true, errors.Errorf("embedded TiKV async prewrite returned zero commit_ts")
+		}
+		*resp = tikv.LocalDirectPrewriteResp{
+			OnePcCommitTS:         r.Meta[0],
+			TotalRPCWallTimeNs:    r.Meta[1],
+			ProcessWallTimeNs:     r.Meta[2],
+			WaitWallTimeNs:        r.Meta[3],
+			GetSnapshotNanos:      r.Meta[4],
+			TotalVersions:         r.Meta[5],
+			ProcessedVersions:     r.Meta[6],
+			ProcessedVersionsSize: r.Meta[7],
+		}
+		return true, nil
+	case codeWouldBlock:
+		// Guaranteed-uncommitted pre-apply Raft/region rejection
+		// (`EpochNotMatch`, `NotLeader`, `ServerIsBusy`, etc.): zero MVCC
+		// writes can commit on any replica, so safely fall back (`handled = false`)
+		// to standard `client-go` retry/backoff without marking
+		// `ErrResultUndetermined` (`C-01`).
+		return false, nil
+	default:
+		// Potentially committed post-submission failures (`codeError`,
+		// `codeUnavailable`, etc.) MUST NOT fall back or return
+		// ErrLocalStoreUnavailable so 2PC marks ErrResultUndetermined (`F-01`).
+		return true, errors.Errorf("embedded TiKV async prewrite failed after proposal (code %d): %s", int(r.Code), r.Data)
 	}
 }
 
