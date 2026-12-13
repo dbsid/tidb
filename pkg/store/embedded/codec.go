@@ -29,9 +29,9 @@ import (
 	"github.com/tikv/client-go/v2/tikv"
 )
 
-// Result codes of the C ABI, see tikv/cmd/tikv-embed/include/tikv_embed.h.
+// Result codes of the C ABI, see tikv_embed.h.
 const (
-	expectedABIVersion = 3
+	expectedABIVersion = 4
 
 	codeOK             = 0
 	codeUnavailable    = 1
@@ -100,31 +100,36 @@ type fastPessLockBatchRespBundle struct {
 }
 
 type fastCopRespBundle struct {
-	resp coprocessor.Response
-	det  kvrpcpb.ExecDetailsV2
-	td   kvrpcpb.TimeDetail
-	tdv2 kvrpcpb.TimeDetailV2
-	sd   kvrpcpb.ScanDetailV2
-	ruv2 kvrpcpb.RUV2
+	resp     coprocessor.Response
+	copRange coprocessor.KeyRange
+	det      kvrpcpb.ExecDetailsV2
+	td       kvrpcpb.TimeDetail
+	tdv2     kvrpcpb.TimeDetailV2
+	sd       kvrpcpb.ScanDetailV2
+	ruv2     kvrpcpb.RUV2
 }
 
 func canUseFastContext(c *kvrpcpb.Context) bool {
 	if c == nil || c.Peer == nil || c.Peer.IsWitness || c.RegionEpoch == nil {
 		return false
 	}
-	if c.ApiVersion != kvrpcpb.APIVersion_V1 {
+	if c.ApiVersion != kvrpcpb.APIVersion_V1 && c.ApiVersion != kvrpcpb.APIVersion_V2 {
 		return false
 	}
-	if c.Keyspace != nil && c.GetKeyspaceId() != ^uint32(0) {
-		return false
+	if c.Keyspace != nil {
+		if _, ok := c.Keyspace.(*kvrpcpb.Context_KeyspaceId); !ok {
+			return false
+		}
 	}
 	// Note: SourceStmt (connection_id / session_alias) and ResourceGroupTag are
-	// attached by TiDB to every SQL RPC even when TopSQL is disabled. Fast sync
-	// reads/locks do not consume them, and blocking lock waits or slow/deadline
-	// Coprocessor calls fall back to async with the full Context intact. When
-	// TopSQL is enabled, fall back so resource metering records local KV work.
+	// attached by TiDB to every SQL RPC even when TopSQL is disabled, and
+	// codecV2 populates KeyspaceName alongside KeyspaceId on API V2 requests.
+	// Fast sync reads/locks/coprocessor calls do not consume SourceStmt or
+	// KeyspaceName, and blocking lock waits or slow/deadline Coprocessor calls
+	// fall back to async with the full Context intact. When TopSQL is enabled,
+	// fall back so resource metering records local KV work.
 	if c.ReplicaRead || c.StaleRead || c.IsRetryRequest ||
-		c.DiskFullOpt != 0 || c.KeyspaceName != "" ||
+		c.DiskFullOpt != 0 ||
 		c.TraceContext != nil ||
 		(len(c.ResourceGroupTag) != 0 && topsqlstate.TopSQLEnabled()) ||
 		len(c.TraceId) != 0 || c.TraceControlFlags != 0 ||
@@ -138,14 +143,89 @@ func canUseFastContext(c *kvrpcpb.Context) bool {
 }
 
 func canUseFastCopRequest(reqCtx *kvrpcpb.Context, req *coprocessor.Request) bool {
+	// Note: TiDB populates SchemaVer (from InfoSchema.SchemaMetaVersion()),
+	// ConnectionId, and ConnectionAlias on every SQL Coprocessor request, while
+	// CSE TiKV ignores SchemaVer (only schema-ful TiFlash consumes it). Allow
+	// non-zero SchemaVer so real SQL TableReader/IndexReader queries take the
+	// synchronous fast path.
+	//
+	// CSE tikv_embed_cop_sync returns TIKV_EMBED_WOULD_BLOCK for any
+	// max_keys_read > 0, so send such requests straight to the async path
+	// instead of paying for an FFI call that can only fall back.
 	if req == nil || req.Tp != 103 ||
 		len(req.Tasks) != 0 || len(req.VersionedRanges) != 0 || len(req.TableShardInfos) != 0 ||
-		req.SchemaVer != 0 || req.IsTraceEnabled ||
-		req.PagingSize > 0 || req.PagingSizeBytes > 0 || req.MaxKeysRead > 0 ||
+		req.IsTraceEnabled || req.MaxKeysRead != 0 ||
 		len(req.Ranges) > 512 || !canUseFastContext(reqCtx) {
 		return false
 	}
 	return true
+}
+
+// decodeFastCopPayload decodes the payload returned by tikv_embed_cop_sync into
+// b, slicing any trailing paged KeyRange ([data][range.start][range.end]) with
+// capped capacities and accounting only resp.Data bytes toward RUV2.
+func decodeFastCopPayload(raw []byte, hasRange bool, startLen, endLen uint32, b *fastCopRespBundle) error {
+	if !hasRange {
+		if startLen != 0 || endLen != 0 {
+			return errors.Errorf(
+				"malformed embedded cop response: unexpected range lengths (%d, %d) without has_cop_range",
+				startLen, endLen,
+			)
+		}
+		b.resp.Data = raw
+		b.resp.Range = nil
+		b.ruv2.CoprocessorResponseBytes = uint64(len(raw))
+		return nil
+	}
+	rangeBytes := uint64(startLen) + uint64(endLen)
+	if rangeBytes > uint64(len(raw)) {
+		return errors.Errorf(
+			"malformed embedded cop response range (start_len=%d, end_len=%d, total_len=%d)",
+			startLen, endLen, len(raw),
+		)
+	}
+	sLen := int(startLen)
+	eLen := int(endLen)
+	dataLen := len(raw) - sLen - eLen
+	if dataLen > 0 {
+		b.resp.Data = raw[:dataLen:dataLen]
+	} else {
+		b.resp.Data = nil
+	}
+	startKey := []byte{}
+	if sLen > 0 {
+		startKey = raw[dataLen : dataLen+sLen : dataLen+sLen]
+	}
+	endKey := []byte{}
+	if eLen > 0 {
+		endKey = raw[dataLen+sLen : len(raw) : len(raw)]
+	}
+	b.copRange = coprocessor.KeyRange{Start: startKey, End: endKey}
+	b.resp.Range = &b.copRange
+	b.ruv2.CoprocessorResponseBytes = uint64(dataLen)
+	return nil
+}
+
+// effectiveCallDeadline returns the earlier of now+timeout (when timeout > 0)
+// and ctx.Deadline(), and reports whether that deadline has already expired.
+func effectiveCallDeadline(ctx context.Context, timeout time.Duration, now time.Time) (deadline time.Time, hasDeadline bool, expired bool) {
+	if timeout < 0 {
+		return now, true, true
+	}
+	if timeout > 0 {
+		deadline = now.Add(timeout)
+		hasDeadline = true
+	}
+	if ctxDeadline, ok := ctx.Deadline(); ok {
+		if !hasDeadline || ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+			hasDeadline = true
+		}
+	}
+	if hasDeadline && !deadline.After(now) {
+		return deadline, true, true
+	}
+	return deadline, hasDeadline, false
 }
 
 // effectiveMaxExecutionDurationMs clamps baseMs to the remaining deadline on
@@ -528,11 +608,18 @@ func decodePrewriteWriteConflictDirect(raw []byte, resp *tikv.LocalDirectPrewrit
 	return nil
 }
 
-func clampNonNegativeDuration(d time.Duration) time.Duration {
+// durationMillis converts d to milliseconds, clamping non-positive values to 0
+// and rounding positive sub-millisecond durations up to 1ms so callers do not
+// observe an accidental 0ms immediate timeout.
+func durationMillis(d time.Duration) uint64 {
 	if d <= 0 {
 		return 0
 	}
-	return d
+	ms := d.Milliseconds()
+	if ms == 0 {
+		return 1
+	}
+	return uint64(ms)
 }
 
 // dispatchCompletion delivers one async completion to the waiting caller in p.
@@ -564,4 +651,3 @@ func dispatchCompletion(p *calls.Pending, token uint64, code int32, payload []by
 	}
 	ch <- calls.Result{Code: code, Data: data}
 }
-

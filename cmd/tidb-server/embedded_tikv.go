@@ -69,7 +69,7 @@ func registerEmbeddedTiKVFlags(fset *flag.FlagSet) {
 	embeddedTiKVMaxInFlight = fset.Int64("tikv.local-max-inflight", embedded.DefaultMaxInFlight,
 		"embedded TiKV: cap on in-flight local requests; requests above it use gRPC (0: no cap)")
 	embeddedTiKVSyncWait = fset.Duration("tikv.local-sync-wait", embedded.DefaultSyncWait,
-		"embedded TiKV: how long a local request holds its thread before it is answered through a callback")
+		"embedded TiKV: deprecated no-op (fast sync commands use the zero-protobuf C ABI directly)")
 }
 
 // startEmbeddedTiKV starts the embedded TiKV and routes local requests to it.
@@ -92,6 +92,12 @@ func startEmbeddedTiKV() {
 	}
 	embeddedTiKVStore = s
 	s.SetMaxInFlight(*embeddedTiKVMaxInFlight)
+	if *embeddedTiKVSyncWait > 0 {
+		logutil.BgLogger().Warn(
+			"embedded TiKV --tikv.local-sync-wait is deprecated and ignored; fast sync reads, locks, and coprocessor calls run directly over the zero-protobuf C ABI",
+			zap.Duration("local-sync-wait", *embeddedTiKVSyncWait),
+		)
+	}
 	s.SetSyncWait(*embeddedTiKVSyncWait)
 	if *embeddedTiKVLocalCall {
 		tikv.SetDefaultLocalStore(s)

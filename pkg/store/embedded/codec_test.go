@@ -22,11 +22,11 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
-	"github.com/tikv/client-go/v2/tikv"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 )
 
 func validFastContext() *kvrpcpb.Context {
@@ -71,18 +71,46 @@ func TestCanUseFastContextAndCopRequest(t *testing.T) {
 	traceCtx.TraceId = []byte("trace")
 	require.False(t, canUseFastContext(traceCtx))
 
-	// Paged Coprocessor requests must fall back upfront (avoid double scan).
-	copReq := &coprocessor.Request{Tp: 103}
-	require.True(t, canUseFastCopRequest(ctx, copReq))
+	// API V1 NullspaceID and API V2 KeyspaceId + KeyspaceName must be accepted,
+	// while APIVersion_V1TTL or non-KeyspaceId arms (e.g. KeyspaceIdentity) must fall back.
+	v1NullspaceCtx := validFastContext()
+	v1NullspaceCtx.Keyspace = &kvrpcpb.Context_KeyspaceId{KeyspaceId: ^uint32(0)}
+	require.True(t, canUseFastContext(v1NullspaceCtx))
 
-	pagedReq := &coprocessor.Request{Tp: 103, PagingSize: 64}
-	require.False(t, canUseFastCopRequest(ctx, pagedReq))
+	v2Ctx := validFastContext()
+	v2Ctx.ApiVersion = kvrpcpb.APIVersion_V2
+	v2Ctx.Keyspace = &kvrpcpb.Context_KeyspaceId{KeyspaceId: 42}
+	v2Ctx.KeyspaceName = "ks42"
+	require.True(t, canUseFastContext(v2Ctx))
+
+	v1ttlCtx := validFastContext()
+	v1ttlCtx.ApiVersion = kvrpcpb.APIVersion_V1TTL
+	require.False(t, canUseFastContext(v1ttlCtx))
+
+	identityCtx := validFastContext()
+	identityCtx.ApiVersion = kvrpcpb.APIVersion_V2
+	identityCtx.Keyspace = &kvrpcpb.Context_KeyspaceIdentity{}
+	require.False(t, canUseFastContext(identityCtx))
+
+	// Both unpaged and paged Coprocessor requests (including non-zero SchemaVer,
+	// ConnectionId, and ConnectionAlias set by TiDB SQL executors) are supported.
+	copReq := &coprocessor.Request{Tp: 103, SchemaVer: 54, ConnectionId: 7, ConnectionAlias: "sess1"}
+	require.True(t, canUseFastCopRequest(ctx, copReq))
+	require.True(t, canUseFastCopRequest(v2Ctx, copReq))
+
+	pagedReq := &coprocessor.Request{Tp: 103, SchemaVer: 54, PagingSize: 64}
+	require.True(t, canUseFastCopRequest(ctx, pagedReq))
+	require.True(t, canUseFastCopRequest(v2Ctx, pagedReq))
 
 	pagedBytesReq := &coprocessor.Request{Tp: 103, PagingSizeBytes: 1024}
-	require.False(t, canUseFastCopRequest(ctx, pagedBytesReq))
+	require.True(t, canUseFastCopRequest(ctx, pagedBytesReq))
 
+	// CSE tikv_embed_cop_sync rejects max_keys_read, so it is never admitted.
 	maxKeysReq := &coprocessor.Request{Tp: 103, MaxKeysRead: 10}
 	require.False(t, canUseFastCopRequest(ctx, maxKeysReq))
+	require.False(t, canUseFastCopRequest(v2Ctx, maxKeysReq))
+	pagedMaxKeysReq := &coprocessor.Request{Tp: 103, PagingSize: 64, MaxKeysRead: 10}
+	require.False(t, canUseFastCopRequest(ctx, pagedMaxKeysReq))
 }
 
 func TestEffectiveMaxExecutionDurationMs(t *testing.T) {
@@ -186,11 +214,77 @@ func TestDecodePessLockBatchValidation(t *testing.T) {
 	require.Error(t, decodePessLockBatch(append(buf, 0x01), 2, kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeForceLock, &fastPessLockBatchRespBundle{}))
 }
 
-func TestClampNonNegativeDuration(t *testing.T) {
-	require.Equal(t, time.Duration(0), clampNonNegativeDuration(-time.Millisecond))
-	require.Equal(t, time.Duration(0), clampNonNegativeDuration(-time.Hour))
-	require.Equal(t, time.Duration(0), clampNonNegativeDuration(0))
-	require.Equal(t, 250*time.Millisecond, clampNonNegativeDuration(250*time.Millisecond))
+func TestDurationMillisAndEffectiveCallDeadline(t *testing.T) {
+	require.EqualValues(t, 0, durationMillis(-time.Second))
+	require.EqualValues(t, 0, durationMillis(0))
+	require.EqualValues(t, 1, durationMillis(100*time.Microsecond))
+	require.EqualValues(t, 250, durationMillis(250*time.Millisecond))
+
+	now := time.Now()
+	_, hasD, exp := effectiveCallDeadline(context.Background(), 0, now)
+	require.False(t, hasD)
+	require.False(t, exp)
+
+	_, hasD, exp = effectiveCallDeadline(context.Background(), -time.Millisecond, now)
+	require.True(t, hasD)
+	require.True(t, exp)
+
+	dl, hasD, exp := effectiveCallDeadline(context.Background(), 5*time.Second, now)
+	require.True(t, hasD)
+	require.False(t, exp)
+	require.Equal(t, now.Add(5*time.Second), dl)
+
+	ctxEarly, cancel := context.WithDeadline(context.Background(), now.Add(200*time.Millisecond))
+	defer cancel()
+	dl, hasD, exp = effectiveCallDeadline(ctxEarly, 5*time.Second, now)
+	require.True(t, hasD)
+	require.False(t, exp)
+	require.Equal(t, now.Add(200*time.Millisecond), dl)
+
+	ctxExp, cancelExp := context.WithDeadline(context.Background(), now.Add(-time.Millisecond))
+	defer cancelExp()
+	_, hasD, exp = effectiveCallDeadline(ctxExp, 5*time.Second, now)
+	require.True(t, hasD)
+	require.True(t, exp)
+}
+
+func TestDecodeFastCopPayloadValidation(t *testing.T) {
+	// 1. Unpaged response: entire payload is Data, Range is nil, RUV2 counts len(Data).
+	var unpaged fastCopRespBundle
+	require.NoError(t, decodeFastCopPayload([]byte("rows-123"), false, 0, 0, &unpaged))
+	require.Equal(t, []byte("rows-123"), []byte(unpaged.resp.Data))
+	require.Nil(t, unpaged.resp.Range)
+	require.EqualValues(t, 8, unpaged.ruv2.CoprocessorResponseBytes)
+
+	// Unexpected start/end lengths when hasRange == false must fail.
+	require.Error(t, decodeFastCopPayload([]byte("rows-123"), false, 1, 0, &fastCopRespBundle{}))
+
+	// 2. Paged response: [data][range.start][range.end], RUV2 counts ONLY Data bytes,
+	// and 3-index slice caps isolate Data / Start / End from overwriting neighbors.
+	raw := []byte("chunk-payload" + "k_start" + "k_end")
+	var paged fastCopRespBundle
+	require.NoError(t, decodeFastCopPayload(raw, true, uint32(len("k_start")), uint32(len("k_end")), &paged))
+	require.Equal(t, []byte("chunk-payload"), []byte(paged.resp.Data))
+	require.NotNil(t, paged.resp.Range)
+	require.Equal(t, []byte("k_start"), paged.resp.Range.Start)
+	require.Equal(t, []byte("k_end"), paged.resp.Range.End)
+	require.EqualValues(t, len("chunk-payload"), paged.ruv2.CoprocessorResponseBytes)
+	require.Equal(t, len(paged.resp.Data), cap(paged.resp.Data))
+	require.Equal(t, len(paged.resp.Range.Start), cap(paged.resp.Range.Start))
+	require.Equal(t, len(paged.resp.Range.End), cap(paged.resp.Range.End))
+
+	// 3. Empty data with non-empty range bounds (e.g. max_keys_read boundary).
+	var emptyData fastCopRespBundle
+	require.NoError(t, decodeFastCopPayload([]byte("ab"), true, 1, 1, &emptyData))
+	require.Empty(t, emptyData.resp.Data)
+	require.NotNil(t, emptyData.resp.Range)
+	require.Equal(t, []byte("a"), emptyData.resp.Range.Start)
+	require.Equal(t, []byte("b"), emptyData.resp.Range.End)
+	require.EqualValues(t, 0, emptyData.ruv2.CoprocessorResponseBytes)
+
+	// 4. Out-of-bounds / uint32 overflow range lengths must error cleanly.
+	require.Error(t, decodeFastCopPayload([]byte("short"), true, 3, 3, &fastCopRespBundle{}))
+	require.Error(t, decodeFastCopPayload([]byte("short"), true, 0xffffffff, 2, &fastCopRespBundle{}))
 }
 
 func TestPackDirectPrewriteMutationsAndDecodeConflict(t *testing.T) {
