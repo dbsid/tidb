@@ -22,11 +22,11 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
-	"github.com/tikv/client-go/v2/tikv"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 )
 
 func validFastContext() *kvrpcpb.Context {
@@ -104,8 +104,12 @@ func TestCanUseFastContextAndCopRequest(t *testing.T) {
 	pagedBytesReq := &coprocessor.Request{Tp: 103, PagingSizeBytes: 1024}
 	require.True(t, canUseFastCopRequest(ctx, pagedBytesReq))
 
+	// CSE tikv_embed_cop_sync rejects max_keys_read, so it is never admitted.
 	maxKeysReq := &coprocessor.Request{Tp: 103, MaxKeysRead: 10}
-	require.True(t, canUseFastCopRequest(ctx, maxKeysReq))
+	require.False(t, canUseFastCopRequest(ctx, maxKeysReq))
+	require.False(t, canUseFastCopRequest(v2Ctx, maxKeysReq))
+	pagedMaxKeysReq := &coprocessor.Request{Tp: 103, PagingSize: 64, MaxKeysRead: 10}
+	require.False(t, canUseFastCopRequest(ctx, pagedMaxKeysReq))
 }
 
 func TestEffectiveMaxExecutionDurationMs(t *testing.T) {

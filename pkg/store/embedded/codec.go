@@ -143,9 +143,12 @@ func canUseFastContext(c *kvrpcpb.Context) bool {
 }
 
 func canUseFastCopRequest(reqCtx *kvrpcpb.Context, req *coprocessor.Request) bool {
+	// CSE tikv_embed_cop_sync returns TIKV_EMBED_WOULD_BLOCK for any
+	// max_keys_read > 0, so send such requests straight to the async path
+	// instead of paying for an FFI call that can only fall back.
 	if req == nil || req.Tp != 103 ||
 		len(req.Tasks) != 0 || len(req.VersionedRanges) != 0 || len(req.TableShardInfos) != 0 ||
-		req.SchemaVer != 0 || req.IsTraceEnabled ||
+		req.SchemaVer != 0 || req.IsTraceEnabled || req.MaxKeysRead != 0 ||
 		len(req.Ranges) > 512 || !canUseFastContext(reqCtx) {
 		return false
 	}
@@ -642,4 +645,3 @@ func dispatchCompletion(p *calls.Pending, token uint64, code int32, payload []by
 	}
 	ch <- calls.Result{Code: code, Data: data}
 }
-
