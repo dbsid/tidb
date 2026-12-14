@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
+	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
@@ -89,4 +90,33 @@ func TestPhysicalUnionScanAttach2Task(t *testing.T) {
 	require.Equal(t, task2.Plan(), proj)
 	require.Equal(t, task2.Plan().Children()[0], tableReader)
 	require.Equal(t, task2.Plan().Children()[0].(*physicalop.PhysicalTableReader).TablePlans[0], tableScan)
+}
+
+func TestCanPushDownToTiKVNilPlan(t *testing.T) {
+	ctx := mock.NewContext()
+	ctx.Store = &mock.Store{Client: &mock.Client{}}
+	col := &expression.Column{ID: 1, RetType: types.NewFieldType(mysql.TypeLonglong)}
+	topN := physicalop.PhysicalTopN{
+		ByItems: []*util.ByItems{{Expr: col}},
+		Count:   10,
+	}.Init(ctx, &property.StatsInfo{RowCount: 10}, 0)
+
+	// IndexPlanFinished == true with nil TablePlan (e.g. IndexMerge / MV index path)
+	// must not panic with nil pointer dereference when checking canPushDownToTiKV.
+	copFinishedNilTable := &physicalop.CopTask{
+		IndexPlanFinished: true,
+		TablePlan:         nil,
+	}
+	require.False(t, canPushDownToTiKV(topN, copFinishedNilTable))
+
+	// IndexPlanFinished == false with nil IndexPlan and no IdxMergePartPlans.
+	copNilIndex := &physicalop.CopTask{
+		IndexPlanFinished: false,
+		IndexPlan:         nil,
+	}
+	require.False(t, canPushDownToTiKV(topN, copNilIndex))
+
+	// MppTask with nil Plan must also return false safely.
+	mppNil := &physicalop.MppTask{}
+	require.False(t, canPushDownToTiFlash(topN, mppNil))
 }

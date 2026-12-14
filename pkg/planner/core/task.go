@@ -1164,8 +1164,11 @@ func canPushDownToTiKV(p *physicalop.PhysicalTopN, copTask *physicalop.CopTask) 
 				return false
 			}
 		}
-	} else if containVirtualColumn(p, copTask.Plan().Schema().Columns) {
-		return false
+	} else {
+		plan := copTask.Plan()
+		if plan == nil || containVirtualColumn(p, plan.Schema().Columns) {
+			return false
+		}
 	}
 	return true
 }
@@ -1175,7 +1178,8 @@ func canPushDownToTiFlash(p *physicalop.PhysicalTopN, mppTask *physicalop.MppTas
 	if !canExpressionConvertedToPB(p, kv.TiFlash) {
 		return false
 	}
-	if containVirtualColumn(p, mppTask.Plan().Schema().Columns) {
+	plan := mppTask.Plan()
+	if plan == nil || containVirtualColumn(p, plan.Schema().Columns) {
 		return false
 	}
 	return true
