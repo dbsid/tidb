@@ -26,10 +26,12 @@ import (
 // server. It is the transaction-independent part of CheckCanMigrateStates
 // (a router only moves sessions between transactions, and while a result set
 // of an autocommit statement is being written the transaction is still open),
-// plus a pending `SET TRANSACTION ...`. The session states carry that
-// one-shot setting, but every statement that ends advances it (set -> use ->
-// gone), so any statement the router runs on the new server before the
-// transaction (catching up LAST_INSERT_ID(), for example) would consume it.
+// plus a pending one-shot `SET TRANSACTION ...` (`tx_isolation_one_shot` or
+// `tx_read_ts`). The session states carry those one-shot settings, but a
+// catch-up statement on the target server would consume `tx_isolation_one_shot`
+// early, and consuming `tx_read_ts` on the target server without bumping the
+// durable state version leaves an unconsumed `tx_read_ts` on the source server
+// for a later warm switch back.
 //
 // tidb-one's server package reports it to the locality router in the server
 // status of every OK / EOF packet (see pkg/server/tidbone_session_track.go).
@@ -41,6 +43,9 @@ func (s *session) TiDBOneMigrationBlocked() bool {
 		}
 	}
 	if len(s.advisoryLocks) > 0 || len(s.lockedTables) > 0 || s.InSandBoxMode() {
+		return true
+	}
+	if vars.TxnReadTS != nil && vars.TxnReadTS.PeakTxnReadTS() > 0 {
 		return true
 	}
 	_, pending, err := vars.GetSessionStatesSystemVar(vardef.TxnIsolationOneShot)
