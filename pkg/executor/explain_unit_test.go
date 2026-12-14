@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
@@ -218,4 +219,43 @@ func TestExplainAnalyzeInvokeNextAndClose(t *testing.T) {
 		require.Same(t, sourceMetrics, observer.seenMetrics)
 		require.Same(t, sourceRUDetails, observer.seenRUDetails)
 	})
+}
+
+func TestBuildHashJoinExplainIndexMergeWithoutTablePlans(t *testing.T) {
+	ctx := mock.NewContext()
+	ctx.GetSessionVars().InitChunkSize = vardef.DefInitChunkSize
+	ctx.GetSessionVars().MaxChunkSize = vardef.DefMaxChunkSize
+	ctx.GetSessionVars().StmtCtx.InExplainStmt = true
+	ctx.GetSessionVars().StmtCtx.InExplainAnalyzeStmt = false
+
+	leftSchema := expression.NewSchema(&expression.Column{
+		UniqueID: 1,
+		Index:    0,
+		RetType:  types.NewFieldType(mysql.TypeLonglong),
+	})
+	rightSchema := expression.NewSchema(&expression.Column{
+		UniqueID: 2,
+		Index:    0,
+		RetType:  types.NewFieldType(mysql.TypeLonglong),
+	})
+	leftPlan := physicalop.PhysicalTableDual{RowCount: 1}.Init(ctx, &property.StatsInfo{RowCount: 1}, 0)
+	leftPlan.SetSchema(leftSchema)
+	partialTS := physicalop.PhysicalTableScan{}.Init(ctx, 0)
+	partialTS.SetSchema(rightSchema)
+	partialTS.SetStats(&property.StatsInfo{RowCount: 1})
+	rightPlan := physicalop.PhysicalIndexMergeReader{
+		PartialPlansRaw: []base.PhysicalPlan{partialTS},
+	}.Init(ctx, 0)
+	rightPlan.SetSchema(rightSchema)
+
+	hj := physicalop.PhysicalHashJoin{
+		Concurrency: 1,
+	}.Init(ctx, &property.StatsInfo{RowCount: 1}, 0)
+	hj.SetChildren(leftPlan, rightPlan)
+	hj.SetSchema(expression.MergeSchema(leftSchema, rightSchema))
+
+	b := newExecutorBuilder(context.Background(), ctx, nil, nil)
+	e := b.build(hj)
+	require.NoError(t, b.err)
+	require.NotNil(t, e)
 }

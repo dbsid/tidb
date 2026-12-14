@@ -5450,8 +5450,12 @@ func (b *executorBuilder) buildIndexMergeReader(v *physicalop.PhysicalIndexMerge
 	}
 	if len(v.TablePlans) == 0 {
 		if b.sctx.GetSessionVars().StmtCtx.InExplainStmt && !b.sctx.GetSessionVars().StmtCtx.InExplainAnalyzeStmt {
-			// Plain EXPLAIN doesn't execute the target plan, allow displaying planner output here.
-			return nil
+			// Plain EXPLAIN doesn't execute the target plan; return a non-nil placeholder
+			// executor with v.Schema() so parent builders (e.g. HashJoin, UnionScan) never
+			// dereference a nil child executor.
+			return &TableDualExec{
+				BaseExecutorV2: exec.NewBaseExecutorV2(b.sctx.GetSessionVars(), v.Schema(), v.ID()),
+			}
 		}
 		b.err = errors.New("IndexMerge executor requires a table scan under IndexMerge")
 		return nil
