@@ -17,7 +17,9 @@
 package server
 
 import (
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/tidbone/sessiontrack"
@@ -55,4 +57,30 @@ func TestTiDBOneSessionGroup(t *testing.T) {
 	tk1.MustQuery("select connection_id()").Check(testkit.Rows(sqlescape.MustEscapeSQL("%?", id1)))
 	(&clientConn{connectionID: id2}).tidbOneForgetConn()
 	require.Empty(t, sessiontrack.GroupMembers(group))
+}
+
+func TestTiDBOneStatusUnmigratableOnTxnReadTS(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id int primary key, v varchar(32))")
+	tk.MustExec("insert into t values (1, 'v1')")
+
+	time.Sleep(50 * time.Millisecond)
+	ts := tk.MustQuery("select now(6)").Rows()[0][0].(string)
+	time.Sleep(50 * time.Millisecond)
+	tk.MustExec("update t set v = 'v2' where id = 1")
+
+	tk.MustExec("set session tidb_one_session_track = ON")
+	cc := &clientConn{}
+	cc.ctx.TiDBContext = &TiDBContext{Session: tk.Session()}
+	require.Zero(t, cc.tidbOneStatus(0)&TiDBOneStatusUnmigratable)
+
+	// Setting one-shot tx_read_ts raises TiDBOneStatusUnmigratable (0x0004).
+	tk.MustExec(fmt.Sprintf("set transaction read only as of timestamp '%s'", ts))
+	require.NotZero(t, cc.tidbOneStatus(0)&TiDBOneStatusUnmigratable)
+
+	// Consuming tx_read_ts clears TiDBOneStatusUnmigratable so the session can migrate again.
+	tk.MustQuery("select v from t where id = 1").Check(testkit.Rows("v1"))
+	require.Zero(t, cc.tidbOneStatus(0)&TiDBOneStatusUnmigratable)
 }
