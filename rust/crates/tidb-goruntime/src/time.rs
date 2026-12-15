@@ -133,4 +133,12 @@ mod tests {
         assert_eq!(later - (later + Duration::from_millis(5)), Duration::ZERO);
         assert_eq!((later + Duration::from_millis(5)) - later, Duration::from_millis(5));
     }
+
+    #[test]
+    fn subtracting_duration_near_startup_never_underflows() {
+        let now = Instant::now();
+        let earlier = now - Duration::from_secs(3600);
+        assert!(earlier < now);
+        assert_eq!(now - earlier, Duration::from_secs(3600));
+    }
 }

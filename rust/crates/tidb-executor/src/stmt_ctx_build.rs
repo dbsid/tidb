@@ -1158,8 +1158,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             tidb_sessionctx::IndexLookupPushDownSession {
                 repeatable_read: self
                     .session_vars()
-                    .system_value("transaction_isolation")
-                    .is_ok_and(|value| value.eq_ignore_ascii_case("REPEATABLE-READ")),
+                    .txn_isolation_level_one_shot_in_use()
+                    .map(|value| value.eq_ignore_ascii_case("REPEATABLE-READ"))
+                    .unwrap_or_else(|| {
+                        self.session_vars()
+                            .system_value("transaction_isolation")
+                            .is_ok_and(|value| value.eq_ignore_ascii_case("REPEATABLE-READ"))
+                    }),
                 // The statement's `GetReplicaRead` replaces this per statement.
                 leader_read: self.session_vars().replica_read() == crate::ReplicaReadType::Leader,
                 staleness: read_staleness,

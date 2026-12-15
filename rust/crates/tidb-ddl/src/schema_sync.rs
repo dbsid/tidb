@@ -737,6 +737,10 @@ fn recover_schema_syncer(
     }
     let version = catalog.get_latest().schema_meta_version();
     validator.restart(version);
+    // `must_reload` ran while the validator was stopped (so its `update()`
+    // returned early); nudge the reloader immediately after restart so the
+    // schema lease is renewed right away rather than waiting `schema_lease/2`.
+    reload_waker.nudge();
     logger.info("schema syncer restarted", &[]);
     true
 }
