@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/stretchr/testify/require"
@@ -106,7 +107,14 @@ func TestCanUseFastContextAndCopRequest(t *testing.T) {
 	require.True(t, canUseFastCopRequest(ctx, pagedBytesReq))
 
 	maxKeysReq := &coprocessor.Request{Tp: 103, MaxKeysRead: 10}
-	require.True(t, canUseFastCopRequest(ctx, maxKeysReq))
+	if kerneltype.IsCSE() {
+		require.False(t, canUseFastCopRequest(ctx, maxKeysReq))
+		require.False(t, canUseFastCopRequest(v2Ctx, maxKeysReq))
+		pagedMaxKeysReq := &coprocessor.Request{Tp: 103, PagingSize: 64, MaxKeysRead: 10}
+		require.False(t, canUseFastCopRequest(ctx, pagedMaxKeysReq))
+	} else {
+		require.True(t, canUseFastCopRequest(ctx, maxKeysReq))
+	}
 }
 
 func TestEffectiveMaxExecutionDurationMs(t *testing.T) {

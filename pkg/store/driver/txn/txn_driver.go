@@ -418,7 +418,7 @@ func (txn *tikvTxn) generateWriteConflictForLockedWithConflict(lockCtx *kv.LockC
 // TODO: Update the methods' signatures in client-go to avoid this adaptor functions.
 // TODO: Rename aggressive locking in client-go to fair locking.
 func (txn *tikvTxn) StartFairLocking() error {
-	if kerneltype.IsNextGen() {
+	if kerneltype.IsNextGen() || kerneltype.IsCSE() {
 		return kv.ErrNotImplemented.GenWithStackByArgs()
 	}
 	txn.KVTxn.StartAggressiveLocking()

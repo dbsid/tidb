@@ -665,9 +665,9 @@ func KeyNeedToLock(k, v []byte, flags kv.KeyFlags) bool {
 	}
 
 	if tablecodec.IsTempIndexKey(k) {
-		// We force DMLs to lock all temporary index keys in next-gen, because
-		// next-gen enforces conflict check on all keys, including non-unique index keys.
-		if kerneltype.IsNextGen() {
+		// We force DMLs to lock all temporary index keys in next-gen and CSE, because
+		// CSE enforces conflict check on all keys, including non-unique index keys.
+		if kerneltype.IsNextGen() || kerneltype.IsCSE() {
 			return true
 		}
 		tmpVal, err := tablecodec.DecodeTempIndexValue(v)

@@ -24,6 +24,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 )
 
 const (
@@ -44,6 +45,7 @@ type embeddedGuardInput struct {
 	TiDBTmpStoragePath  string
 	TiKVConfigFile      string
 	TiKVDataDirFlag     string
+	IsCSE               bool
 }
 
 type embeddedGuardResult struct {
@@ -80,8 +82,12 @@ func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, 
 		if err != nil {
 			return res, fmt.Errorf("embedded resource guard (P2): read --tikv.config %q: %w", in.TiKVConfigFile, err)
 		}
-		if _, err := toml.Decode(string(raw), &kvCfg); err != nil {
+		md, err := toml.Decode(string(raw), &kvCfg)
+		if err != nil {
 			return res, fmt.Errorf("embedded resource guard (P2): parse --tikv.config %q: %w", in.TiKVConfigFile, err)
+		}
+		if err := validateEmbeddedEngineTOMLSections(md, in.TiKVConfigFile, in.IsCSE); err != nil {
+			return res, err
 		}
 	}
 
@@ -182,6 +188,29 @@ func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, 
 	return res, nil
 }
 
+func validateEmbeddedEngineTOMLSections(md toml.MetaData, path string, isCSE bool) error {
+	if !isCSE {
+		for _, sec := range []string{"dfs", "kvengine", "rfengine"} {
+			if md.IsDefined(sec) {
+				return fmt.Errorf(
+					"embedded resource guard: --tikv.config %q defines CSE section [%s], but this binary (tidb-one-tikv) was built without -tags tidbone_cse; use tidb-one-cse instead",
+					path, sec,
+				)
+			}
+		}
+		return nil
+	}
+	for _, sec := range []string{"titan", "raft-engine"} {
+		if md.IsDefined(sec) {
+			return fmt.Errorf(
+				"embedded resource guard: --tikv.config %q defines Classic TiKV section [%s], but this binary (tidb-one-cse) was built with -tags tidbone_cse; use tidb-one-tikv or a CSE config instead",
+				path, sec,
+			)
+		}
+	}
+	return nil
+}
+
 func buildEmbeddedGuardInput(cfg *config.Config, totalMem uint64, tikvConfigFile, tikvDataDir string) embeddedGuardInput {
 	return embeddedGuardInput{
 		TotalMemBytes:       totalMem,
@@ -191,6 +220,7 @@ func buildEmbeddedGuardInput(cfg *config.Config, totalMem uint64, tikvConfigFile
 		TiDBTmpStoragePath:  cfg.TempStoragePath,
 		TiKVConfigFile:      tikvConfigFile,
 		TiKVDataDirFlag:     tikvDataDir,
+		IsCSE:               kerneltype.IsCSE(),
 	}
 }
 

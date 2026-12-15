@@ -23,6 +23,7 @@ import (
 func TestKernelType(t *testing.T) {
 	require.Equal(t, !IsClassic(), IsNextGen())
 	require.Equal(t, IsClassic(), !IsNextGen())
+	_ = IsCSE()
 }
 
 func TestIsMatch(t *testing.T) {

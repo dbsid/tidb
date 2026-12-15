@@ -111,4 +111,40 @@ func TestEmbeddedP2ResourceGuard(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "overlaps embedded TiKV data-dir")
 	})
+
+	t.Run("enforces binary flavor vs TOML engine section matching", func(t *testing.T) {
+		cseToml := writeTOML("memory-usage-limit = \"3GiB\"\n[dfs]\nbackend = \"s3\"\n[kvengine]\nremote-worker-addr = \"\"\n")
+		_, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+			TotalMemBytes:       8 * gib,
+			TiDBMemoryLimitSpec: "2GiB",
+			TiKVConfigFile:      cseToml,
+			TiDBTempDir:         "/tmp/tidb",
+			TiKVDataDirFlag:     "/var/lib/cse",
+			IsCSE:               false,
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "defines CSE section [dfs]")
+
+		_, err = validateEmbeddedResourceGuard(embeddedGuardInput{
+			TotalMemBytes:       8 * gib,
+			TiDBMemoryLimitSpec: "2GiB",
+			TiKVConfigFile:      cseToml,
+			TiDBTempDir:         "/tmp/tidb",
+			TiKVDataDirFlag:     "/var/lib/cse",
+			IsCSE:               true,
+		})
+		require.NoError(t, err)
+
+		tikvOnlyToml := writeTOML("memory-usage-limit = \"3GiB\"\n[raft-engine]\nenable = true\n")
+		_, err = validateEmbeddedResourceGuard(embeddedGuardInput{
+			TotalMemBytes:       8 * gib,
+			TiDBMemoryLimitSpec: "2GiB",
+			TiKVConfigFile:      tikvOnlyToml,
+			TiDBTempDir:         "/tmp/tidb",
+			TiKVDataDirFlag:     "/var/lib/tikv",
+			IsCSE:               true,
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "defines Classic TiKV section [raft-engine]")
+	})
 }

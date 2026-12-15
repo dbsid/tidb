@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/tikv/client-go/v2/tikv"
@@ -148,9 +149,12 @@ func canUseFastCopRequest(reqCtx *kvrpcpb.Context, req *coprocessor.Request) boo
 	// TiKV ignores SchemaVer (only schema-ful TiFlash consumes it). Allow
 	// non-zero SchemaVer here so real SQL TableReader/IndexReader queries take
 	// the synchronous fast path.
+	// CSE tikv_embed_cop_sync returns TIKV_EMBED_WOULD_BLOCK for any
+	// max_keys_read > 0, so under -tags tidbone_cse send such requests straight
+	// to the async path instead of paying for an FFI call that can only fall back.
 	if req == nil || req.Tp != 103 ||
 		len(req.Tasks) != 0 || len(req.VersionedRanges) != 0 || len(req.TableShardInfos) != 0 ||
-		req.IsTraceEnabled ||
+		req.IsTraceEnabled || (kerneltype.IsCSE() && req.MaxKeysRead != 0) ||
 		len(req.Ranges) > 512 || !canUseFastContext(reqCtx) {
 		return false
 	}

@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -352,14 +353,19 @@ func TestSpeculativeUpdateEdgeCasesAndPipelinedBulkHint(t *testing.T) {
 	tk1.MustExec("update ignore t_chk set c = -5 where id = 1")
 	tk1.MustQuery("show warnings").Check(testkit.Rows())
 
-	// 4. Early AdviseWarmup must preserve SET_VAR(tidb_dml_type='bulk') hint for pipelined DML.
+	// 4. Early AdviseWarmup must preserve SET_VAR(tidb_dml_type='bulk') hint for pipelined DML
+	// on Classic TiKV, while CSE disables pipelined bulk DML cleanly.
 	tk1.MustExec("create table t_bulk (id int primary key, v int)")
 	tk1.MustExec("set tidb_dml_type = standard")
 	tk1.MustExec("set tidb_constraint_check_in_place = OFF")
+	expectedPipelined := `"pipelined":true`
+	if kerneltype.IsCSE() {
+		expectedPipelined = `"pipelined":false`
+	}
 	tk1.MustExec("insert /*+ set_var(tidb_dml_type=bulk) */ into t_bulk values (1, 10)")
-	tk1.MustQuery("select @@tidb_last_txn_info").CheckContain(`"pipelined":true`)
+	tk1.MustQuery("select @@tidb_last_txn_info").CheckContain(expectedPipelined)
 	tk1.MustExec("update /*+ set_var(tidb_dml_type=bulk) */ t_bulk set v = 20 where id = 1")
-	tk1.MustQuery("select @@tidb_last_txn_info").CheckContain(`"pipelined":true`)
+	tk1.MustQuery("select @@tidb_last_txn_info").CheckContain(expectedPipelined)
 
 	// 5. Parallel UNION ALL of PointGets must not race on LastPointGetSpec.
 	tk1.MustExec("insert into t_bulk values (2, 30)")
@@ -411,7 +417,7 @@ func TestSpeculativeUpdateNextDecodeErrorFallback(t *testing.T) {
 	sv.LastPointGetSpec.TblID = tblV1.Meta().ID
 	sv.LastPointGetSpec.TblUpdateTS = tblV1.Meta().UpdateTS
 	sv.LastPointGetSpec.TblRevision = tblV1.Meta().Revision
-	sv.LastPointGetSpec.CommitTS = 1<<60
+	sv.LastPointGetSpec.CommitTS = 1 << 60
 	sv.LastPointGetSpec.KeyBuf = append(sv.LastPointGetSpec.KeyBuf[:0], v1Key...)
 	sv.LastPointGetSpec.ValBuf = append(sv.LastPointGetSpec.ValBuf[:0], v2Entry.Value...)
 
