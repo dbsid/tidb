@@ -3727,12 +3727,20 @@ var defaultSysVars = []*SysVar{
 	}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBPessimisticTransactionFairLocking, Value: BoolToOnOff(vardef.DefTiDBPessimisticTransactionFairLocking), Type: vardef.TypeBool,
 		Validation: func(_ *SessionVars, val string, _ string, _ vardef.ScopeFlag) (string, error) {
+			if kerneltype.IsCSE() && TiDBOptOn(val) {
+				return vardef.Off, ErrNotSupportedInCSE.FastGenByArgs(vardef.TiDBPessimisticTransactionFairLocking)
+			}
 			if kerneltype.IsNextGen() && TiDBOptOn(val) {
 				return vardef.Off, ErrNotSupportedInNextGen.FastGenByArgs(vardef.TiDBPessimisticTransactionFairLocking)
 			}
 			return val, nil
 		},
 		SetSession: func(s *SessionVars, val string) error {
+			if kerneltype.IsCSE() {
+				// CSE rejects allow_lock_with_conflict; keep fair locking disabled even on migrated clusters.
+				s.PessimisticTransactionFairLocking = false
+				return nil
+			}
 			s.PessimisticTransactionFairLocking = TiDBOptOn(val)
 			return nil
 		},
@@ -4172,6 +4180,9 @@ var defaultSysVars = []*SysVar{
 		}},
 	{Scope: vardef.ScopeSession, Name: vardef.TiDBDMLType, Value: vardef.DefTiDBDMLType, Type: vardef.TypeStr,
 		Validation: func(_ *SessionVars, val string, _ string, _ vardef.ScopeFlag) (string, error) {
+			if kerneltype.IsCSE() && strings.EqualFold(val, "bulk") {
+				return vardef.DefTiDBDMLType, ErrNotSupportedInCSE.FastGenByArgs("tidb_dml_type=bulk")
+			}
 			if kerneltype.IsNextGen() && strings.EqualFold(val, "bulk") {
 				return vardef.DefTiDBDMLType, ErrNotSupportedInNextGen.FastGenByArgs(vardef.TiDBDMLType)
 			}
@@ -4451,7 +4462,7 @@ func GlobalSystemVariableInitialValue(varName, varVal string) string {
 		// New clusters sample NDV for tables and partitions above 100 million rows.
 		varVal = "100000000"
 	case vardef.TiDBPessimisticTransactionFairLocking:
-		if kerneltype.IsNextGen() {
+		if kerneltype.IsNextGen() || kerneltype.IsCSE() {
 			varVal = vardef.Off
 		} else {
 			varVal = vardef.On

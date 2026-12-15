@@ -1526,6 +1526,11 @@ func preSplitAndScatterTable(ctx sessionctx.Context, store kv.Storage, tbInfo *m
 }
 
 func (e *executor) FlashbackCluster(ctx sessionctx.Context, flashbackTS uint64) error {
+	if kerneltype.IsCSE() {
+		// CSE does not implement PrepareFlashbackToVersion / FlashbackToVersion; fail fast
+		// instead of leaving a flashback cluster DDL job stuck in delete-only state.
+		return dbterror.ErrNotSupportedYet.GenWithStackByArgs("FLASHBACK CLUSTER on CSE")
+	}
 	logutil.DDLLogger().Info("get flashback cluster job", zap.Stringer("flashbackTS", oracle.GetTimeFromTS(flashbackTS)))
 	nowTS, err := ctx.GetStore().GetOracle().GetTimestamp(e.ctx, &oracle.Option{})
 	if err != nil {

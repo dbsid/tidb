@@ -1762,7 +1762,7 @@ func TestGlobalSystemVariableInitialValue(t *testing.T) {
 			vardef.TiDBPessimisticTransactionFairLocking,
 			BoolToOnOff(vardef.DefTiDBPessimisticTransactionFairLocking),
 			func() string {
-				if kerneltype.IsNextGen() {
+				if kerneltype.IsNextGen() || kerneltype.IsCSE() {
 					return vardef.Off
 				}
 				return vardef.On
