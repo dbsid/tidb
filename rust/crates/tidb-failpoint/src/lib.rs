@@ -138,6 +138,50 @@ pub fn enable(name: &str, terms: &str) -> Result<(), String> {
     configure(|| fail::cfg(name, &go_panic_terms(terms)))
 }
 
+/// Parses a `GO_FAILPOINTS`-formatted string (`name=terms;other=terms`) and
+/// activates each entry when compiled with the `failpoints` feature.
+///
+/// # Errors
+/// A non-empty entry lacks `=` or carries unparseable failpoint terms.
+fn init_from_env_str(spec: &str) -> Result<(), String> {
+    if !cfg!(feature = "failpoints") {
+        return Ok(());
+    }
+    for raw in spec.split(';') {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((name, terms)) = entry.split_once('=') else {
+            return Err(format!("invalid GO_FAILPOINTS entry {entry:?}: missing '='"));
+        };
+        let name = name.trim();
+        let terms = terms.trim();
+        if name.is_empty() || terms.is_empty() {
+            return Err(format!("invalid GO_FAILPOINTS entry {entry:?}: empty name or terms"));
+        }
+        enable(name, terms)?;
+    }
+    Ok(())
+}
+
+/// Go `github.com/pingcap/failpoint` `init()`: reads `GO_FAILPOINTS` from the
+/// process environment and activates each failpoint when built with the
+/// `failpoints` Cargo feature. No-op when unset, empty, or built without
+/// `failpoints`.
+///
+/// # Errors
+/// `GO_FAILPOINTS` contains a malformed entry or invalid failpoint terms.
+pub fn init_from_env() -> Result<(), String> {
+    if !cfg!(feature = "failpoints") {
+        return Ok(());
+    }
+    let Ok(spec) = std::env::var("GO_FAILPOINTS") else {
+        return Ok(());
+    };
+    init_from_env_str(&spec)
+}
+
 /// Go failpoint `actPanic`: `panic(fmt.Sprintf("failpoint panic: %v", val))`
 /// with a value, `panic("failpoint panic")` without. `fail` panics with the
 /// action's raw argument (or its own text), so each `panic` term is given
@@ -350,5 +394,18 @@ mod tests {
             assert_eq!(site("a"), Some("a".to_owned()));
         }
         assert_eq!(site("a"), None);
+    }
+
+    #[test]
+    fn init_from_env_parses_semicolon_entries() {
+        let fp1 = "github.com/pingcap/tidb/pkg/server/enableTestAPI";
+        let fp2 = "github.com/pingcap/tidb/pkg/failpoint/envInit";
+        init_from_env_str("").unwrap();
+        init_from_env_str(&format!("{fp1}=return; {fp2}=return(7);")).unwrap();
+        assert!(eval(fp1).is_some());
+        assert_eq!(eval(fp2).map(|v| v.int()), Some(7));
+        disable(fp1);
+        disable(fp2);
+        assert!(init_from_env_str("missing_equals").is_err());
     }
 }

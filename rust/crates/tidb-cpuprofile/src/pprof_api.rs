@@ -31,6 +31,68 @@ use super::{register, unregister, ProfileConsumer, ProfileData, StringTable};
 
 const LABEL_SQL: &str = "sql";
 
+/// Encodes a single-sample gzipped `perftools.profiles.Profile` protobuf for
+/// `/debug/pprof/{heap,allocs,goroutine,mutex}` compatibility with
+/// `ng-monitoring` continuous profiling and `go tool pprof`.
+#[must_use]
+pub fn encode_snapshot_profile(
+    sample_types: &[(&str, &str)],
+    function_name: &str,
+    values: &[i64],
+) -> Vec<u8> {
+    let mut strings = StringTable::new();
+    let sample_type: Vec<protos::ValueType> = sample_types
+        .iter()
+        .map(|(ty, unit)| protos::ValueType {
+            r#type: strings.id(ty),
+            unit: strings.id(unit),
+        })
+        .collect();
+    let fn_name_id = strings.id(function_name);
+    let file_id = strings.id("tidb-server");
+    let functions = vec![protos::Function {
+        id: 1,
+        name: fn_name_id,
+        system_name: fn_name_id,
+        filename: file_id,
+        ..protos::Function::default()
+    }];
+    let locations = vec![protos::Location {
+        id: 1,
+        line: vec![protos::Line {
+            function_id: 1,
+            line: 1,
+            ..protos::Line::default()
+        }],
+        ..protos::Location::default()
+    }];
+    let sample = if values.iter().any(|&v| v > 0) {
+        vec![protos::Sample {
+            location_id: vec![1],
+            value: values.to_vec(),
+            label: Vec::new(),
+        }]
+    } else {
+        Vec::new()
+    };
+    let time_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+    let profile = protos::Profile {
+        sample_type,
+        sample,
+        function: functions,
+        location: locations,
+        time_nanos,
+        string_table: strings.strings,
+        ..protos::Profile::default()
+    };
+    let encoded = profile.encode_to_vec();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = gz.write_all(&encoded);
+    gz.finish().unwrap_or(encoded)
+}
+
 /// Go `ProfileHTTPHandler` is same as `pprof.Profile`: a `seconds` (default
 /// 30) CPU profile, gzipped. Errors carry Go's status and text.
 ///

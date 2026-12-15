@@ -1,0 +1,48 @@
+# Drop-in Rust tidb-server image matching official TiDB container contract.
+# Base: multi-arch Rocky Linux 9 (glibc 2.34) official TiDB base image.
+ARG BASE=ghcr.io/pingcap-qe/bases/pingcap-base:v1.12.5
+
+FROM ${BASE} AS builder
+RUN dnf install -y --allowerasing gcc gcc-c++ make cmake perl openssl-devel pkgconf-pkg-config git unzip \
+    && dnf clean all
+ARG TARGETARCH
+RUN set -eux; \
+    ARCH="${TARGETARCH:-$(uname -m)}"; \
+    case "$ARCH" in \
+      arm64|aarch64) PROTOC_ARCH=aarch_64 ;; \
+      amd64|x86_64)  PROTOC_ARCH=x86_64 ;; \
+      *) echo "unsupported arch: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-${PROTOC_ARCH}.zip" -o /tmp/protoc.zip; \
+    unzip -q /tmp/protoc.zip -d /usr/local; \
+    rm -f /tmp/protoc.zip
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+WORKDIR /tidb
+COPY rust/rust-toolchain.toml rust/rust-toolchain.toml
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none \
+    && rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust/rust-toolchain.toml)" --profile minimal
+COPY . .
+ARG CARGO_FEATURES=""
+ARG TIDB_RELEASE_VERSION="v9.0.0-beta.2.pre"
+ARG TIDB_GIT_HASH="unknown"
+ARG TIDB_GIT_BRANCH="hparser-integration"
+ARG TIDB_BUILD_TS="unknown"
+ARG TIDB_EDITION="Community"
+RUN set -eux; \
+    cd /tidb/rust; \
+    if [ "${TARGETARCH:-}" = "arm64" ] || [ "$(uname -m)" = "aarch64" ]; then \
+      export JEMALLOC_SYS_WITH_LG_PAGE=16; \
+    fi; \
+    export JEMALLOC_SYS_WITH_MALLOC_CONF="background_thread:true,metadata_thp:auto"; \
+    FEAT_ARGS=""; \
+    if [ -n "${CARGO_FEATURES}" ]; then FEAT_ARGS="--features ${CARGO_FEATURES}"; fi; \
+    cargo build --locked --release -p tidb-server ${FEAT_ARGS}; \
+    strip --strip-debug target/release/tidb-server
+
+FROM ${BASE}
+COPY --from=builder /tidb/rust/target/release/tidb-server /tidb-server
+WORKDIR /
+EXPOSE 4000 10080
+ENTRYPOINT ["/tidb-server"]

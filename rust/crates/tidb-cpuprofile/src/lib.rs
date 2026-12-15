@@ -27,7 +27,7 @@ use tidb_jemalloc as _;
 pub mod labels;
 mod pprof_api;
 
-pub use pprof_api::{profile_http_handler, Collector};
+pub use pprof_api::{encode_snapshot_profile, profile_http_handler, Collector};
 
 use std::collections::HashMap;
 use tidb_goruntime::chan::{Receiver, Sender, TrySendError};

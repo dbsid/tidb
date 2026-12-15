@@ -206,8 +206,13 @@ fn load_stats(inner: Arc<WorkerInner>) {
             );
         }
         let complete = inner.complete_task_count.fetch_add(1, Ordering::SeqCst) + 1;
-        let percentage = complete as f64 / inner.task_count as f64 * inner.total_percentage_step
-            + inner.total_percentage;
+        let percentage = if inner.task_count == 0 {
+            100.0
+        } else {
+            (complete as f64 / inner.task_count as f64 * inner.total_percentage_step
+                + inner.total_percentage)
+                .clamp(0.0, 100.0)
+        };
         INIT_STATS_PERCENTAGE.store(percentage);
         inner.progress_logger.info(
             &format!(

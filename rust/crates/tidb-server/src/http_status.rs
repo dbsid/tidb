@@ -823,6 +823,112 @@ fn debug_zip_response(path: &str, request: &str) -> Option<axum::response::Respo
     )
 }
 
+/// Serves `/debug/pprof/` index plus `/debug/pprof/{heap,allocs,goroutine,mutex}`
+/// so `ng-monitoring` continuous profiling (`conprof`) and `go tool pprof`
+/// receive valid pprof responses on `:10080`.
+fn debug_pprof_extra_response(
+    path: &str,
+    request: &str,
+    tracker: &ConnectionTracker,
+) -> Option<axum::response::Response> {
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let pprof_binary = |filename: &str, body: Vec<u8>| {
+        axum::http::Response::builder()
+            .status(200)
+            .header("x-content-type-options", "nosniff")
+            .header("content-type", "application/octet-stream")
+            .header(
+                "content-disposition",
+                format!("attachment; filename=\"{filename}\""),
+            )
+            .body(axum::body::Body::from(body))
+            .expect("status response headers")
+    };
+    match route {
+        "/debug/pprof" | "/debug/pprof/" => {
+            with_profiling_request_log(route, query, request);
+            let html = "<html><head><title>/debug/pprof/</title></head><body>\
+                /debug/pprof/<br/><br/>Types of profiles available:<br/>\
+                <table>\
+                <tr><td><a href='allocs?debug=1'>allocs</a></td></tr>\
+                <tr><td><a href='goroutine?debug=1'>goroutine</a></td></tr>\
+                <tr><td><a href='heap?debug=1'>heap</a></td></tr>\
+                <tr><td><a href='mutex?debug=1'>mutex</a></td></tr>\
+                <tr><td><a href='profile'>profile</a></td></tr>\
+                </table></body></html>\n";
+            Some(
+                axum::http::Response::builder()
+                    .status(200)
+                    .header("x-content-type-options", "nosniff")
+                    .header("content-type", "text/html; charset=utf-8")
+                    .body(axum::body::Body::from(html))
+                    .expect("status response headers"),
+            )
+        }
+        "/debug/pprof/heap" | "/debug/pprof/allocs" => {
+            with_profiling_request_log(route, query, request);
+            let (allocated, active, resident) = tidb_memory::allocator_live_heap_sample()
+                .unwrap_or_else(|| {
+                    let used = tidb_memory::mem_used()
+                        .ok()
+                        .and_then(|v| i64::try_from(v).ok())
+                        .unwrap_or(0);
+                    (used, used, used)
+                });
+            let inuse = allocated.max(active).max(resident).max(1);
+            let filename = if route.ends_with("/allocs") { "allocs" } else { "heap" };
+            let body = tidb_cpuprofile::encode_snapshot_profile(
+                &[
+                    ("alloc_objects", "count"),
+                    ("alloc_space", "bytes"),
+                    ("inuse_objects", "count"),
+                    ("inuse_space", "bytes"),
+                ],
+                "tidb_server::jemalloc_live_heap",
+                &[1, inuse, 1, inuse],
+            );
+            Some(pprof_binary(filename, body))
+        }
+        "/debug/pprof/goroutine" => {
+            with_profiling_request_log(route, query, request);
+            let active_conns = i64::try_from(tracker.active()).unwrap_or(0).max(1);
+            let debug_mode = query_value(query, "debug");
+            if !debug_mode.is_empty() && debug_mode != "0" {
+                let text = format!(
+                    "goroutine profile: total {active_conns}\n\
+                     {active_conns} @ 0x0\n\
+                     #\t0x0\ttidb_server::connection_worker+0x0\ttidb-server:1\n\n"
+                );
+                Some(
+                    axum::http::Response::builder()
+                        .status(200)
+                        .header("x-content-type-options", "nosniff")
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .body(axum::body::Body::from(text))
+                        .expect("status response headers"),
+                )
+            } else {
+                let body = tidb_cpuprofile::encode_snapshot_profile(
+                    &[("goroutine", "count")],
+                    "tidb_server::connection_worker",
+                    &[active_conns],
+                );
+                Some(pprof_binary("goroutine", body))
+            }
+        }
+        "/debug/pprof/mutex" => {
+            with_profiling_request_log(route, query, request);
+            let body = tidb_cpuprofile::encode_snapshot_profile(
+                &[("contentions", "count"), ("delay", "nanoseconds")],
+                "tidb_server::sync_mutex",
+                &[0, 0],
+            );
+            Some(pprof_binary("mutex", body))
+        }
+        _ => None,
+    }
+}
+
 /// Go `withProfilingRequestLog(cpuprofile.ProfileHTTPHandler)` on
 /// `/debug/pprof/profile`: a `seconds` (default 30) CPU profile of this
 /// process, gzipped `profile.proto`, collected from the global profiler.
@@ -1106,6 +1212,9 @@ fn route_response_with_context(
     if let Some(response) = debug_pprof_profile_response(path, request) {
         return response;
     }
+    if let Some(response) = debug_pprof_extra_response(path, request, tracker) {
+        return response;
+    }
     if let Some(response) = debug_zip_response(path, request) {
         return response;
     }
@@ -1122,10 +1231,10 @@ fn route_response_with_context(
     let route = path.split_once('?').map_or(path, |(route, _)| route);
     let (code, content_type, body) = if route == "/status" {
         let percentage = tidb_stats_handle_initstats::INIT_STATS_PERCENTAGE.load();
-        let percentage = if percentage.is_nan() {
-            percentage
+        let percentage = if !percentage.is_finite() {
+            100.0
         } else {
-            percentage.min(100.0)
+            percentage.clamp(0.0, 100.0)
         };
         (
             200,
@@ -1351,6 +1460,56 @@ mod tests {
             .go_block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
             .unwrap();
         assert_eq!(body.to_vec(), std::env::args().collect::<Vec<_>>().join("\0").into_bytes());
+    }
+
+    #[test]
+    fn status_emits_valid_json_when_init_stats_percentage_is_non_finite() {
+        let prev = tidb_stats_handle_initstats::INIT_STATS_PERCENTAGE.load();
+        tidb_stats_handle_initstats::INIT_STATS_PERCENTAGE.store(f64::NAN);
+        let response = route_response(
+            "/status",
+            "GET /status HTTP/1.1\r\n\r\n",
+            &ConnectionTracker::default(),
+            "8.0.11-TiDB-v9.0.0-beta.2.pre",
+            "abc123",
+            &StatusRoutes::default(),
+        );
+        tidb_stats_handle_initstats::INIT_STATS_PERCENTAGE.store(prev);
+        assert_eq!(response.status(), 200);
+        let body = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .go_block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("/status must emit valid JSON");
+        assert_eq!(parsed["status"]["init_stats_percentage"], 100.0);
+    }
+
+    #[test]
+    fn debug_pprof_extra_routes_serve_valid_profiles() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for path in [
+            "/debug/pprof/",
+            "/debug/pprof/heap",
+            "/debug/pprof/allocs",
+            "/debug/pprof/goroutine",
+            "/debug/pprof/goroutine?debug=2",
+            "/debug/pprof/mutex",
+        ] {
+            let response = route_response(
+                path,
+                &format!("GET {path} HTTP/1.1\r\n\r\n"),
+                &ConnectionTracker::default(),
+                "v",
+                "h",
+                &StatusRoutes::default(),
+            );
+            assert_eq!(response.status(), 200, "route {path}");
+            let body = rt
+                .go_block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                .unwrap();
+            assert!(!body.is_empty(), "empty body for {path}");
+        }
     }
 
     /// Go `traceeventHandler`: a server-sent event stream, one request at
