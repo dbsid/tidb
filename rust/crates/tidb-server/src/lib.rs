@@ -165,6 +165,9 @@ pub use sql_node::{
 
 /// Starts the shared SQL session/catalog lifecycle over the selected storage engine.
 pub fn run_configured_node(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
     tidb_traceevent::register_with_client_go();
     crate::install_process_globals(&config);
     setup_log()?;

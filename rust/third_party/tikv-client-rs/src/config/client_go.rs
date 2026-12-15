@@ -138,10 +138,14 @@ impl Security {
                 .ok_or_else(|| {
                     ConfigError("could not load client key pair: no private key found".to_owned())
                 })?;
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_client_auth_cert(certs, key)
-                .map_err(|error| ConfigError(format!("could not load client key pair: {error}")))?;
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| ConfigError(format!("could not load client key pair: {error}")))?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(certs, key)
+            .map_err(|error| ConfigError(format!("could not load client key pair: {error}")))?;
         }
 
         let manager = if self.cluster_ssl_cert.is_empty() || self.cluster_ssl_key.is_empty() {

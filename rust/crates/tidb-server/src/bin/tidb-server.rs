@@ -33,6 +33,11 @@ fn runtime_exit_code<E: std::fmt::Display>(result: Result<(), E>) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // Ensure rustls has an unambiguous process-wide CryptoProvider before any
+    // TLS config builder runs (workspace enables both `ring` and `aws-lc-rs`).
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
     // First, before any thread exists: Go's background work runs on growable
     // goroutine stacks, and this gives every thread the same headroom.
     tidb_worker_stack::install_as_default_thread_stack();
