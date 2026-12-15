@@ -1242,9 +1242,17 @@ impl TableCommon {
         physical_id: i64,
         zone: &SessionTimeZone,
     ) -> Result<(), KvTableError> {
-        for (key, _) in self.index_keys_for_row(index, row, handle, physical_id, zone)? {
+        for (key, distinct) in self.index_keys_for_row(index, row, handle, physical_id, zone)? {
+            // Go `index.Delete` (`pkg/table/tables/index.go:621`): distinct
+            // (unique) index keys must carry `SetNeedLocked` so pessimistic
+            // transactions acquire a lock on the deleted unique key.
+            let flags: &[tidb_kv::FlagsOp] = if distinct {
+                &[tidb_kv::FlagsOp::SetNeedLocked]
+            } else {
+                &[]
+            };
             store
-                .delete_with_assertion(Key::from_bytes(key), AssertionOp::AssertExist)
+                .delete_with_flags(Key::from_bytes(key), flags, AssertionOp::AssertExist)
                 .map_err(KvTableError::from)?;
         }
         Ok(())
@@ -1431,9 +1439,15 @@ impl TableCommon {
                     // one it leaves the entry in the membuffer, where the
                     // transaction's `UnionScanExec` reads it.
                     if write_untouched {
+                        let old_flags: &[tidb_kv::FlagsOp] = if old_distinct {
+                            &[tidb_kv::FlagsOp::SetNeedLocked]
+                        } else {
+                            &[]
+                        };
                         store
-                            .delete_with_assertion(
+                            .delete_with_flags(
                                 Key::from_bytes(old_key),
+                                old_flags,
                                 AssertionOp::AssertExist,
                             )
                             .map_err(KvTableError::from)?;
@@ -1486,8 +1500,17 @@ impl TableCommon {
             } else {
                 false
             };
+            let old_flags: &[tidb_kv::FlagsOp] = if old_distinct {
+                &[tidb_kv::FlagsOp::SetNeedLocked]
+            } else {
+                &[]
+            };
             store
-                .delete_with_assertion(Key::from_bytes(old_key), AssertionOp::AssertExist)
+                .delete_with_flags(
+                    Key::from_bytes(old_key),
+                    old_flags,
+                    AssertionOp::AssertExist,
+                )
                 .map_err(KvTableError::from)?;
             store
                 .set_with_flags(

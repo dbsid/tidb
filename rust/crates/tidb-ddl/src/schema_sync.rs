@@ -231,9 +231,10 @@ fn acks_due(
 /// lease) made each step of every other node's DDL wait up to that long.
 pub const MDL_CHECK_LOOK_DURATION: Duration = Duration::from_millis(50);
 
-/// Go refreshes `tidb_mdl_info` after a schema reload. An empty result can
-/// race the owner's MDL row write, so retry that read at a bounded cadence.
-const EMPTY_MDL_RETRY: Duration = Duration::from_secs(1);
+/// Go refreshes `tidb_mdl_info` after a schema reload. An empty or stale
+/// snapshot result can race the owner's MDL row write, so retry that read at
+/// a bounded cadence.
+const EMPTY_MDL_RETRY: Duration = Duration::from_millis(100);
 
 /// The background acknowledger; dropping it stops the thread.
 pub struct SchemaSyncAck {
@@ -591,13 +592,15 @@ fn run_ack_loop(
                         });
                         scanned_version = Some(loaded);
                         last_reload_pass = Some(reload_pass);
-                        retry_mdl_scan = false;
                         // A schema watch can win the race with the
                         // transaction that publishes tidb_mdl_info.  Go's
                         // SQL refresh replaces its map on every reload; a
                         // Rust snapshot that returns only older rows must
-                        // not turn that race into a one-hour cache miss.
-                        next_mdl_scan = if should_retry_mdl_scan(loaded, &jobs) {
+                        // arm `retry_mdl_scan` too, otherwise non-empty stale
+                        // `jobs` skips `next_mdl_scan` until the next
+                        // `schema_lease / 2` reload pass.
+                        retry_mdl_scan = should_retry_mdl_scan(loaded, &jobs);
+                        next_mdl_scan = if retry_mdl_scan {
                             Instant::now() + EMPTY_MDL_RETRY
                         } else {
                             Instant::now() + Duration::from_secs(3600)
@@ -1357,6 +1360,31 @@ mod tests {
         assert_eq!(
             acks_due(6, &pins, &[job(1, 6, &[1])], &acked),
             vec![job(1, 6, &[1])]
+        );
+    }
+
+    /// When a schema reload outpaces `mysql.tidb_mdl_info` and still observes
+    /// non-empty jobs from an earlier version, `should_retry_mdl_scan` must arm
+    /// `should_refresh_mdl_jobs` so the node retries promptly instead of
+    /// stalling for half a schema lease.
+    #[test]
+    fn mdl_retry_scan_arms_refresh_when_jobs_lag_loaded_version() {
+        let now = Instant::now();
+        let older_jobs = [job(1, 9, &[100])];
+        let retry = should_retry_mdl_scan(10, &older_jobs);
+        assert!(retry, "lagging non-empty MDL job list must arm retry scan");
+        assert!(
+            should_refresh_mdl_jobs(Some(10), 10, false, now, now, retry, 1, Some(1)),
+            "retry_mdl_scan must trigger refresh even when jobs_empty is false"
+        );
+        let caught_up = [job(1, 10, &[100])];
+        assert!(
+            !should_retry_mdl_scan(10, &caught_up),
+            "caught-up MDL job list needs no extra retry scan"
+        );
+        assert!(
+            !should_refresh_mdl_jobs(Some(10), 10, false, now, now, false, 1, Some(1)),
+            "no refresh when jobs are caught up and non-empty"
         );
     }
 }

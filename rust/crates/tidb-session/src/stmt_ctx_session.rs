@@ -61,6 +61,11 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
 
     fn domain_info_schema(&self) -> std::sync::Arc<tidb_goruntime::sync::Mutex<SessionExtendedInfoSchema>> {
+        if let Some(source) = &self.latest_info_schema {
+            return std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(
+                (*source.latest()).clone(),
+            ));
+        }
         std::sync::Arc::clone(self.catalog.inner())
     }
 

@@ -413,9 +413,19 @@ impl TableCommon {
                     }
                 }
                 if ok_to_delete {
-                    store
-                        .delete(Key::from_bytes(key))
-                        .map_err(KvTableError::from)?;
+                    if distinct {
+                        store
+                            .delete_with_flags(
+                                Key::from_bytes(key),
+                                &[tidb_kv::FlagsOp::SetNeedLocked],
+                                tidb_kv::AssertionOp::AssertNone,
+                            )
+                            .map_err(KvTableError::from)?;
+                    } else {
+                        store
+                            .delete(Key::from_bytes(key))
+                            .map_err(KvTableError::from)?;
+                    }
                 }
             }
             if let Some(temp_key) = temp_key {

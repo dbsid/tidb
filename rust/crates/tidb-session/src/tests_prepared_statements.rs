@@ -1018,3 +1018,135 @@ fn a_repeated_point_update_with_a_cast_assignment_hits_the_plan_cache() {
     tk.must_query("select @@last_plan_from_cache").check(["1"]);
     tk.must_query("select id, c from t order by id").check(["1 x", "2 y"]);
 }
+
+#[test]
+fn prepared_window_func_nth_value_and_ntile_bind_param_markers() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (a int, b int)");
+    tk.must_exec("insert into t values (1, 10), (1, 20), (1, 30), (2, 40), (2, 50)");
+    tk.must_exec("prepare stmt from 'select a, b, nth_value(b, ?) over (partition by a order by b rows between unbounded preceding and unbounded following) from t order by a, b'");
+    tk.must_exec("set @n = 2");
+    tk.must_query("execute stmt using @n").check([
+        "1 10 20",
+        "1 20 20",
+        "1 30 20",
+        "2 40 50",
+        "2 50 50",
+    ]);
+    tk.must_exec("prepare stmt_ntile from 'select b, ntile(?) over (order by b) from t order by b'");
+    tk.must_exec("set @k = 2");
+    tk.must_query("execute stmt_ntile using @k").check([
+        "10 1",
+        "20 1",
+        "30 1",
+        "40 2",
+        "50 2",
+    ]);
+}
+
+#[test]
+fn prepared_hash_partition_prune_evaluates_params_and_hits_plan_cache_after_analyze() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec(
+        "create table employees (
+            id int not null,
+            fname varchar(30),
+            lname varchar(30),
+            hired date not null default '1970-01-01',
+            separated date default '9999-12-31',
+            job_code int,
+            store_id int
+        ) partition by hash(year(hired)) partitions 4",
+    );
+    tk.must_exec("insert into employees values (1, 'a', 'b', '2020-01-01', '9999-12-31', 1, 1), (2, 'c', 'd', '2019-12-01', '9999-12-31', 2, 2)");
+    tk.must_exec("analyze table employees");
+    tk.must_exec("prepare stmt from 'select id from employees where hired = ?'");
+    tk.must_exec("set @a = '2020-01-01'");
+    tk.must_query("execute stmt using @a").check(["1"]);
+    tk.must_query("select @@last_plan_from_cache").check(["0"]);
+    tk.must_exec("set @a = '2019-12-01'");
+    tk.must_query("execute stmt using @a").check(["2"]);
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+}
+
+#[test]
+fn resolve_sequence_records_sequence_table_id_for_mdl() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create sequence s_mdl start 1 increment 1");
+    let seq_id = tk
+        .session()
+        .catalog
+        .inner()
+        .lock()
+        .unwrap()
+        .table_info_by_name("test", "s_mdl")
+        .expect("sequence table info")
+        .1
+        .read()
+        .id;
+    tk.must_exec("begin");
+    tk.must_query("select nextval(s_mdl)").check(["1"]);
+    let related = tk
+        .session()
+        .statement_handles
+        .stmt_related_table_ids
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(
+        related.contains(&seq_id),
+        "select nextval(s_mdl) must record sequence table id {seq_id} in related_table_ids (got {related:?})"
+    );
+    tk.must_exec("rollback");
+}
+
+#[test]
+fn latest_index_schema_snapshot_reads_latest_domain_schema_not_pinned_txn_catalog() {
+    use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
+    struct FixedLatest(std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>);
+    impl crate::LatestInfoSchema for FixedLatest {
+        fn latest(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+            std::sync::Arc::clone(&self.0)
+        }
+        fn table_from_meta(
+            &self,
+            _: &tidb_model::TableInfo,
+            _: i64,
+        ) -> Result<tidb_table::tables::TableCommon, String> {
+            Err("unused in test".to_owned())
+        }
+    }
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t_rc_idx (id int primary key, v int, key iv(v))");
+    let pinned_with_iv = tk.session().catalog.inner().lock().unwrap().clone();
+    let table_id = pinned_with_iv
+        .table_info_by_name("test", "t_rc_idx")
+        .expect("table t_rc_idx")
+        .1
+        .read()
+        .id;
+    tk.must_exec("alter table t_rc_idx drop index iv");
+    let latest_without_iv =
+        std::sync::Arc::new(tk.session().catalog.inner().lock().unwrap().clone());
+    // Restore the pinned pre-drop catalog on `tk` and install
+    // `latest_without_iv` as the domain's latest schema.
+    *tk.session().catalog.inner().lock().unwrap() = pinned_with_iv;
+    tk.session()
+        .set_latest_info_schema(std::sync::Arc::new(FixedLatest(latest_without_iv)));
+    let latest_indexes = tk
+        .session()
+        .latest_index_schema_snapshot()
+        .expect("latest index schema");
+    let indices = latest_indexes
+        .table_indexes
+        .get(&table_id)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !indices.iter().any(|idx| {
+            let idx = idx.read();
+            idx.name.lowercase() == "iv" && idx.state == tidb_model::SchemaState::PUBLIC
+        }),
+        "latest_index_schema_snapshot must see latest_info_schema (iv dropped), not pinned catalog (got {indices:?})"
+    );
+}

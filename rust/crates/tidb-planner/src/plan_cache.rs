@@ -1674,8 +1674,28 @@ impl PlanCacheStmt {
                 };
                 let plan = Arc::new(Mutex::new(plan));
                 if cacheable {
+                    // Optimization may sync-load lazily-evicted column/index
+                    // histograms (for example global stats on a freshly
+                    // analyzed partitioned table), moving the table's latest
+                    // cached stats version from 0 to the loaded version. Key
+                    // the stored plan by the post-optimization stats version
+                    // hash it was actually built against so the immediate
+                    // next EXECUTE hits the cache.
+                    let mut put_key = cache_key_ref.to_owned_key();
+                    if environment.hashes_fresh_statistics() {
+                        put_key.stats_version_hash = if want_stats_ids {
+                            let ids: &[i64] = if stats_ids_heap.is_empty() {
+                                &stats_ids_stack[..stats_ids_len]
+                            } else {
+                                &stats_ids_heap
+                            };
+                            environment.stats_version_hash_for_table_ids(catalog, ids)
+                        } else {
+                            self.stats_version_hash(catalog, environment)
+                        };
+                    }
                     cache.put(
-                        cache_key_ref.to_owned_key(),
+                        put_key,
                         Arc::from(parameter_types_slice),
                         Arc::clone(&plan),
                     );
