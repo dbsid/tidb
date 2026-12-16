@@ -477,6 +477,20 @@ fn scatter_backward_compatibility() {
     );
 }
 
+#[test]
+fn scatter_regions_skips_when_need_scatter_is_false() {
+    let _s = serial();
+    let mock = MockPd::new();
+    mock.state().scatter_regions_failed_count = 10;
+    let client = pd_client(&mock, 1, 100);
+    client.need_scatter_val.set(false).unwrap();
+    client
+        .scatter_regions(&bg(), &[region(1), region(2)])
+        .unwrap();
+    assert_eq!(mock.state().scatter_regions_failed_count, 10);
+    assert_eq!(mock.state().scatter_regions_region_count, 0);
+}
+
 fn op(desc: &str, status: pdpb::OperatorStatus) -> pdpb::GetOperatorResponse {
     pdpb::GetOperatorResponse {
         desc: desc.as_bytes().to_vec(),

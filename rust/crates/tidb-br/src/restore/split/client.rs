@@ -335,6 +335,9 @@ impl PdSplitClient {
     /// Go `scatterRegions`: batch scatter with retries, falling back to one
     /// region at a time; regions PD keeps failing are left.
     pub(crate) fn scatter_regions(&self, ctx: &Context, new_regions: &[RegionInfo]) -> Result<()> {
+        if !self.need_scatter(ctx) {
+            return Ok(());
+        }
         tidb_log::info(
             "scatter regions",
             &[Field::new("regions", Value::I64(new_regions.len() as i64))],
