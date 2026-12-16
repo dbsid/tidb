@@ -1104,6 +1104,11 @@ impl<T: MetaTransaction> Mutator<T> {
         }
     }
 
+    /// Encodes a `PartitionGroupInfo` with the TiDB meta magic byte.
+    pub fn encode_partition_group_value_helper(group: &tidb_model::PartitionGroupInfo) -> Result<Vec<u8>> {
+        encode_partition_group_value(group)
+    }
+
     /// Go `Mutator.CreatePartitionGroup`.
     pub fn create_partition_group(&self, group: &tidb_model::PartitionGroupInfo) -> Result<()> {
         if group.id == 0 {
@@ -2054,3 +2059,17 @@ impl<T: MetaTransaction> AutoIdAccessor<T> {
 }
 
 include!("transaction_rules.rs");
+
+
+/// Encodes `PartitionGroupInfo` JSON prefixed with TiDB's metadata magic byte.
+pub fn encode_partition_group_value(group: &tidb_model::PartitionGroupInfo) -> Result<Vec<u8>> {
+    let encoded = serde_json::to_vec(group)
+        .map_err(|error| MetaError::InvalidJson(error.to_string()))?;
+    Ok(value::attach_magic_byte(&encoded))
+}
+
+/// Decodes a magic-byte-prefixed `PartitionGroupInfo` metadata value.
+pub fn decode_partition_group_value(stored: &[u8]) -> Result<tidb_model::PartitionGroupInfo> {
+    let payload = value::detach_magic_byte(stored)?;
+    serde_json::from_slice(payload).map_err(|error| MetaError::InvalidJson(error.to_string()))
+}

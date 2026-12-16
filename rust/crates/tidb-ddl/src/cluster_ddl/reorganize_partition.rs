@@ -618,6 +618,7 @@ pub(super) fn on_reorganize_partition(
                 )
                 .map_err(|error| cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)))?;
             }
+            super::partition_group::reject_partition_group_member(&info, "REORGANIZE/COALESCE/ALTER PARTITION")?;
             if info.affinity.is_some() {
                 return Err(cancel_ddl_job(
                     active,

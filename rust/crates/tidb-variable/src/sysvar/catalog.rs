@@ -339,6 +339,7 @@ mod registry_tests {
         // TiDB One adds these controls to the upstream registry. Check each
         // name explicitly so a missing or unexpected control also fails.
         let mut expected = go;
+        assert!(expected.insert("tidb_enable_partition_group".to_owned()));
         assert!(expected.insert("tidb_one_session_group".to_owned()));
         assert!(expected.insert("tidb_one_session_track".to_owned()));
         let rust_only: Vec<_> = rust.difference(&expected).collect();

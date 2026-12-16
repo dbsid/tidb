@@ -625,6 +625,8 @@ pub static ENABLE_CONNECTION_EVENT_LOG: AtomicBool = AtomicBool::new(defaults::D
 
 /// Go `vardef.EnableDistTask` (`tidb_enable_dist_task`).
 pub static ENABLE_DIST_TASK: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_DIST_TASK);
+/// Go `vardef.EnablePartitionGroup` (`tidb_enable_partition_group`).
+pub static ENABLE_PARTITION_GROUP: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_PARTITION_GROUP);
 
 /// Go `vardef.PasswordValidationLength` (`validate_password.length`).
 pub static PASSWORD_VALIDATION_LENGTH: AtomicI32 = AtomicI32::new(8);

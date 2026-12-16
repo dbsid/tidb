@@ -30,6 +30,7 @@ struct Objects {
     schemas: HashMap<Vec<u8>, HashMap<Vec<u8>, i64>>,
     placement_policies: HashMap<Vec<u8>, i64>,
     resource_groups: HashMap<Vec<u8>, i64>,
+    partition_groups: HashMap<Vec<u8>, i64>,
 }
 
 impl Objects {
@@ -37,6 +38,7 @@ impl Objects {
         self.schemas.is_empty()
             && self.placement_policies.is_empty()
             && self.resource_groups.is_empty()
+            && self.partition_groups.is_empty()
     }
 }
 
@@ -136,6 +138,15 @@ impl RunningJobs {
                         info.table.as_bytes(),
                         &checking.schemas,
                     ) {
+                        return false;
+                    }
+                    continue;
+                }
+                if info.partition_group != INVOLVING_NONE {
+                    if checking
+                        .partition_groups
+                        .contains_key(info.partition_group.as_bytes())
+                    {
                         return false;
                     }
                     continue;
@@ -268,6 +279,12 @@ fn add_objects(to_add: &mut Objects, info: &InvolvingSchemaInfo) {
             .entry(info.resource_group.as_bytes().to_vec())
             .or_default() += 1;
     }
+    if info.partition_group != INVOLVING_NONE {
+        *to_add
+            .partition_groups
+            .entry(info.partition_group.as_bytes().to_vec())
+            .or_default() += 1;
+    }
 }
 
 /// Go `removeRunningWithoutLock`.
@@ -297,6 +314,12 @@ fn remove_running(j: &mut RunningJobsInner, job_id: i64, involves: &[InvolvingSc
             decrement(
                 &mut to_remove.resource_groups,
                 info.resource_group.as_bytes(),
+            );
+        }
+        if info.partition_group != INVOLVING_NONE {
+            decrement(
+                &mut to_remove.partition_groups,
+                info.partition_group.as_bytes(),
             );
         }
     }
@@ -344,6 +367,7 @@ mod tests {
             table: table.into(),
             policy: policy.into(),
             resource_group: group.into(),
+            partition_group: Default::default(),
             mode: if shared {
                 InvolvingSchemaInfoMode::SHARED
             } else {

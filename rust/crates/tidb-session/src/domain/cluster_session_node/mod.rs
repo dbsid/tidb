@@ -1838,6 +1838,51 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         })
     }
 
+    fn probe_partition_group_job(
+        &mut self,
+        ddl: &tidb_ast::DdlStmt,
+        sql: &str,
+    ) -> Result<Option<tidb_ddl::JobWrapper>, SqlQueryError> {
+        let context = self.session.ddl_statement_context().with_ddl_query(sql);
+        let domain = self
+            .session
+            .domain_handle()
+            .ok_or_else(|| SqlQueryError::unknown("session has no domain".to_owned()))?;
+        let ts = domain
+            .transactions
+            .fresh_timestamp()
+            .map_err(SqlQueryError::unknown)?;
+        let mut snapshot = domain
+            .get_snapshot_meta(ts)
+            .map_err(SqlQueryError::unknown)?;
+        let mut warnings = Vec::new();
+        let job = match ddl {
+            tidb_ast::DdlStmt::CreatePartitionGroup(create) => {
+                tidb_ddl::cluster_ddl::partition_group::create_partition_group_job(
+                    &mut snapshot,
+                    create,
+                    &context,
+                    &mut warnings,
+                )
+                .map_err(|e| tidb_ddl::real_tikv_ddl::cluster_ddl_error(tidb_ddl::real_tikv_ddl::ClusterDdlError::Plan(e)))?
+            }
+            tidb_ast::DdlStmt::DropPartitionGroup(drop) => {
+                tidb_ddl::cluster_ddl::partition_group::drop_partition_group_job(
+                    &mut snapshot,
+                    drop,
+                    &context,
+                    &mut warnings,
+                )
+                .map_err(|e| tidb_ddl::real_tikv_ddl::cluster_ddl_error(tidb_ddl::real_tikv_ddl::ClusterDdlError::Plan(e)))?
+            }
+            _ => None,
+        };
+        for w in warnings {
+            self.session.append_sql_warning(w);
+        }
+        Ok(job)
+    }
+
     fn flashback_cluster_job(
         &mut self,
         stmt: &tidb_ast::FlashbackToTimestampStmt,

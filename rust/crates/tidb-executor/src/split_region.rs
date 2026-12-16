@@ -88,6 +88,13 @@ pub fn split_region(
                 .gen_with_stack_by_args(&["split table".into()]),
         ));
     }
+    if table.read_meta().partition_group.is_some() {
+        return Err(DriverError::from(
+            tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
+                "SPLIT TABLE of a partition group member table".into(),
+            ]),
+        ));
+    }
     if stmt.partition_syntax && table.partition().is_none() {
         return Err(DriverError::from(
             tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED

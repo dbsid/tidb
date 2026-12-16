@@ -5,6 +5,25 @@ use super::super::{SysVarDef, TypeFlag};
 /// Sorted by name (merged at const-eval time into `catalog::ALL`).
 pub(super) const ENTRIES: &[SysVarDef] = &[
     SysVarDef {
+        name: "tidb_enable_partition_group",
+        global_config_name: "",
+        scope: 1, // ScopeGlobal
+        value: "OFF",
+        var_type: TypeFlag::Bool,
+        read_only: false,
+        allow_auto_value: false,
+        min_value: 0,
+        max_value: 0,
+        possible_values: &[],
+        auto_convert_negative_bool: false,
+        validation: None,
+        set_session: None,
+        set_global: Some(super::super::process_hooks::set_tidb_enable_partition_group),
+        get_session: None,
+        get_global: Some(super::super::process_hooks::get_tidb_enable_partition_group),
+        get_state_value: None,
+    },
+    SysVarDef {
         name: "tidb_one_session_group",
         global_config_name: "",
         scope: 2, // ScopeSession
