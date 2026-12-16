@@ -485,6 +485,163 @@ fn require_secure_transport_refuses_every_plaintext_login() {
     std::fs::remove_dir_all(&server.directory).ok();
 }
 
+/// Regression test for `KILL TIDB <conn_id>` while a statement (e.g.
+/// `ANALYZE TABLE` in TICASE-5407) is actively running: the server must NOT
+/// `shutdown(Shutdown::Both)` the socket from the killer thread while the
+/// statement is still dispatching. Doing so delivers a premature EOF (2013
+/// Lost connection) to the client before the statement finishes unwinding
+/// (updating `mysql.analyze_jobs` to `'failed'`) and prevents writing ERR 1317.
+#[test]
+fn kill_connection_during_query_delivers_err_1317_after_cleanup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    struct CleanupSession {
+        killer: Arc<tidb_sqlkiller::SqlKiller>,
+        entered_query: Arc<AtomicBool>,
+        cleanup_done: Arc<AtomicBool>,
+    }
+
+    impl QuerySession for CleanupSession {
+        fn sql_killer(&self) -> Option<Arc<tidb_sqlkiller::SqlKiller>> {
+            Some(Arc::clone(&self.killer))
+        }
+
+        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+            Ok(tidb_parser::parse(sql)
+                .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        }
+
+        fn execute_stmt<'a>(
+            &'a mut self,
+            _sql: &str,
+            _stmt: &tidb_ast::Stmt,
+        ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+            self.entered_query.store(true, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            while started.elapsed() < std::time::Duration::from_secs(5) {
+                if let Some(error) = self.killer.handle_signal() {
+                    // Simulate post-kill cleanup (e.g. updating mysql.analyze_jobs to 'failed')
+                    // before returning ERR 1317 to the client.
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(80));
+                    self.cleanup_done.store(true, Ordering::SeqCst);
+                    return Err(tidb_terror::MysqlError::from_terror(&error).into());
+                }
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(None)
+        }
+    }
+
+    struct CleanupFactory {
+        entered_query: Arc<AtomicBool>,
+        cleanup_done: Arc<AtomicBool>,
+        kill_handles: Arc<Mutex<Option<(Arc<tidb_sqlkiller::SqlKiller>, Arc<dyn Fn() + Send + Sync>)>>>,
+    }
+
+    impl QuerySessionFactory for CleanupFactory {
+        type Session = CleanupSession;
+
+        fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+            let killer = Arc::new(tidb_sqlkiller::SqlKiller::default());
+            let close = context.close;
+            let request_close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close.request());
+            *self.kill_handles.lock().unwrap() = Some((Arc::clone(&killer), request_close));
+            Ok(CleanupSession {
+                killer,
+                entered_query: Arc::clone(&self.entered_query),
+                cleanup_done: Arc::clone(&self.cleanup_done),
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let entered_query = Arc::new(AtomicBool::new(false));
+    let cleanup_done = Arc::new(AtomicBool::new(false));
+    let kill_handles = Arc::new(Mutex::new(None));
+    let factory = CleanupFactory {
+        entered_query: Arc::clone(&entered_query),
+        cleanup_done: Arc::clone(&cleanup_done),
+        kill_handles: Arc::clone(&kill_handles),
+    };
+    let users = store(GlobalSysvars::default());
+    let worker = std::thread::spawn(move || {
+        let (stream, peer_addr) = listener.accept().unwrap();
+        let tracker = Arc::new(ConnectionTracker::default());
+        tidb_server::serve_mysql_connection(
+            stream,
+            peer_addr,
+            ConnectionCancellation::default(),
+            &factory,
+            &users,
+            &tracker,
+            DEFAULT_MAX_ALLOWED_PACKET,
+        )
+        .unwrap()
+    });
+
+    // Plaintext login as `open`.
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = PacketReader::new(client.try_clone().unwrap());
+    let initial = reader.read_packet().unwrap();
+    let salt = handshake_salt(&initial);
+    let auth = native_response(b"pw", &salt);
+    let response = handshake_response("open", &auth, false);
+    {
+        let mut writer = PacketWriter::with_sequence(&mut client, 1);
+        writer.write_packet(&response).unwrap();
+        writer.flush().unwrap();
+    }
+    reader.set_sequence(2);
+    let ok = reader.read_packet().unwrap();
+    assert_eq!(ok[0], 0, "login OK: {ok:?}");
+
+    // Send a blocking query.
+    {
+        let mut writer = PacketWriter::with_sequence(&mut client, 0);
+        let mut query = vec![tidb_server::command::COM_QUERY];
+        query.extend_from_slice(b"SELECT SLEEP(5)");
+        writer.write_packet(&query).unwrap();
+        writer.flush().unwrap();
+    }
+    reader.set_sequence(1);
+
+    // Wait until the server is actively executing the statement.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !entered_query.load(Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "query never started");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // Simulate `KILL TIDB <conn_id>`: request connection close AND send QueryInterrupted.
+    let (killer, request_close) = kill_handles
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("session opened");
+    request_close();
+    killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+
+    // The client must receive ERR 1317 AFTER cleanup_done is set, NOT premature EOF (2013).
+    let packet = reader
+        .read_packet()
+        .expect("expected ERR 1317 packet before socket close, got premature EOF");
+    assert!(
+        cleanup_done.load(Ordering::SeqCst),
+        "client unblocked before statement cleanup completed"
+    );
+    assert_eq!(packet[0], 0xff, "expected ERR packet, got: {packet:?}");
+    let errno = u16::from_le_bytes([packet[1], packet[2]]);
+    assert_eq!(errno, 1317, "expected errno 1317, got {errno}");
+
+    // The server closes the connection cleanly after sending ERR 1317.
+    assert_eq!(worker.join().unwrap().exit, ConnectionExit::Killed);
+}
+
 /// A client that trusts exactly the certificate the server was given, so the
 /// handshake proves the server's material rather than a disabled verifier.
 fn client_session(cert_path: &Path) -> rustls::ClientConnection {

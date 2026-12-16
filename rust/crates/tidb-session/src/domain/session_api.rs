@@ -196,7 +196,7 @@ impl ConnectionClose {
     /// [`Self::request`] carrying the reason the connection counts as
     /// normally closed (Go `Server.KillWithNormalCloseMsg`).
     pub fn request_with_normal_close_msg(&self, normal_close_msg: &str) {
-        self.closed.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::SeqCst);
         if let Some(wake) = &self.wake {
             wake(normal_close_msg);
         }
@@ -205,7 +205,7 @@ impl ConnectionClose {
     /// Whether a `KILL` has ended this connection.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed.load(Ordering::SeqCst)
     }
 }
 

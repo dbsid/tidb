@@ -1591,8 +1591,19 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         .find(|(key, _)| key.to_string_lossy() == crate::standby_node::TIDB_GATEWAY_ATTRS_CONN_KEY)
         .map(|(_, value)| value.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Go `conn.go:126-129`: `connStatusDispatching`, `connStatusReading`,
+    // `connStatusWaitShutdown`. Only an idle connection blocked in
+    // `read_packet` has its socket shut down from the killer thread; an
+    // active statement finishes unwinding and writes its error (e.g. ERR 1317)
+    // before the command loop observes `WAIT_SHUTDOWN` and closes the socket.
+    let conn_status = Arc::new(std::sync::atomic::AtomicU8::new(CONN_STATUS_DISPATCHING));
+    let conn_status_for_close = Arc::clone(&conn_status);
     let close = ConnectionClose::with_wake(move |normal_close_msg| {
-        let _ = stream_for_close.shutdown(std::net::Shutdown::Both);
+        let prev = conn_status_for_close
+            .swap(CONN_STATUS_WAIT_SHUTDOWN, std::sync::atomic::Ordering::SeqCst);
+        if prev == CONN_STATUS_READING {
+            let _ = stream_for_close.shutdown(std::net::Shutdown::Both);
+        }
         crate::standby_node::record_killed_conn_normal_close(&gateway_conn_id, normal_close_msg);
     });
     // With mysql --compression-algorithms=zlib,zstd both flags are set, the
@@ -1915,6 +1926,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         reader,
         output,
         close,
+        conn_status,
         client_registration: runtime.client_registration.take(),
     }
     .run(CommandContext {
@@ -1996,6 +2008,11 @@ fn set_sql_killer_connection_alive<S: QuerySession>(
     })
 }
 
+/// Go `pkg/server/conn.go:126-129` connection lifecycle states.
+const CONN_STATUS_DISPATCHING: u8 = 0;
+const CONN_STATUS_READING: u8 = 1;
+const CONN_STATUS_WAIT_SHUTDOWN: u8 = 3;
+
 /// Go clientConn retains its session, statements and PacketIO until Run's
 /// recovery has attempted the error response. A raw socket cannot replace this
 /// writer: its codec, pending bytes and sequence belong to the same connection.
@@ -2005,6 +2022,7 @@ struct CommandConnection<S: QuerySession> {
     reader: PacketIo,
     output: PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
     close: ConnectionClose,
+    conn_status: Arc<std::sync::atomic::AtomicU8>,
     /// Go `s.clients[cc.connectionID]`, deleted by `clientConn.Close`.
     client_registration: Option<crate::sql_node::ActiveSocketRegistration>,
 }
@@ -2309,6 +2327,7 @@ fn run_connection_commands<S: QuerySession>(
         reader,
         output,
         close,
+        conn_status,
         client_registration: _,
     } = connection;
     let CommandContext {
@@ -2372,8 +2391,46 @@ fn run_connection_commands<S: QuerySession>(
         if let Some(limit) = engine.max_allowed_packet() {
             reader.set_max_allowed_packet(limit);
         }
+        // Go `clientConn.Run` (`conn.go:1214`): transition Dispatching -> Reading
+        // before blocking in `read_packet`; if a `KILL` already moved the state
+        // to WaitShutdown, exit before reading another command.
+        if conn_status
+            .compare_exchange(
+                CONN_STATUS_DISPATCHING,
+                CONN_STATUS_READING,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return Ok(ConnectionReport {
+                connection_id,
+                queries,
+                commands: *commands,
+                exit: ConnectionExit::Killed,
+            });
+        }
         let payload = match reader.read_packet() {
-            Ok(payload) => payload,
+            Ok(payload) => {
+                // Go `clientConn.Run` (`conn.go:1264`): transition Reading -> Dispatching.
+                if conn_status
+                    .compare_exchange(
+                        CONN_STATUS_READING,
+                        CONN_STATUS_DISPATCHING,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_err()
+                {
+                    return Ok(ConnectionReport {
+                        connection_id,
+                        queries,
+                        commands: *commands,
+                        exit: ConnectionExit::Killed,
+                    });
+                }
+                payload
+            }
             // A `KILL` shuts the socket down to wake an idle connection, so
             // the read failure it causes -- including the clean end of stream
             // the shutdown produces -- is that kill, not a peer disconnect.
