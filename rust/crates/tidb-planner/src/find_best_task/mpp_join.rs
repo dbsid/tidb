@@ -305,6 +305,15 @@ fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &DispatchContext<'_
 fn can_exprs_in_join_pushdown(op: &LogicalJoin, ctx: &DispatchContext<'_>) -> bool {
     use tidb_expr::expression::Expression;
     use tidb_kv::store_type::StoreType;
+    // Go `canExprsInJoinPushdown` (`exhaust_physical_plans.go:1861`): TiFlash
+    // MPP joins do not support null-safe equality (`<=>`) join keys.
+    if op
+        .equal_conditions
+        .iter()
+        .any(|cond| cond.func_name.lowercase() == "nulleq")
+    {
+        return false;
+    }
     // Go `canExprsInJoinPushdown`: the NA keys push down with the normal
     // ones (e510c50c933).
     let equal: Vec<Expression> = op
@@ -596,4 +605,58 @@ fn try_to_get_mpp_hash_join(
         store_tp: tidb_kv::store_type::StoreType::TiFlash,
         mpp_shuffle_join: !use_bcj,
     }))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::dispatch::TaskCoster;
+    use tidb_planner_core_operator_physicalop::task::Task;
+    use tidb_datatype::{FieldType, FieldTypeCode};
+    use tidb_expr::column::Column;
+    use tidb_expr::expression::Expression;
+    use tidb_expr::scalar_function::ScalarFunction;
+    use tidb_planner_core_base::{PlanError, PlanIdAllocator};
+    use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
+
+    struct DummyCoster;
+    impl TaskCoster for DummyCoster {
+        fn task_cost(&self, _task: &Task) -> Result<f64, PlanError> {
+            Ok(1.0)
+        }
+    }
+
+    #[test]
+    fn nulleq_equal_condition_blocks_mpp_join_pushdown() {
+        let allocator = PlanIdAllocator::new();
+        let coster = DummyCoster;
+        let ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let left_col = Expression::Column(Column::new(1, FieldType::new(FieldTypeCode::LongLong)));
+        let right_col = Expression::Column(Column::new(2, FieldType::new(FieldTypeCode::LongLong)));
+        let make_sf = |name: &str, args: Vec<Expression>| -> ScalarFunction {
+            match tidb_expr::new_function::new_function(
+                &tidb_exprctx::NoColumns,
+                name,
+                FieldType::new(FieldTypeCode::LongLong),
+                args,
+            )
+            .expect("comparison builds")
+            {
+                Expression::ScalarFunction(sf) => sf,
+                other => panic!("expected ScalarFunction, got {other:?}"),
+            }
+        };
+        let eq = make_sf("eq", vec![left_col.clone(), right_col.clone()]);
+        let nulleq = make_sf("nulleq", vec![left_col, right_col]);
+
+        let mut join = LogicalJoin::new(
+            BaseLogicalPlan::new(&allocator, LogicalJoin::TYPE, 0),
+            LogicalJoinType::LeftOuterSemi,
+        );
+        join.equal_conditions = vec![eq.clone()];
+        assert!(can_exprs_in_join_pushdown(&join, &ctx));
+
+        join.equal_conditions = vec![eq, nulleq];
+        assert!(!can_exprs_in_join_pushdown(&join, &ctx));
+    }
 }

@@ -410,7 +410,6 @@ pub fn scalar_expr_supported_by_flash(policy: &PushDownPolicy<'_>) -> bool {
             | "le"
             | "eq"
             | "ne"
-            | "nulleq"
             | "lt"
             | "gt"
             | "in"
@@ -1395,8 +1394,16 @@ mod push_down_admission_tests {
         )
         .expect("if builds");
         assert!(can_exprs_push_down_tiflash(&[conditional]));
-        // TiFlash does not admit TiKV-only signatures such as RAND, nor a
-        // function neither store lists.
+        // TiFlash does not admit TiKV-only signatures such as RAND or NullEQ
+        // (`<=>`), nor a function neither store lists.
+        assert!(can_exprs_push_down_tikv(&[func(
+            "nulleq",
+            vec![col.clone(), one.clone()],
+        )]));
+        assert!(!can_exprs_push_down_tiflash(&[func(
+            "nulleq",
+            vec![col.clone(), one],
+        )]));
         assert!(!can_exprs_push_down_tiflash(&[func(
             "rand",
             vec![col.clone()]
