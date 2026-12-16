@@ -121,7 +121,7 @@ use crate::expression_rewriter::{extract_cor_columns_by_schema_4_logical_plan, C
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
-use tidb_planner_core_operator_logicalop::lock::{LogicalLock, SelectLockType};
+use tidb_planner_core_operator_logicalop::lock::LogicalLock;
 use tidb_planner_core_operator_logicalop::mem_table::{LogicalMemTable, MemTableColumn};
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_rule::flags;
@@ -1126,7 +1126,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut filter: BTreeMap<String, bool> = join
             .using
             .iter()
-            .map(|column| (tidb_mysql::to_lowercase(column), true))
+            .map(|path| {
+                let col = path.last().map(String::as_str).unwrap_or("");
+                (tidb_mysql::to_lowercase(col), true)
+            })
             .collect();
         self.coalesce_common_columns(p, left, right, join.tp, Some(&mut filter))
     }

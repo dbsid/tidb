@@ -100,11 +100,6 @@ impl<S: PdClient> TikvSnapshot<S> {
         }
     }
 
-    /// The client snapshot this one reads through.
-    pub(crate) fn kv_snapshot(&self) -> &Arc<tikv_client::transaction::KvSnapshot<S>> {
-        self.union.inner().get_snapshot()
-    }
-
     /// The timestamp this snapshot reads at.
     #[must_use]
     pub const fn read_ts(&self) -> u64 {
@@ -212,7 +207,7 @@ impl<S: PdClient> TikvSnapshot<S> {
                 let tagger = Arc::clone(tagger);
                 snapshot.set_resource_group_tagger(Some(Arc::new(
                     move |request: &mut dyn tikv_client::tikv::Request| {
-                        tagger().build(Some(&mut tidb_kv::ClientRequest(request)));
+                        tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
                     },
                 )));
             }

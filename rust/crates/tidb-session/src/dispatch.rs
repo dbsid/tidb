@@ -842,20 +842,6 @@ impl Session {
         self.return_opened_record_set(result)
     }
 
-    /// Executes a prepared SELECT through the ordinary statement and
-    /// executor funnel, offering the retained physical tree at the same seam
-    /// where a fresh plan is handed to the executor builder.
-    /// Runs a cached prepared SELECT for the definition PREPARE retained;
-    /// its privilege requests are the ones derived then (Go
-    /// `checkPreparedPriv` on `PlanCacheStmt.VisitInfos`).
-    pub fn execute_prepared_select_for(
-        &mut self,
-        execution: &tidb_executor::PlanCacheExecution,
-        prepared: &crate::PreparedAst,
-    ) -> Result<StmtOutput, DriverError> {
-        self.execute_prepared_select(execution, prepared.sql(), prepared.privilege_requests())
-    }
-
     pub(crate) fn execute_prepared_select(
         &mut self,
         execution: &tidb_executor::PlanCacheExecution,
@@ -1138,17 +1124,31 @@ impl Session {
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
-                if let Some(slot) = &preprocessed {
-                    self.stage_cached_dml_preprocess(slot, statement, &parameters);
-                }
+                let staged = preprocessed
+                    .as_ref()
+                    .and_then(|slot| self.stage_cached_dml_preprocess(slot, statement, &parameters));
+                // Without SEM the funnel's steps before its walk change
+                // nothing, so it compiles the staged statement itself rather
+                // than a copy it would replace.
+                let compiled = match staged {
+                    Some((walked, scan)) if !tidb_sem_v2::is_enabled() => {
+                        self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Walked(scan));
+                        walked
+                    }
+                    Some((walked, scan)) => {
+                        self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Replace(walked, scan));
+                        statement.clone()
+                    }
+                    None => statement.clone(),
+                };
                 let output = self.execute_parsed_statement_with_dml_plan(
                     sql,
-                    statement.clone(),
+                    compiled,
                     Some(privilege_requests),
                     physical,
                 );
                 // Staged for this execution only, taken or not.
-                self.statement_handles.cached_preprocess = None;
+                self.statement_handles.staged_preprocess = None;
                 let output = output?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
@@ -1195,13 +1195,13 @@ impl Session {
         slot: &tidb_planner_core_operator_physicalop::ExecMemo,
         statement: &Stmt,
         parameters: &[tidb_datatype::Datum],
-    ) {
+    ) -> Option<(Stmt, tidb_planner::preprocess::PreprocessorReturn)> {
         let generation = self.vars.generation();
         if let Some(kept) = slot.get::<CachedDmlPreprocess>() {
             if kept.generation == generation && kept.current_db == self.vars.current_db {
                 let mut walked = kept.walked.clone();
                 if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut walked, parameters).is_ok() {
-                    self.statement_handles.cached_preprocess = Some((
+                    return Some((
                         walked,
                         tidb_planner::preprocess::PreprocessorReturn {
                             table_names: kept.table_names.clone(),
@@ -1211,7 +1211,7 @@ impl Session {
                         },
                     ));
                 }
-                return;
+                return None;
             }
         }
         // The funnel's own steps before its walk, so the kept statement is
@@ -1220,7 +1220,7 @@ impl Session {
         let _ = tidb_planner::optimize::filter_sem_restricted_hints(&mut walked);
         let Ok(scan) = tidb_planner::preprocess::preprocess(&mut walked, &*self) else {
             // The funnel walks it again and reports the error.
-            return;
+            return None;
         };
         if scan.noop_warnings.is_empty() && scan.readonly_user_vars.is_empty() {
             let mut rebound = walked.clone();
@@ -1235,7 +1235,7 @@ impl Session {
                 }));
             }
         }
-        self.statement_handles.cached_preprocess = Some((walked, scan));
+        Some((walked, scan))
     }
 
     /// Records one cached point read's table on the transaction's metadata-
@@ -1798,13 +1798,16 @@ impl Session {
         // A statement the node compiled ([`Self::compile_statement`]) was
         // walked there: its preprocessed statement and the walk's answers
         // continue here, as Go's one `Compile` carries them to `Optimize`.
-        let staged = self
-            .statement_handles
-            .cached_preprocess
-            .take()
-            .or_else(|| self.take_precompiled_preprocess(&stmt));
+        let staged = match self.statement_handles.staged_preprocess.take() {
+            Some(staged) => Some(staged),
+            None => self
+                .take_precompiled_preprocess(&stmt)
+                .map(|(walked, scan)| crate::StagedPreprocess::Replace(walked, scan)),
+        };
         let mut scan = match staged {
-            Some((walked, scan)) => {
+            // The statement handed in is already the walked one.
+            Some(crate::StagedPreprocess::Walked(scan)) => scan,
+            Some(crate::StagedPreprocess::Replace(walked, scan)) => {
                 stmt = walked;
                 scan
             }

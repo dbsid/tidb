@@ -338,9 +338,6 @@ impl Drop for DmlExec {
     }
 }
 
-/// A reader's pushed plan nodes (leaf first) and its select-result root.
-type CopChain = (Vec<CopPlanId>, i64);
-
 /// Go `RuntimeStatsColl.RegisterStats(id, &RuntimeStatsWithConcurrencyInfo{..})`
 /// with one `name:num` (`name:OFF` for `num == 0`).
 fn register_concurrency_info(ctx: &crate::StmtContext, plan: &PhysicalPlan, name: &str, num: usize) {
@@ -4156,6 +4153,27 @@ fn retained_table_id(plan: &PhysicalPlan) -> Result<i64, DriverError> {
         .ok_or_else(|| DriverError::unsupported("an index-merge physical tree has no table access"))
 }
 
+/// The plan's [`crate::point_get::PointOutput`], kept in its memo for the
+/// table it was derived over: an execution over the same table shares it.
+fn point_output(
+    memo: &tidb_planner_core_operator_physicalop::ExecMemo,
+    schema: &Schema,
+    table: &Arc<crate::TableCommon>,
+) -> Result<crate::point_get::PointOutput, DriverError> {
+    struct Kept {
+        table: Arc<crate::TableCommon>,
+        output: crate::point_get::PointOutput,
+    }
+    if let Some(kept) = memo.get::<Kept>() {
+        if Arc::ptr_eq(&kept.table, table) {
+            return Ok(kept.output.clone());
+        }
+    }
+    let output = crate::point_get::PointOutput::compile(table, table_output_columns(schema, table)?);
+    memo.set(Arc::new(Kept { table: Arc::clone(table), output: output.clone() }));
+    Ok(output)
+}
+
 fn table_output_columns(
     schema: &Schema,
     table: &crate::TableCommon,
@@ -4879,7 +4897,7 @@ fn build_point_get(
     if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
         validate_cached_table_schema(&schema)?;
     }
-    let output_columns = table_output_columns(&schema, &table)?;
+    let output = point_output(&point.exec_memo, &schema, &table)?;
     let executor_meta = ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), 1, 1)
         .with_alloc_pool(ctx.chunk_allocator());
     if let Some(index_id) = point.index_id {
@@ -4901,7 +4919,7 @@ fn build_point_get(
                 point_store(&table, ctx),
                 index_id,
                 index_values.into_iter().next().expect("checked one key"),
-                output_columns,
+                output.clone(),
                 RowDecodeContext::for_query(ctx),
             )
             .with_partition_names(allowed)
@@ -4931,7 +4949,7 @@ fn build_point_get(
             std::sync::Arc::clone(&table),
             point_store(&table, ctx),
             handles.into_iter().next().expect("checked one handle"),
-            output_columns,
+            output.clone(),
             RowDecodeContext::for_query(ctx),
         )
         .with_lock(point_lock(point.lock, point.select_lock, ctx))
@@ -8131,7 +8149,7 @@ pub(super) fn open_query(
     };
     // Go `recordSet.Fields()` reads the names captured before optimization.
     let output_names = forwarded_output_names_shared(physical);
-    let current_db = ctx.current_database_name().unwrap_or_default();
+    let current_db = ctx.current_database_shared().cloned();
     crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
         .map(|record_set| record_set.with_output_names(output_names, current_db))
@@ -8149,7 +8167,7 @@ pub(super) fn open_show(
     let root = build(physical, catalog, ctx)?;
     let columns = physical_result_columns(physical, root.schema());
     let output_names = forwarded_output_names_shared(physical);
-    let current_db = ctx.current_database_name().unwrap_or_default();
+    let current_db = ctx.current_database_shared().cloned();
     crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
         .map(|record_set| record_set.with_output_names(output_names, current_db))

@@ -1086,24 +1086,6 @@ const fn cell_matches_result_type(cell: &BinaryResultCell, type_code: u8) -> boo
     }
 }
 
-fn validate_binary_columns(columns: &[ColumnInfo]) -> Result<(), PreparedStatementError> {
-    for (column, metadata) in columns.iter().enumerate() {
-        if !is_binary_integer_result_type(metadata.type_code)
-            && !is_binary_float_result_type(metadata.type_code)
-            && !is_binary_decimal_result_type(metadata.type_code)
-            && !is_binary_string_result_type(metadata.type_code)
-            && !is_binary_datetime_result_type(metadata.type_code)
-            && !is_binary_duration_result_type(metadata.type_code)
-        {
-            return Err(PreparedStatementError::UnsupportedBinaryResultColumn {
-                column,
-                type_code: metadata.type_code,
-            });
-        }
-    }
-    Ok(())
-}
-
 fn build_binary_data_encodings(
     columns: &[ColumnInfo],
     has_string_columns: bool,
@@ -1168,19 +1150,15 @@ enum BinaryResultSetState {
 }
 
 impl BinaryResultSetStream {
-    /// Creates a binary stream after verifying every advertised result column is
-    /// one `DumpBinaryRow` has an arm for.
-    ///
-    /// This is Go's `default: return nil, err.ErrInvalidType.GenWithStack(
-    /// "invalid type %v", columns[i].Type)`, hoisted from the per-row dump to
-    /// stream construction so an unencodable column is rejected before any byte
-    /// of the result reaches the client.
+    /// Creates a binary stream. Like Go's `DumpBinaryRow`, a column type with
+    /// no arm is refused only when a row carries a non-NULL value of it
+    /// (`default: return nil, err.ErrInvalidType...`); its NULLs are the
+    /// NULL bitmap's.
     pub fn new(
         columns: impl Into<std::sync::Arc<Vec<ColumnInfo>>>,
         options: ResultSetOptions,
     ) -> Result<Self, PreparedStatementError> {
         let columns = columns.into();
-        validate_binary_columns(&columns)?;
         let has_string_columns = columns
             .iter()
             .any(|column| is_binary_string_result_type(column.type_code));
@@ -1462,6 +1440,13 @@ impl BinaryResultSetStream {
                     BinaryJSON::append_encoded_text(values.get_bytes(row_index).as_ref(), encoded)
                         .expect("chunk JSON can be formatted as text");
                     finish_cell_prefix(encoded, start, start + 1);
+                }
+                code if !is_binary_string_result_type(code) => {
+                    // Go `DumpBinaryRow`'s `default:` arm.
+                    return Err(PreparedStatementError::UnsupportedBinaryResultColumn {
+                        column: index,
+                        type_code: code,
+                    });
                 }
                 _ => {
                     let append = |bytes: &[u8], encoded: &mut Vec<u8>| {

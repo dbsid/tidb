@@ -708,6 +708,12 @@ fn push_split_tuple(out: &mut String, values: &[Expr]) {
 
 const FEATURE_AFFINITY_POLICY: &str = "affinity_policy";
 
+/// Go `AlterTableStmt.Restore`'s error for a special-comment body that would
+/// end the comment early.
+const AFFINITY_POLICY_COMMENT_TERMINATOR: &str =
+    "cannot restore ALTER TABLE AFFINITY_POLICY as a TiDB special comment: \
+     statement contains a comment terminator";
+
 /// Go `AlterTableSpec.Restore` uses the caller's quote flags and escapes
 /// backslashes when required by the source SQL mode or explicitly requested.
 fn restore_affinity_policy(
@@ -742,33 +748,6 @@ impl AlterTableStmt {
         )
     }
 
-    pub(crate) fn validate_restore_with_context(
-        &self,
-        context: &RestoreContext,
-    ) -> Result<(), String> {
-        if context.flags().has_tidb_special_comment() && self.is_affinity_policy_statement() {
-            let mut body = String::new();
-            self.restore_body_with_context(&mut body, context);
-            // A server skipping the comment stops at the first closing delimiter.
-            if body.contains("*/") {
-                return Err(
-                    "cannot restore ALTER TABLE AFFINITY_POLICY as a TiDB special comment: \
-                     statement contains a comment terminator"
-                        .to_owned(),
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Fallible restoration matching Go's `AlterTableStmt.Restore` error boundary.
-    pub fn try_restore_with_context(&self, context: &RestoreContext) -> Result<String, String> {
-        self.validate_restore_with_context(context)?;
-        let mut out = String::new();
-        self.restore_into_with_context(&mut out, context);
-        Ok(out)
-    }
-
     /// Appends the ordinary canonical SQL used by default restoration.
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("ALTER TABLE ");
@@ -787,6 +766,13 @@ impl AlterTableStmt {
         if context.flags().has_tidb_special_comment() && self.is_affinity_policy_statement() {
             let mut body = String::new();
             self.restore_body_with_context(&mut body, context);
+            // A server skipping the comment stops at the first closing
+            // delimiter, so Go's `AlterTableStmt.Restore` fails and writes
+            // nothing.
+            if body.contains("*/") {
+                crate::format::note_restore_error(AFFINITY_POLICY_COMMENT_TERMINATOR);
+                return;
+            }
             context.write_with_tidb_special_comment(out, FEATURE_AFFINITY_POLICY, |out| {
                 out.push_str(&body);
             });

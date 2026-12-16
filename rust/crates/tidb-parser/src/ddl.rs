@@ -1242,7 +1242,7 @@ impl<'sql> Parser<'sql> {
                     &format!("Unknown ALGORITHM '{}'", keyword.text),
                 ));
             }
-            let algorithm = match token.text.to_ascii_uppercase().as_str() {
+            let algorithm = match crate::ascii_upper(&token.text).as_str() {
                 "DEFAULT" => AlterTableAlgorithm::Default,
                 "COPY" => AlterTableAlgorithm::Copy,
                 "INPLACE" => AlterTableAlgorithm::Inplace,
