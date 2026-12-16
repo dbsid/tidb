@@ -355,7 +355,7 @@ fn alter_table() {
         AlterTableAction::AddColumn {
             if_not_exists: false,
             column: ColumnDef {
-                qualifier: vec![],
+                qualifier: tidb_ast::NamePath::new(),
                 name: "c".to_string(),
                 ty: ColumnType {
                     name: "INT".to_string(),
@@ -648,7 +648,7 @@ fn alter_table_affinity_policy_matches_go() {
     ] {
         let stmt = Stmt::Ddl(tidb_ast::NodeBox::new(tidb_ast::DdlStmt::AlterTable(
             Box::new(tidb_ast::AlterTableStmt {
-                name: vec![table_name.to_owned()],
+                name: tidb_ast::NamePath::from([table_name]),
                 actions: vec![AlterTableAction::SetAffinityPolicy {
                     policy: policy.to_owned(),
                     no_backslash_escapes: false,
@@ -847,7 +847,7 @@ fn alter_table_tiflash_replica_and_compact_are_typed_and_restore_like_go() {
     assert_eq!(
         admin.into_inner(),
         tidb_ast::AdminStmt::CompactTable(Box::new(tidb_ast::CompactTableStmt {
-            table: vec!["db".to_owned(), "t".to_owned()],
+            table: tidb_ast::name_path(["db", "t"]),
             partition_names: vec!["p1".to_owned(), "p2".to_owned()],
             replica_kind: CompactReplicaKind::TiFlash,
         }))
@@ -897,7 +897,7 @@ fn alter_table_exchange_partition() {
         only_alter_action(&stmt),
         AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange {
             partition: "p0".to_owned(),
-            table: vec!["db".to_owned(), "archive".to_owned()],
+            table: tidb_ast::name_path(["db", "archive"]),
             with_validation: false,
         })
     );
@@ -985,9 +985,9 @@ fn alter_table_modify_change_column() {
         only_alter_action(&alt),
         AlterTableAction::ChangeColumn {
             if_exists: false,
-            old_name: vec!["b".to_string()],
+            old_name: tidb_ast::name_path(["b"]),
             column: ColumnDef {
-                qualifier: vec![],
+                qualifier: tidb_ast::NamePath::new(),
                 name: "c".to_string(),
                 ty: ColumnType {
                     name: "INT".to_string(),
@@ -1034,7 +1034,7 @@ fn alter_table_rename() {
     assert_eq!(
         only_alter_action(&alt),
         AlterTableAction::RenameTable {
-            new_name: vec!["t2".to_string()],
+            new_name: tidb_ast::name_path(["t2"]),
         }
     );
 }
@@ -1052,8 +1052,8 @@ fn rename_table() {
     assert_eq!(
         rt.pairs,
         vec![
-            (vec!["t".to_string()], vec!["t2".to_string()]),
-            (vec!["u".to_string()], vec!["u2".to_string()]),
+            (tidb_ast::name_path(["t"]), tidb_ast::name_path(["t2"])),
+            (tidb_ast::name_path(["u"]), tidb_ast::name_path(["u2"])),
         ]
     );
 }
