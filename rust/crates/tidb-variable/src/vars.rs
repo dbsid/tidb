@@ -2285,6 +2285,20 @@ impl SessionVars {
         })
     }
 
+    /// Retains only cached first-read global entries whose names satisfy `keep`.
+    /// Used after `SET SESSION_STATES` so validation reads triggered while
+    /// restoring one variable (e.g. `tidb_enable_noop_functions = OFF` checking
+    /// `sql_auto_is_null`/`tx_read_only`/`transaction_read_only`) do not
+    /// materialize extra keys in subsequent `SHOW SESSION_STATES`.
+    pub fn retain_first_read_globals(&self, keep: impl Fn(&str) -> bool) {
+        let mut map = self
+            .first_read_globals
+            .0
+            .lock()
+            .expect("first-read globals lock poisoned");
+        map.retain(|&index, _| keep(crate::sysvar::sys_var_at(index).name));
+    }
+
     /// Go `timestamp`'s `GetStateValue`: an explicit override that is not
     /// the default.
     pub(crate) fn get_state_timestamp(&self) -> Result<(String, bool), VarError> {

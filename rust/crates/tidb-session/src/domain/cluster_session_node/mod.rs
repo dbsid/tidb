@@ -1604,7 +1604,9 @@ impl Session {
     /// Go `session.LastInsertID`: the OK packet's id, not `LAST_INSERT_ID()`
     /// ([`Session::last_insert_id`]).
     pub fn statement_last_insert_id(&self) -> u64 {
-        self.node().ok_packet.last_insert_id
+        self.node
+            .as_deref()
+            .map_or(0, |node| node.ok_packet.last_insert_id)
     }
 
     /// Go `ctx.Value(LoadDataVarKey)` / `ctx.Value(LoadStatsVarKey)`: the

@@ -378,6 +378,8 @@ impl Session {
                     );
                 }
             }
+            self.vars
+                .retain_first_read_globals(|name| states.system_vars.contains_key(name));
         }
         // SetSystemVar restores SnapshotTS without loading the corresponding
         // schema.
