@@ -1842,7 +1842,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
     ) -> Result<tidb_ddl::JobWrapper, SqlQueryError> {
         // Go `executeFlashBackCluster` and `executor.FlashbackCluster`
         // (Go master 872f496b83): refused before any job is submitted.
-        if tidb_config_kerneltype::is_next_gen() {
+        if tidb_config_kerneltype::is_next_gen() || tidb_config_kerneltype::is_cse() {
             return Err(SqlQueryError::from(tidb_terror::MysqlError::from_terror(
                 &tidb_variable::variable_errors::ERR_NOT_SUPPORTED_IN_NEXT_GEN
                     .gen_with_stack_by_args(&["FLASHBACK CLUSTER".into()]),
