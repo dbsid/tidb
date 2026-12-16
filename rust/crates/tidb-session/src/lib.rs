@@ -1485,8 +1485,51 @@ impl tidb_context::ValueStoreContext for Session {
     }
 }
 
+static MAY_CHANGE_SESSION_STATE_HOOK: std::sync::OnceLock<fn(&tidb_ast::Stmt) -> bool> =
+    std::sync::OnceLock::new();
+
+/// Registers the `tidb-one` syntactic AST check for `SERVER_SESSION_STATE_CHANGED` (`0x4000`).
+pub fn register_may_change_session_state_hook(hook: fn(&tidb_ast::Stmt) -> bool) {
+    let _ = MAY_CHANGE_SESSION_STATE_HOOK.set(hook);
+}
+
+impl Session {
+    /// Records before `stmt` executes whether it may mutate migratable session state.
+    pub fn tidb_one_begin_stmt(&mut self, stmt: Option<&tidb_ast::Stmt>) {
+        if !self.vars.tidb_one_session_track {
+            self.vars.tidb_one_state_changed = false;
+            return;
+        }
+        self.vars.tidb_one_state_changed = match (stmt, MAY_CHANGE_SESSION_STATE_HOOK.get()) {
+            (Some(s), Some(check)) => check(s),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+    }
+
+    /// Clears the per-statement `0x4000` bit (e.g., on `COM_PING`).
+    pub fn clear_tidb_one_state_changed(&mut self) {
+        self.vars.tidb_one_state_changed = false;
+    }
+
+    /// Reports whether the session holds state that cannot migrate safely
+    /// between servers (Go `session.TiDBOneMigrationBlocked`).
+    #[must_use]
+    pub fn tidb_one_migration_blocked(&self) -> bool {
+        !self.local_temporary_tables.is_empty()
+            || self.advisory_locks.has_locks()
+            || self.has_locked_tables()
+            || self.in_sandbox_mode()
+            || self.vars.txn_read_ts() > 0
+            || self.vars.has_pending_txn_isolation_one_shot()
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(conn_id) = self.vars.connection_id {
+            tidb_variable::session_track_hook::forget_conn(conn_id);
+        }
         // A session over a booted domain closes inside its node connection,
         // which owns the transaction, pins and the table locks Go's
         // `session.Close` releases through the DDL (`UnlockTables`); a

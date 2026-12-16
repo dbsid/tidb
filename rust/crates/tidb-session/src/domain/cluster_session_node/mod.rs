@@ -2249,6 +2249,12 @@ impl<'s> ClusterServerSession<'s> {
     ) -> Result<GeneralExecuteOutcome<'s>, SqlQueryError> {
         // Go builds a fresh statement context per statement, so the previous
         // statement's counts (`session.AffectedRows`) end here.
+        let prepared_stmt = statement
+            .prepared_ast()
+            .map(crate::PreparedAst::statement)
+            .or_else(|| statement.template())
+            .or_else(|| statement.transaction_control());
+        self.session.tidb_one_begin_stmt(prepared_stmt);
         self.node.ok_packet = WriteOutcome::default();
         self.node.txn.events_mut().begin_stmt();
         self.session.restore_statement_variables();

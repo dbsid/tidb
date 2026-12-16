@@ -374,6 +374,9 @@ pub trait QuerySession {
     ///
     /// A session with no transaction concept is permanently in autocommit and
     /// never in a transaction, which is what the default states.
+    /// Clears per-statement tracking bits before answering `COM_PING`.
+    fn on_ping(&mut self) {}
+
     fn wire_status(&self) -> WireStatus {
         WireStatus::AUTOCOMMIT
     }

@@ -128,10 +128,18 @@ impl PeerService {
                 let config = tidb_config::config_tree::config::get_global_config();
                 if config.enable_global_kill || config.compatible_kill_query {
                     // Go `executeKillStmt`'s `e.IsFromRemote` arm.
+                    let cid = kill.conn_id.unwrap_or(0);
+                    let is_query = kill.query.unwrap_or(false);
                     tidb_executor::admin::kill_by_sql_stmt(
                         &self.processes,
-                        kill.conn_id.unwrap_or(0),
-                        kill.query.unwrap_or(false),
+                        cid,
+                        is_query,
+                        true,
+                    );
+                    tidb_executor::admin::kill_group_local(
+                        &self.processes,
+                        cid,
+                        is_query,
                         true,
                     );
                 }

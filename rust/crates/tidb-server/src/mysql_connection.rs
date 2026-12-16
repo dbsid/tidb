@@ -3709,6 +3709,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         );
                         write_query_error(output, &error.into(), protocol_41)?;
                     } else {
+                        engine.on_ping();
                         write_ok(output, 1, &*engine, protocol_41)?;
                     }
                 }

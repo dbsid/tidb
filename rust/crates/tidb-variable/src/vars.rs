@@ -676,6 +676,12 @@ pub struct SessionVars {
     /// answers NULL like `CURRENT_USER()` does for an unauthenticated one.
     /// (Go `SessionVars.ConnectionID`.)
     pub connection_id: Option<u64>,
+    /// Whether `tidb-one` locality-router status tracking (`0x4000`/`0x8000`/`0x0004`) is ON.
+    pub tidb_one_session_track: bool,
+    /// `tidb_one_session_group` ID shared by backend connections of one router session (0 = unset).
+    pub tidb_one_session_group: u64,
+    /// Per-statement sticky flag set when the current statement may change migratable session state.
+    pub tidb_one_state_changed: bool,
     /// Go `SessionVars.ClientCapability`: the capability word the front end
     /// negotiated (`cc.capability`).
     pub client_capability: u32,
@@ -1119,6 +1125,9 @@ impl Default for SessionVars {
             active_roles: std::sync::Arc::default(),
             login_user: None,
             connection_id: None,
+            tidb_one_session_track: false,
+            tidb_one_session_group: 0,
+            tidb_one_state_changed: false,
             client_capability: 0,
             enable_row_level_checksum: tidb_vardef::ENABLE_ROW_LEVEL_CHECKSUM
                 .load(std::sync::atomic::Ordering::SeqCst),
@@ -3414,6 +3423,68 @@ impl SessionVars {
     }
 
     /// Go `tidb_pessimistic_txn_fair_locking`'s `SetSession`.
+    /// Effective `CONNECTION_ID()`: session group ID when set by locality-router,
+    /// otherwise this backend connection's own ID.
+    #[must_use]
+    pub const fn effective_connection_id(&self) -> u64 {
+        if self.tidb_one_session_group != 0 {
+            self.tidb_one_session_group
+        } else {
+            match self.connection_id {
+                Some(id) => id,
+                None => 0,
+            }
+        }
+    }
+
+    /// Option form of [`Self::effective_connection_id`] for `StmtContext::with_connection_id`.
+    #[must_use]
+    pub const fn effective_connection_id_opt(&self) -> Option<u64> {
+        if self.tidb_one_session_group != 0 {
+            Some(self.tidb_one_session_group)
+        } else {
+            self.connection_id
+        }
+    }
+
+    /// Whether a one-shot `SET TRANSACTION ISOLATION LEVEL ...` is pending.
+    #[must_use]
+    pub fn has_pending_txn_isolation_one_shot(&self) -> bool {
+        self.txn_isolation_level_one_shot.0 != TxnIsolationLevelOneShotState::Def
+    }
+
+    /// `tidb_one_session_track`'s `SetSession`.
+    pub(crate) fn set_session_tidb_one_session_track(&mut self, value: &str) -> Result<(), VarError> {
+        self.tidb_one_session_track = value.eq_ignore_ascii_case("ON") || value == "1";
+        if !self.tidb_one_session_track {
+            self.tidb_one_state_changed = false;
+        }
+        Ok(())
+    }
+
+    /// `tidb_one_session_track`'s `GetSession`.
+    pub(crate) fn get_session_tidb_one_session_track(&self) -> Result<String, VarError> {
+        Ok(if self.tidb_one_session_track { "ON" } else { "OFF" }.to_owned())
+    }
+
+    /// `tidb_one_session_group`'s `SetSession`.
+    pub(crate) fn set_session_tidb_one_session_group(&mut self, value: &str) -> Result<(), VarError> {
+        let g = value.parse::<u64>().map_err(|_| {
+            VarError::unknown(format!(
+                "Variable '{}' can't be set to the value of '{}'",
+                crate::session_track_hook::TIDB_ONE_SESSION_GROUP_VAR, value
+            ))
+        })?;
+        self.tidb_one_session_group = g;
+        crate::session_track_hook::set_conn_group(self.connection_id.unwrap_or(0), g);
+        Ok(())
+    }
+
+    /// `tidb_one_session_group`'s `GetSession`.
+    pub(crate) fn get_session_tidb_one_session_group(&self) -> Result<String, VarError> {
+        Ok(self.tidb_one_session_group.to_string())
+    }
+
     pub(crate) fn set_session_tidb_pessimistic_txn_fair_locking(&mut self, value: &str) -> Result<(), VarError> {
         self.pessimistic_transaction_fair_locking = value == "ON";
         Ok(())
