@@ -313,8 +313,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     // Go dae13f380e6: PD's policy, `auto` when PD reports none.
                     state.map_or(Datum::Null, |state| {
                         text(match state.group.balance_policy.as_str() {
-                            // Go `ast.TableAffinityPolicyAuto`.
-                            "" => "auto",
+                            "" => tidb_ast::TABLE_AFFINITY_POLICY_AUTO,
                             policy => policy,
                         })
                     }),

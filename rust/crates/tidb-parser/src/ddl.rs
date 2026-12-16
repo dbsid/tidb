@@ -1047,7 +1047,30 @@ impl<'sql> Parser<'sql> {
         ))))
     }
 
+    pub(crate) fn parse_affinity_policy_literal(&mut self) -> PResult<String> {
+        if !self.is_word_at(0, "AFFINITY_POLICY") {
+            return Err(self.err_here("expected AFFINITY_POLICY"));
+        }
+        self.advance();
+        if self.is_op("=") {
+            self.advance();
+        }
+        let token = self.peek().clone();
+        if token.kind != TokenKind::Str {
+            return Err(self.err_here("expected AFFINITY_POLICY string literal"));
+        }
+        self.advance();
+        Ok(self.decode_string(&token.text))
+    }
+
     fn parse_alter_table_after_name(&mut self, name: Vec<String>) -> PResult<AlterTableStmt> {
+        let is_affinity_policy = |action: &AlterTableAction| {
+            matches!(
+                action,
+                AlterTableAction::SetAffinityPolicy { .. }
+                    | AlterTableAction::Partition(AlterPartitionAction::SetAffinityPolicy { .. })
+            )
+        };
         let mut actions = Vec::new();
         let Some(action) = self.parse_alter_table_action()? else {
             return Ok(AlterTableStmt { name, actions });
@@ -1057,7 +1080,7 @@ impl<'sql> Parser<'sql> {
             AlterTableAction::Partition(
                 AlterPartitionAction::RemovePartitioning | AlterPartitionAction::Repartition(_)
             )
-        );
+        ) || is_affinity_policy(&action);
         actions.push(action);
 
         if terminal {
@@ -1078,9 +1101,15 @@ impl<'sql> Parser<'sql> {
                 if self.is_kw("COMPACT") {
                     return Err(self.err_here("COMPACT must be the only ALTER TABLE action"));
                 }
+                if self.is_word_at(0, "AFFINITY_POLICY") {
+                    return Err(self.err_here("AFFINITY_POLICY must not follow a comma"));
+                }
                 let Some(action) = self.parse_alter_table_action()? else {
                     return Err(self.err_here("expected ALTER TABLE action after comma"));
                 };
+                if is_affinity_policy(&action) {
+                    return Err(self.err_here("AFFINITY_POLICY must not follow a comma"));
+                }
                 let terminal = matches!(
                     action,
                     AlterTableAction::Partition(
@@ -1102,13 +1131,22 @@ impl<'sql> Parser<'sql> {
                     .parse_alter_table_action()?
                     .expect("REMOVE was recognized as an ALTER TABLE action");
                 actions.push(action);
-            } else if self.is_kw("PARTITION") {
-                // Go's AlterTableSpecList accepts the partition-option spec
-                // directly after another spec without a comma. Its restore
-                // later treats this as a separate placement-only spec.
+            } else if self.is_kw("PARTITION") || self.is_word_at(0, "AFFINITY_POLICY") {
+                // Go's AlterTableSpecSingleOpt accepts partition options and
+                // AFFINITY_POLICY directly after AlterTableSpecList without a
+                // comma. AFFINITY_POLICY allows at most one leading ALGORITHM.
                 let action = self
                     .parse_alter_table_action()?
-                    .expect("PARTITION was recognized as an ALTER TABLE action");
+                    .expect("PARTITION or AFFINITY_POLICY was recognized as an ALTER TABLE action");
+                if is_affinity_policy(&action)
+                    && (actions.len() > 1
+                        || (actions.len() == 1
+                            && !matches!(actions[0], AlterTableAction::Algorithm(_))))
+                {
+                    return Err(
+                        self.err_action("AFFINITY_POLICY must be the only ALTER TABLE action"),
+                    );
+                }
                 actions.push(action);
             }
             break;
@@ -1236,6 +1274,12 @@ impl<'sql> Parser<'sql> {
                 Some(self.decode_string(&token.text))
             };
             AlterTableAction::SetAttributes(tidb_ast::AttributesSpec { attributes })
+        } else if self.is_word_at(0, "AFFINITY_POLICY") {
+            let policy = self.parse_affinity_policy_literal()?;
+            AlterTableAction::SetAffinityPolicy {
+                policy,
+                no_backslash_escapes: self.no_backslash_escapes,
+            }
         } else if self.is_kw("STATS_OPTIONS") {
             // Go gives STATS_OPTIONS its own AlterTableStatsOptions spec and
             // StatsOptionsSpec child rather than treating it as a table

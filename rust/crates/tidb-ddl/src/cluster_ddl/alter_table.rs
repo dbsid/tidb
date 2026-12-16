@@ -1029,6 +1029,83 @@ pub(crate) fn alter_table_affinity<S: MetaSnapshot>(
     )
 }
 
+/// Go `errTableAffinityPolicyNotBalanced`: tells that PD does not balance the
+/// group of a table with `AFFINITY='table'`, so its policy only decides whether
+/// first-win may change its leader target while the group is degraded.
+const TABLE_AFFINITY_POLICY_NOT_BALANCED: &str =
+    "PD does not balance the affinity group of a table with AFFINITY='table'; \
+     AFFINITY_POLICY only decides whether PD may change the leader of the group target while the group is degraded";
+
+/// Go `executor.AlterTableAffinityPolicy`: sets the balance policy of the
+/// affinity groups of a table, or of the group of a partition, which PD stores.
+#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
+pub(crate) fn alter_table_affinity_policy<S: MetaSnapshot>(
+    snapshot: &mut S,
+    catalog: &SessionExtendedInfoSchema,
+    schema: &String,
+    table: &String,
+    partition: Option<&str>,
+    raw_policy: &str,
+    job_context: &dyn DdlSessionContext,
+    multi_schema: bool,
+    tiflash_stores: &dyn Fn() -> Result<u64, String>,
+) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
+    if multi_schema {
+        return Err(go_unsupported_multi_schema_change("AFFINITY_POLICY").into());
+    }
+    let (policy, ok) = tidb_ast::normalize_table_affinity_policy(raw_policy);
+    if !ok {
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_INVALID_AFFINITY_POLICY
+                .gen_with_stack_by_args(&[format!("'{raw_policy}'").into()]),
+        ));
+    }
+    let mut warnings = Vec::new();
+    let shared_policy: Option<String> = None;
+    let (action, schema, table, args) = {
+        let (_, stored) = locate_table(catalog, schema, table)?;
+        let stored = stored.read();
+        refuse_non_base_table(&stored, schema, table)?;
+        let partition_names: Vec<tidb_ast::CiString> = partition
+            .map(|name| vec![tidb_ast::CiString::new(name)])
+            .unwrap_or_default();
+        // The job resolves the groups again when it runs.
+        crate::ddl_affinity::affinity_policy_group_ids(&stored, &partition_names)?;
+        if stored
+            .affinity
+            .as_ref()
+            .is_some_and(|affinity| affinity.read().level == "table")
+        {
+            warnings.push(tidb_context::SqlWarn::with_code(
+                WarningLevel::Note,
+                tidb_errno::errcode::ErrUnknown,
+                TABLE_AFFINITY_POLICY_NOT_BALANCED,
+            ));
+        }
+        (
+            ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
+            schema,
+            table,
+            JobArgsValue::AlterTableAffinityPolicy(Some(GoShared::new(
+                tidb_model::AlterTableAffinityPolicyArgs {
+                    policy,
+                    partition_names,
+                },
+            ))),
+        )
+    };
+    finish_alter_table_job(
+        catalog,
+        job_context,
+        action,
+        schema,
+        table,
+        args,
+        warnings,
+        shared_policy,
+    )
+}
+
 /// Go `executor.AlterTableSetRegionSplitPolicy`: the typed arguments through job construction.
 #[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
 pub(crate) fn alter_table_set_region_split_policy<S: MetaSnapshot>(
@@ -2192,8 +2269,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                     match crate::ddl_affinity::set_affinity_policy_in_pd(
                         &info,
                         &group_ids,
-                        // Go `ast.TableAffinityPolicyAuto`.
-                        "auto",
+                        tidb_ast::TABLE_AFFINITY_POLICY_AUTO,
                     ) {
                         Err(error) if !error.is_policy_not_supported() => {
                             return Err(if error.is_retryable() {
@@ -2600,4 +2676,79 @@ pub fn check_tiflash_replica_count(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EmptySnapshot;
+
+    impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
+        fn get(
+            &mut self,
+            _: &[u8],
+        ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            Ok(None)
+        }
+
+        fn scan_prefix(
+            &mut self,
+            _: &[u8],
+        ) -> Result<
+            tidb_infoschema::cluster_catalog::MetaPairs,
+            tidb_infoschema::cluster_catalog::ClusterCatalogError,
+        > {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn alter_table_affinity_policy_refuses_multi_schema_and_invalid_value() {
+        let mut snapshot = EmptySnapshot;
+        let catalog =
+            tidb_infoschema::cluster_catalog::load_executor_info_schema(&mut snapshot).unwrap();
+        let schema = "test".to_owned();
+        let table = "t".to_owned();
+        let job_context = tidb_sessionctx::StmtContext::default();
+        let tiflash = || Ok(0);
+
+        let err = match alter_table_affinity_policy(
+            &mut snapshot,
+            &catalog,
+            &schema,
+            &table,
+            None,
+            "fixed",
+            &job_context,
+            true,
+            &tiflash,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("multi_schema AFFINITY_POLICY must fail"),
+        };
+        assert_eq!(
+            err.to_sql_error().to_string(),
+            "ERROR 8200 (HY000): Unsupported multi schema change for AFFINITY_POLICY"
+        );
+
+        let err = match alter_table_affinity_policy(
+            &mut snapshot,
+            &catalog,
+            &schema,
+            &table,
+            None,
+            "manual",
+            &job_context,
+            false,
+            &tiflash,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("invalid AFFINITY_POLICY value must fail"),
+        };
+        assert_eq!(
+            err.to_sql_error().to_string(),
+            "ERROR 8266 (HY000): AFFINITY_POLICY must be 'auto' or 'fixed', got 'manual'"
+        );
+    }
 }

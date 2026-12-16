@@ -624,6 +624,14 @@ pub(super) fn parse_alter_partition_action(
                 attributes,
             }));
         }
+        if parser.is_word_at(0, "AFFINITY_POLICY") {
+            let policy = parser.parse_affinity_policy_literal()?;
+            return Ok(Some(AlterPartitionAction::SetAffinityPolicy {
+                partition,
+                policy,
+                no_backslash_escapes: parser.no_backslash_escapes,
+            }));
+        }
         let Some(first_option) = parser.parse_table_option()? else {
             return Err(parser.err_here("expected partition ATTRIBUTES or table option"));
         };

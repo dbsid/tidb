@@ -1338,9 +1338,9 @@ fn test_affinity_policy_transient_error() {
             }
         })
     };
-    let result = alter_affinity_policy(&s.stack, &mut s.tk, "t", "fixed", &[]);
+    let err = s.tk.exec_to_err("alter table t affinity_policy='fixed'");
     assert_eq!(*failed_state.lock().unwrap(), Some(tidb_model::JobState::RUNNING));
-    assert_eq!(result, Ok(()));
+    assert!(err.is_none(), "{err:?}");
     // Four HTTP failures exhaust the manager retries; the next worker attempt succeeds.
     assert_eq!(s.cli.policy_calls.load(Ordering::SeqCst), 5);
     assert_eq!(affinity_policies(&affinity_group_ids_of(&s.stack, "t")), policies(&["fixed", "fixed"]));
@@ -1359,8 +1359,9 @@ fn test_affinity_policy_partial_commit_on_cancellation() {
     s.cli.policy_chunk_size.store(1, Ordering::SeqCst);
     s.cli.fail_policy.store(true, Ordering::SeqCst);
 
+    const ALTER: &str = "alter table t affinity_policy='fixed'";
     const SHOW: &str = "show affinity where Table_name = 't'";
-    assert!(alter_affinity_policy(&s.stack, &mut s.tk, "t", "fixed", &[]).is_err());
+    assert!(s.tk.exec_to_err(ALTER).is_some());
     let job = last_ddl_job(&mut s.tk);
     assert_eq!(job[3], "alter table affinity policy");
     assert_eq!(job[11], "cancelled");
@@ -1368,7 +1369,7 @@ fn test_affinity_policy_partial_commit_on_cancellation() {
     assert_eq!(s.cli.policy_calls.load(Ordering::SeqCst), 8);
 
     // Cancellation preserves policies in the committed PD chunk. Repeating the
-    // same job converges all partitions idempotently.
+    // same ALTER TABLE ... AFFINITY_POLICY converges all partitions idempotently.
     let mut expected = ["fixed", "auto"];
     let ids = affinity_group_ids_of(&s.stack, "t");
     if ids[0] > ids[1] {
@@ -1381,7 +1382,7 @@ fn test_affinity_policy_partial_commit_on_cancellation() {
     assert_eq!(rows.iter().map(|row| row[8].as_str()).collect::<Vec<_>>(), expected);
 
     s.cli.fail_policy.store(false, Ordering::SeqCst);
-    alter_affinity_policy(&s.stack, &mut s.tk, "t", "fixed", &[]).unwrap();
+    s.tk.must_exec(ALTER);
     let mut rows = s.tk.must_query(SHOW).rows().to_vec();
     rows.sort();
     assert_eq!(rows.iter().map(|row| row[8].as_str()).collect::<Vec<_>>(), ["fixed", "fixed"]);
@@ -1395,7 +1396,7 @@ fn test_affinity_policy_partial_commit_on_cancellation() {
 fn test_affinity_reenable_resets_policy_after_delete_failure() {
     let mut s = new_affinity_ddl_test();
     s.tk.must_exec("create table t(a int) affinity='table'");
-    alter_affinity_policy(&s.stack, &mut s.tk, "t", "fixed", &[]).unwrap();
+    s.tk.must_exec("alter table t affinity_policy='fixed'");
     let ids = affinity_group_ids_of(&s.stack, "t");
 
     s.cli.fail_delete.store(true, Ordering::SeqCst);
@@ -1411,10 +1412,12 @@ fn test_affinity_reenable_resets_policy_after_delete_failure() {
     assert_eq!(rows[0][8], "auto");
 }
 
-/// Go master `TestAffinityPolicy` (dae13f380e6, 6cc48a0c639) through the job: the
-/// table or partition groups take the policy, invalid targets cancel the job,
-/// TRUNCATE keeps the policies, a missing group fails the job until ALTER
-/// TABLE ... AFFINITY recreates it, and enabling AFFINITY sets `auto`.
+/// Go master `TestAffinityPolicy` (dae13f380e6, 6cc48a0c639) end-to-end
+/// through SQL statements and direct job validation: the table or partition
+/// groups take the policy, AFFINITY='table' appends a Note, invalid statements
+/// fail before queuing and invalid queued jobs cancel, TRUNCATE keeps the
+/// policies, a missing group fails until ALTER TABLE ... AFFINITY recreates it,
+/// and enabling AFFINITY sets `auto`.
 #[test]
 fn test_affinity_policy() {
     let (stack, _users) = cop_backed_stack();
@@ -1431,27 +1434,79 @@ fn test_affinity_policy() {
     // New groups have no policy, which PD reads as auto.
     assert_eq!(affinity_policies(&ids_of("tp")), policies(&["", "", ""]));
 
-    // The table clause sets every group.
-    alter_affinity_policy(&stack, &mut tk, "tp", "fixed", &[]).unwrap();
+    // The table clause sets every group, and the value is case-insensitive.
+    tk.must_exec("alter table tp algorithm=default affinity_policy = 'FIXED'");
+    assert!(tk.must_query("show warnings").rows().is_empty());
     assert_eq!(affinity_policies(&ids_of("tp")), policies(&["fixed", "fixed", "fixed"]));
     let job = last_ddl_job(&mut tk);
     assert_eq!(job[3], "alter table affinity policy");
     assert_eq!(job[11], "synced");
 
     // The partition clause sets one group, and repeating it changes nothing.
-    alter_affinity_policy(&stack, &mut tk, "tp", "auto", &["p1"]).unwrap();
+    tk.must_exec("alter table tp algorithm=instant partition p1 affinity_policy 'auto'");
     assert_eq!(affinity_policies(&ids_of("tp")), policies(&["fixed", "auto", "fixed"]));
-    alter_affinity_policy(&stack, &mut tk, "tp", "auto", &["P1"]).unwrap();
+    tk.must_exec("alter table tp partition P1 affinity_policy 'auto'");
     assert_eq!(affinity_policies(&ids_of("tp")), policies(&["fixed", "auto", "fixed"]));
 
-    alter_affinity_policy(&stack, &mut tk, "t", "fixed", &[]).unwrap();
+    // PD does not balance the group of a table with AFFINITY='table'.
+    tk.must_exec("alter table t affinity_policy = 'fixed'");
+    let warnings = tk.must_query("show warnings").rows().to_vec();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0][0], "Note");
+    assert!(
+        warnings[0][2].contains("PD does not balance the affinity group of a table with AFFINITY='table'"),
+        "{warnings:?}"
+    );
     assert_eq!(affinity_policies(&ids_of("t")), policies(&["fixed"]));
 
     // LIKE copies the affinity level. Its new groups use the default policy.
     tk.must_exec("create table tp_copy like tp");
     assert_eq!(affinity_policies(&ids_of("tp_copy")), policies(&["", "", ""]));
 
-    // Invalid targets cancel the job and change nothing.
+    // Invalid statements fail at admission/parse and change nothing.
+    for (sql, expected) in [
+        (
+            "alter table tp affinity_policy = ''",
+            "[ddl:8266]AFFINITY_POLICY must be 'auto' or 'fixed', got ''",
+        ),
+        (
+            "alter table tp affinity_policy = 'manual'",
+            "[ddl:8266]AFFINITY_POLICY must be 'auto' or 'fixed', got 'manual'",
+        ),
+        (
+            "alter table tn affinity_policy = 'fixed'",
+            "[ddl:8266]Can not set AFFINITY_POLICY on a table without AFFINITY.",
+        ),
+        (
+            "alter table tnp partition p0 affinity_policy = 'fixed'",
+            "[ddl:8266]Can not set AFFINITY_POLICY on a table without AFFINITY.",
+        ),
+        (
+            "alter table t partition p0 affinity_policy = 'fixed'",
+            "[ddl:8266]Can not set AFFINITY_POLICY on a partition of a table with AFFINITY='table'.",
+        ),
+    ] {
+        let error = error_text(&mut tk, sql);
+        assert_eq!(error, expected, "{sql}");
+    }
+    for (sql, fragment) in [
+        ("alter table tp partition p9 affinity_policy = 'fixed'", "Unknown partition 'p9'"),
+        ("alter table missing affinity_policy = 'fixed'", "doesn't exist"),
+        (
+            "alter table tp add column b int affinity_policy = 'auto'",
+            "AFFINITY_POLICY must be the only ALTER TABLE action",
+        ),
+        (
+            "alter table tp lock=none partition p0 affinity_policy = 'auto'",
+            "AFFINITY_POLICY must be the only ALTER TABLE action",
+        ),
+    ] {
+        let error = error_text(&mut tk, sql);
+        assert!(error.contains(fragment), "{sql}: {error}");
+    }
+
+    // Invalid queued jobs (e.g. if metadata changed before running) also cancel
+    // cleanly without mutating PD.
     for (table, partitions, message) in [
         ("tn", &[][..], "Can not set AFFINITY_POLICY on a table without AFFINITY."),
         ("tnp", &["p0"][..], "Can not set AFFINITY_POLICY on a table without AFFINITY."),
@@ -1480,11 +1535,11 @@ fn test_affinity_policy() {
     tk.must_exec("truncate table t");
     assert_eq!(affinity_policies(&ids_of("t")), policies(&["fixed"]));
 
-    // A missing group fails the job, which changes no group, and ALTER
+    // A missing group fails the statement, which changes no group, and ALTER
     // TABLE ... AFFINITY with the same level creates the missing group.
     let ids = ids_of("tp");
     tidb_domain_affinity::delete_groups(&ids[1..2]).unwrap();
-    let error = alter_affinity_policy(&stack, &mut tk, "tp", "auto", &[]).unwrap_err();
+    let error = error_text(&mut tk, "alter table tp affinity_policy = 'auto'");
     assert!(
         error.contains(
             "an affinity group of table tp does not exist in PD, and ALTER TABLE ... AFFINITY = 'partition' creates the missing groups"
@@ -1495,14 +1550,14 @@ fn test_affinity_policy() {
     assert_eq!(affinity_policies(&ids), policies(&["fixed", "missing", "fixed"]));
     tk.must_exec("alter table tp affinity = 'partition'");
     assert_eq!(affinity_policies(&ids), policies(&["fixed", "", "fixed"]));
-    alter_affinity_policy(&stack, &mut tk, "tp", "auto", &[]).unwrap();
+    tk.must_exec("alter table tp affinity_policy = 'auto'");
     assert_eq!(affinity_policies(&ids), policies(&["auto", "auto", "auto"]));
 
     // Removing AFFINITY deletes the groups with their policies.
-    alter_affinity_policy(&stack, &mut tk, "tp", "fixed", &[]).unwrap();
+    tk.must_exec("alter table tp affinity_policy = 'fixed'");
     tk.must_exec("alter table tp affinity = ''");
-    let error = alter_affinity_policy(&stack, &mut tk, "tp", "fixed", &[]).unwrap_err();
-    assert!(error.contains("Can not set AFFINITY_POLICY on a table without AFFINITY."), "{error}");
+    let error = error_text(&mut tk, "alter table tp affinity_policy = 'fixed'");
+    assert_eq!(error, "[ddl:8266]Can not set AFFINITY_POLICY on a table without AFFINITY.");
     tk.must_exec("alter table tp affinity = 'partition'");
     assert_eq!(affinity_policies(&ids_of("tp")), policies(&["auto", "auto", "auto"]));
     tidb_domain_affinity::init_manager(None);
@@ -1522,7 +1577,6 @@ fn test_affinity_policy_resolved_when_run() {
     let tk_policy = Arc::new(Mutex::new(testkit(&stack, 9322)));
     tk_policy.lock().unwrap().must_exec("use test");
     let tk_check = Arc::new(Mutex::new(testkit(&stack, 9323)));
-    let policy_job = Arc::new(Mutex::new(Some(affinity_policy_job(&stack, "tp", "fixed", &["p0"]))));
 
     let (policy_done_tx, policy_done) = tidb_goruntime::chan::unbounded();
     let (queued_tx, queued) = tidb_goruntime::chan::unbounded();
@@ -1536,10 +1590,13 @@ fn test_affinity_policy_resolved_when_run() {
             return;
         }
         // Queue the policy job while the TRUNCATE job holds the table.
-        let (tk_policy, policy_job, policy_done_tx) =
-            (Arc::clone(&tk_policy), policy_job.lock().unwrap().take().unwrap(), policy_done_tx.clone());
+        let (tk_policy, policy_done_tx) = (Arc::clone(&tk_policy), policy_done_tx.clone());
         std::thread::spawn(move || {
-            let result = deliver_job(&mut tk_policy.lock().unwrap(), policy_job);
+            let result = tk_policy
+                .lock()
+                .unwrap()
+                .exec_to_err("alter table tp partition p0 affinity_policy = 'fixed'")
+                .map(|err| err.error_string());
             policy_done_tx.send(result).unwrap();
         });
         for _ in 0..500 {
@@ -1561,7 +1618,7 @@ fn test_affinity_policy_resolved_when_run() {
     tk.must_exec("alter table tp truncate partition p0");
     drop(hook);
     assert_eq!(queued.recv().unwrap(), Ok(()));
-    assert_eq!(policy_done.recv().unwrap(), Ok(()));
+    assert_eq!(policy_done.recv().unwrap(), None);
     let new_ids = affinity_group_ids_of(&stack, "tp");
     assert_ne!(old_ids[0], new_ids[0]);
     assert_eq!(affinity_policies(&new_ids), policies(&["fixed", ""]));
@@ -1580,7 +1637,7 @@ fn test_affinity_truncate_partition_inherits_policy_when_finishing() {
     let mut tk = testkit(&stack, 9331);
     tk.must_exec("use test");
     tk.must_exec(&format!("create table tp(a int) affinity='partition' {PARTITIONS}"));
-    alter_affinity_policy(&stack, &mut tk, "tp", "fixed", &["p0"]).unwrap();
+    tk.must_exec("alter table tp partition p0 affinity_policy = 'fixed'");
 
     let once = Arc::new(AtomicBool::new(false));
     let (deleted_tx, deleted) = tidb_goruntime::chan::unbounded();

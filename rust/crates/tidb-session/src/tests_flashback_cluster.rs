@@ -1114,8 +1114,7 @@ fn flashback_cluster_with_affinity_changes_like_go() {
     // DDL that keeps the expected groups does not block flashback.
     assert_eq!(test.flashback_after(&["alter table tp add column b int"]), None);
     assert_eq!(test.flashback_after(&["create table t2(a int)"]), None);
-    // Go's last case, `alter table tp affinity_policy = 'fixed'`, waits for
-    // the statement's grammar (register row dae13f380e6).
+    assert_eq!(test.flashback_after(&["alter table tp affinity_policy = 'fixed'"]), None);
 }
 
 /// Go `TestFlashbackClusterWithAffinityChanges`'s "missing pre-drop

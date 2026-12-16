@@ -165,7 +165,10 @@ pub use check::CheckConstraintDefinition;
 // root so option work can proceed independently from the table envelopes.
 #[path = "ddl/table_option.rs"]
 mod table_option;
-pub use table_option::TableOption;
+pub use table_option::{
+    normalize_table_affinity_policy, TableOption, TABLE_AFFINITY_POLICY_AUTO,
+    TABLE_AFFINITY_POLICY_FIXED,
+};
 
 // Creation-side SPLIT owns a different envelope from ALTER TABLE SPLIT: the
 // table name is already carried by CREATE TABLE, and Go stores a list of
@@ -703,7 +706,64 @@ fn push_split_tuple(out: &mut String, values: &[Expr]) {
     out.push(')');
 }
 
+const FEATURE_AFFINITY_POLICY: &str = "affinity_policy";
+
+/// Restores an `AFFINITY_POLICY` string literal matching Go's
+/// `AlterTableSpec.Restore`: round-trip in the source SQL mode unless
+/// `STRING_ESCAPE_BACKSLASH` was explicitly requested.
+pub(crate) fn push_affinity_policy_literal(
+    out: &mut String,
+    policy: &str,
+    no_backslash_escapes: bool,
+    context: &RestoreContext,
+) {
+    out.push('\'');
+    if !no_backslash_escapes || context.flags().has_string_escape_backslash() {
+        out.push_str(&escape_string_literal(policy));
+    } else {
+        out.push_str(&policy.replace('\'', "''"));
+    }
+    out.push('\'');
+}
+
 impl AlterTableStmt {
+    fn is_affinity_policy_statement(&self) -> bool {
+        matches!(
+            self.actions.last(),
+            Some(
+                AlterTableAction::SetAffinityPolicy { .. }
+                    | AlterTableAction::Partition(AlterPartitionAction::SetAffinityPolicy { .. })
+            )
+        )
+    }
+
+    pub(crate) fn validate_restore_with_context(
+        &self,
+        context: &RestoreContext,
+    ) -> Result<(), String> {
+        if context.flags().has_tidb_special_comment() && self.is_affinity_policy_statement() {
+            let mut body = String::new();
+            self.restore_body_with_context(&mut body, context);
+            // A server skipping the comment stops at the first closing delimiter.
+            if body.contains("*/") {
+                return Err(
+                    "cannot restore ALTER TABLE AFFINITY_POLICY as a TiDB special comment: \
+                     statement contains a comment terminator"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Fallible restoration matching Go's `AlterTableStmt.Restore` error boundary.
+    pub fn try_restore_with_context(&self, context: &RestoreContext) -> Result<String, String> {
+        self.validate_restore_with_context(context)?;
+        let mut out = String::new();
+        self.restore_into_with_context(&mut out, context);
+        Ok(out)
+    }
+
     /// Appends the ordinary canonical SQL used by default restoration.
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("ALTER TABLE ");
@@ -719,6 +779,18 @@ impl AlterTableStmt {
     }
 
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
+        if context.flags().has_tidb_special_comment() && self.is_affinity_policy_statement() {
+            let mut body = String::new();
+            self.restore_body_with_context(&mut body, context);
+            context.write_with_tidb_special_comment(out, FEATURE_AFFINITY_POLICY, |out| {
+                out.push_str(&body);
+            });
+            return;
+        }
+        self.restore_body_with_context(out, context);
+    }
+
+    fn restore_body_with_context(&self, out: &mut String, context: &RestoreContext) {
         if context.flags().has_skip_placement_rule_for_restore()
             && !self.actions.is_empty()
             && self.actions.iter().all(|action| {
@@ -840,14 +912,17 @@ impl AlterTableAction {
                 ))
     }
 
-    /// Go joins terminal partition replacement/removal specs with whitespace
-    /// rather than the ordinary comma separator.
+    /// Go joins terminal partition replacement/removal and affinity-policy specs
+    /// with whitespace rather than the ordinary comma separator.
     fn uses_space_separator(&self) -> bool {
         matches!(
             self,
-            Self::Partition(
-                AlterPartitionAction::RemovePartitioning | AlterPartitionAction::Repartition(_)
-            )
+            Self::SetAffinityPolicy { .. }
+                | Self::Partition(
+                    AlterPartitionAction::RemovePartitioning
+                        | AlterPartitionAction::Repartition(_)
+                        | AlterPartitionAction::SetAffinityPolicy { .. }
+                )
         )
     }
 
@@ -1127,6 +1202,13 @@ impl AlterTableAction {
                 });
             }
             AlterTableAction::SetAttributes(spec) => spec.restore_into(out),
+            AlterTableAction::SetAffinityPolicy {
+                policy,
+                no_backslash_escapes,
+            } => {
+                out.push_str("AFFINITY_POLICY = ");
+                push_affinity_policy_literal(out, policy, *no_backslash_escapes, context);
+            }
             AlterTableAction::SetStatsOptions(spec) => spec.restore_into(out),
             AlterTableAction::Algorithm(algorithm) => {
                 out.push_str("ALGORITHM = ");
@@ -1264,6 +1346,13 @@ pub enum AlterTableAction {
     /// `AlterTableAttributes` specification, rather than a generic table
     /// option; `None` retains Go's `DEFAULT` payload exactly.
     SetAttributes(AttributesSpec),
+    /// `AFFINITY_POLICY [=] 'policy'` (Go `AlterTableAffinityPolicy`).
+    SetAffinityPolicy {
+        /// The policy value as written in the statement.
+        policy: String,
+        /// Whether `NO_BACKSLASH_ESCAPES` was active when parsed.
+        no_backslash_escapes: bool,
+    },
     /// `STATS_OPTIONS [=] {DEFAULT | 'options'}` with its distinct Go AST
     /// node and visitor boundary.
     SetStatsOptions(StatsOptionsSpec),
@@ -1974,6 +2063,13 @@ impl crate::Visitable for AlterTableAction {
                     return false;
                 }
                 let _ = field_0;
+            }
+            Self::SetAffinityPolicy {
+                policy,
+                no_backslash_escapes,
+            } => {
+                let _ = policy;
+                let _ = no_backslash_escapes;
             }
             Self::SetStatsOptions(field_0) => {
                 if !crate::Visitable::accept(field_0, visitor) {

@@ -37,6 +37,16 @@ pub enum AlterPartitionAction {
         /// Attribute text, or `None` for `ATTRIBUTES=DEFAULT`.
         attributes: Option<String>,
     },
+    /// `PARTITION name AFFINITY_POLICY [=] 'policy'` (Go
+    /// `AlterTablePartitionAffinityPolicy`).
+    SetAffinityPolicy {
+        /// The partition whose affinity balance policy changes.
+        partition: String,
+        /// The policy value as written in the statement.
+        policy: String,
+        /// Whether `NO_BACKSLASH_ESCAPES` was active when parsed.
+        no_backslash_escapes: bool,
+    },
     /// `PARTITION name table_option...`. Go stores the shared table-option
     /// list in an `AlterTablePartitionOptions` spec alongside its target.
     SetOptions {
@@ -145,6 +155,16 @@ pub(super) fn restore_alter_action(
                 }
                 None => out.push_str("DEFAULT"),
             }
+        }
+        AlterPartitionAction::SetAffinityPolicy {
+            partition,
+            policy,
+            no_backslash_escapes,
+        } => {
+            out.push_str("PARTITION ");
+            out.push_str(&back_quote(partition));
+            out.push_str(" AFFINITY_POLICY = ");
+            super::push_affinity_policy_literal(out, policy, *no_backslash_escapes, context);
         }
         AlterPartitionAction::SetOptions { partition, options } => {
             let plain_context = context.without_flags(crate::RestoreFlags::TIDB_SPECIAL_COMMENT);
@@ -705,6 +725,15 @@ impl crate::Visitable for AlterPartitionAction {
             } => {
                 let _ = partition;
                 let _ = attributes;
+            }
+            Self::SetAffinityPolicy {
+                partition,
+                policy,
+                no_backslash_escapes,
+            } => {
+                let _ = partition;
+                let _ = policy;
+                let _ = no_backslash_escapes;
             }
             Self::SetOptions { partition, options } => {
                 for option in options.iter_mut() {

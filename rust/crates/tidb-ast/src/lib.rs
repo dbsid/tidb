@@ -366,6 +366,11 @@ impl Stmt {
     /// Fallible canonical restoration with an explicit formatting context.
     pub fn try_restore_with_context(&self, context: &RestoreContext) -> Result<String, String> {
         self.validate_restore()?;
+        if let Self::Ddl(ddl) = self {
+            if let DdlStmt::AlterTable(alter) = ddl.as_ref() {
+                alter.validate_restore_with_context(context)?;
+            }
+        }
         Ok(self.restore_with_context(context))
     }
 

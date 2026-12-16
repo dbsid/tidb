@@ -974,6 +974,7 @@ fn alter_table_with_special_comment_restore() {
     run_node_restore_test_with_flags(
         "ALTER TABLE t %s",
         &[
+            case("affinity='table'", "/*T![affinity] AFFINITY = 'table' */"),
             case(
                 "placement policy p1",
                 "/*T![placement] PLACEMENT POLICY = `p1` */",
@@ -990,6 +991,40 @@ fn alter_table_with_special_comment_restore() {
         SPECIAL_COMMENT,
         |stmt, context| first_alter_action(stmt).restore_with_context(context),
     );
+
+    run_node_restore_test_with_flags(
+        "%s",
+        &[
+            case(
+                "ALTER TABLE t affinity_policy='fixed'",
+                "/*T![affinity_policy] ALTER TABLE `t` AFFINITY_POLICY = 'fixed' */",
+            ),
+            case(
+                "ALTER TABLE t algorithm=default partition `p 0` affinity_policy='AUTO'",
+                "/*T![affinity_policy] ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p 0` AFFINITY_POLICY = 'AUTO' */",
+            ),
+        ],
+        SPECIAL_COMMENT,
+        whole_statement,
+    );
+}
+
+#[test]
+fn normalize_table_affinity_policy_matches_go() {
+    for (input, expected, ok) in [
+        ("auto", "auto", true),
+        ("AUTO", "auto", true),
+        ("fixed", "fixed", true),
+        ("FiXeD", "fixed", true),
+        ("", "", false),
+        ("manual", "manual", false),
+    ] {
+        assert_eq!(
+            tidb_ast::normalize_table_affinity_policy(input),
+            (expected.to_owned(), ok),
+            "input={input:?}"
+        );
+    }
 }
 
 /// `pkg/parser/ast/ddl_test.go::TestAlterTableOptionRestore`.

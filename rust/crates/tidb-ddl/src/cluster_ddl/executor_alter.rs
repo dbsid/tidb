@@ -837,6 +837,38 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 tiflash_stores,
             )
         }
+        tidb_ast::AlterTableAction::SetAffinityPolicy { policy, .. } => {
+            let (schema, table) = split_name(&alter.name, default_schema, "table")?;
+            alter_table::alter_table_affinity_policy(
+                snapshot,
+                catalog,
+                &schema,
+                &table,
+                None,
+                policy,
+                context.as_ref(),
+                multi_schema,
+                tiflash_stores,
+            )
+        }
+        tidb_ast::AlterTableAction::Partition(
+            tidb_ast::AlterPartitionAction::SetAffinityPolicy {
+                partition, policy, ..
+            },
+        ) => {
+            let (schema, table) = split_name(&alter.name, default_schema, "table")?;
+            alter_table::alter_table_affinity_policy(
+                snapshot,
+                catalog,
+                &schema,
+                &table,
+                Some(partition.as_str()),
+                policy,
+                context.as_ref(),
+                multi_schema,
+                tiflash_stores,
+            )
+        }
         tidb_ast::AlterTableAction::WithValidation => {
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
             alter_table_no_job(
