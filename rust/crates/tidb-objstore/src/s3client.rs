@@ -45,25 +45,38 @@ impl reqsign::AwsCredentialLoad for SharedCredentials {
 /// operating system's proxy settings (which reqwest's `system-proxy`
 /// feature, enabled elsewhere in the build, would otherwise read).
 pub(crate) fn http_client() -> Result<reqwest12::Client> {
+    http_client_from_env(|key| std::env::var(key).ok())
+}
+
+fn http_client_from_env(getenv: impl Fn(&str) -> Option<String>) -> Result<reqwest12::Client> {
     let env = |upper: &str, lower: &str| {
-        std::env::var(upper).ok().filter(|v| !v.is_empty()).or_else(|| std::env::var(lower).ok().filter(|v| !v.is_empty()))
+        getenv(upper).filter(|v| !v.is_empty()).or_else(|| getenv(lower).filter(|v| !v.is_empty()))
+    };
+    // reqwest 0.12's `Proxy::custom(...).no_proxy(...)` drops `no_proxy` inside
+    // `Custom::call`; use `Proxy::http`/`Proxy::https` with loopback hosts
+    // (`localhost`, `127.0.0.0/8`, `::1`, matching Go `httpproxy.useProxy`)
+    // prepended to `NO_PROXY` so both loopback and `NO_PROXY` bypass the proxy.
+    let no_proxy = match env("NO_PROXY", "no_proxy") {
+        Some(existing) => format!("localhost,127.0.0.0/8,::1,{existing}"),
+        None => "localhost,127.0.0.0/8,::1".to_owned(),
+    };
+    let parse_proxy = |raw: &str| {
+        reqwest12::Url::parse(raw)
+            .or_else(|_| reqwest12::Url::parse(&format!("http://{raw}")))
+            .map_err(|_| Error::other("invalid proxy URL"))
     };
     let mut builder = reqwest12::Client::builder().no_proxy();
-    for (scheme, proxy) in [("http", env("HTTP_PROXY", "http_proxy")), ("https", env("HTTPS_PROXY", "https_proxy"))] {
-        let Some(proxy) = proxy else { continue };
-        let proxy = reqwest12::Url::parse(&proxy)
-            .or_else(|_| reqwest12::Url::parse(&format!("http://{proxy}")))
-            .map_err(|_| Error::other("invalid proxy URL"))?;
-        let custom = reqwest12::Proxy::custom(move |url| {
-            let loopback = match url.host() {
-                Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                None => true,
-            };
-            (url.scheme() == scheme && !loopback).then(|| proxy.clone())
-        });
-        builder = builder.proxy(custom.no_proxy(reqwest12::NoProxy::from_env()));
+    if let Some(proxy) = env("HTTP_PROXY", "http_proxy") {
+        let proxy = reqwest12::Proxy::http(parse_proxy(&proxy)?)
+            .map_err(|_| Error::other("invalid proxy URL"))?
+            .no_proxy(reqwest12::NoProxy::from_string(&no_proxy));
+        builder = builder.proxy(proxy);
+    }
+    if let Some(proxy) = env("HTTPS_PROXY", "https_proxy") {
+        let proxy = reqwest12::Proxy::https(parse_proxy(&proxy)?)
+            .map_err(|_| Error::other("invalid proxy URL"))?
+            .no_proxy(reqwest12::NoProxy::from_string(&no_proxy));
+        builder = builder.proxy(proxy);
     }
     builder.build().map_err(|_| Error::other("cannot create the S3 HTTP client"))
 }
@@ -323,5 +336,76 @@ mod tests {
         assert_eq!(bucket_endpoint(&s3("http://127.0.0.1:9000/", true), "r", &opts), "http://127.0.0.1:9000/bkt");
         assert_eq!(bucket_endpoint(&s3("minio.local:443", true), "r", &opts), "https://minio.local/bkt");
         assert_eq!(bucket_endpoint(&s3("https://bkt.oss.example.com", false), "r", &opts), "https://bkt.oss.example.com");
+    }
+
+    /// Go `ProxyFromEnvironment` honors `NO_PROXY` for non-loopback hosts as
+    /// well as skipping loopback hosts; reqwest's `Proxy::custom` ignores
+    /// `.no_proxy(...)`.
+    #[test]
+    fn http_client_honors_no_proxy_and_skips_loopback() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let serve = |answer: &'static str, hit: Arc<AtomicBool>| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    hit.store(true, Ordering::SeqCst);
+                    let mut request = [0u8; 4096];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let first = String::from_utf8_lossy(&request[..read]).lines().next().unwrap_or("").to_owned();
+                    let body = format!("{answer} {first}");
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            port
+        };
+        let proxy_hit = Arc::new(AtomicBool::new(false));
+        let direct_hit = Arc::new(AtomicBool::new(false));
+        let proxy_port = serve("proxy", Arc::clone(&proxy_hit));
+        let target_port = serve("direct", Arc::clone(&direct_hit));
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        let client = http_client_from_env(|key| match key {
+            "HTTP_PROXY" => Some(proxy_url.clone()),
+            "NO_PROXY" => Some(".internal.invalid,10.0.0.0/8".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        crate::cloud::RUNTIME.block_on(async {
+            // Loopback bypasses HTTP_PROXY even when not listed in NO_PROXY.
+            let direct = client
+                .get(format!("http://127.0.0.1:{target_port}/health"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(direct, "direct GET /health HTTP/1.1");
+            assert!(!proxy_hit.load(Ordering::SeqCst), "loopback must bypass HTTP_PROXY");
+
+            // A host matched by NO_PROXY must NOT be sent to HTTP_PROXY.
+            let bypassed = client.head("http://minio.internal.invalid:9001/nfs").send().await;
+            assert!(
+                !proxy_hit.load(Ordering::SeqCst),
+                "NO_PROXY host unexpectedly routed through HTTP_PROXY (response: {bypassed:?})"
+            );
+
+            // A non-excluded host still routes through HTTP_PROXY.
+            let proxied = client
+                .get("http://external.example:9001/nfs")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(proxied, "proxy GET http://external.example:9001/nfs HTTP/1.1");
+            assert!(proxy_hit.load(Ordering::SeqCst));
+        });
     }
 }

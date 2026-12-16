@@ -66,31 +66,31 @@ fn proxy_from_environment(
             .filter(|value| !value.is_empty())
             .or_else(|| getenv(lower).filter(|value| !value.is_empty()))
     };
-    let no_proxy = env("NO_PROXY", "no_proxy").unwrap_or_default();
+    // reqwest's `Proxy::custom(...).no_proxy(...)` drops `no_proxy` inside
+    // `Custom::call`; use `Proxy::http`/`Proxy::https` with loopback hosts
+    // (`localhost`, `127.0.0.0/8`, `::1`, matching Go `httpproxy.useProxy`)
+    // prepended to `NO_PROXY` so both loopback and `NO_PROXY` bypass the proxy.
+    let no_proxy = match env("NO_PROXY", "no_proxy") {
+        Some(existing) => format!("localhost,127.0.0.0/8,::1,{existing}"),
+        None => "localhost,127.0.0.0/8,::1".to_owned(),
+    };
+    let parse_proxy = |raw: &str| {
+        reqwest::Url::parse(raw)
+            .or_else(|_| reqwest::Url::parse(&format!("http://{raw}")))
+            .map_err(|_| "invalid proxy URL".to_owned())
+    };
     let mut builder = reqwest::blocking::Client::builder().no_proxy();
-    for (scheme, proxy) in [
-        ("http", env("HTTP_PROXY", "http_proxy")),
-        ("https", env("HTTPS_PROXY", "https_proxy")),
-    ] {
-        let Some(proxy) = proxy else { continue };
-        let proxy = reqwest::Url::parse(&proxy)
-            .or_else(|_| reqwest::Url::parse(&format!("http://{proxy}")))
-            .map_err(|_| "invalid proxy URL".to_owned())?;
-        let custom = reqwest::Proxy::custom(move |url| {
-            let loopback = match url.host_str() {
-                None => true,
-                Some(host) => {
-                    host.eq_ignore_ascii_case("localhost")
-                        || host
-                            .trim_start_matches('[')
-                            .trim_end_matches(']')
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback())
-                }
-            };
-            (url.scheme() == scheme && !loopback).then(|| proxy.clone())
-        });
-        builder = builder.proxy(custom.no_proxy(reqwest::NoProxy::from_string(&no_proxy)));
+    if let Some(proxy) = env("HTTP_PROXY", "http_proxy") {
+        let proxy = reqwest::Proxy::http(parse_proxy(&proxy)?)
+            .map_err(|_| "invalid proxy URL".to_owned())?
+            .no_proxy(reqwest::NoProxy::from_string(&no_proxy));
+        builder = builder.proxy(proxy);
+    }
+    if let Some(proxy) = env("HTTPS_PROXY", "https_proxy") {
+        let proxy = reqwest::Proxy::https(parse_proxy(&proxy)?)
+            .map_err(|_| "invalid proxy URL".to_owned())?
+            .no_proxy(reqwest::NoProxy::from_string(&no_proxy));
+        builder = builder.proxy(proxy);
     }
     Ok(builder)
 }
@@ -185,5 +185,40 @@ mod tests {
         assert_eq!(direct, "direct GET /status HTTP/1.1");
         let proxied = client.get("http://10.255.255.1:20180/config").send().unwrap().text().unwrap();
         assert_eq!(proxied, "proxy GET http://10.255.255.1:20180/config HTTP/1.1");
+    }
+
+    #[test]
+    fn the_internal_client_honors_no_proxy() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let proxy_hit = Arc::new(AtomicBool::new(false));
+        let hit_clone = Arc::clone(&proxy_hit);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                hit_clone.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nproxy");
+            }
+        });
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        let client = super::proxy_from_environment(|key| match key {
+            "HTTP_PROXY" => Some(proxy_url.clone()),
+            "NO_PROXY" => Some(".internal.invalid".to_owned()),
+            _ => None,
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+        let res = client.get("http://pd.internal.invalid:2379/status").send();
+        assert!(
+            !proxy_hit.load(Ordering::SeqCst),
+            "NO_PROXY host unexpectedly routed through HTTP_PROXY (response: {res:?})"
+        );
     }
 }
