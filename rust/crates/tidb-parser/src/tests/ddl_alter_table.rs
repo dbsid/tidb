@@ -530,6 +530,14 @@ fn alter_table_affinity_policy_matches_go() {
             "alter table t algorithm=default partition p0 affinity_policy='auto'",
             "ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p0` AFFINITY_POLICY = 'auto'",
         ),
+        (
+            "/*T![affinity_policy] ALTER TABLE `t` AFFINITY_POLICY = 'fixed' */",
+            "ALTER TABLE `t` AFFINITY_POLICY = 'fixed'",
+        ),
+        (
+            "/*T![affinity_policy] ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p 0` AFFINITY_POLICY = 'AUTO' */",
+            "ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p 0` AFFINITY_POLICY = 'AUTO'",
+        ),
         // AFFINITY_POLICY remains an ordinary identifier outside the policy clause.
         (
             "create table affinity_policy (affinity_policy int)",

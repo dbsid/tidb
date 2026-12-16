@@ -1171,8 +1171,9 @@ impl GcJobContext {
         // rules are not removed once per range.
         let gc_placement_rule_cache = Mutex::new(HashSet::new());
         // Go master 6cc48a0c639: per-job affinity GC state, so the ranges of a
-        // multi-range job (DROP DATABASE) query and delete its groups once.
-        let gc_affinity_job_cache = Mutex::new(HashMap::new());
+        // multi-range job (DROP DATABASE) query and delete its groups once
+        // without blocking workers for other jobs during KV/PD calls.
+        let gc_affinity_job_cache: GcAffinityJobCache = Mutex::new(HashMap::new());
         logger().info(
             "start delete ranges",
             &[
@@ -1235,9 +1236,11 @@ impl GcJobContext {
                 );
                 return;
             }
-            if let Err(error) = do_gc_affinity_groups(session.as_mut(), range, &gc_affinity_job_cache) {
-                logger().warn(
-                    "gc affinity groups failed on range",
+            // Only rules are deleted, so a concurrent rule update cannot fail
+            // this.
+            if let Err(error) = self.do_gc_label_rules(range) {
+                logger().error(
+                    "gc label rules failed on range",
                     &[
                         category(),
                         str_field("uuid", self.uuid.clone()),
@@ -1248,11 +1251,9 @@ impl GcJobContext {
                 );
                 return;
             }
-            // Only rules are deleted, so a concurrent rule update cannot fail
-            // this.
-            if let Err(error) = self.do_gc_label_rules(range) {
-                logger().error(
-                    "gc label rules failed on range",
+            if let Err(error) = do_gc_affinity_groups(session.as_mut(), range, &gc_affinity_job_cache) {
+                logger().warn(
+                    "gc affinity groups failed on range",
                     &[
                         category(),
                         str_field("uuid", self.uuid.clone()),
@@ -2123,6 +2124,13 @@ fn mock_history_job_for_gc(job_id: i64, val: &tidb_failpoint::Value) -> Option<t
     round_trip(job)
 }
 
+/// Go `gcAffinityJobCache` (`sync.Map` of `*gcAffinityJobState`): the outer
+/// map lock is held only to look up or insert a job's state handle, while the
+/// per-job mutex serializes ranges of the same job without blocking workers
+/// processing other jobs across KV or PD HTTP calls.
+pub(crate) type GcAffinityJobCache =
+    Mutex<HashMap<i64, Arc<Mutex<Option<Result<(), String>>>>>>;
+
 /// Go master `doGCAffinityGroups` (6cc48a0c639): deletes the PD affinity
 /// groups a finished DDL job retired, once per job (the cache keeps each
 /// job's outcome for its other ranges), after the GC safe point so FLASHBACK
@@ -2130,10 +2138,18 @@ fn mock_history_job_for_gc(job_id: i64, val: &tidb_failpoint::Value) -> Option<t
 pub(crate) fn do_gc_affinity_groups(
     session: &mut dyn GcSession,
     range: &DelRangeTask,
-    gc_affinity_job_cache: &Mutex<HashMap<i64, Result<(), String>>>,
+    gc_affinity_job_cache: &GcAffinityJobCache,
 ) -> GcResult<()> {
-    let mut cache = gc_affinity_job_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(outcome) = cache.get(&range.job_id) {
+    let job_state = {
+        let mut cache = gc_affinity_job_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            cache
+                .entry(range.job_id)
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    };
+    let mut state = job_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(outcome) = state.as_ref() {
         return outcome.clone().map_err(GcError::new);
     }
     let outcome = (|| -> GcResult<()> {
@@ -2157,7 +2173,7 @@ pub(crate) fn do_gc_affinity_groups(
         }
         tidb_domain_affinity::delete_groups(&group_ids).map_err(|error| GcError::new(error.to_string()))
     })();
-    cache.insert(range.job_id, outcome.as_ref().map(|_| ()).map_err(ToString::to_string));
+    *state = Some(outcome.as_ref().map(|_| ()).map_err(ToString::to_string));
     outcome
 }
 

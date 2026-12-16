@@ -1043,6 +1043,11 @@ fn test_show_affinity_snapshot() {
         rows
     };
     assert_eq!(first_three(displayed(rows(&mut session, "show affinity"))), [["test", "current_t", "NULL"]]);
+    // A session-local temporary table sharing the persistent table's name must
+    // not shadow it in InfoSchemaV2's special-attribute enumeration.
+    rows(&mut session, "create temporary table current_t (id int)");
+    assert_eq!(first_three(displayed(rows(&mut session, "show affinity"))), [["test", "current_t", "NULL"]]);
+    rows(&mut session, "drop temporary table current_t");
 
     rows(&mut session, &format!("set @@tidb_snapshot = {snapshot}"));
     assert_eq!(

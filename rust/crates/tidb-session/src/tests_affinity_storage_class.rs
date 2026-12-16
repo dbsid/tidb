@@ -559,6 +559,19 @@ fn show_affinity_cross_database_rename() {
     assert_eq!(rows(&mut session, "select * from a_db.t1 order by a"), vec![vec!["1"], vec!["2"]]);
 }
 
+/// A session-local temporary table with the same name as a persistent
+/// affinity table must not hide the persistent table from `SHOW AFFINITY`
+/// (Go `e.is.ListTablesWithSpecialAttribute`).
+#[test]
+fn show_affinity_not_hidden_by_local_temporary_table() {
+    let mut session = Session::new();
+    session.run("create table t1 (id int) affinity='table'").unwrap();
+    session.run("create temporary table t1 (id int)").unwrap();
+    let shown = rows(&mut session, "show affinity");
+    assert_eq!(shown.len(), 1);
+    assert_eq!(&shown[0][..3], &["test", "t1", "NULL"]);
+}
+
 /// Go `TestStorageClassAdmission` (8936d7bdcb1): storage-class DDL needs
 /// `enable-storage-class`; existing storage-class tables keep working.
 #[test]

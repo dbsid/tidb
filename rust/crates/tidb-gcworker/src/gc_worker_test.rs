@@ -2497,6 +2497,7 @@ struct GcAffinityMockPdClient {
     groups: Mutex<BTreeMap<String, usize>>,
     delete_err: Mutex<Option<tidb_domain_affinity::PdHttpError>>,
     prefix_err: Mutex<Option<tidb_domain_affinity::PdHttpError>>,
+    delete_hook: Mutex<Option<Arc<dyn Fn(&[String]) + Send + Sync>>>,
     delete_calls: AtomicUsize,
 }
 
@@ -2554,6 +2555,10 @@ impl tidb_domain_affinity::PdAffinityClient for GcAffinityMockPdClient {
     }
     fn batch_delete_affinity_groups(&self, ids: &[String], _: bool) -> Result<(), tidb_domain_affinity::PdHttpError> {
         self.delete_calls.fetch_add(1, Ordering::SeqCst);
+        let hook = self.delete_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(ids);
+        }
         if let Some(error) = self.delete_err.lock().unwrap().clone() {
             return Err(error);
         }
@@ -2638,16 +2643,16 @@ fn test_do_gc_affinity_groups() {
         "request pd http api failed with status: '503 Service Unavailable', body: 'busy'".to_owned(),
     ));
     let before = cli.delete_calls.load(Ordering::SeqCst);
-    let same_round = Mutex::new(HashMap::new());
+    let same_round: GcAffinityJobCache = Mutex::new(HashMap::new());
     do_gc_affinity_groups(session.as_mut(), &range(107, 1), &same_round).unwrap_err();
-    assert!(same_round.lock().unwrap()[&107].is_err());
+    assert!(same_round.lock().unwrap()[&107].lock().unwrap().as_ref().unwrap().is_err());
     assert!(cli.has(&g40));
     do_gc_affinity_groups(session.as_mut(), &range(107, 2), &same_round).unwrap_err();
     assert_eq!(cli.delete_calls.load(Ordering::SeqCst), before + 1, "the cached failure issues no other PD call");
     *cli.delete_err.lock().unwrap() = None;
-    let next_round = Mutex::new(HashMap::new());
+    let next_round: GcAffinityJobCache = Mutex::new(HashMap::new());
     do_gc_affinity_groups(session.as_mut(), &range(107, 1), &next_round).unwrap();
-    assert!(next_round.lock().unwrap()[&107].is_ok());
+    assert!(next_round.lock().unwrap()[&107].lock().unwrap().as_ref().unwrap().is_ok());
     assert!(!cli.has(&g40));
 
     // An older PD without the affinity API (404) does not block GC.
@@ -2658,10 +2663,10 @@ fn test_do_gc_affinity_groups() {
     cli.seed(&[&g41]);
     *current_job.lock().unwrap() = Some(drop_table_history_job(108, 41, Some("table"), Vec::new()));
     *cli.delete_err.lock().unwrap() = Some(not_found.clone());
-    let cache = Mutex::new(HashMap::new());
+    let cache: GcAffinityJobCache = Mutex::new(HashMap::new());
     do_gc_affinity_groups(session.as_mut(), &range(108, 1), &cache).unwrap();
     *cli.delete_err.lock().unwrap() = None;
-    assert!(cache.lock().unwrap()[&108].is_ok());
+    assert!(cache.lock().unwrap()[&108].lock().unwrap().as_ref().unwrap().is_ok());
 
     // DROP DATABASE lists the namespace's groups; an older PD's 404 there too.
     let mut drop_db = tidb_model::Job::default();
@@ -2684,5 +2689,69 @@ fn test_do_gc_affinity_groups() {
     // With PD answering, the dropped table's group goes.
     do_gc_affinity_groups(session.as_mut(), &range(1080, 1), &Mutex::new(HashMap::new())).unwrap();
     assert!(!cli.has(&g41));
+
+    // Per-job locking (matching Go's `sync.Map` of `*gcAffinityJobState`):
+    // concurrent delete-range workers for different jobs do not block one
+    // another while waiting on PD, while concurrent workers for the same job
+    // synchronize on its state and issue a single PD deletion.
+    let (g50, g60) = (table_group(50), table_group(60));
+    cli.seed(&[&g50, &g60]);
+    let jobs_by_id: Arc<HashMap<i64, tidb_model::Job>> = Arc::new(
+        [
+            (201, drop_table_history_job(201, 50, Some("table"), Vec::new())),
+            (202, drop_table_history_job(202, 60, Some("table"), Vec::new())),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    drop(_history);
+    let _history_by_id = {
+        let jobs_by_id = Arc::clone(&jobs_by_id);
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob", move |arg| {
+            let (job_id, dst) = arg.downcast_mut::<(i64, Option<tidb_model::Job>)>().expect("(job id, job)");
+            *dst = jobs_by_id.get(job_id).cloned();
+        })
+    };
+    let rendezvous = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+    {
+        let rendezvous = Arc::clone(&rendezvous);
+        *cli.delete_hook.lock().unwrap() = Some(Arc::new(move |_| {
+            let (lock, cvar) = &*rendezvous;
+            let mut arrived = lock.lock().unwrap();
+            *arrived += 1;
+            if *arrived >= 2 {
+                cvar.notify_all();
+                return;
+            }
+            let (arrived, timeout) = cvar
+                .wait_timeout_while(arrived, Duration::from_secs(2), |count| *count < 2)
+                .unwrap();
+            assert!(!timeout.timed_out() && *arrived >= 2, "second job was blocked by global cache lock");
+        }));
+    }
+    let concurrent_cache: GcAffinityJobCache = Mutex::new(HashMap::new());
+    let before = cli.delete_calls.load(Ordering::SeqCst);
+    let sessions = &s.sessions;
+    std::thread::scope(|scope| {
+        let cache = &concurrent_cache;
+        let t1 = scope.spawn(move || {
+            let mut s1 = sessions.create_session();
+            do_gc_affinity_groups(s1.as_mut(), &range(201, 1), cache)
+        });
+        let t2 = scope.spawn(move || {
+            let mut s2 = sessions.create_session();
+            do_gc_affinity_groups(s2.as_mut(), &range(202, 1), cache)
+        });
+        let t3 = scope.spawn(move || {
+            let mut s3 = sessions.create_session();
+            do_gc_affinity_groups(s3.as_mut(), &range(201, 2), cache)
+        });
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+        t3.join().unwrap().unwrap();
+    });
+    *cli.delete_hook.lock().unwrap() = None;
+    assert_eq!(cli.delete_calls.load(Ordering::SeqCst), before + 2, "exactly one PD delete per distinct job");
+    assert!(!cli.has(&g50) && !cli.has(&g60));
     tidb_domain_affinity::init_manager(None);
 }
