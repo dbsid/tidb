@@ -683,7 +683,7 @@ impl InfoCache {
         let built = self
             .cached_version(catalog.schema_meta_version())
             .filter(|cached| cached.uses_infoschema_v2() == catalog.uses_infoschema_v2())
-            .unwrap_or_else(|| self.build(catalog, Some(&self.get_latest())));
+            .unwrap_or_else(|| self.build(catalog, Some(&self.latest_cached())));
         let version = built.schema_meta_version();
         self.check_old_versions(version);
         // Keep admission, the version check and publication under one lock

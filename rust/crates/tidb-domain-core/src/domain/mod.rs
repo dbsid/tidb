@@ -1073,7 +1073,8 @@ impl Domain {
                     let mut schema = built.catalog;
                     schema.set_masking_policy_factory(Arc::clone(&masking_factory));
                     schema.set_skipped_tables(built.skipped);
-                    schema.init_with_db_infos_v2(data.clone(), loader.clone(), size);
+                    let target_data = v2_data_for_build(&data, &schema, previous);
+                    schema.init_with_db_infos_v2(target_data, loader.clone(), size);
                     return schema;
                 }
                 let built = cluster_session_catalog_with_templates(
@@ -3369,5 +3370,143 @@ impl TiDBTableValues {
                 .map(drop)
                 .map_err(|error| error.to_string())
         })
+    }
+}
+
+/// Go `Loader.LoadWithTS` (`pkg/infoschema/issyncer/loader.go:263-272`):
+/// a full load for an older/snapshot version (`<= previous`) must build into
+/// a fresh `infoschema_v2::Data` instead of calling `reset_before_full_load`
+/// on the shared live `Data`, which would write tombstones at `version <= latest`
+/// and hide untouched tables (such as `mysql.*`) from concurrent readers.
+fn v2_data_for_build(
+    shared_data: &Arc<tidb_infoschema::infoschema_v2::Data>,
+    schema: &tidb_infoschema::SessionExtendedInfoSchema,
+    previous: Option<&tidb_infoschema::SessionExtendedInfoSchema>,
+) -> Arc<tidb_infoschema::infoschema_v2::Data> {
+    if !schema.has_v2_origin()
+        && previous.is_some_and(|p| p.is_v2() && schema.schema_meta_version() <= p.schema_meta_version())
+    {
+        Arc::new(tidb_infoschema::infoschema_v2::Data::new())
+    } else {
+        Arc::clone(shared_data)
+    }
+}
+
+#[cfg(test)]
+mod v2_build_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tidb_ast::CiString;
+    use tidb_infoschema::infoschema_v2::{CachedTable, Data, TableLoader};
+    use tidb_infoschema::SessionExtendedInfoSchema;
+    use tidb_model::{db::DBInfo, GoShared, SchemaState, TableInfo};
+
+    struct DummyLoader;
+    impl TableLoader for DummyLoader {
+        fn load_table(
+            &self,
+            _: i64,
+            _: i64,
+            _: u64,
+        ) -> Result<CachedTable, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            Err(tidb_infoschema::cluster_catalog::ClusterCatalogError::Snapshot(
+                "unexpected load".into(),
+            ))
+        }
+        fn list_tables(
+            &self,
+            _: i64,
+            _: u64,
+        ) -> Result<Vec<GoShared<TableInfo>>, tidb_infoschema::cluster_catalog::ClusterCatalogError>
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    fn db_with_tables(db_id: i64, db_name: &str, tables: &[(i64, &str)]) -> GoShared<DBInfo> {
+        let deprecated_tables: Vec<TableInfo> = tables
+            .iter()
+            .map(|&(id, name)| TableInfo {
+                id,
+                name: CiString::new(name),
+                state: SchemaState::PUBLIC,
+                ..Default::default()
+            })
+            .collect();
+        GoShared::new(DBInfo {
+            id: db_id,
+            name: CiString::new(db_name),
+            state: SchemaState::PUBLIC,
+            deprecated_tables: deprecated_tables.into(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn historical_v2_full_load_does_not_tombstone_shared_live_data() {
+        let shared = Arc::new(Data::new());
+        let loader: Arc<dyn TableLoader> = Arc::new(DummyLoader);
+
+        // Live V2 schema at version 20 with mysql.tidb_ddl_job present since version 1.
+        let mut live = SessionExtendedInfoSchema::init_with_db_infos(
+            vec![db_with_tables(1, "mysql", &[(10, "tidb_ddl_job")])],
+            Vec::new(),
+            Vec::new(),
+            1,
+        );
+        live.set_schema_ts(100);
+        live.init_with_db_infos_v2(Arc::clone(&shared), Arc::clone(&loader), 1 << 20);
+        // Advance live schema view to version 20 (simulating 19 subsequent DDLs on user tables).
+        let mut live_v20 = live.clone();
+        live_v20.set_schema_meta_version(20);
+        assert!(live_v20
+            .v2()
+            .unwrap()
+            .table_item_by_name("mysql", "tidb_ddl_job")
+            .is_some());
+
+        // Historical snapshot full load at version 5 (<= 20) with no v2_origin.
+        // Omit tidb_ddl_job in the historical snapshot to directly observe whether
+        // reset_before_full_load(5) tombstoned live readers in `shared`.
+        let mut hist = SessionExtendedInfoSchema::init_with_db_infos(
+            vec![db_with_tables(1, "mysql", &[(11, "other_sys")])],
+            Vec::new(),
+            Vec::new(),
+            5,
+        );
+        hist.set_schema_ts(50);
+        let hist_data = v2_data_for_build(&shared, &hist, Some(&live_v20));
+        hist.init_with_db_infos_v2(hist_data, Arc::clone(&loader), 1 << 20);
+
+        // Snapshot full load must use an isolated Data (matching Go Loader.LoadWithTS),
+        // leaving live readers at version 20 completely untouched.
+        assert!(
+            !Arc::ptr_eq(&live_v20.v2().unwrap().data, &hist.v2().unwrap().data),
+            "historical V2 full load must not reuse shared live Data"
+        );
+        assert!(
+            live_v20
+                .v2()
+                .unwrap()
+                .table_item_by_name("mysql", "tidb_ddl_job")
+                .is_some(),
+            "live reader must not see tombstones from historical full load"
+        );
+        assert!(hist
+            .v2()
+            .unwrap()
+            .table_item_by_name("mysql", "other_sys")
+            .is_some());
+
+        // Forward full load (version 25 > 20) still uses shared Data.
+        let mut forward = SessionExtendedInfoSchema::init_with_db_infos(
+            vec![db_with_tables(1, "mysql", &[(10, "tidb_ddl_job")])],
+            Vec::new(),
+            Vec::new(),
+            25,
+        );
+        forward.set_schema_ts(200);
+        let fwd_data = v2_data_for_build(&shared, &forward, Some(&live_v20));
+        assert!(Arc::ptr_eq(&shared, &fwd_data));
     }
 }
