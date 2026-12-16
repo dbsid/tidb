@@ -60,6 +60,9 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::DISTRIBUTION) {
             return self.parse_show_distribution_jobs();
         }
+        if self.is_kw(kw::PARTITION) {
+            return self.parse_show_partition_group();
+        }
         if self.is_kw(kw::PLACEMENT) {
             return self.parse_show_placement();
         }
@@ -476,6 +479,25 @@ impl<'sql> Parser<'sql> {
             self.parse_show_like_or_where(&mut show)?;
         }
         Ok(Some(show))
+    }
+
+    fn parse_show_partition_group(&mut self) -> PResult<AdminStmt> {
+        self.expect_kw(kw::PARTITION)?;
+        if self.is_kw(kw::GROUP) && self.keyword_or_ident_is_at(1, "STATUS") {
+            self.advance();
+            self.advance();
+            let name = self.parse_ident_name()?.to_string();
+            let mut show = show_stmt(ShowStmtType::PartitionGroupStatus);
+            show.partition_group_name = name;
+            return Ok(AdminStmt::Show(Box::new(show)));
+        }
+        if self.is_kw(kw::GROUPS) || self.keyword_or_ident_is_at(0, "GROUPS") {
+            self.advance();
+            let mut show = show_stmt(ShowStmtType::PartitionGroups);
+            self.parse_show_like_or_where(&mut show)?;
+            return Ok(AdminStmt::Show(Box::new(show)));
+        }
+        Err(self.err_here("expected GROUPS or GROUP STATUS after SHOW PARTITION"))
     }
 
     fn parse_show_import(&mut self) -> PResult<AdminStmt> {

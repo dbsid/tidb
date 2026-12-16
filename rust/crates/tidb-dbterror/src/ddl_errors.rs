@@ -415,10 +415,20 @@ ddl_std_errors! {
     ERR_STORAGE_CLASS_INVALID_SPEC => errcode::ErrStorageClassInvalidSpec,
     /// Source `dbterror.ErrInvalidTableAffinity`.
     ERR_INVALID_TABLE_AFFINITY => errcode::ErrInvalidAffinityOption,
+    /// Source `dbterror.ErrInvalidPartitionGroup`.
+    ERR_INVALID_PARTITION_GROUP => errcode::ErrPartitionGroup,
     /// Source `dbterror.ErrForbiddenDDL`.
     ERR_FORBIDDEN_DDL => errcode::ErrForbiddenDDL,
 }
 
+/// Source `dbterror.ErrPartitionGroupNotExists`.
+pub static ERR_PARTITION_GROUP_NOT_EXISTS: LazyLock<TerrorError> = LazyLock::new(|| {
+    CLASS_DDL.new_plain_err(errcode::ErrPartitionGroup, "Unknown partition group '%s'")
+});
+/// Source `dbterror.ErrPartitionGroupExists`.
+pub static ERR_PARTITION_GROUP_EXISTS: LazyLock<TerrorError> = LazyLock::new(|| {
+    CLASS_DDL.new_plain_err(errcode::ErrPartitionGroup, "Partition group '%s' already exists")
+});
 /// Source `dbterror.ErrInvalidAffinityPolicy` (Go master dae13f380e6).
 pub static ERR_INVALID_AFFINITY_POLICY: LazyLock<TerrorError> = LazyLock::new(|| {
     CLASS_DDL.new_plain_err(

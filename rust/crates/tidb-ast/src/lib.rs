@@ -240,6 +240,8 @@ mod placement;
 mod procedure;
 #[path = "stmt/query.rs"]
 mod query;
+#[path = "stmt/partition_group.rs"]
+mod partition_group;
 #[path = "stmt/resource_group.rs"]
 mod resource_group;
 mod select;
@@ -321,6 +323,7 @@ pub use placement::{
     PlacementRestoreMode,
 };
 pub use procedure::*;
+pub use partition_group::{CreatePartitionGroupStmt, DropPartitionGroupStmt};
 pub use query::QueryStmt;
 pub use resource_group::{
     AddQueryWatchStmt, AlterResourceGroupStmt, CreateResourceGroupStmt, DropQueryWatchStmt,

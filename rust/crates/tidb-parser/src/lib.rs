@@ -50,6 +50,7 @@ mod prec;
 mod privilege;
 mod procedure;
 mod query_watch;
+mod partition_group;
 mod resource_group;
 mod select;
 mod sequence;

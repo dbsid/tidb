@@ -2292,6 +2292,8 @@ pub const ErrMaskingPolicyNotExists: u16 = 8269;
 pub const ErrMaskingPolicyExprInvalidColumn: u16 = 8275;
 /// `ErrDDLAutoPausedByKVDiskFull` (8276).
 pub const ErrDDLAutoPausedByKVDiskFull: u16 = 8276;
+/// `ErrPartitionGroup` (8277).
+pub const ErrPartitionGroup: u16 = 8277;
 /// `ErrResourceGroupExists` (8248).
 pub const ErrResourceGroupExists: u16 = 8248;
 /// `ErrResourceGroupNotExists` (8249).
@@ -3500,6 +3502,7 @@ pub const ALL_CODES: &[(&str, u16)] = &[
     ("ErrMaskingPolicyNotExists", ErrMaskingPolicyNotExists),
     ("ErrMaskingPolicyExprInvalidColumn", ErrMaskingPolicyExprInvalidColumn),
     ("ErrDDLAutoPausedByKVDiskFull", ErrDDLAutoPausedByKVDiskFull),
+    ("ErrPartitionGroup", ErrPartitionGroup),
     ("ErrResourceGroupExists", ErrResourceGroupExists),
     ("ErrResourceGroupNotExists", ErrResourceGroupNotExists),
     ("ErrResourceGroupSupportDisabled", ErrResourceGroupSupportDisabled),

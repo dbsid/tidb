@@ -49,6 +49,8 @@ pub const FEATURE_ID_AFFINITY: &str = "affinity";
 pub const FEATURE_ID_AFFINITY_POLICY: &str = "affinity_policy";
 /// Region-split syntax.
 pub const FEATURE_ID_SPLIT_REGION: &str = "region_split";
+/// Partition-group syntax (`PARTITION_GROUP`).
+pub const FEATURE_ID_PARTITION_GROUP: &str = "partition_group";
 
 /// Returns whether every supplied feature is in the source parser's allowlist.
 pub fn can_parse_feature(features: &[&str]) -> bool {
@@ -68,6 +70,7 @@ pub fn can_parse_feature(features: &[&str]) -> bool {
                 | FEATURE_ID_AFFINITY
                 | FEATURE_ID_AFFINITY_POLICY
                 | FEATURE_ID_SPLIT_REGION
+                | FEATURE_ID_PARTITION_GROUP
         )
     })
 }
