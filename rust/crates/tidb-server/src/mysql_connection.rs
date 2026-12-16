@@ -3037,7 +3037,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 end_stmt_retry(engine, &mut was_retrying);
                                 write_error(
                                     output,
-                                    1,
+                                    sequence,
                                     error.code,
                                     error.state,
                                         error.message.clone(),
