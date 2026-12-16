@@ -227,6 +227,10 @@ impl ActionType {
     pub const ACTION_CREATE_MATERIALIZED_VIEW_SHADOW: ActionType = ActionType(93);
     /// Go master `ActionDropMaterializedViewShadow`.
     pub const ACTION_DROP_MATERIALIZED_VIEW_SHADOW: ActionType = ActionType(94);
+    /// Downstream `tidb-one` `ActionCreatePartitionGroup` (200).
+    pub const ACTION_CREATE_PARTITION_GROUP: ActionType = ActionType(200);
+    /// Downstream `tidb-one` `ActionDropPartitionGroup` (201).
+    pub const ACTION_DROP_PARTITION_GROUP: ActionType = ActionType(201);
     /// Go master `ActionAlterTableAffinityPolicy` (dae13f380e6): sets the
     /// balance policy of a table's affinity groups in PD; the table
     /// metadata does not change.
@@ -450,6 +454,8 @@ pub const ACTION_MAP: &[(ActionType, &str)] = &[
     ),
     (ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW, "create materialized view shadow table"),
     (ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW, "drop materialized view shadow table"),
+    (ActionType::ACTION_CREATE_PARTITION_GROUP, "create partition group"),
+    (ActionType::ACTION_DROP_PARTITION_GROUP, "drop partition group"),
     (ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, "alter table affinity policy"),
     (ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL, "recalculate storage class interval"),
     (
@@ -571,6 +577,8 @@ mod tests {
             ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
             ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW,
             ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW,
+            ActionType::ACTION_CREATE_PARTITION_GROUP,
+            ActionType::ACTION_DROP_PARTITION_GROUP,
             ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
             ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL,
         ];

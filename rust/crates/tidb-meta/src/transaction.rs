@@ -1104,6 +1104,85 @@ impl<T: MetaTransaction> Mutator<T> {
         }
     }
 
+    /// Go `Mutator.CreatePartitionGroup`.
+    pub fn create_partition_group(&self, group: &tidb_model::PartitionGroupInfo) -> Result<()> {
+        if group.id == 0 {
+            return Err(MetaError::InvalidObjectId("partition group"));
+        }
+        let mut transaction = self.lock()?;
+        let mut structure = meta_structure(&mut *transaction);
+        let field = key::partition_group_key(group.id);
+        if structure.h_get(key::PARTITION_GROUPS, &field)?.is_some() {
+            return Err(MetaError::Helper(format!(
+                "partition group {} already exists",
+                group.id
+            )));
+        }
+        let encoded = serde_json::to_vec(group)
+            .map_err(|error| MetaError::InvalidJson(error.to_string()))?;
+        structure.h_set(
+            key::PARTITION_GROUPS,
+            &field,
+            &value::attach_magic_byte(&encoded),
+        )
+    }
+
+    /// Go `Mutator.UpdatePartitionGroup`.
+    pub fn update_partition_group(&self, group: &tidb_model::PartitionGroupInfo) -> Result<()> {
+        let mut transaction = self.lock()?;
+        let mut structure = meta_structure(&mut *transaction);
+        let field = key::partition_group_key(group.id);
+        if structure.h_get(key::PARTITION_GROUPS, &field)?.is_none() {
+            return Err(MetaError::Helper(format!(
+                "partition group {} doesn't exist",
+                group.id
+            )));
+        }
+        let encoded = serde_json::to_vec(group)
+            .map_err(|error| MetaError::InvalidJson(error.to_string()))?;
+        structure.h_set(
+            key::PARTITION_GROUPS,
+            &field,
+            &value::attach_magic_byte(&encoded),
+        )
+    }
+
+    /// Go `Mutator.DropPartitionGroup`.
+    pub fn drop_partition_group(&self, group_id: i64) -> Result<()> {
+        let mut transaction = self.lock()?;
+        meta_structure(&mut *transaction).h_del(
+            key::PARTITION_GROUPS,
+            &[&key::partition_group_key(group_id)],
+        )
+    }
+
+    /// Go `Mutator.GetPartitionGroup`.
+    pub fn partition_group(&self, group_id: i64) -> Result<tidb_model::PartitionGroupInfo> {
+        let mut transaction = self.lock()?;
+        let stored = meta_structure(&mut *transaction)
+            .h_get(key::PARTITION_GROUPS, &key::partition_group_key(group_id))?;
+        match stored {
+            Some(stored) => serde_json::from_slice(value::detach_magic_byte(&stored)?)
+                .map_err(|error| MetaError::InvalidJson(error.to_string())),
+            None => Err(MetaError::Helper(format!(
+                "partition group {group_id} doesn't exist"
+            ))),
+        }
+    }
+
+    /// Go `Mutator.ListPartitionGroups`.
+    pub fn list_partition_groups(&self) -> Result<Vec<tidb_model::PartitionGroupInfo>> {
+        let mut transaction = self.lock()?;
+        meta_structure(&mut *transaction)
+            .h_get_all(key::PARTITION_GROUPS)?
+            .into_iter()
+            .map(|pair| {
+                serde_json::from_slice(value::detach_magic_byte(&pair.value)?)
+                    .map_err(|error| MetaError::InvalidJson(error.to_string()))
+            })
+            .collect()
+    }
+
     /// Go `Mutator.ListResourceGroups`, adding the implicit default exactly
     /// when no stored group has lower-case name `default`.
     pub fn resource_groups(&self) -> Result<Vec<Arc<ResourceGroupInfo>>> {

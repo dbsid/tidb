@@ -20,8 +20,8 @@
 use std::collections::HashMap;
 
 use tidb_domain_affinity::{
-    AffinityGroup, AffinityGroupState, AffinityGroupStates, AffinityGroups, PdAffinityClient,
-    PdHttpError,
+    AffinityGroup, AffinityGroupState, AffinityGroupStates, AffinityGroups, AffinityRegionInfo,
+    PdAffinityClient, PdHttpError,
 };
 use tikv_client::pd_http;
 
@@ -83,6 +83,7 @@ fn affinity_group_states(
                     leader_store_id: group.leader_store_id,
                     voter_store_ids: group.voter_store_ids,
                     balance_policy: group.balance_policy,
+                    leader_source: group.leader_source,
                 },
                 phase: state.phase,
                 range_count: state.range_count,
@@ -145,5 +146,81 @@ impl PdAffinityClient for PdHttpAffinityClient {
 
     fn batch_delete_affinity_groups(&self, ids: &[String], force: bool) -> Result<(), PdHttpError> {
         Self::request(self.pd_http_client.batch_delete_affinity_groups(ids, force))
+    }
+
+    fn update_affinity_group_peers(
+        &self,
+        id: &str,
+        leader_store_id: u64,
+        voter_store_ids: &[u64],
+    ) -> Result<AffinityGroupState, PdHttpError> {
+        let state = Self::request(self.pd_http_client.update_affinity_group_peers(
+            id,
+            leader_store_id,
+            voter_store_ids,
+        ))?;
+        let group = state.affinity_group;
+        Ok(AffinityGroupState {
+            group: AffinityGroup {
+                id: group.id,
+                create_timestamp: group.create_timestamp,
+                leader_store_id: group.leader_store_id,
+                voter_store_ids: group.voter_store_ids,
+                balance_policy: group.balance_policy,
+                leader_source: group.leader_source,
+            },
+            phase: state.phase,
+            range_count: state.range_count,
+            region_count: state.region_count,
+            affinity_region_count: state.affinity_region_count,
+        })
+    }
+
+    fn list_up_store_ids(&self) -> Result<Vec<u64>, PdHttpError> {
+        let stores = Self::request(self.pd_http_client.get_stores())?;
+        let mut ids: Vec<u64> = stores
+            .stores
+            .into_iter()
+            .filter(|s| {
+                s.store.state_name == "Up"
+                    && !s.store.labels.iter().any(|l| {
+                        l.key == "engine"
+                            && (l.value == "tiflash" || l.value == "tiflash_compute")
+                    })
+            })
+            .map(|s| s.store.id as u64)
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    fn get_affinity_schedule_limit(&self) -> Option<u64> {
+        let cfg = Self::request(self.pd_http_client.get_schedule_config()).ok()?;
+        let val = cfg.get("affinity-schedule-limit")?;
+        val.as_u64()
+            .or_else(|| val.as_f64().map(|f| f as u64))
+    }
+
+    fn get_regions_in_range(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> Result<Vec<AffinityRegionInfo>, PdHttpError> {
+        let key_range = pd_http::KeyRange::new(start_key.to_vec(), end_key.to_vec());
+        let regions = Self::request(
+            self.pd_http_client
+                .get_regions_by_key_range(&key_range, -1),
+        )?;
+        Ok(regions
+            .regions
+            .into_iter()
+            .map(|r| AffinityRegionInfo {
+                id: r.id,
+                start_key: r.start_key,
+                end_key: r.end_key,
+                epoch_version: r.epoch.version,
+                leader_store_id: r.leader.store_id as u64,
+            })
+            .collect())
     }
 }
