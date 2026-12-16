@@ -33,7 +33,7 @@ pub const TABLE_AFFINITY_POLICY_FIXED: &str = "fixed";
 /// `AFFINITY_POLICY` value and reports whether it is valid. Unlike `AFFINITY`,
 /// an empty value is invalid.
 pub fn normalize_table_affinity_policy(s: &str) -> (String, bool) {
-    let lower = s.to_ascii_lowercase();
+    let lower = tidb_mysql::to_lowercase(s);
     match lower.as_str() {
         TABLE_AFFINITY_POLICY_AUTO | TABLE_AFFINITY_POLICY_FIXED => (lower, true),
         _ => (s.to_owned(), false),

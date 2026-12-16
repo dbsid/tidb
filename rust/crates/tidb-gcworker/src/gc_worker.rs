@@ -28,6 +28,7 @@ use tidb_log::{Field, Value};
 use tikv_client::pd_keyspace::is_keyspace_using_keyspace_level_gc;
 use tikv_client::proto::keyspacepb::{keyspace_meta, KeyspaceMeta, KeyspaceState};
 use tikv_client::proto::metapb;
+use tikv_client::request::Keyspace;
 
 use crate::seams::{GcError, GcKvClient, GcPdClient, GcResult, GcRuleClient, GcSession, GcSessionFactory, GcStore, GcV2Manager};
 use tidb_ddl::ddl_delete_range::DelRangeTask;
@@ -1174,6 +1175,14 @@ impl GcJobContext {
         // multi-range job (DROP DATABASE) query and delete its groups once
         // without blocking workers for other jobs during KV/PD calls.
         let gc_affinity_job_cache: GcAffinityJobCache = Mutex::new(HashMap::new());
+        // Go uses w.store.GetCodec() for all retired IDs, including the
+        // DROP DATABASE prefix. Keyspace zero is distinct from a V1 store.
+        let affinity_codec = match self.deps.store.keyspace_meta() {
+            Some(meta) => Keyspace::Enable {
+                keyspace_id: keyspace_id_of(&meta),
+            },
+            None => Keyspace::Disable,
+        };
         logger().info(
             "start delete ranges",
             &[
@@ -1251,7 +1260,12 @@ impl GcJobContext {
                 );
                 return;
             }
-            if let Err(error) = do_gc_affinity_groups(session.as_mut(), range, &gc_affinity_job_cache) {
+            if let Err(error) = do_gc_affinity_groups(
+                session.as_mut(),
+                &affinity_codec,
+                range,
+                &gc_affinity_job_cache,
+            ) {
                 logger().warn(
                     "gc affinity groups failed on range",
                     &[
@@ -2137,6 +2151,7 @@ pub(crate) type GcAffinityJobCache =
 /// and RECOVER keep them within the GC window.
 pub(crate) fn do_gc_affinity_groups(
     session: &mut dyn GcSession,
+    codec: &dyn tidb_ddl_label::LabelCodec,
     range: &DelRangeTask,
     gc_affinity_job_cache: &GcAffinityJobCache,
 ) -> GcResult<()> {
@@ -2166,7 +2181,7 @@ pub(crate) fn do_gc_affinity_groups(
                 session.history_job(range.job_id)?.ok_or_else(|| ddl_job_not_found(range.job_id))?
             }
         };
-        let group_ids = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(&tidb_ddl_label::CodecV1, &history_job)
+        let group_ids = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(codec, &history_job)
             .map_err(GcError::new)?;
         if group_ids.is_empty() {
             return Ok(());

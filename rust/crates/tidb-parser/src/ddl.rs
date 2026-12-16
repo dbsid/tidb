@@ -55,6 +55,14 @@ mod partition;
 #[path = "ddl/table_option.rs"]
 mod table_option;
 
+fn is_affinity_policy(action: &AlterTableAction) -> bool {
+    matches!(
+        action,
+        AlterTableAction::SetAffinityPolicy { .. }
+            | AlterTableAction::Partition(AlterPartitionAction::SetAffinityPolicy { .. })
+    )
+}
+
 impl<'sql> Parser<'sql> {
     pub(crate) fn parse_recover_table(&mut self) -> PResult<RecoverTableStmt> {
         self.expect_kw("RECOVER")?;
@@ -969,6 +977,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
         }
         self.expect_kw("TABLE")?;
+        let name_start = self.pos;
         let name = self.parse_table_name()?;
         if self.is_kw("ANALYZE") {
             return self.parse_alter_analyze_partition(name);
@@ -976,8 +985,34 @@ impl<'sql> Parser<'sql> {
         if self.is_kw("COMPACT") {
             return self.parse_compact_table_stmt(name);
         }
+        let spec_start = self.pos;
+        let alter = self.parse_alter_table_after_name(name)?;
+        if alter.actions.last().is_some_and(is_affinity_policy) {
+            // Go master's TableName requires Identifier in each name slot
+            // (or * as the schema). The shared hand parser also accepts
+            // strings and variables, which lose their token kind in the AST.
+            for pos in (name_start..spec_start).step_by(2) {
+                let token = &self.toks[pos];
+                if pos == name_start && token.kind == TokenKind::Op && token.text == "*" {
+                    continue;
+                }
+                if !crate::is_name_or_keyword(token) {
+                    return Err(crate::ParseError {
+                        offset: token.end_offset,
+                        near_offset: token.offset,
+                        ..self.err_here("expected identifier")
+                    });
+                }
+            }
+            if alter.name.len() == 2 && alter.name[0].ends_with(' ') {
+                return Err(self.err_coded(
+                    &crate::parser_errors::ERR_WRONG_DB_NAME,
+                    &format!("Incorrect database name '{}'", alter.name[0]),
+                ));
+            }
+        }
         Ok(Stmt::Ddl(tidb_ast::NodeBox::new(
-            tidb_ast::DdlStmt::AlterTable(Box::new(self.parse_alter_table_after_name(name)?)),
+            tidb_ast::DdlStmt::AlterTable(Box::new(alter)),
         )))
     }
 
@@ -1064,13 +1099,6 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_alter_table_after_name(&mut self, name: Vec<String>) -> PResult<AlterTableStmt> {
-        let is_affinity_policy = |action: &AlterTableAction| {
-            matches!(
-                action,
-                AlterTableAction::SetAffinityPolicy { .. }
-                    | AlterTableAction::Partition(AlterPartitionAction::SetAffinityPolicy { .. })
-            )
-        };
         let mut actions = Vec::new();
         let Some(action) = self.parse_alter_table_action()? else {
             return Ok(AlterTableStmt { name, actions });
@@ -1196,13 +1224,24 @@ impl<'sql> Parser<'sql> {
             self.advance();
             AlterTableAction::Force
         } else if self.is_kw("ALGORITHM") {
-            self.advance();
+            let keyword = self.bump();
             self.accept_optional_equals();
             let token = self.peek().clone();
             if !matches!(token.kind, TokenKind::Ident | TokenKind::Keyword) {
                 return Err(self.err_here("expected ALTER TABLE algorithm"));
             }
             self.advance();
+            // Go master's AlgorithmClause takes an identifier (including
+            // a quoted keyword) to ErrUnknownAlterAlgorithm with $1.
+            if token.kind == TokenKind::Ident
+                && (self.is_word_at(0, "AFFINITY_POLICY")
+                    || (self.is_kw("PARTITION") && self.is_word_at(2, "AFFINITY_POLICY")))
+            {
+                return Err(self.err_coded(
+                    &crate::parser_errors::ERR_UNKNOWN_ALTER_ALGORITHM,
+                    &format!("Unknown ALGORITHM '{}'", keyword.text),
+                ));
+            }
             let algorithm = match token.text.to_ascii_uppercase().as_str() {
                 "DEFAULT" => AlterTableAlgorithm::Default,
                 "COPY" => AlterTableAlgorithm::Copy,

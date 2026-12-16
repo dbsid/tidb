@@ -160,12 +160,13 @@ pub(super) fn restore_alter_action(
             partition,
             policy,
             no_backslash_escapes,
-        } => {
-            out.push_str("PARTITION ");
-            out.push_str(&back_quote(partition));
-            out.push_str(" AFFINITY_POLICY = ");
-            super::push_affinity_policy_literal(out, policy, *no_backslash_escapes, context);
-        }
+        } => super::restore_affinity_policy(
+            out,
+            Some(partition),
+            policy,
+            *no_backslash_escapes,
+            context,
+        ),
         AlterPartitionAction::SetOptions { partition, options } => {
             let plain_context = context.without_flags(crate::RestoreFlags::TIDB_SPECIAL_COMMENT);
             context.write_with_tidb_special_comment(out, "placement", |out| {

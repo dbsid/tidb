@@ -14,6 +14,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
     action: &tidb_ast::AlterTableAction,
     default_schema: &str,
     context: &DdlContext,
+    codec: &dyn tidb_ddl_label::LabelCodec,
     reorg_store: crate::reorg_util::ReorgStore<'_>,
     multi_schema: bool,
     tiflash_stores: &dyn Fn() -> Result<u64, String>,
@@ -840,7 +841,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
         tidb_ast::AlterTableAction::SetAffinityPolicy { policy, .. } => {
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
             alter_table::alter_table_affinity_policy(
-                snapshot,
+                codec,
                 catalog,
                 &schema,
                 &table,
@@ -848,7 +849,6 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 policy,
                 context.as_ref(),
                 multi_schema,
-                tiflash_stores,
             )
         }
         tidb_ast::AlterTableAction::Partition(
@@ -858,7 +858,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
         ) => {
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
             alter_table::alter_table_affinity_policy(
-                snapshot,
+                codec,
                 catalog,
                 &schema,
                 &table,
@@ -866,7 +866,6 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 policy,
                 context.as_ref(),
                 multi_schema,
-                tiflash_stores,
             )
         }
         tidb_ast::AlterTableAction::WithValidation => {
@@ -1084,6 +1083,7 @@ pub(crate) fn alter_table_job<S: MetaSnapshot>(
     // Go master `alterTable`'s `allowMaterializedViewRelated`: ALTER
     // MATERIALIZED VIEW's own COMMENT skips the materialized view checks.
     allow_materialized_view_related: bool,
+    codec: &dyn tidb_ddl_label::LabelCodec,
     reorg_store: crate::reorg_util::ReorgStore<'_>,
     tiflash_stores: &dyn Fn() -> Result<u64, String>,
     has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
@@ -1130,6 +1130,7 @@ pub(crate) fn alter_table_job<S: MetaSnapshot>(
             action,
             default_schema,
             context,
+            codec,
             reorg_store,
             false,
             tiflash_stores,
@@ -1177,6 +1178,7 @@ pub(crate) fn alter_table_job<S: MetaSnapshot>(
                 &part.actions[0],
                 default_schema,
                 context,
+                codec,
                 reorg_store,
                 true,
                 tiflash_stores,

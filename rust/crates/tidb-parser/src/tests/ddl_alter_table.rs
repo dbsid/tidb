@@ -494,6 +494,54 @@ fn alter_table_affinity_keeps_the_go_string_literal_boundary() {
     }
 }
 
+/// Go master parser.y: TableName, Identifier and AlgorithmClause in
+/// ALTER TABLE ... [PARTITION p] AFFINITY_POLICY.
+#[test]
+fn alter_table_affinity_policy_requires_identifiers_and_algorithm_keywords() {
+    for table in [
+        "@t", "'t'", r#""t""#, "test.@t", "test.'t'", "'test'.t", "@db.t", "`test `.t", "_utf8",
+    ] {
+        let sql = format!("alter table {table} affinity_policy='fixed'");
+        assert!(parse(&sql).is_err(), "accepted invalid table: {sql}");
+    }
+    for partition in ["@p0", "'p0'", r#""p0""#, "@@p0", "@'p0'", "''", "1", "key", "_binary"] {
+        let sql = format!("alter table test.t partition {partition} affinity_policy='fixed'");
+        assert!(parse(&sql).is_err(), "accepted invalid partition: {sql}");
+    }
+    for sql in [
+        "alter table t algorithm=`copy` affinity_policy='fixed'",
+        "alter table t algorithm `instant` partition p0 affinity_policy='auto'",
+    ] {
+        assert_eq!(parse(sql).unwrap_err().errno(), Some(1800), "{sql}");
+    }
+    for partition in ["main", "name", "hash", "user", "first", "affinity_policy", "0abc"] {
+        let sql = format!("alter table test.t partition {partition} affinity_policy='fixed'");
+        assert_eq!(
+            r(&sql),
+            format!("ALTER TABLE `test`.`t` PARTITION `{partition}` AFFINITY_POLICY = 'fixed'")
+        );
+    }
+    assert_eq!(
+        r("alter table `db 1`.`@t` algorithm=copy partition `@p0` affinity_policy='auto'"),
+        "ALTER TABLE `db 1`.`@t` ALGORITHM = COPY PARTITION `@p0` AFFINITY_POLICY = 'auto'"
+    );
+    assert_eq!(
+        r("alter table *.t affinity_policy='fixed'"),
+        "ALTER TABLE `*`.`t` AFFINITY_POLICY = 'fixed'"
+    );
+    let ansi = tidb_lexer::SqlMode {
+        ansi_quotes: true,
+        ..tidb_lexer::SqlMode::default()
+    };
+    let sql = r#"alter table "db"."t" partition "p0" affinity_policy='fixed'"#;
+    assert_eq!(
+        parse_with_sql_mode(sql, ansi).unwrap().restore(),
+        "ALTER TABLE `db`.`t` PARTITION `p0` AFFINITY_POLICY = 'fixed'"
+    );
+    let sql = r#"alter table t algorithm="copy" affinity_policy='fixed'"#;
+    assert_eq!(parse_with_sql_mode(sql, ansi).unwrap_err().errno(), Some(1800));
+}
+
 /// Go `pkg/parser/parser_test.go::TestTableAffinityPolicy` (PR #73951 / #73945).
 #[test]
 fn alter_table_affinity_policy_matches_go() {

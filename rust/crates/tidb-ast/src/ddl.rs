@@ -708,22 +708,27 @@ fn push_split_tuple(out: &mut String, values: &[Expr]) {
 
 const FEATURE_AFFINITY_POLICY: &str = "affinity_policy";
 
-/// Restores an `AFFINITY_POLICY` string literal matching Go's
-/// `AlterTableSpec.Restore`: round-trip in the source SQL mode unless
-/// `STRING_ESCAPE_BACKSLASH` was explicitly requested.
-pub(crate) fn push_affinity_policy_literal(
+/// Go `AlterTableSpec.Restore` uses the caller's quote flags and escapes
+/// backslashes when required by the source SQL mode or explicitly requested.
+fn restore_affinity_policy(
     out: &mut String,
+    partition: Option<&str>,
     policy: &str,
     no_backslash_escapes: bool,
     context: &RestoreContext,
 ) {
-    out.push('\'');
-    if !no_backslash_escapes || context.flags().has_string_escape_backslash() {
-        out.push_str(&escape_string_literal(policy));
-    } else {
-        out.push_str(&policy.replace('\'', "''"));
+    let mut ctx = tidb_parser_format::RestoreCtx::new(context.flags(), out);
+    if let Some(partition) = partition {
+        ctx.write_keyword("PARTITION ");
+        ctx.write_name(partition);
+        ctx.write_plain(" ");
     }
-    out.push('\'');
+    ctx.write_keyword("AFFINITY_POLICY ");
+    ctx.write_plain("= ");
+    if !no_backslash_escapes {
+        ctx.flags |= crate::RestoreFlags::STRING_ESCAPE_BACKSLASH;
+    }
+    ctx.write_string(policy);
 }
 
 impl AlterTableStmt {
@@ -1205,10 +1210,7 @@ impl AlterTableAction {
             AlterTableAction::SetAffinityPolicy {
                 policy,
                 no_backslash_escapes,
-            } => {
-                out.push_str("AFFINITY_POLICY = ");
-                push_affinity_policy_literal(out, policy, *no_backslash_escapes, context);
-            }
+            } => restore_affinity_policy(out, None, policy, *no_backslash_escapes, context),
             AlterTableAction::SetStatsOptions(spec) => spec.restore_into(out),
             AlterTableAction::Algorithm(algorithm) => {
                 out.push_str("ALGORITHM = ");

@@ -2613,13 +2613,14 @@ fn test_do_gc_affinity_groups() {
     };
     let mut session = s.sessions.create_session();
     let range = |job_id: i64, element_id: i64| DelRangeTask { job_id, element_id, start_key: Vec::new(), end_key: Vec::new() };
-    let table_group = tidb_ddl::ddl_affinity::get_table_affinity_group_id;
-    let partition_group = tidb_ddl::ddl_affinity::get_partition_affinity_group_id;
+    let codec = tidb_ddl_label::CodecV1;
+    let table_group = |id| tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, id);
+    let partition_group = |id, part| tidb_ddl::ddl_affinity::get_partition_affinity_group_id(&codec, id, part);
 
     // A non-affinity table makes zero PD calls.
     *current_job.lock().unwrap() = Some(drop_table_history_job(101, 10, None, vec![11]));
     let cache = Mutex::new(HashMap::new());
-    do_gc_affinity_groups(session.as_mut(), &range(101, 1), &cache).unwrap();
+    do_gc_affinity_groups(session.as_mut(), &codec, &range(101, 1), &cache).unwrap();
     assert_eq!(cli.delete_calls.load(Ordering::SeqCst), 0);
     assert!(cache.lock().unwrap().contains_key(&101));
 
@@ -2630,7 +2631,7 @@ fn test_do_gc_affinity_groups() {
     let cache = Mutex::new(HashMap::new());
     let before = cli.delete_calls.load(Ordering::SeqCst);
     for element_id in 1..=8 {
-        do_gc_affinity_groups(session.as_mut(), &range(102, element_id), &cache).unwrap();
+        do_gc_affinity_groups(session.as_mut(), &codec, &range(102, element_id), &cache).unwrap();
     }
     assert_eq!(cli.delete_calls.load(Ordering::SeqCst), before + 1);
     assert!(!cli.has(&g1) && !cli.has(&g2));
@@ -2644,14 +2645,14 @@ fn test_do_gc_affinity_groups() {
     ));
     let before = cli.delete_calls.load(Ordering::SeqCst);
     let same_round: GcAffinityJobCache = Mutex::new(HashMap::new());
-    do_gc_affinity_groups(session.as_mut(), &range(107, 1), &same_round).unwrap_err();
+    do_gc_affinity_groups(session.as_mut(), &codec, &range(107, 1), &same_round).unwrap_err();
     assert!(same_round.lock().unwrap()[&107].lock().unwrap().as_ref().unwrap().is_err());
     assert!(cli.has(&g40));
-    do_gc_affinity_groups(session.as_mut(), &range(107, 2), &same_round).unwrap_err();
+    do_gc_affinity_groups(session.as_mut(), &codec, &range(107, 2), &same_round).unwrap_err();
     assert_eq!(cli.delete_calls.load(Ordering::SeqCst), before + 1, "the cached failure issues no other PD call");
     *cli.delete_err.lock().unwrap() = None;
     let next_round: GcAffinityJobCache = Mutex::new(HashMap::new());
-    do_gc_affinity_groups(session.as_mut(), &range(107, 1), &next_round).unwrap();
+    do_gc_affinity_groups(session.as_mut(), &codec, &range(107, 1), &next_round).unwrap();
     assert!(next_round.lock().unwrap()[&107].lock().unwrap().as_ref().unwrap().is_ok());
     assert!(!cli.has(&g40));
 
@@ -2664,7 +2665,7 @@ fn test_do_gc_affinity_groups() {
     *current_job.lock().unwrap() = Some(drop_table_history_job(108, 41, Some("table"), Vec::new()));
     *cli.delete_err.lock().unwrap() = Some(not_found.clone());
     let cache: GcAffinityJobCache = Mutex::new(HashMap::new());
-    do_gc_affinity_groups(session.as_mut(), &range(108, 1), &cache).unwrap();
+    do_gc_affinity_groups(session.as_mut(), &codec, &range(108, 1), &cache).unwrap();
     *cli.delete_err.lock().unwrap() = None;
     assert!(cache.lock().unwrap()[&108].lock().unwrap().as_ref().unwrap().is_ok());
 
@@ -2684,11 +2685,38 @@ fn test_do_gc_affinity_groups() {
     decoded.decode(&bytes).unwrap();
     *current_job.lock().unwrap() = Some(decoded.clone());
     *cli.prefix_err.lock().unwrap() = Some(not_found);
-    do_gc_affinity_groups(session.as_mut(), &range(1080, 1), &Mutex::new(HashMap::new())).unwrap();
+    do_gc_affinity_groups(session.as_mut(), &codec, &range(1080, 1), &Mutex::new(HashMap::new())).unwrap();
     *cli.prefix_err.lock().unwrap() = None;
     // With PD answering, the dropped table's group goes.
-    do_gc_affinity_groups(session.as_mut(), &range(1080, 1), &Mutex::new(HashMap::new())).unwrap();
+    do_gc_affinity_groups(session.as_mut(), &codec, &range(1080, 1), &Mutex::new(HashMap::new())).unwrap();
     assert!(!cli.has(&g41));
+
+    // Exercise the worker's store codec through delete_ranges. The same IDs
+    // can be present in the classic namespace and in different keyspaces.
+    {
+        let meta = make_keyspace(7, "ks7", true);
+        let keyed = create_gc_worker_suite_with(Some(meta.clone()), vec![meta]);
+        let _rules = mock_delete_range_history_jobs();
+        let concurrency = GcConcurrency { v: 1, is_auto: false };
+        let partitioned = drop_table_history_job(1081, 42, Some("partition"), vec![43]);
+        for (suite, scoped) in [(&s, false), (&keyed, tidb_config_kerneltype::is_next_gen())] {
+            *suite.kv.destroy_handler.lock().unwrap() = Some(Box::new(|_, _, _| Ok(Some(String::new()))));
+            // DROP TABLE reconstructs the ID. DROP DATABASE lists by prefix.
+            for (job, suffix) in [(&partitioned, "pt_42_p43"), (&decoded, "t_41")] {
+                let classic = format!("_tidb_{suffix}");
+                let own = format!("_tidb_ks7_{suffix}");
+                let other = format!("_tidb_ks8_{suffix}");
+                cli.seed(&[&classic, &own, &other]);
+                suite.insert_delete_ranges(&[(job.id, 1, "1", "2", 10)]);
+                *current_job.lock().unwrap() = Some(job.clone());
+                suite.job().delete_ranges(20, concurrency).unwrap();
+                assert!(suite.load_delete_ranges(false, 20).is_empty());
+                assert_eq!(cli.has(&classic), scoped, "{classic}");
+                assert_eq!(cli.has(&own), !scoped, "{own}");
+                assert!(cli.has(&other), "{other}");
+            }
+        }
+    }
 
     // Per-job locking (matching Go's `sync.Map` of `*gcAffinityJobState`):
     // concurrent delete-range workers for different jobs do not block one
@@ -2736,15 +2764,15 @@ fn test_do_gc_affinity_groups() {
         let cache = &concurrent_cache;
         let t1 = scope.spawn(move || {
             let mut s1 = sessions.create_session();
-            do_gc_affinity_groups(s1.as_mut(), &range(201, 1), cache)
+            do_gc_affinity_groups(s1.as_mut(), &codec, &range(201, 1), cache)
         });
         let t2 = scope.spawn(move || {
             let mut s2 = sessions.create_session();
-            do_gc_affinity_groups(s2.as_mut(), &range(202, 1), cache)
+            do_gc_affinity_groups(s2.as_mut(), &codec, &range(202, 1), cache)
         });
         let t3 = scope.spawn(move || {
             let mut s3 = sessions.create_session();
-            do_gc_affinity_groups(s3.as_mut(), &range(201, 2), cache)
+            do_gc_affinity_groups(s3.as_mut(), &codec, &range(201, 2), cache)
         });
         t1.join().unwrap().unwrap();
         t2.join().unwrap().unwrap();

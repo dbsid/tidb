@@ -1038,9 +1038,9 @@ const TABLE_AFFINITY_POLICY_NOT_BALANCED: &str =
 
 /// Go `executor.AlterTableAffinityPolicy`: sets the balance policy of the
 /// affinity groups of a table, or of the group of a partition, which PD stores.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_affinity_policy<S: MetaSnapshot>(
-    snapshot: &mut S,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn alter_table_affinity_policy(
+    codec: &dyn tidb_ddl_label::LabelCodec,
     catalog: &SessionExtendedInfoSchema,
     schema: &String,
     table: &String,
@@ -1048,7 +1048,6 @@ pub(crate) fn alter_table_affinity_policy<S: MetaSnapshot>(
     raw_policy: &str,
     job_context: &dyn DdlSessionContext,
     multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     if multi_schema {
         return Err(go_unsupported_multi_schema_change("AFFINITY_POLICY").into());
@@ -1060,8 +1059,6 @@ pub(crate) fn alter_table_affinity_policy<S: MetaSnapshot>(
                 .gen_with_stack_by_args(&[format!("'{raw_policy}'").into()]),
         ));
     }
-    let mut warnings = Vec::new();
-    let shared_policy: Option<String> = None;
     let (action, schema, table, args) = {
         let (_, stored) = locate_table(catalog, schema, table)?;
         let stored = stored.read();
@@ -1070,13 +1067,13 @@ pub(crate) fn alter_table_affinity_policy<S: MetaSnapshot>(
             .map(|name| vec![tidb_ast::CiString::new(name)])
             .unwrap_or_default();
         // The job resolves the groups again when it runs.
-        crate::ddl_affinity::affinity_policy_group_ids(&stored, &partition_names)?;
+        crate::ddl_affinity::affinity_policy_group_ids(codec, &stored, &partition_names)?;
         if stored
             .affinity
             .as_ref()
             .is_some_and(|affinity| affinity.read().level == "table")
         {
-            warnings.push(tidb_context::SqlWarn::with_code(
+            job_context.append_sql_warn(tidb_context::SqlWarn::with_code(
                 WarningLevel::Note,
                 tidb_errno::errcode::ErrUnknown,
                 TABLE_AFFINITY_POLICY_NOT_BALANCED,
@@ -1101,8 +1098,8 @@ pub(crate) fn alter_table_affinity_policy<S: MetaSnapshot>(
         schema,
         table,
         args,
-        warnings,
-        shared_policy,
+        Vec::new(),
+        None,
     )
 }
 
@@ -2257,12 +2254,12 @@ pub(super) fn plan_persisted_alter_table_job_step(
             // the groups of a new level, including groups PD created before
             // it failed.
             if info.affinity.is_some() {
-                crate::ddl_affinity::create_table_affinity_groups_in_pd(&info, &[])
+                crate::ddl_affinity::create_table_affinity_groups_in_pd(txn.keyspace(), &info, &[])
                     .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
                 if old_affinity.is_none() {
                     // Creation can reuse groups whose deletion failed when
                     // affinity was disabled.
-                    let group_ids = crate::ddl_affinity::affinity_policy_group_ids(&info, &[])
+                    let group_ids = crate::ddl_affinity::affinity_policy_group_ids(txn.keyspace(), &info, &[])
                         .map_err(|error| cancel_ddl_job(active, error))?;
                     // Older PD versions without the policy API only support
                     // the default behavior.
@@ -2304,7 +2301,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
             // Resolve the groups from the current metadata, which jobs queued
             // before this one, such as TRUNCATE or ALTER TABLE ... AFFINITY,
             // may have changed.
-            let group_ids = crate::ddl_affinity::affinity_policy_group_ids(&info, &partition_names)
+            let group_ids = crate::ddl_affinity::affinity_policy_group_ids(txn.keyspace(), &info, &partition_names)
                 .map_err(|error| cancel_ddl_job(active, error))?;
             if let Err(error) = crate::ddl_affinity::set_affinity_policy_in_pd(&info, &group_ids, &policy) {
                 return Err(if error.is_retryable() {
@@ -2567,7 +2564,10 @@ pub(super) fn plan_persisted_alter_table_job_step(
 /// Go `cleanupAlterTableAffinityGroupsAfterCommit`: once an ALTER TABLE ...
 /// AFFINITY job has committed as done, the old level's groups go. Best
 /// effort: a failure leaves the old groups in PD.
-pub(super) fn cleanup_alter_table_affinity_groups_after_commit(job: &mut tidb_model::Job) {
+pub(super) fn cleanup_alter_table_affinity_groups_after_commit(
+    codec: &dyn tidb_ddl_label::LabelCodec,
+    job: &mut tidb_model::Job,
+) {
     let new_info = job
         .binlog_info
         .as_ref()
@@ -2604,7 +2604,7 @@ pub(super) fn cleanup_alter_table_affinity_groups_after_commit(job: &mut tidb_mo
         partition: new_info.partition.clone(),
         ..TableInfo::default()
     };
-    if let Err(error) = crate::ddl_affinity::delete_table_affinity_groups_with_timeout(&old_info, None) {
+    if let Err(error) = crate::ddl_affinity::delete_table_affinity_groups_with_timeout(codec, &old_info, None) {
         tidb_ddl_logutil::ddl_logger().warn(
             "failed to delete old affinity groups from PD",
             &[
@@ -2711,10 +2711,9 @@ mod tests {
         let schema = "test".to_owned();
         let table = "t".to_owned();
         let job_context = tidb_sessionctx::StmtContext::default();
-        let tiflash = || Ok(0);
 
         let err = match alter_table_affinity_policy(
-            &mut snapshot,
+            &tidb_ddl_label::CodecV1,
             &catalog,
             &schema,
             &table,
@@ -2722,7 +2721,6 @@ mod tests {
             "fixed",
             &job_context,
             true,
-            &tiflash,
         ) {
             Err(err) => err,
             Ok(_) => panic!("multi_schema AFFINITY_POLICY must fail"),
@@ -2733,7 +2731,7 @@ mod tests {
         );
 
         let err = match alter_table_affinity_policy(
-            &mut snapshot,
+            &tidb_ddl_label::CodecV1,
             &catalog,
             &schema,
             &table,
@@ -2741,7 +2739,6 @@ mod tests {
             "manual",
             &job_context,
             false,
-            &tiflash,
         ) {
             Err(err) => err,
             Ok(_) => panic!("invalid AFFINITY_POLICY value must fail"),
