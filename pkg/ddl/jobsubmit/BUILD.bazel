@@ -3,6 +3,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "jobsubmit",
     srcs = [
+        "partition_group.go",
         "submit.go",
         "table_mode.go",
         "types.go",

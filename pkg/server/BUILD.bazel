@@ -19,6 +19,7 @@ go_library(
         "standby.go",
         "stat.go",
         "status_listener.go",
+        "tidbone_session_track_off.go",
         "user_connections.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/server",

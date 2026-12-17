@@ -1,0 +1,34 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "sessiontrack",
+    srcs = [
+        "group.go",
+        "sessiontrack.go",
+    ],
+    importpath = "github.com/pingcap/tidb/pkg/tidbone/sessiontrack",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/parser/ast",
+        "//pkg/sessionctx/variable",
+    ],
+)
+
+go_test(
+    name = "sessiontrack_test",
+    timeout = "short",
+    srcs = [
+        "group_test.go",
+        "sessiontrack_test.go",
+    ],
+    embed = [":sessiontrack"],
+    flaky = True,
+    shard_count = 3,
+    deps = [
+        "//pkg/parser",
+        "//pkg/sessionctx/vardef",
+        "//pkg/sessionctx/variable",
+        "//pkg/types/parser_driver",
+        "@com_github_stretchr_testify//require",
+    ],
+)
