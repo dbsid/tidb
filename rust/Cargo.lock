@@ -9957,6 +9957,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-http-proxy"
+version = "0.0.0"
+dependencies = [
+ "ipnet",
+ "reqwest",
+ "tidb-dev-unify",
+ "tidb-go-net",
+ "tidb-jemalloc",
+ "url",
+]
+
+[[package]]
 name = "tidb-infoschema"
 version = "0.0.0"
 dependencies = [
@@ -11509,6 +11521,7 @@ dependencies = [
  "tidb-go-url",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-http-proxy",
  "tidb-jemalloc",
  "tidb-objstore-recording",
  "tidb-objstore-s3like",
@@ -15949,6 +15962,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-http-proxy",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",

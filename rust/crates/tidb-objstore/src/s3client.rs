@@ -39,33 +39,8 @@ pub(crate) fn http_client() -> Result<reqwest::Client> {
 }
 
 fn http_client_from_env(getenv: impl Fn(&str) -> Option<String>) -> Result<reqwest::Client> {
-    let env = |upper: &str, lower: &str| {
-        getenv(upper).filter(|v| !v.is_empty()).or_else(|| getenv(lower).filter(|v| !v.is_empty()))
-    };
-    // reqwest's `Proxy::custom(...).no_proxy(...)` drops `no_proxy` inside
-    // `Custom::call`; use `Proxy::http`/`Proxy::https` with loopback hosts
-    // (`localhost`, `127.0.0.0/8`, `::1`, matching Go `httpproxy.useProxy`)
-    // prepended to `NO_PROXY` so both loopback and `NO_PROXY` bypass the proxy.
-    let no_proxy = match env("NO_PROXY", "no_proxy") {
-        Some(existing) => format!("localhost,127.0.0.0/8,::1,{existing}"),
-        None => "localhost,127.0.0.0/8,::1".to_owned(),
-    };
-    let parse_proxy = |raw: &str| {
-        reqwest::Url::parse(raw)
-            .or_else(|_| reqwest::Url::parse(&format!("http://{raw}")))
-            .map_err(|_| Error::other("invalid proxy URL"))
-    };
     let mut builder = reqwest::Client::builder().no_proxy();
-    if let Some(proxy) = env("HTTP_PROXY", "http_proxy") {
-        let proxy = reqwest::Proxy::http(parse_proxy(&proxy)?)
-            .map_err(|_| Error::other("invalid proxy URL"))?
-            .no_proxy(reqwest::NoProxy::from_string(&no_proxy));
-        builder = builder.proxy(proxy);
-    }
-    if let Some(proxy) = env("HTTPS_PROXY", "https_proxy") {
-        let proxy = reqwest::Proxy::https(parse_proxy(&proxy)?)
-            .map_err(|_| Error::other("invalid proxy URL"))?
-            .no_proxy(reqwest::NoProxy::from_string(&no_proxy));
+    if let Some(proxy) = tidb_http_proxy::from_environment(getenv).map_err(Error::other)? {
         builder = builder.proxy(proxy);
     }
     builder.build().map_err(|_| Error::other("cannot create the S3 HTTP client"))
@@ -382,7 +357,7 @@ mod tests {
         let proxy_url = format!("http://127.0.0.1:{proxy_port}");
         let client = http_client_from_env(|key| match key {
             "HTTP_PROXY" => Some(proxy_url.clone()),
-            "NO_PROXY" => Some(".internal.invalid,10.0.0.0/8".to_owned()),
+            "NO_PROXY" => Some(".internal.invalid,10.0.0.0/8,external.example:9002".to_owned()),
             _ => None,
         })
         .unwrap();
@@ -406,7 +381,10 @@ mod tests {
                 "NO_PROXY host unexpectedly routed through HTTP_PROXY (response: {bypassed:?})"
             );
 
-            // A non-excluded host still routes through HTTP_PROXY.
+            let _ = client.head("http://external.example:9002/nfs").send().await;
+            assert!(!proxy_hit.load(Ordering::SeqCst), "matching port must bypass HTTP_PROXY");
+
+            // The same host on a different port still routes through HTTP_PROXY.
             let proxied = client
                 .get("http://external.example:9001/nfs")
                 .send()

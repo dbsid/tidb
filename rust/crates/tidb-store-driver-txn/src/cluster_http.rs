@@ -61,35 +61,8 @@ pub fn default_transport_client_builder() -> Result<reqwest::blocking::ClientBui
 fn proxy_from_environment(
     getenv: impl Fn(&str) -> Option<String>,
 ) -> Result<reqwest::blocking::ClientBuilder, String> {
-    let env = |upper: &str, lower: &str| {
-        getenv(upper)
-            .filter(|value| !value.is_empty())
-            .or_else(|| getenv(lower).filter(|value| !value.is_empty()))
-    };
-    // reqwest's `Proxy::custom(...).no_proxy(...)` drops `no_proxy` inside
-    // `Custom::call`; use `Proxy::http`/`Proxy::https` with loopback hosts
-    // (`localhost`, `127.0.0.0/8`, `::1`, matching Go `httpproxy.useProxy`)
-    // prepended to `NO_PROXY` so both loopback and `NO_PROXY` bypass the proxy.
-    let no_proxy = match env("NO_PROXY", "no_proxy") {
-        Some(existing) => format!("localhost,127.0.0.0/8,::1,{existing}"),
-        None => "localhost,127.0.0.0/8,::1".to_owned(),
-    };
-    let parse_proxy = |raw: &str| {
-        reqwest::Url::parse(raw)
-            .or_else(|_| reqwest::Url::parse(&format!("http://{raw}")))
-            .map_err(|_| "invalid proxy URL".to_owned())
-    };
     let mut builder = reqwest::blocking::Client::builder().no_proxy();
-    if let Some(proxy) = env("HTTP_PROXY", "http_proxy") {
-        let proxy = reqwest::Proxy::http(parse_proxy(&proxy)?)
-            .map_err(|_| "invalid proxy URL".to_owned())?
-            .no_proxy(reqwest::NoProxy::from_string(&no_proxy));
-        builder = builder.proxy(proxy);
-    }
-    if let Some(proxy) = env("HTTPS_PROXY", "https_proxy") {
-        let proxy = reqwest::Proxy::https(parse_proxy(&proxy)?)
-            .map_err(|_| "invalid proxy URL".to_owned())?
-            .no_proxy(reqwest::NoProxy::from_string(&no_proxy));
+    if let Some(proxy) = tidb_http_proxy::from_environment(getenv).map_err(str::to_owned)? {
         builder = builder.proxy(proxy);
     }
     Ok(builder)
@@ -209,12 +182,14 @@ mod tests {
         let proxy_url = format!("http://127.0.0.1:{proxy_port}");
         let client = super::proxy_from_environment(|key| match key {
             "HTTP_PROXY" => Some(proxy_url.clone()),
-            "NO_PROXY" => Some(".internal.invalid".to_owned()),
+            "NO_PROXY" => Some(".internal.invalid,pd.example.invalid:2379".to_owned()),
             _ => None,
         })
         .unwrap()
         .build()
         .unwrap();
+        let _ = client.get("http://pd.example.invalid:2379/status").send();
+        assert!(!proxy_hit.load(Ordering::SeqCst), "matching port must bypass HTTP_PROXY");
         let res = client.get("http://pd.internal.invalid:2379/status").send();
         assert!(
             !proxy_hit.load(Ordering::SeqCst),
