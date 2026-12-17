@@ -493,10 +493,20 @@ fn require_secure_transport_refuses_every_plaintext_login() {
 /// (updating `mysql.analyze_jobs` to `'failed'`) and prevents writing ERR 1317.
 #[test]
 fn kill_connection_during_query_delivers_err_1317_after_cleanup() {
+    check_kill_connection(false);
+}
+
+#[test]
+fn kill_connection_during_local_infile_wakes_reader() {
+    check_kill_connection(true);
+}
+
+fn check_kill_connection(local_infile: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     struct CleanupSession {
+        local_infile: bool,
         killer: Arc<tidb_sqlkiller::SqlKiller>,
         entered_query: Arc<AtomicBool>,
         cleanup_done: Arc<AtomicBool>,
@@ -512,12 +522,19 @@ fn kill_connection_during_query_delivers_err_1317_after_cleanup() {
                 .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
         }
 
+        fn take_local_infile_request(&mut self) -> Option<String> {
+            self.local_infile.then(|| "probe.csv".to_owned())
+        }
+
         fn execute_stmt<'a>(
             &'a mut self,
             _sql: &str,
             _stmt: &tidb_ast::Stmt,
         ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
             self.entered_query.store(true, Ordering::SeqCst);
+            if self.local_infile {
+                return Ok(None);
+            }
             let started = std::time::Instant::now();
             while started.elapsed() < std::time::Duration::from_secs(5) {
                 if let Some(error) = self.killer.handle_signal() {
@@ -534,6 +551,7 @@ fn kill_connection_during_query_delivers_err_1317_after_cleanup() {
     }
 
     struct CleanupFactory {
+        local_infile: bool,
         entered_query: Arc<AtomicBool>,
         cleanup_done: Arc<AtomicBool>,
         kill_handles: Arc<Mutex<Option<(Arc<tidb_sqlkiller::SqlKiller>, Arc<dyn Fn() + Send + Sync>)>>>,
@@ -548,6 +566,7 @@ fn kill_connection_during_query_delivers_err_1317_after_cleanup() {
             let request_close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close.request());
             *self.kill_handles.lock().unwrap() = Some((Arc::clone(&killer), request_close));
             Ok(CleanupSession {
+                local_infile: self.local_infile,
                 killer,
                 entered_query: Arc::clone(&self.entered_query),
                 cleanup_done: Arc::clone(&self.cleanup_done),
@@ -561,6 +580,7 @@ fn kill_connection_during_query_delivers_err_1317_after_cleanup() {
     let cleanup_done = Arc::new(AtomicBool::new(false));
     let kill_handles = Arc::new(Mutex::new(None));
     let factory = CleanupFactory {
+        local_infile,
         entered_query: Arc::clone(&entered_query),
         cleanup_done: Arc::clone(&cleanup_done),
         kill_handles: Arc::clone(&kill_handles),
@@ -590,7 +610,10 @@ fn kill_connection_during_query_delivers_err_1317_after_cleanup() {
     let initial = reader.read_packet().unwrap();
     let salt = handshake_salt(&initial);
     let auth = native_response(b"pw", &salt);
-    let response = handshake_response("open", &auth, false);
+    let mut response = handshake_response("open", &auth, false);
+    if local_infile {
+        response[0] |= 1 << 7; // CLIENT_LOCAL_FILES
+    }
     {
         let mut writer = PacketWriter::with_sequence(&mut client, 1);
         writer.write_packet(&response).unwrap();
@@ -604,7 +627,11 @@ fn kill_connection_during_query_delivers_err_1317_after_cleanup() {
     {
         let mut writer = PacketWriter::with_sequence(&mut client, 0);
         let mut query = vec![tidb_server::command::COM_QUERY];
-        query.extend_from_slice(b"SELECT SLEEP(5)");
+        query.extend_from_slice(if local_infile {
+            b"LOAD DATA LOCAL INFILE 'probe.csv' INTO TABLE t"
+        } else {
+            b"SELECT SLEEP(5)"
+        });
         writer.write_packet(&query).unwrap();
         writer.flush().unwrap();
     }
@@ -617,6 +644,11 @@ fn kill_connection_during_query_delivers_err_1317_after_cleanup() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
+    if local_infile {
+        // Leave the client silent after the server asks for the file.
+        assert_eq!(reader.read_packet().unwrap()[0], 0xfb);
+    }
+
     // Simulate `KILL TIDB <conn_id>`: request connection close AND send QueryInterrupted.
     let (killer, request_close) = kill_handles
         .lock()
@@ -625,6 +657,13 @@ fn kill_connection_during_query_delivers_err_1317_after_cleanup() {
         .expect("session opened");
     request_close();
     killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+
+    if local_infile {
+        let mut byte = [0];
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+        assert_eq!(worker.join().unwrap().exit, ConnectionExit::Killed);
+        return;
+    }
 
     // The client must receive ERR 1317 AFTER cleanup_done is set, NOT premature EOF (2013).
     let packet = reader
@@ -638,8 +677,10 @@ fn kill_connection_during_query_delivers_err_1317_after_cleanup() {
     let errno = u16::from_le_bytes([packet[1], packet[2]]);
     assert_eq!(errno, 1317, "expected errno 1317, got {errno}");
 
-    // The server closes the connection cleanly after sending ERR 1317.
+    // Even a retained close handle must not keep the client waiting after ERR 1317.
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Killed);
+    let mut byte = [0];
+    assert_eq!(client.read(&mut byte).unwrap(), 0);
 }
 
 /// A client that trusts exactly the certificate the server was given, so the

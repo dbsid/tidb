@@ -353,8 +353,11 @@ fn panic_recovery_retires_connection_when_error_write_fails() {
     let address = listener.local_addr().unwrap();
     let factory = Arc::new(PanickingFactory::default());
     let server_factory = factory.clone();
+    let writer = Arc::new(std::sync::OnceLock::new());
+    let server_writer = Arc::clone(&writer);
     let worker = std::thread::spawn(move || {
         let (socket, peer) = listener.accept().unwrap();
+        server_writer.set(socket.try_clone().unwrap()).unwrap();
         tidb_server::serve_mysql_connection(
             socket,
             peer,
@@ -366,6 +369,9 @@ fn panic_recovery_retires_connection_when_error_write_fails() {
         )
     });
     let mut client = authenticate(address, CompressionAlgorithm::None, None);
+    // KILL during dispatch keeps the writer available for the final error.
+    // Break the write side explicitly to exercise failed panic recovery.
+    writer.get().unwrap().shutdown(std::net::Shutdown::Write).unwrap();
     command(&mut client, CompressionAlgorithm::None, b"\x03closed");
     let mut reader = PacketReader::new(&mut client);
     reader.set_sequence(1);

@@ -1522,6 +1522,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     };
     let authenticated = authenticate(
         &mut AuthExchange {
+            conn_status: None,
             reader: &mut reader,
             output: &mut output,
             sequence: &mut response_sequence,
@@ -1592,7 +1593,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         .map(|(_, value)| value.to_string_lossy().into_owned())
         .unwrap_or_default();
     // Go `conn.go:126-129`: `connStatusDispatching`, `connStatusReading`,
-    // `connStatusWaitShutdown`. Only an idle connection blocked in
+    // `connStatusWaitShutdown`. Only a connection blocked in
     // `read_packet` has its socket shut down from the killer thread; an
     // active statement finishes unwinding and writes its error (e.g. ERR 1317)
     // before the command loop observes `WAIT_SHUTDOWN` and closes the socket.
@@ -1817,6 +1818,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         let mut auth_method = events.info.connection_info.auth_method.clone();
         let authenticated = authenticate(
             &mut AuthExchange {
+                conn_status: Some(&conn_status),
                 reader,
                 output: &mut *output,
                 sequence: &mut sequence,
@@ -1926,7 +1928,8 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         reader,
         output,
         close,
-        conn_status,
+        conn_status: Arc::clone(&conn_status),
+        shutdown_socket: stream_for_watch,
         client_registration: runtime.client_registration.take(),
     }
     .run(CommandContext {
@@ -2013,6 +2016,24 @@ const CONN_STATUS_DISPATCHING: u8 = 0;
 const CONN_STATUS_READING: u8 = 1;
 const CONN_STATUS_WAIT_SHUTDOWN: u8 = 3;
 
+// Every client packet wait, including those inside a command, must be
+// interruptible. A concurrent KILL owns WaitShutdown even if a buffered packet
+// was available. Never dispatch that packet or restore Dispatching over KILL.
+fn read_command_packet(
+    reader: &mut impl AuthPacketReader,
+    status: &std::sync::atomic::AtomicU8,
+) -> Option<Result<Vec<u8>, PacketError>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    status
+        .compare_exchange(CONN_STATUS_DISPATCHING, CONN_STATUS_READING, SeqCst, SeqCst)
+        .ok()?;
+    let packet = reader.read_packet();
+    status
+        .compare_exchange(CONN_STATUS_READING, CONN_STATUS_DISPATCHING, SeqCst, SeqCst)
+        .ok()?;
+    Some(packet)
+}
+
 /// Go clientConn retains its session, statements and PacketIO until Run's
 /// recovery has attempted the error response. A raw socket cannot replace this
 /// writer: its codec, pending bytes and sequence belong to the same connection.
@@ -2023,6 +2044,7 @@ struct CommandConnection<S: QuerySession> {
     output: PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
     close: ConnectionClose,
     conn_status: Arc<std::sync::atomic::AtomicU8>,
+    shutdown_socket: ClientSocket,
     /// Go `s.clients[cc.connectionID]`, deleted by `clientConn.Close`.
     client_registration: Option<crate::sql_node::ActiveSocketRegistration>,
 }
@@ -2296,6 +2318,9 @@ impl<S: QuerySession> Drop for CommandConnection<S> {
         // handles and test/session refs).
         drop(self.client_registration.take());
         self.close.request();
+        // The kill callback deliberately leaves the writer alive during dispatch.
+        // Now even a retained ConnectionClose clone must observe a closed socket.
+        let _ = self.shutdown_socket.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -2328,6 +2353,7 @@ fn run_connection_commands<S: QuerySession>(
         output,
         close,
         conn_status,
+        shutdown_socket: _,
         client_registration: _,
     } = connection;
     let CommandContext {
@@ -2391,57 +2417,16 @@ fn run_connection_commands<S: QuerySession>(
         if let Some(limit) = engine.max_allowed_packet() {
             reader.set_max_allowed_packet(limit);
         }
-        // Go `clientConn.Run` (`conn.go:1214`): transition Dispatching -> Reading
-        // before blocking in `read_packet`; if a `KILL` already moved the state
-        // to WaitShutdown, exit before reading another command.
-        if conn_status
-            .compare_exchange(
-                CONN_STATUS_DISPATCHING,
-                CONN_STATUS_READING,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            )
-            .is_err()
-        {
+        let Some(packet) = read_command_packet(reader, conn_status) else {
             return Ok(ConnectionReport {
                 connection_id,
                 queries,
                 commands: *commands,
                 exit: ConnectionExit::Killed,
             });
-        }
-        let payload = match reader.read_packet() {
-            Ok(payload) => {
-                // Go `clientConn.Run` (`conn.go:1264`): transition Reading -> Dispatching.
-                if conn_status
-                    .compare_exchange(
-                        CONN_STATUS_READING,
-                        CONN_STATUS_DISPATCHING,
-                        std::sync::atomic::Ordering::SeqCst,
-                        std::sync::atomic::Ordering::SeqCst,
-                    )
-                    .is_err()
-                {
-                    return Ok(ConnectionReport {
-                        connection_id,
-                        queries,
-                        commands: *commands,
-                        exit: ConnectionExit::Killed,
-                    });
-                }
-                payload
-            }
-            // A `KILL` shuts the socket down to wake an idle connection, so
-            // the read failure it causes -- including the clean end of stream
-            // the shutdown produces -- is that kill, not a peer disconnect.
-            Err(_) if close.is_closed() => {
-                return Ok(ConnectionReport {
-                    connection_id,
-                    queries,
-                    commands: *commands,
-                    exit: ConnectionExit::Killed,
-                });
-            }
+        };
+        let payload = match packet {
+            Ok(payload) => payload,
             Err(PacketError::EndOfStream) => {
                 return Ok(ConnectionReport {
                     connection_id,
@@ -2542,6 +2527,7 @@ fn run_connection_commands<S: QuerySession>(
                 .query_cancellation()
                 .map(|active| cancellation.install(active));
             let mut dispatch_ctx = CommandDispatchState {
+                conn_status,
                 prepared,
                 engine,
                 reader,
@@ -2622,6 +2608,7 @@ type PendingExtensionEvent = Option<(
 )>;
 
 struct CommandDispatchState<'a, 'b, S: QuerySession> {
+    conn_status: &'a std::sync::atomic::AtomicU8,
     prepared: &'a mut PreparedStatementRegistry,
     engine: &'a mut S,
     reader: &'a mut PacketIo,
@@ -2921,7 +2908,15 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                         reader.set_sequence(sequence.wrapping_add(1));
                                         let mut data = Vec::new();
                                         loop {
-                                            let packet = reader.read_packet()?;
+                                            let Some(packet) = read_command_packet(reader, self.conn_status) else {
+                                                return Ok(Some(ConnectionReport {
+                                                    connection_id: self.connection_id,
+                                                    queries: *queries,
+                                                    commands: *commands,
+                                                    exit: ConnectionExit::Killed,
+                                                }));
+                                            };
+                                            let packet = packet?;
                                             if packet.is_empty() {
                                                 break;
                                             }
@@ -4705,6 +4700,7 @@ impl<R: std::io::Read> AuthPacketReader for PacketIoReader<R> {
 /// `readPacket` at the connection's running sequence), and its
 /// `conn.AuthConn` during `authenticateWithPlugin`.
 struct AuthExchange<'a, R: AuthPacketReader, O: ConnectionPacketOutput + ?Sized> {
+    conn_status: Option<&'a std::sync::atomic::AtomicU8>,
     reader: &'a mut R,
     output: &'a mut O,
     sequence: &'a mut u8,
@@ -4724,7 +4720,10 @@ impl<R: AuthPacketReader, O: ConnectionPacketOutput + ?Sized> AuthExchange<'_, R
             self.reader.set_compressed_sequence(compressed_sequence);
         }
         self.reader.set_sequence(*self.sequence);
-        let packet = self.reader.read_packet()?;
+        let packet = match self.conn_status {
+            Some(status) => read_command_packet(self.reader, status).ok_or(PacketError::EndOfStream)??,
+            None => self.reader.read_packet()?,
+        };
         if let Some(compressed_sequence) = self.reader.compressed_sequence() {
             self.output.set_compressed_sequence(compressed_sequence);
         }
