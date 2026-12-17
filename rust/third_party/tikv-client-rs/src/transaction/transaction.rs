@@ -450,16 +450,24 @@ fn shared_lock_abort_from_error(error: &Error) -> Option<SharedLockAbort> {
 }
 
 fn is_transaction_transport_error(error: &Error) -> bool {
+    matches_transport_error(error, true)
+}
+
+// Retry eligibility alone cannot establish commit ambiguity. A failed local
+// handoff must neither mark this attempt ambiguous nor clear a previous one.
+fn is_ambiguous_transport_error(error: &Error) -> bool {
+    matches_transport_error(error, false)
+}
+
+fn matches_transport_error(error: &Error, include_unsent: bool) -> bool {
+    let matches = |inner: &Error| matches_transport_error(inner, include_unsent);
     match error {
         Error::Grpc(_) | Error::GrpcAPI(_) | Error::Channel(_) => true,
         Error::ContextCanceled => true,
-        Error::Connection { source, .. } | Error::UndeterminedError(source) => {
-            is_transaction_transport_error(source)
-        }
-        Error::ExtractedErrors(errors) | Error::MultipleKeyErrors(errors) => {
-            errors.iter().any(is_transaction_transport_error)
-        }
-        Error::PessimisticLockError { inner, .. } => is_transaction_transport_error(inner),
+        Error::Connection { source, .. } | Error::UndeterminedError(source) => matches(source),
+        Error::ExtractedErrors(errors) | Error::MultipleKeyErrors(errors) => errors.iter().any(matches),
+        Error::PessimisticLockError { inner, .. } => matches(inner),
+        other if !include_unsent && crate::request::plan::is_unsent_batch_error(other) => false,
         other => crate::request::plan::is_batch_transport_error(other),
     }
 }
@@ -7676,7 +7684,7 @@ impl PrewriteAmbiguityHook {
             return;
         };
         match result {
-            Err(error) if is_transaction_transport_error(error) => {
+            Err(error) if is_ambiguous_transport_error(error) => {
                 let mut ambiguous = self.tracked_state.1.lock().unwrap();
                 ambiguous.extend(
                     prewrite_req
@@ -9906,7 +9914,7 @@ impl<PdC: PdClient> Committer<PdC> {
             let response = match result {
                 Ok(response) => response,
                 Err(error) if is_transaction_transport_error(&error) => {
-                    if batch.is_primary {
+                    if batch.is_primary && is_ambiguous_transport_error(&error) {
                         // Keep prior ambiguity until TiKV returns a definitive
                         // primary response. A later local/non-transport error
                         // cannot prove that an earlier request was not applied.
@@ -10732,7 +10740,7 @@ impl<PdC: PdClient> Committer<PdC> {
                     let result = next().await;
                     if tracks_primary {
                         match &result {
-                            Err(error) if is_transaction_transport_error(error) => {
+                            Err(error) if is_ambiguous_transport_error(error) => {
                                 tracked_undetermined.store(true, atomic::Ordering::SeqCst);
                             }
                             Ok(response) => {
@@ -13394,6 +13402,45 @@ mod tests {
         let error = committer.prewrite().await.unwrap_err();
         assert!(committer.undetermined);
         assert!(matches!(error, Error::UndeterminedError(_)));
+    }
+
+    #[test]
+    fn batch_retry_distinguishes_unsent_requests_from_lost_responses() {
+        let unsent = Error::StringError("no available connections".into());
+        let lost = Error::StringError("BatchCommands response stream closed".into());
+        assert!(super::is_transaction_transport_error(&unsent));
+        assert!(!super::is_ambiguous_transport_error(&unsent));
+        assert!(super::is_ambiguous_transport_error(&lost));
+        assert!(super::is_ambiguous_transport_error(&Error::ExtractedErrors(vec![unsent, lost])));
+    }
+
+    #[tokio::test]
+    async fn unsent_async_prewrite_is_not_ambiguous() {
+        for message in [
+            "no available connections",
+            "BatchCommands stream request channel closed",
+        ] {
+            let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(move |_| {
+                Err(Error::Connection {
+                    source: Box::new(Error::StringError(message.into())),
+                    address: "store".into(),
+                    version: 1,
+                })
+            })));
+            let mut committer = source_test_committer(
+                rpc,
+                Some(Key::from(b"k".to_vec())),
+                vec![source_test_mutation("k", kvrpcpb::Op::Put)],
+                TransactionOptions::new_optimistic()
+                    .use_async_commit()
+                    .retry_options(RetryOptions::none()),
+                CommitSettings::default(),
+            );
+
+            let error = committer.prewrite().await.unwrap_err();
+            assert!(!committer.undetermined, "unsent prewrite returned {error:?}");
+            assert!(!matches!(error, Error::UndeterminedError(_)));
+        }
     }
 
     #[tokio::test]

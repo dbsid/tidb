@@ -964,19 +964,21 @@ impl<Req: KvRequest + StoreRequest> StoreRequest for Dispatch<Req> {
 pub(crate) const MULTI_REGION_CONCURRENCY: usize = 16;
 const MULTI_STORES_CONCURRENCY: usize = 16;
 
+// No stream was selected, or the outbound channel returned the unsent batch.
+// A closed client or response stream can also fail requests already in flight.
+pub(crate) fn is_unsent_batch_error(e: &Error) -> bool {
+    matches!(e, Error::StringError(message) if matches!(
+        message.as_str(),
+        "no available connections" | "BatchCommands stream request channel closed"
+    ))
+}
+
 pub(crate) fn is_batch_transport_error(e: &Error) -> bool {
-    match e {
-        Error::StringError(message) => matches!(
+    is_unsent_batch_error(e)
+        || matches!(e, Error::StringError(message) if matches!(
             message.as_str(),
-            "no available connections"
-                | "batch client closed"
-                | "batchConn closed"
-                | "BatchCommands stream request channel closed"
-                | "BatchCommands response stream closed"
-        ),
-        Error::Connection { source, .. } => is_batch_transport_error(source),
-        _ => false,
-    }
+            "batch client closed" | "batchConn closed" | "BatchCommands response stream closed"
+        ))
 }
 
 pub(crate) fn is_grpc_error(e: &Error) -> bool {
