@@ -102,12 +102,7 @@ func preflightEmbeddedTiKV(cfg *config.Config) *embeddedGuardResult {
 	}
 	in := buildEmbeddedGuardInput(cfg, totalMem, c.ConfigFile, c.DataDir)
 	in.AllowOvercommit = *embeddedTiKVAllowOvercommit
-	result, err := validateEmbeddedResourceGuard(in)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "embedded TiKV startup rejected by P2 resource guard:", err)
-		os.Exit(exitCodeErr)
-	}
-	return &result
+	return mustPassEmbeddedGuard(in)
 }
 
 // startEmbeddedTiKV starts the embedded TiKV and routes local requests to it.

@@ -1,0 +1,82 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"flag"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/pingcap/tidb/pkg/config"
+	"github.com/stretchr/testify/require"
+)
+
+const embeddedGuardDataDirEnv = "TIDB_TEST_EMBEDDED_GUARD_DATA_DIR"
+
+// The embedded store needs a static library, but the ordering in main() does
+// not. Replace only the flag plumbing, so every build checks that the guard
+// runs before spill cleanup, at startup and under --config-check.
+func TestEmbeddedGuardBeforeCleanup(t *testing.T) {
+	if dataDir, ok := os.LookupEnv(embeddedGuardDataDirEnv); ok {
+		embeddedPreflight = func(cfg *config.Config) *embeddedGuardResult {
+			in := buildEmbeddedGuardInput(cfg, 8<<30, "", dataDir)
+			in.AllowOvercommit = true
+			return mustPassEmbeddedGuard(in)
+		}
+		os.Args = append([]string{os.Args[0]}, flag.Args()...)
+		main()
+		t.Fatal("expected process to exit")
+	}
+	root := t.TempDir()
+	tidbConfig := filepath.Join(root, "tidb.toml")
+	require.NoError(t, os.WriteFile(tidbConfig, []byte("tmp-storage-path = '"+root+"'\n"), 0o600))
+	cfg := config.NewConfig()
+	cfg.TempStoragePath = root
+	cfg.Port = 27211
+	cfg.UpdateTempStoragePath()
+	kv := filepath.Join(cfg.TempStoragePath, "demo-kv")
+	require.NoError(t, os.MkdirAll(kv, 0o700))
+	marker := filepath.Join(kv, "marker")
+	require.NoError(t, os.WriteFile(marker, nil, 0o600))
+	// Together with the lock file, this reaches the cleanup threshold.
+	require.NoError(t, os.WriteFile(filepath.Join(cfg.TempStoragePath, "second-item"), nil, 0o600))
+
+	run := func(dataDir string, args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestEmbeddedGuardBeforeCleanup$", "--",
+			"--config="+tidbConfig, "--store=tikv", "--path=127.0.0.1:27200", "-P", "27211")
+		cmd.Args = append(cmd.Args, args...)
+		cmd.Env = append(os.Environ(), embeddedGuardDataDirEnv+"="+dataDir)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, ctx.Err(), string(output))
+		return string(output), err
+	}
+	output, err := run(filepath.Join(root, "sibling"), "--config-check")
+	require.NoError(t, err, output)
+	require.Contains(t, output, "config check successful")
+
+	for _, args := range [][]string{{"--config-check"}, {}} {
+		output, err = run(kv, args...)
+		require.Error(t, err, output)
+		require.Contains(t, output, "overlaps embedded TiKV data-dir")
+		require.FileExists(t, marker)
+		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
+	}
+}

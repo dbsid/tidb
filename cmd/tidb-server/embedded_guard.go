@@ -37,6 +37,11 @@ const (
 	embeddedDefaultServerMemoryLabel = "80%"
 )
 
+// embeddedPreflight runs before disk.InitializeTempDir and under
+// --config-check. Builds without the embedded store replace it in tests to
+// check that ordering without the static library.
+var embeddedPreflight = preflightEmbeddedTiKV
+
 type embeddedGuardInput struct {
 	TotalMemBytes       uint64
 	TiDBMemoryLimitSpec string
@@ -91,6 +96,20 @@ type tikvGuardTOML struct {
 	KVEngine struct {
 		ExtraDirs []string `toml:"extra-dirs"`
 	} `toml:"kvengine"`
+	Import struct {
+		ImportDir string `toml:"import-dir"`
+	} `toml:"import"`
+}
+
+// mustPassEmbeddedGuard exits before startup changes any file when the
+// embedded configuration is unsafe.
+func mustPassEmbeddedGuard(in embeddedGuardInput) *embeddedGuardResult {
+	result, err := validateEmbeddedResourceGuard(in)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "embedded TiKV startup rejected by P2 resource guard:", err)
+		os.Exit(exitCodeErr)
+	}
+	return &result
 }
 
 func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, error) {
@@ -254,6 +273,7 @@ func validateEmbeddedStoragePaths(in embeddedGuardInput, cfg *tikvGuardTOML) err
 		{"raft-engine.spill-dir", cfg.RaftEngine.SpillDir},
 		{"rfengine.wal-sync-dir", cfg.RFEngine.WALSyncDir},
 		{"rfengine.wal-secondary-dir", cfg.RFEngine.WALSecondaryDir},
+		{"import.import-dir", cfg.Import.ImportDir},
 	}
 	for _, path := range cfg.KVEngine.ExtraDirs {
 		storage = append(storage, directory{"kvengine.extra-dirs", path})
@@ -274,8 +294,10 @@ func validateEmbeddedStoragePaths(in embeddedGuardInput, cfg *tikvGuardTOML) err
 			if err != nil {
 				return fmt.Errorf("embedded resource guard: resolve TiKV %s %q: %w", kv.name, kv.path, err)
 			}
-			if isSubPath(spill, path) || isSubPath(path, spill) {
-				return fmt.Errorf("embedded resource guard: TiDB %s (%q) overlaps embedded TiKV %s (%q)", tmp.name, tmp.path, kv.name, kv.path)
+			if isSubPath(spill, path) || isSubPath(path, spill) ||
+				isSameDirOrAncestor(spill, path) || isSameDirOrAncestor(path, spill) {
+				return fmt.Errorf("embedded resource guard: TiDB %s (%s) overlaps embedded TiKV %s (%s); place TiDB temporary directories outside embedded storage",
+					tmp.name, describeEmbeddedDir(tmp.path, spill), kv.name, describeEmbeddedDir(kv.path, path))
 			}
 		}
 	}
@@ -312,6 +334,33 @@ func resolveEmbeddedDir(path string) (string, error) {
 		}
 	}
 	return resolved, nil
+}
+
+// describeEmbeddedDir shows how a configured directory was resolved, such
+// as the working directory for the default TiKV data-dir ".".
+func describeEmbeddedDir(raw, resolved string) string {
+	if raw == resolved {
+		return strconv.Quote(raw)
+	}
+	return fmt.Sprintf("%q resolved to %q", raw, resolved)
+}
+
+// isSameDirOrAncestor reports whether an existing ancestor of target, or
+// target itself, is the same directory as base. Unlike isSubPath it also
+// catches a bind mount that exposes one directory under two paths.
+func isSameDirOrAncestor(base, target string) bool {
+	baseInfo, err := os.Stat(base)
+	if err != nil {
+		return false
+	}
+	for dir := target; ; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err == nil && os.SameFile(baseInfo, info) {
+			return true
+		}
+		if dir == filepath.Dir(dir) {
+			return false
+		}
+	}
 }
 
 func isSubPath(base, target string) bool {

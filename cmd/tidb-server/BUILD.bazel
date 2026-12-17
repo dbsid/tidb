@@ -117,11 +117,12 @@ go_test(
     timeout = "short",
     srcs = [
         "embedded_guard_test.go",
+        "embedded_preflight_test.go",
         "main_test.go",
     ],
     embed = [":tidb-server_lib"],
     flaky = True,
-    shard_count = 18,
+    shard_count = 20,
     deps = [
         "//pkg/config",
         "//pkg/config/deploymode",

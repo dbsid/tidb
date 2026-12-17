@@ -204,6 +204,7 @@ func TestEmbeddedStoragePaths(t *testing.T) {
 		{"rfengine.wal-sync-dir", true},
 		{"rfengine.wal-secondary-dir", true},
 		{"kvengine.extra-dirs", true},
+		{"import.import-dir", false},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			dir := "'" + alias + "/missing/wal'"
@@ -264,4 +265,30 @@ func TestEmbeddedPreflightTempPath(t *testing.T) {
 	in.TiKVDataDirFlag = filepath.Join(effective.TempStoragePath, "tikv")
 	_, err = validateEmbeddedResourceGuard(in)
 	require.ErrorContains(t, err, "overlaps embedded TiKV data-dir")
+}
+
+func TestEmbeddedStorageSameDirectory(t *testing.T) {
+	root := t.TempDir()
+	spill := filepath.Join(root, "spill")
+	require.NoError(t, os.Mkdir(spill, 0o700))
+	alias := filepath.Join(root, "alias")
+	require.NoError(t, os.Symlink(spill, alias))
+
+	// A bind mount behaves like this unresolved alias: different text, same
+	// directory. Only identity checks of existing ancestors can see it.
+	require.False(t, isSubPath(spill, filepath.Join(alias, "db")))
+	require.True(t, isSameDirOrAncestor(spill, filepath.Join(alias, "missing", "db")))
+	require.True(t, isSameDirOrAncestor(spill, spill))
+	require.False(t, isSameDirOrAncestor(filepath.Join(root, "absent"), spill))
+	require.False(t, isSameDirOrAncestor(spill, root))
+
+	// The default data-dir "." is the working directory; show what it became.
+	t.Chdir(spill)
+	in := embeddedGuardInput{
+		TotalMemBytes:       8 << 30,
+		TiDBMemoryLimitSpec: "5%",
+		TiDBTmpStoragePath:  filepath.Join(spill, "tmp"),
+	}
+	_, err := validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, `data-dir ("." resolved to `)
 }

@@ -424,7 +424,7 @@ func main() {
 		overrideConfig(cfg, flags)
 		// InitializeConfig exits on --config-check before normal startup.
 		if *configCheck {
-			preflightEmbeddedTiKV(cfg)
+			embeddedPreflight(cfg)
 		}
 	}, fset)
 	if kerneltype.IsNextGen() {
@@ -483,7 +483,7 @@ func main() {
 	terror.MustNil(err)
 
 	// Wait for any standby config changes, but validate before spill cleanup.
-	embeddedGuard := preflightEmbeddedTiKV(config.GetGlobalConfig())
+	embeddedGuard := embeddedPreflight(config.GetGlobalConfig())
 	if vardef.EnableTmpStorageOnOOM.Load() {
 		config.GetGlobalConfig().UpdateTempStoragePath()
 		err = disk.InitializeTempDir()
