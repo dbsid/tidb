@@ -1606,3 +1606,316 @@ fn show_masking_policies() {
     assert_eq!(create.len(), 1);
     assert!(create[0].contains("/* MASKING POLICY `p` ENABLED */"), "{create:?}");
 }
+
+// Go master `masking_policy_projection_test.go`'s tests of sessions that log
+// in.
+
+/// Go `TestMaskingPolicyRoleResultPlanCache`.
+#[test]
+fn masking_policy_role_result_plan_cache() {
+    for instance in [false, true] {
+        let (stack, users) = cop_backed_stack();
+        let mut root = root_session(&stack, 2131);
+        run(&mut root, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        run(&mut root, "create user role_cache_user identified by 'pw'");
+        run(&mut root, "create role role_cache_unmask");
+        run(&mut root, "grant role_cache_unmask to role_cache_user");
+        run(&mut root, "grant select on test.* to role_cache_user");
+        run(&mut root, "create table test.role_cache_result(id int primary key,c varchar(64))");
+        run(&mut root, "insert into test.role_cache_result values (1,'secret')");
+        run(&mut root, "create masking policy p on test.role_cache_result(c) as case when current_role() != 'NONE' then c else mask_full(c) end");
+        let mut tk = login(&stack, &users, "role_cache_user", 2132);
+        run(&mut tk, "prepare st from 'select c from test.role_cache_result where id=?'");
+        run(&mut tk, "set @a=1");
+        for (i, role) in ["all", "none", "all"].into_iter().enumerate() {
+            run(&mut tk, &format!("set role {role}"));
+            let value = if role == "none" { "XXXXXX" } else { "secret" };
+            assert_eq!(text(&mut tk, "execute st using @a"), [value], "{role} instance={instance}");
+            let hit = if i == 0 { "0" } else { "1" };
+            assert_eq!(last_plan_from_cache(&mut tk), hit, "{role} instance={instance}");
+        }
+    }
+}
+
+/// Go `TestMaskingPolicyCurrentRoleFoldsOutsidePolicies`.
+#[test]
+fn masking_policy_current_role_folds_outside_policies() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = root_session(&stack, 2131);
+    run(&mut root, "create user role_fold_user identified by 'pw'");
+    run(&mut root, "create role role_fold_unmask");
+    run(&mut root, "grant role_fold_unmask to role_fold_user");
+    run(&mut root, "grant select on test.* to role_fold_user");
+    run(&mut root, "create table role_fold_plain(id int primary key, c int)");
+    run(&mut root, "insert into role_fold_plain values (1, 1)");
+    run(&mut root, "create table role_fold_masked(id int primary key, c varchar(20))");
+    run(&mut root, "insert into role_fold_masked values (1, 'secret')");
+    run(&mut root, "create masking policy p on role_fold_masked(c) as case when current_role() != 'NONE' then c else mask_full(c) end enable");
+    let mut tk = login(&stack, &users, "role_fold_user", 2132);
+    run(&mut tk, "set role none");
+    // Go: "CURRENT_ROLE() stays a statement constant outside masking
+    // policies, so a constant false role guard reads no rows."
+    assert_eq!(
+        text(&mut tk, "explain format='brief' select * from role_fold_plain where current_role() <> 'NONE'"),
+        ["TableDual 0.00 root  rows:0"]
+    );
+    assert!(text(&mut tk, "select * from role_fold_plain where current_role() <> 'NONE'").is_empty());
+    run(&mut tk, "set role all");
+    assert_eq!(text(&mut tk, "select * from role_fold_plain where current_role() <> 'NONE'"), ["1 1"]);
+    // Go: "The policy still sees the role active for each statement."
+    for role in ["all", "none", "all", "none"] {
+        run(&mut tk, &format!("set role {role}"));
+        let value = if role == "none" { "XXXXXX" } else { "secret" };
+        assert_eq!(text(&mut tk, "select c from role_fold_masked"), [value], "{role}");
+        assert_eq!(text(&mut tk, "select c from role_fold_masked where id = 1"), [value], "{role}");
+    }
+}
+
+/// Go `TestMaskingPolicyDDLPlanCache`.
+#[test]
+fn masking_policy_ddl_plan_cache() {
+    for instance in [false, true] {
+        let (stack, users) = cop_backed_stack();
+        let mut root = root_session(&stack, 2131);
+        run(&mut root, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        run(&mut root, "create table masking_ddl_cache(id int primary key,c varchar(20))");
+        run(&mut root, "insert into masking_ddl_cache values(1,'secret')");
+        run(&mut root, "create user masking_ddl_reader identified by 'pw'");
+        run(&mut root, "grant select on test.* to masking_ddl_reader");
+        let mut reader = login(&stack, &users, "masking_ddl_reader", 2132);
+        run(&mut reader, "prepare st from 'select c from masking_ddl_cache where id>=? order by id'");
+        run(&mut reader, "set @id=1");
+        for (ddl, want) in [
+            ("", "secret"),
+            ("create masking policy p on masking_ddl_cache(c) as mask_full(c)", "XXXXXX"),
+            ("alter table masking_ddl_cache modify masking policy p set expression=c", "secret"),
+            ("alter table masking_ddl_cache modify masking policy p set expression=mask_full(c)", "XXXXXX"),
+            ("alter table masking_ddl_cache disable masking policy p", "secret"),
+            ("alter table masking_ddl_cache enable masking policy p", "XXXXXX"),
+            ("alter table masking_ddl_cache drop masking policy p", "secret"),
+        ] {
+            if !ddl.is_empty() {
+                run(&mut root, ddl);
+            }
+            for _ in 0..2 {
+                assert_eq!(text(&mut reader, "execute st using @id"), [want], "{ddl} instance={instance}");
+            }
+            assert_eq!(last_plan_from_cache(&mut reader), "1", "{ddl} instance={instance}");
+        }
+    }
+}
+
+/// Go `TestMaskingPolicyNonPreparedPlanCache`.
+#[test]
+fn masking_policy_non_prepared_plan_cache() {
+    for instance in [false, true] {
+        let (stack, users) = cop_backed_stack();
+        let mut root = root_session(&stack, 2131);
+        run(&mut root, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        run(&mut root, "create user np_mask_user identified by 'pw'");
+        run(&mut root, "create role np_mask_role");
+        run(&mut root, "grant np_mask_role to np_mask_user");
+        run(&mut root, "grant select on test.* to np_mask_user");
+        run(&mut root, "create table test.np_mask(id int primary key,c varchar(64))");
+        run(&mut root, "insert into test.np_mask values (1,'secret')");
+        run(
+            &mut root,
+            "create masking policy p on test.np_mask(c) as case when current_user()='np_mask_user@%' and user()='np_mask_user@192.0.2.1' and current_role()!='NONE' then c else mask_full(c) end",
+        );
+        for (session_idx, host) in ["192.0.2.1", "192.0.2.2"].into_iter().enumerate() {
+            let mut tk = login_at(&stack, &users, "np_mask_user", host, 2132 + session_idx as u64);
+            run(&mut tk, "set tidb_enable_non_prepared_plan_cache=1");
+            for (role_idx, role) in ["all", "none", "all"].into_iter().enumerate() {
+                run(&mut tk, &format!("set role {role}"));
+                let value = if session_idx == 0 && role != "none" { "secret" } else { "XXXXXX" };
+                for attempt in 0..2 {
+                    assert_eq!(text(&mut tk, "select c from test.np_mask where id>=1"), [value], "{host} {role}");
+                    let hit = if attempt == 0 && role_idx == 0 && (!instance || session_idx == 0) { "0" } else { "1" };
+                    assert_eq!(last_plan_from_cache(&mut tk), hit, "{host} {role} attempt {attempt} instance={instance}");
+                }
+            }
+        }
+    }
+}
+
+/// Go `TestMaskingPolicyIdentityPlanCache`.
+#[test]
+fn masking_policy_identity_plan_cache() {
+    for instance in [false, true] {
+        let (stack, users) = cop_backed_stack();
+        let mut root = root_session(&stack, 2131);
+        run(&mut root, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        run(&mut root, "create table t_identity(id int primary key,c varchar(64))");
+        run(&mut root, "insert into t_identity values (1,'secret'),(2,'secret')");
+        run(&mut root, "create user 'u_identity'@'%' identified by 'pw'");
+        run(&mut root, "grant select on test.* to 'u_identity'@'%'");
+        let mut connection_id = 2140;
+        for function in ["mask_full", "user", "session_user", "system_user"] {
+            let policy = if function == "mask_full" {
+                "mask_full(c)".to_owned()
+            } else {
+                format!("case when current_user()='u_identity@%' and {function}()='u_identity@192.0.2.1' then c else mask_full(c) end")
+            };
+            run(&mut root, &format!("create or replace masking policy p on t_identity(c) as {policy}"));
+            for (sql, params, rows) in [
+                ("select c from t_identity where id = ?", "@a", 1),
+                ("select c from t_identity where id in (?, ?)", "@a,@b", 2),
+                ("select c from t_identity where id >= ? order by id", "@a", 2),
+            ] {
+                for (session_idx, host) in ["192.0.2.1", "192.0.2.2"].into_iter().enumerate() {
+                    connection_id += 1;
+                    let mut tk = login_at(&stack, &users, "u_identity", host, connection_id);
+                    run(&mut tk, &format!("prepare st from '{sql}'"));
+                    run(&mut tk, "set @a=1,@b=2");
+                    let value = if function != "mask_full" && session_idx == 0 { "secret" } else { "XXXXXX" };
+                    let expected = vec![value; rows];
+                    for attempt in 0..2 {
+                        assert_eq!(
+                            text(&mut tk, &format!("execute st using {params}")),
+                            expected,
+                            "{function} {sql} {host} instance={instance}"
+                        );
+                        let hit = if attempt > 0 || (instance && session_idx > 0) { "1" } else { "0" };
+                        assert_eq!(last_plan_from_cache(&mut tk), hit, "{function} {sql} {host} attempt {attempt} instance={instance}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Go `TestMaskingPolicyNestedScalarSubqueryInWrites`.
+#[test]
+fn masking_policy_nested_scalar_subquery_in_writes() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = root_session(&stack, 2131);
+    run(&mut root, "create table t_w(id int primary key, c varchar(20))");
+    run(&mut root, "create table t_wr(id int primary key, c varchar(20))");
+    run(&mut root, "create table t_w_plain(id int primary key, c varchar(20))");
+    run(&mut root, "create table t_w_dst(id int primary key, c varchar(20))");
+    run(&mut root, "create table t_w_other(id int primary key)");
+    for tbl in ["t_w", "t_wr", "t_w_plain"] {
+        run(&mut root, &format!("insert into {tbl} values (1,'secret'),(2,'hidden')"));
+    }
+    run(&mut root, "insert into t_w_dst values (1,'x')");
+    run(&mut root, "insert into t_w_other values (1)");
+    run(&mut root, "create masking policy p on t_w(c) as case when current_user()='root@%' then c else mask_full(c) end enable");
+    run(&mut root, "create masking policy pr on t_wr(c) as case when current_user()='root@%' then c else mask_full(c) end restrict on (insert_into_select, update_select, delete_select) enable");
+    run(&mut root, "create user u_w identified by 'pw'");
+    run(&mut root, "grant select, insert, update, delete on test.* to u_w");
+    let mut tk = login(&stack, &users, "u_w", 2132);
+    let unchanged = |root: &mut Session, sql: &str| {
+        assert_eq!(text(root, "select id, c from t_w_dst"), ["1 x"], "{sql}");
+    };
+    // Go: "The fields of a query block nested in a write are results, as in
+    // SELECT: a protected scalar subquery among them is rejected in every
+    // statement."
+    const NOT_PRESERVED_SUBQUERY: &str = "masking policy cannot be preserved through scalar subquery";
+    for tbl in ["t_w", "t_wr"] {
+        for sub in [
+            format!("(select max(i.c) from {tbl} i)"),
+            format!("(select i.c from {tbl} i order by i.id limit 1)"),
+            format!("(select max(i.c) from {tbl} i where i.id = d.id)"),
+        ] {
+            let correlated = sub.contains("d.id");
+            for sql in [
+                format!("update t_w_dst d set c = (select {sub})"),
+                format!("update t_w_dst d set c = (select (select {sub}))"),
+                format!("update t_w_dst d set c = (select {sub} from t_w_other)"),
+                format!("update t_w_dst d set c = concat((select {sub}), '!')"),
+                format!("update t_w_dst d, t_w_other o set d.c = (select {sub}) where d.id = o.id"),
+                format!("update t_w_dst d, (select {sub} m) s set d.c = s.m"),
+                format!("update t_w_dst d, (select (select {sub}) m) s set d.c = s.m"),
+                format!("with s as (select {sub} m) update t_w_dst d, s set d.c = s.m"),
+                format!("update t_w_dst d set c = (select 1 from (select {sub} m) s where s.m = 'secret')"),
+                format!("insert into t_w_dst values (5, (select {sub}))"),
+                format!("insert into t_w_dst select 5, {sub}"),
+                format!("insert into t_w_dst select 5, (select {sub}) from t_w_other"),
+                format!("insert into t_w_dst select 5, m from (select {sub} m) s"),
+                format!("insert into t_w_dst set id = 5, c = (select {sub})"),
+                format!("replace into t_w_dst values (1, (select {sub}))"),
+                format!("replace into t_w_dst select 1, {sub}"),
+                format!("insert into t_w_dst values (1, 'z') on duplicate key update c = (select {sub})"),
+                format!("set @v = (select {sub})"),
+                format!("do (@v := (select {sub}))"),
+            ] {
+                if correlated && (sql.contains(" s set ") || !sql.contains("t_w_dst d")) {
+                    continue;
+                }
+                let error = refused(&mut tk, &sql);
+                // Go: "RESTRICT ON is checked first for the subqueries of
+                // UPDATE."
+                if tbl == "t_wr" && (sql.starts_with("update") || sql.starts_with("with")) {
+                    assert!(error.starts_with(MASKED_COLUMN_DENIED), "{sql}: {error}");
+                } else {
+                    assert!(error.contains(NOT_PRESERVED_SUBQUERY), "{sql}: {error}");
+                }
+                unchanged(&mut root, &sql);
+            }
+        }
+    }
+    assert_eq!(text(&mut tk, "select @v"), ["NULL"]);
+    refused_with(
+        &mut tk,
+        "prepare s from 'update t_w_dst set c = (select (select max(i.c) from t_w i)) where id > ?'",
+        NOT_PRESERVED_SUBQUERY,
+    );
+    // Go: "Without RESTRICT ON the same shapes are still rejected."
+    run(&mut root, "alter table t_wr modify masking policy pr set restrict on none");
+    refused_with(&mut tk, "update t_w_dst set c = (select (select max(i.c) from t_wr i))", NOT_PRESERVED_SUBQUERY);
+    refused_with(&mut tk, "update t_w_dst, (select (select max(i.c) from t_wr i) m) s set c = s.m", NOT_PRESERVED_SUBQUERY);
+    unchanged(&mut root, "restrict on none");
+    // Go: "A scalar subquery in the assignment itself stores its masked
+    // value."
+    for sub in [
+        "(select max(i.c) from t_w i)",
+        "(select i.c from t_w i order by i.id limit 1)",
+        "(select i.c from t_w i where i.id = t_w_dst.id)",
+    ] {
+        run(&mut tk, &format!("update t_w_dst set c = {sub}"));
+        assert_eq!(text(&mut root, "select id, c from t_w_dst"), ["1 XXXXXX"], "{sub}");
+        run(&mut root, "update t_w_dst set c = 'x'");
+    }
+    // Go: "Predicates keep comparing masked values, and MIN/MAX of a
+    // subquery as original, in the statement and in the query blocks nested
+    // in it. A subquery that is only compared does not make its fields
+    // results."
+    for (cond, rows) in [
+        ("(select max(i.c) from t_w i) = 'secret'", "1 hit"),
+        ("(select max(i.c) from t_w i) = 'XXXXXX'", "1 x"),
+        ("(select i.c from t_w i where i.id = d.id) = 'secret'", "1 x"),
+        ("(select i.c from t_w i where i.id = d.id) = 'XXXXXX'", "1 hit"),
+    ] {
+        for where_clause in [
+            cond.to_owned(),
+            format!("(select {cond})"),
+            format!("(select (select {cond}))"),
+            format!("(select m from (select {cond} m) s)"),
+            format!("d.id in (select d.id from t_w_other where {cond})"),
+            format!("exists (select 1 from t_w_other having {cond})"),
+        ] {
+            run(&mut tk, &format!("update t_w_dst d set c = 'hit' where {where_clause}"));
+            assert_eq!(text(&mut root, "select id, c from t_w_dst"), [rows], "{where_clause}");
+            run(&mut root, "update t_w_dst set c = 'x'");
+            run(&mut tk, &format!("delete d from t_w_dst d where {where_clause}"));
+            if rows == "1 hit" {
+                assert!(text(&mut root, "select id, c from t_w_dst").is_empty(), "{where_clause}");
+                run(&mut root, "insert into t_w_dst values (1,'x')");
+            }
+            unchanged(&mut root, &where_clause);
+        }
+    }
+    // Go: "Tables without a policy are not affected."
+    run(&mut tk, "update t_w_dst set c = (select (select max(i.c) from t_w_plain i))");
+    assert_eq!(text(&mut root, "select id, c from t_w_dst"), ["1 secret"]);
+    run(&mut root, "update t_w_dst set c = 'x'");
+    run(&mut tk, "prepare s from 'update t_w_dst set c = (select (select max(i.c) from t_w_plain i)) where id > ?'");
+    run(&mut tk, "set @a = 0");
+    run(&mut tk, "execute s using @a");
+    assert_eq!(text(&mut root, "select id, c from t_w_dst"), ["1 secret"]);
+    run(&mut root, "update t_w_dst set c = 'x'");
+    // Go: "The shape is unsupported whoever runs it."
+    refused_with(&mut root, "update t_w_dst set c = (select (select max(i.c) from t_w i))", NOT_PRESERVED_SUBQUERY);
+    run(&mut root, "update t_w_dst set c = (select max(i.c) from t_w i)");
+    assert_eq!(text(&mut root, "select id, c from t_w_dst"), ["1 secret"]);
+}

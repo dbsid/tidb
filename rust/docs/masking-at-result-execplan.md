@@ -50,11 +50,12 @@ M5. RESTRICT ON (INSERT ... SELECT, UPDATE/DELETE sources, assignments, ON
 
 ## Progress
 
-- [ ] M2: `deferCollation` (a collation invalid for the column's charset but valid for the policy's value, with `SubstituteSources.Defer` and Build's `PendingError`), the IFNULL-to-CAST shortcut guard, and the session-wide masking expression cache.
-- [ ] M3: the result tracer's use of `maskingOuterPlans` (`maskingResultBuilder`; the builder keeps them, and `maskingEnabled` and the RESTRICT walk read them), `scalarSubqueryClause` for aggregate/window arguments, `rewritingWindowKey`, and DO.
-- [ ] Gate: enroll Go master's `privilege/column_masking_policy` topic (it replays clean with `INTEGRATIONTEST_DIR` at gomaster and `INTEGRATION_TOPIC`); the replay reads scripts only from the branch corpus, so a master-only topic needs its script vendored and read from `testdata/gomaster`.
-- [ ] Unported Go tests of `masking_policy_projection_test.go` (47 of 66; `comm` of the Go `func Test` names against the Rust `Go \`Test...\`` doc comments lists them): most exercise M2/M3; port them with those milestones.
-- [ ] Parser: Go's `TableNameExpr` (the keyword `LASTVAL(name)` / `SETVAL` / `NEXTVAL` forms) is not in the AST, so `` `lastval`(c) `` takes `c` as the sequence name instead of evaluating it (`masking_policy_diagnostics_lastval_evaluated_name`, ignored).
+- [x] M2 `deferCollation`: a collation invalid for the column's charset is deferred (`SubstituteSources.Defer`) and raised by `BuilderParts::build` (Go Build's `PendingError`) unless the masking rebuild validated it; the reapply always casts (Go `applyExplicitCollation`). The key is the node's text and the original names of its columns (Rust builds read copies of the tree, so node addresses differ between a CTE's builds); a CTE's builds share one definition tree.
+- [x] M2 IFNULL shortcut: Go `rewriteFuncCall`'s `ast.Ifnull` arm (`IFNULL(col, x)` over a NOT NULL column is the column when the IFNULL has its type) with its `!preserveMaskingDependencies` guard. With Go's inferred types the shortcut fires only for a NULL fallback, where the guard cannot change a value, so no test observes the guard.
+- [ ] M2: the session-wide masking expression cache (`SessionVars.MaskingPolicyExprCache`); the port builds the policy expression per use, with the same results.
+- [x] A subquery in a window function's argument is planned: `check_window_func_args` rewrites the arguments with the plan as Go `buildArgs4WindowFunc` does (the Apply it builds is dropped); `masking_policy_scalar_subquery_in_function_args` runs Go's five window statements.
+- [x] Every Go test of `masking_policy_projection_test.go` is ported (`comm` of the Go `func Test` names against the Rust `Go \`Test...\`` doc comments lists none). The MDL replacement tests brought Go `SessionExtendedInfoSchema.MdlTables` (`TableByID` reads it first) and `SetMaskingPolicySchema` (policies of a replaced table come from the schema it was taken from).
+- [x] Parser: Go master's `TableNameExpr` is `Expr::TableName`, the argument of the keyword `NEXTVAL`/`LASTVAL`/`SETVAL` and `NEXT VALUE FOR`; a quoted `` `lastval`(c) `` evaluates `c` (Go master; the hand-written Go parser takes `c` as the name, a divergence from master). `masking_policy_diagnostics_lastval_evaluated_name` runs.
 
 ## Decisions
 

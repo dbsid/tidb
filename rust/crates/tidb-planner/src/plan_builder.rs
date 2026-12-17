@@ -295,8 +295,10 @@ pub struct OuterCte {
     /// Go `cteInfo.def.ColNameList`.
     pub col_name_list: Vec<String>,
     /// Go `cteInfo.def.Query.Query`, kept because an INLINED CTE is rebuilt
-    /// from its AST at the reference site.
-    pub definition: Option<tidb_ast::QueryStmt>,
+    /// from its AST at the reference site. Every build of the CTE reads this
+    /// one tree, as Go's read `cte.def`: what a build records by AST node
+    /// (Go `SubstituteSources.Defer`'s key) is shared between them.
+    pub definition: Option<std::sync::Arc<tidb_ast::QueryStmt>>,
     /// The query-block counter before the body's first build. Go rebuilds
     /// an inlined CTE from the same AST nodes, whose `QueryBlockOffset` the
     /// statement's walk fixed, so a rebuild replays these offsets.
@@ -793,6 +795,11 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// whose values are stored or returned without a final SELECT projection
     /// (SET, DO, UPDATE assignments, INSERT values).
     pub(crate) mask_scalar_subquery_value: usize,
+    /// Go `scalarSubqueryClause`: "set while an expression is rewritten
+    /// outside the clause that uses its value, such as the arguments of
+    /// aggregate and window functions"; scalar subqueries are classified by
+    /// it instead of `cur_clause`.
+    pub(crate) scalar_subquery_clause: Option<ClauseCode>,
     /// Go `comparedSubquery`: the fields of the subquery being built are only
     /// compared by an UPDATE or DELETE, not displayed.
     pub(crate) compared_subquery: bool,
@@ -1991,6 +1998,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             masking_sources: None,
             preserve_masking_dependencies: std::cell::Cell::new(false),
             mask_scalar_subquery_value: 0,
+            scalar_subquery_clause: None,
             masking_source_plans: std::collections::HashSet::new(),
             pending_state_writes: std::cell::RefCell::new(Vec::new()),
             masking_outer_plans: Vec::new(),
@@ -3373,10 +3381,15 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         // of the outer statement" and "UPDATE and DELETE only compare or sort
         // by the subqueries outside their assignments".
         let saved_value_ctx = std::mem::replace(&mut self.mask_scalar_subquery_value, 0);
+        // Go: `useClause` is `scalarSubqueryClause` when set; the inner
+        // block classifies its own subqueries (`enterScalarSubqueryClause(
+        // unknowClause)`).
+        let use_clause = self.scalar_subquery_clause.unwrap_or(parent_clause);
+        let saved_scalar_clause = self.scalar_subquery_clause.take();
         let saved_compared_subquery = self.compared_subquery;
         self.compared_subquery = self.in_update_or_delete_stmt
             && saved_value_ctx == 0
-            && (parent_clause != ClauseCode::FieldList || saved_compared_subquery);
+            && (use_clause != ClauseCode::FieldList || saved_compared_subquery);
         // Go `buildSubquery` builds the query through `buildResultSetNode`.
         let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);
         // The subquery's blocks check their own state writes; what they
@@ -3404,6 +3417,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         self.sub_query_hint_flags = old_hint_flags;
         self.sub_query_ctx = old_sub_query_ctx;
         self.mask_scalar_subquery_value = saved_value_ctx;
+        self.scalar_subquery_clause = saved_scalar_clause;
         self.compared_subquery = saved_compared_subquery;
         self.reset_cte_check_for_subquery(&modified_ctes);
         self.outer_schemas.pop();
@@ -6753,8 +6767,40 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 plan = expanded;
                 group_by_items = new_items;
             }
+            // Go `havingMap` / `orderMap`: an aggregate only HAVING uses, or
+            // only an ORDER BY auxiliary field holds, takes its arguments as
+            // that clause does; any other is a result. Only a scalar subquery
+            // in an argument reads the clause, so a statement without one
+            // computes none.
+            let arg_clauses: Vec<ClauseCode> = if agg_funcs
+                .iter()
+                .any(|agg| agg.flags() & tidb_ast::FLAG_HAS_SUBQUERY != 0)
+            {
+                let mut seen = vec![(false, false); having_offset];
+                for (position, field) in fields.iter_mut().enumerate().take(having_field_base) {
+                    let in_order = (order_by_from..order_by_to).contains(&position);
+                    aggregation::visit_exprs(&mut field.expr, &mut |node| {
+                        if let Some(index) = PlanMarker::index_of_kind(node, MarkerKind::Agg) {
+                            if let Some(seen) = seen.get_mut(index) {
+                                if in_order {
+                                    seen.0 = true;
+                                } else {
+                                    seen.1 = true;
+                                }
+                            }
+                        }
+                        false
+                    });
+                }
+                seen.into_iter()
+                    .map(|(in_order, elsewhere)| if in_order && !elsewhere { ClauseCode::OrderBy } else { ClauseCode::FieldList })
+                    .chain(std::iter::repeat_n(ClauseCode::Having, agg_funcs.len() - having_offset))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let (aggregated, agg_index_map) =
-                self.build_aggregation(plan, &agg_funcs, group_by_items, &markers)?;
+                self.build_aggregation(plan, &agg_funcs, group_by_items, &markers, &arg_clauses)?;
             plan = aggregated;
 
             // `:4514` the remap, as [`aggregation::agg_marker_columns`]'s own
@@ -6911,7 +6957,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             && !self.building_cte
             && !self.building_result_set_node
         {
-            plan = self.build_final_projection_with_masking(plan, old_len)?;
+            plan = self.build_final_projection_with_masking(plan, old_len, None)?;
         }
         Ok((plan, self.get_opt_flag()))
     }
