@@ -280,7 +280,11 @@ func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stm
 		clearConnectionAlive = cc.setSQLKillerConnectionAlive()
 		defer clearConnectionAlive()
 	}
-	cc.tidbOneBeginExecute(prepStmt, execStmt) // tidb-one: session tracking for the locality router
+	// tidb-one: session tracking and transaction handoff for the locality router.
+	if err := cc.tidbOneBeginExecute(prepStmt, execStmt); err != nil {
+		clearConnectionAlive()
+		return stmtRetryUnsafe, errors.Annotate(err, cc.preparedStmt2String(uint32(stmt.ID())))
+	}
 	rs, err := (&cc.ctx).ExecuteStmt(ctx, execStmt)
 	if rs == nil || err != nil {
 		clearConnectionAlive()

@@ -1699,6 +1699,7 @@ func (cc *clientConn) writeOkWith(ctx context.Context, header byte, flush bool, 
 	msg := cc.ctx.LastMessage()
 	affectedRows := cc.ctx.AffectedRows()
 	lastInsertID := cc.ctx.LastInsertID()
+	status, lastInsertID = cc.tidbOneOK(status, lastInsertID) // tidb-one: transaction handoff
 	warnCnt := cc.ctx.WarningCount()
 
 	enclen := 0
@@ -2259,7 +2260,12 @@ func (cc *clientConn) handleStmt(
 		clearConnectionAlive = cc.setSQLKillerConnectionAlive()
 		defer clearConnectionAlive()
 	}
-	cc.tidbOneBeginStmt(stmt) // tidb-one: session tracking for the locality router
+	// tidb-one: session tracking and transaction handoff for the locality router.
+	if err := cc.tidbOneBeginStmt(stmt); err != nil {
+		clearConnectionAlive()
+		reg.End()
+		return stmtRetryUnsafe, err
+	}
 	rs, err := cc.ctx.ExecuteStmt(ctx, stmt)
 	if rs == nil || err != nil {
 		clearConnectionAlive()

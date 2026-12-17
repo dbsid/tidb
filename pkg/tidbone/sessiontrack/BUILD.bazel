@@ -4,6 +4,7 @@ go_library(
     name = "sessiontrack",
     srcs = [
         "group.go",
+        "handoff.go",
         "sessiontrack.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/tidbone/sessiontrack",
@@ -11,6 +12,7 @@ go_library(
     deps = [
         "//pkg/parser/ast",
         "//pkg/sessionctx/variable",
+        "@com_github_pingcap_errors//:errors",
     ],
 )
 

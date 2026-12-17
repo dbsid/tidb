@@ -36,6 +36,7 @@ import (
 	drivertxn "github.com/pingcap/tidb/pkg/store/driver/txn"
 	"github.com/pingcap/tidb/pkg/table/temptable"
 	"github.com/pingcap/tidb/pkg/tablecodec"
+	"github.com/pingcap/tidb/pkg/tidbone/sessiontrack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/pingcap/tidb/pkg/util/tableutil"
@@ -86,6 +87,8 @@ func (p *baseTxnContextProvider) OnInitialize(ctx context.Context, tp sessiontxn
 	p.ctx = ctx
 	sessVars := p.sctx.GetSessionVars()
 	activeNow := true
+	// tidb-one: start TS armed by the locality router for a transaction handoff.
+	var handoffTS uint64
 	switch tp {
 	case sessiontxn.EnterNewTxnDefault:
 		// As we will enter a new txn, we need to commit the old txn if it's still valid.
@@ -99,6 +102,7 @@ func (p *baseTxnContextProvider) OnInitialize(ctx context.Context, tp sessiontxn
 			return err
 		}
 	case sessiontxn.EnterNewTxnWithBeginStmt:
+		handoffTS = sessiontrack.HandoffStartTS(sessVars)
 		if !canReuseTxnWhenExplicitBegin(p.sctx) {
 			// As we will enter a new txn, we need to commit the old txn if it's still valid.
 			// There are two main steps here to enter a new txn:
@@ -142,8 +146,16 @@ func (p *baseTxnContextProvider) OnInitialize(ctx context.Context, tp sessiontxn
 		return err
 	}
 	p.isTxnPrepared = txn.Valid() || p.sctx.GetPreparedTxnFuture() != nil
+	if handoffTS != 0 {
+		if err = p.replaceTxnTsFuture(sessiontxn.ConstantFuture(handoffTS)); err != nil {
+			return err
+		}
+	}
 	if activeNow {
 		_, err = p.ActivateTxn()
+	}
+	if err == nil && handoffTS != 0 {
+		err = sessiontrack.FinishHandoff(sessVars, handoffTS)
 	}
 
 	return err
