@@ -600,8 +600,11 @@ pub(super) fn build_converged_union_index_merge_task(
             // columns (`ts.Columns = infoCols`).
             let mut columns = schema_column_infos(ds, &schema_columns);
             // Go `convertToPartialTableScan`: the partition id rides
-            // along an ordered partial of a dynamically pruned table.
-            if matched.matched() && keeps_phys_tbl_id(ds) {
+            // along an ordered partial of a dynamically pruned table only when
+            // `by_items` is non-empty (so the partial worker merges partitions
+            // in one stream and reads partition handles). Advisory-only matches
+            // keep `by_items` empty and scan one partition at a time.
+            if matched.matched() && !by_items.is_empty() && keeps_phys_tbl_id(ds) {
                 super::dispatch::add_extra_phys_tbl_id_column(ctx, &mut columns, &mut schema_columns);
             }
             // Go PhysicalTableScan.TP: IsFullScan holds for no ranges too.
@@ -1157,10 +1160,10 @@ fn push_index_partial(
     let source_index = index;
     let mut schema_columns = partial_index_schema(ds, path, ctx)?;
     // Go `ConvertToPartialIndexScan`: an ordered partial of a dynamically
-    // pruned partitioned table also reads each entry's partition id, unless
-    // a global index already carries it.
+    // pruned partitioned table also reads each entry's partition id when
+    // `by_items` is non-empty, unless a global index already carries it.
     let mut columns = data_source_column_infos(ds);
-    if matched && keeps_phys_tbl_id(ds) && !source_index.read().global {
+    if matched && !by_items.is_empty() && keeps_phys_tbl_id(ds) && !source_index.read().global {
         super::dispatch::add_extra_phys_tbl_id_column(ctx, &mut columns, &mut schema_columns);
     }
     // Go GetScanRowSize prices the physical index schema once.
