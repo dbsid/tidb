@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -147,4 +148,120 @@ func TestEmbeddedP2ResourceGuard(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "defines Classic TiKV section [raft-engine]")
 	})
+}
+
+func TestEmbeddedStoragePaths(t *testing.T) {
+	root := t.TempDir()
+	spill := filepath.Join(root, "spill")
+	alias := filepath.Join(root, "link")
+	require.NoError(t, os.Mkdir(spill, 0o700))
+	require.NoError(t, os.Symlink(spill, alias))
+	configFile := filepath.Join(root, "tikv.toml")
+	in := embeddedGuardInput{
+		TotalMemBytes:       8 << 30,
+		TiDBMemoryLimitSpec: "5%",
+		TiDBTmpStoragePath:  filepath.Join(spill, "missing"),
+		TiKVConfigFile:      configFile,
+	}
+	require.NoError(t, os.WriteFile(configFile, []byte("[storage]\ndata-dir = '"+alias+"/missing/db'\n"), 0o600))
+	_, err := validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "overlaps embedded TiKV data-dir")
+
+	// The CLI wins over storage.data-dir. Siblings with a common prefix are safe.
+	in.TiKVDataDirFlag = filepath.Join(spill, "missing-other")
+	_, err = validateEmbeddedResourceGuard(in)
+	require.NoError(t, err)
+	require.NoDirExists(t, in.TiDBTmpStoragePath)
+
+	// A dangling link cannot be safely resolved by stripping absent suffixes.
+	broken := filepath.Join(root, "broken")
+	require.NoError(t, os.Symlink(filepath.Join(root, "absent"), broken))
+	in.TiKVDataDirFlag = filepath.Join(broken, "db")
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "resolve TiKV data-dir")
+
+	// Resolving ".." before following the link would point outside spill.
+	child := filepath.Join(spill, "child")
+	require.NoError(t, os.Mkdir(child, 0o700))
+	childLink := filepath.Join(root, "child-link")
+	require.NoError(t, os.Symlink(child, childLink))
+	in.TiKVDataDirFlag = childLink + "/../missing"
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "overlaps embedded TiKV data-dir")
+	in.TiKVDataDirFlag = filepath.Join(root, "data")
+
+	for _, tc := range []struct {
+		key string
+		cse bool
+	}{
+		{"raftstore.raftdb-path", false},
+		{"raft-engine.dir", false},
+		{"raft-engine.spill-dir", false},
+		{"rocksdb.titan.dirname", false},
+		{"raftdb.titan.dirname", false},
+		{"rocksdb.wal-dir", false},
+		{"raftdb.wal-dir", false},
+		{"rfengine.wal-sync-dir", true},
+		{"rfengine.wal-secondary-dir", true},
+		{"kvengine.extra-dirs", true},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			dir := "'" + alias + "/missing/wal'"
+			if tc.key == "kvengine.extra-dirs" {
+				dir = "['other', " + dir + "]"
+			}
+			require.NoError(t, os.WriteFile(configFile, []byte(tc.key+" = "+dir+"\n"), 0o600))
+			in.IsCSE = tc.cse
+			_, err := validateEmbeddedResourceGuard(in)
+			require.ErrorContains(t, err, tc.key)
+		})
+	}
+}
+
+func TestEmbeddedMemoryOverride(t *testing.T) {
+	root := t.TempDir()
+	in := embeddedGuardInput{
+		TotalMemBytes:   8 << 30,
+		AllowOvercommit: true,
+		GoMemLimitEnv:   "4GiB",
+		TiDBTempDir:     filepath.Join(root, "tmp"),
+		TiKVDataDirFlag: filepath.Join(root, "data"),
+	}
+	res, err := validateEmbeddedResourceGuard(in)
+	require.NoError(t, err)
+	require.True(t, res.Overcommitted)
+	require.NotEmpty(t, res.SyncedTiDBLimitSpec)
+
+	in.TiKVConfigFile = filepath.Join(root, "kv.toml")
+	for _, tc := range []struct{ toml, want string }{
+		{"[", "parse --tikv.config"},
+		{"[dfs]", "defines CSE section"},
+		{"memory-usage-limit = -1", "invalid tikv memory-usage-limit"},
+		{"storage.block-cache.capacity = '7GiB'", "block-cache.capacity"},
+	} {
+		require.NoError(t, os.WriteFile(in.TiKVConfigFile, []byte(tc.toml), 0o600))
+		_, err := validateEmbeddedResourceGuard(in)
+		require.ErrorContains(t, err, tc.want)
+	}
+}
+
+func TestEmbeddedPreflightTempPath(t *testing.T) {
+	cfg := config.NewConfig()
+	cfg.TempStoragePath = t.TempDir()
+	cfg.Port++
+	effective := *cfg
+	effective.UpdateTempStoragePath()
+
+	// A sibling under the configured base must remain usable. Only the
+	// instance-specific path is owned and cleaned by disk.InitializeTempDir.
+	in := buildEmbeddedGuardInput(cfg, 8<<30, "", filepath.Join(cfg.TempStoragePath, "tikv"))
+	require.Equal(t, effective.TempStoragePath, in.TiDBTmpStoragePath)
+	require.NotEqual(t, cfg.TempStoragePath, in.TiDBTmpStoragePath)
+	in.TiDBMemoryLimitSpec = "5%"
+	_, err := validateEmbeddedResourceGuard(in)
+	require.NoError(t, err)
+
+	in.TiKVDataDirFlag = filepath.Join(effective.TempStoragePath, "tikv")
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "overlaps embedded TiKV data-dir")
 }

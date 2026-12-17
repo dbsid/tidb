@@ -16,11 +16,17 @@
 
 package main
 
-import "flag"
+import (
+	"flag"
+
+	"github.com/pingcap/tidb/pkg/config"
+)
 
 // Builds without the tidbone tag have no embedded TiKV.
 func registerEmbeddedTiKVFlags(*flag.FlagSet) {}
 
-func startEmbeddedTiKV() {}
+func preflightEmbeddedTiKV(*config.Config) *embeddedGuardResult { return nil }
+
+func startEmbeddedTiKV(*embeddedGuardResult) {}
 
 func stopEmbeddedTiKV() error { return nil }

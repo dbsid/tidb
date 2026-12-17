@@ -46,6 +46,7 @@ type embeddedGuardInput struct {
 	TiKVConfigFile      string
 	TiKVDataDirFlag     string
 	IsCSE               bool
+	AllowOvercommit     bool
 }
 
 type embeddedGuardResult struct {
@@ -55,6 +56,14 @@ type embeddedGuardResult struct {
 	BlockCacheBytes     uint64
 	CombinedRatio       float64
 	SyncedTiDBLimitSpec string
+	Overcommitted       bool
+}
+
+type embeddedDBPaths struct {
+	WALDir string `toml:"wal-dir"`
+	Titan  struct {
+		Dirname string `toml:"dirname"`
+	} `toml:"titan"`
 }
 
 type tikvGuardTOML struct {
@@ -66,6 +75,22 @@ type tikvGuardTOML struct {
 			Capacity any `toml:"capacity"`
 		} `toml:"block-cache"`
 	} `toml:"storage"`
+	RocksDB   embeddedDBPaths `toml:"rocksdb"`
+	RaftDB    embeddedDBPaths `toml:"raftdb"`
+	RaftStore struct {
+		RaftDBPath string `toml:"raftdb-path"`
+	} `toml:"raftstore"`
+	RaftEngine struct {
+		Dir      string `toml:"dir"`
+		SpillDir string `toml:"spill-dir"`
+	} `toml:"raft-engine"`
+	RFEngine struct {
+		WALSyncDir      string `toml:"wal-sync-dir"`
+		WALSecondaryDir string `toml:"wal-secondary-dir"`
+	} `toml:"rfengine"`
+	KVEngine struct {
+		ExtraDirs []string `toml:"extra-dirs"`
+	} `toml:"kvengine"`
 }
 
 func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, error) {
@@ -89,6 +114,10 @@ func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, 
 		if err := validateEmbeddedEngineTOMLSections(md, in.TiKVConfigFile, in.IsCSE); err != nil {
 			return res, err
 		}
+	}
+
+	if err := validateEmbeddedStoragePaths(in, &kvCfg); err != nil {
+		return res, err
 	}
 
 	var err error
@@ -147,7 +176,8 @@ func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, 
 	}
 	res.CombinedRatio = float64(combined) / float64(in.TotalMemBytes)
 	maxCombined := uint64(math.Floor(embeddedMaxCombinedMemoryRatio * float64(in.TotalMemBytes)))
-	if combined > maxCombined {
+	res.Overcommitted = combined > maxCombined
+	if res.Overcommitted && !in.AllowOvercommit {
 		return res, fmt.Errorf(
 			"embedded resource guard (P2): combined memory budget TiDB (%s) + TiKV (%s) = %s (%.1f%% of %s) exceeds %.0f%% limit (%s); set explicit [instance] tidb_server_memory_limit (or GOMEMLIMIT) and top-level tikv.toml memory-usage-limit whose sum is <= 85%% of container RAM",
 			formatBytesIEC(res.TiDBBudgetBytes),
@@ -158,31 +188,6 @@ func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, 
 			embeddedMaxCombinedMemoryRatio*100,
 			formatBytesIEC(maxCombined),
 		)
-	}
-
-	// 4. Reject TiDB temp-dir / tmp-storage-path overlapping TiKV data-dir.
-	tikvDataDir := strings.TrimSpace(in.TiKVDataDirFlag)
-	if tikvDataDir == "" {
-		tikvDataDir = strings.TrimSpace(kvCfg.Storage.DataDir)
-	}
-	if tikvDataDir != "" {
-		for _, pair := range []struct {
-			name string
-			path string
-		}{
-			{"temp-dir", strings.TrimSpace(in.TiDBTempDir)},
-			{"tmp-storage-path", strings.TrimSpace(in.TiDBTmpStoragePath)},
-		} {
-			if pair.path == "" {
-				continue
-			}
-			if pathsOverlap(pair.path, tikvDataDir) {
-				return res, fmt.Errorf(
-					"embedded resource guard (P2): TiDB %s (%q) overlaps embedded TiKV data-dir (%q); place TiDB temporary spill/ingest directories outside TiKV data-dir",
-					pair.name, pair.path, tikvDataDir,
-				)
-			}
-		}
 	}
 
 	return res, nil
@@ -212,31 +217,101 @@ func validateEmbeddedEngineTOMLSections(md toml.MetaData, path string, isCSE boo
 }
 
 func buildEmbeddedGuardInput(cfg *config.Config, totalMem uint64, tikvConfigFile, tikvDataDir string) embeddedGuardInput {
+	// Match disk.InitializeTempDir without changing the base used by startup.
+	tmp := *cfg
+	tmp.UpdateTempStoragePath()
 	return embeddedGuardInput{
 		TotalMemBytes:       totalMem,
 		TiDBMemoryLimitSpec: cfg.Instance.ServerMemoryLimit,
 		GoMemLimitEnv:       os.Getenv("GOMEMLIMIT"),
 		TiDBTempDir:         cfg.TempDir,
-		TiDBTmpStoragePath:  cfg.TempStoragePath,
+		TiDBTmpStoragePath:  tmp.TempStoragePath,
 		TiKVConfigFile:      tikvConfigFile,
 		TiKVDataDirFlag:     tikvDataDir,
 		IsCSE:               kerneltype.IsCSE(),
 	}
 }
 
-func pathsOverlap(a, b string) bool {
-	absA, errA := filepath.Abs(a)
-	absB, errB := filepath.Abs(b)
-	if errA != nil {
-		absA = filepath.Clean(a)
+func validateEmbeddedStoragePaths(in embeddedGuardInput, cfg *tikvGuardTOML) error {
+	// Both engines default to the working directory. Explicit raft and
+	// WAL directories need not be under the effective storage.data-dir.
+	dataDir := in.TiKVDataDirFlag
+	if dataDir == "" {
+		dataDir = cfg.Storage.DataDir
 	}
-	if errB != nil {
-		absB = filepath.Clean(b)
+	if dataDir == "" {
+		dataDir = "."
 	}
-	if absA == absB {
-		return true
+	type directory struct{ name, path string }
+	storage := []directory{
+		{"data-dir", dataDir},
+		{"raftstore.raftdb-path", cfg.RaftStore.RaftDBPath},
+		{"rocksdb.wal-dir", cfg.RocksDB.WALDir},
+		{"raftdb.wal-dir", cfg.RaftDB.WALDir},
+		{"rocksdb.titan.dirname", cfg.RocksDB.Titan.Dirname},
+		{"raftdb.titan.dirname", cfg.RaftDB.Titan.Dirname},
+		{"raft-engine.dir", cfg.RaftEngine.Dir},
+		{"raft-engine.spill-dir", cfg.RaftEngine.SpillDir},
+		{"rfengine.wal-sync-dir", cfg.RFEngine.WALSyncDir},
+		{"rfengine.wal-secondary-dir", cfg.RFEngine.WALSecondaryDir},
 	}
-	return isSubPath(absA, absB) || isSubPath(absB, absA)
+	for _, path := range cfg.KVEngine.ExtraDirs {
+		storage = append(storage, directory{"kvengine.extra-dirs", path})
+	}
+	for _, tmp := range []directory{{"temp-dir", in.TiDBTempDir}, {"tmp-storage-path", in.TiDBTmpStoragePath}} {
+		if tmp.path == "" {
+			continue
+		}
+		spill, err := resolveEmbeddedDir(tmp.path)
+		if err != nil {
+			return fmt.Errorf("embedded resource guard: resolve TiDB %s %q: %w", tmp.name, tmp.path, err)
+		}
+		for _, kv := range storage {
+			if kv.path == "" {
+				continue
+			}
+			path, err := resolveEmbeddedDir(kv.path)
+			if err != nil {
+				return fmt.Errorf("embedded resource guard: resolve TiKV %s %q: %w", kv.name, kv.path, err)
+			}
+			if isSubPath(spill, path) || isSubPath(path, spill) {
+				return fmt.Errorf("embedded resource guard: TiDB %s (%q) overlaps embedded TiKV %s (%q)", tmp.name, tmp.path, kv.name, kv.path)
+			}
+		}
+	}
+	return nil
+}
+
+// Resolve existing links without creating directories during --config-check.
+// Walk components in order so ".." after a symlink follows its actual target.
+// Missing directories are normal on first boot, but a broken link is not.
+func resolveEmbeddedDir(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		path = cwd + string(filepath.Separator) + path
+	}
+	vol := filepath.VolumeName(path)
+	resolved := vol + string(filepath.Separator)
+	for _, part := range strings.Split(path[len(vol):], string(filepath.Separator)) {
+		resolved = filepath.Join(resolved, part)
+		info, err := os.Lstat(resolved)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			resolved, err = filepath.EvalSymlinks(resolved)
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	return resolved, nil
 }
 
 func isSubPath(base, target string) bool {

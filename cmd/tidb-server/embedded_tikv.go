@@ -18,6 +18,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -43,16 +44,16 @@ const (
 // tidb-one: TiDB and TiKV in one process. The embedded TiKV starts when
 // --tikv.addr is set; it joins the PD cluster given by --path.
 var (
-	embeddedTiKVConfig      = new(embedded.Config)
-	embeddedTiKVReadyWait   *time.Duration
-	embeddedTiKVStopTimeout *time.Duration
-	embeddedTiKVLocalCall   *bool
-	embeddedTiKVMaxInFlight *int64
-	embeddedTiKVSyncWait             *time.Duration
-	embeddedTiKVAllowOvercommit      *bool
-	embeddedTiKVStore                *embedded.Store
-	embeddedTiKVStopOnce    sync.Once
-	embeddedTiKVStopErr     error
+	embeddedTiKVConfig          = new(embedded.Config)
+	embeddedTiKVReadyWait       *time.Duration
+	embeddedTiKVStopTimeout     *time.Duration
+	embeddedTiKVLocalCall       *bool
+	embeddedTiKVMaxInFlight     *int64
+	embeddedTiKVSyncWait        *time.Duration
+	embeddedTiKVAllowOvercommit *bool
+	embeddedTiKVStore           *embedded.Store
+	embeddedTiKVStopOnce        sync.Once
+	embeddedTiKVStopErr         error
 )
 
 func registerEmbeddedTiKVFlags(fset *flag.FlagSet) {
@@ -78,43 +79,61 @@ func registerEmbeddedTiKVFlags(fset *flag.FlagSet) {
 		"embedded TiKV: bypass P2 startup check requiring tidb_server_memory_limit + tikv.memory-usage-limit <= 85% of container/host RAM (not for production)")
 }
 
-// startEmbeddedTiKV starts the embedded TiKV and routes local requests to it.
-// It must run before the TiKV storage is opened.
-func startEmbeddedTiKV() {
+// preflightEmbeddedTiKV must run before disk.InitializeTempDir, which can
+// delete existing files. Return nil for ordinary TiDB startup.
+func preflightEmbeddedTiKV(cfg *config.Config) *embeddedGuardResult {
 	c := embeddedTiKVConfig
 	if c.Addr == "" {
-		return
+		return nil
 	}
-	if config.GetGlobalConfig().Store != config.StoreTypeTiKV {
-		logutil.BgLogger().Fatal("embedded TiKV requires --store=tikv")
+	if cfg.Store != config.StoreTypeTiKV {
+		fmt.Fprintln(os.Stderr, "embedded TiKV requires --store=tikv")
+		os.Exit(exitCodeErr)
+	}
+	// Use the same cgroup-aware limit as the server, including under systemd.
+	if err := memory.InitMemoryHook(); err != nil {
+		fmt.Fprintln(os.Stderr, "embedded TiKV memory initialization failed:", err)
+		os.Exit(exitCodeErr)
 	}
 	totalMem, err := memory.MemTotal()
 	if err != nil {
-		logutil.BgLogger().Error("embedded resource guard (P2): failed to read total memory", zap.Error(err))
+		fmt.Fprintln(os.Stderr, "embedded TiKV failed to read total memory:", err)
 		os.Exit(exitCodeErr)
 	}
-	guardRes, err := validateEmbeddedResourceGuard(buildEmbeddedGuardInput(config.GetGlobalConfig(), totalMem, c.ConfigFile, c.DataDir))
+	in := buildEmbeddedGuardInput(cfg, totalMem, c.ConfigFile, c.DataDir)
+	in.AllowOvercommit = *embeddedTiKVAllowOvercommit
+	result, err := validateEmbeddedResourceGuard(in)
 	if err != nil {
-		if *embeddedTiKVAllowOvercommit {
-			logutil.BgLogger().Warn("bypassing P2 embedded resource guard due to --tikv.allow-overcommit-memory", zap.Error(err))
-		} else {
-			logutil.BgLogger().Error("embedded TiKV startup rejected by P2 resource guard", zap.Error(err))
-			os.Exit(exitCodeErr)
+		fmt.Fprintln(os.Stderr, "embedded TiKV startup rejected by P2 resource guard:", err)
+		os.Exit(exitCodeErr)
+	}
+	return &result
+}
+
+// startEmbeddedTiKV starts the embedded TiKV and routes local requests to it.
+// It must run before the TiKV storage is opened.
+func startEmbeddedTiKV(guardRes *embeddedGuardResult) {
+	if guardRes == nil {
+		return
+	}
+	c := embeddedTiKVConfig
+	if guardRes.SyncedTiDBLimitSpec != "" {
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.Instance.ServerMemoryLimit = guardRes.SyncedTiDBLimitSpec
+		})
+		if sv := variable.GetSysVar(vardef.TiDBServerMemoryLimit); sv != nil {
+			tmp := *sv
+			tmp.Value = guardRes.SyncedTiDBLimitSpec
+			tmp.IsInitedFromConfig = true
+			variable.RegisterSysVar(&tmp)
 		}
+		memory.ServerMemoryLimitOriginText.Store(guardRes.SyncedTiDBLimitSpec)
+		memory.ServerMemoryLimit.Store(guardRes.TiDBBudgetBytes)
+	}
+	if guardRes.Overcommitted {
+		logutil.BgLogger().Warn("combined memory budget exceeds limit; continuing due to --tikv.allow-overcommit-memory",
+			zap.Float64("combined-ratio", guardRes.CombinedRatio))
 	} else {
-		if guardRes.SyncedTiDBLimitSpec != "" {
-			config.UpdateGlobal(func(conf *config.Config) {
-				conf.Instance.ServerMemoryLimit = guardRes.SyncedTiDBLimitSpec
-			})
-			if sv := variable.GetSysVar(vardef.TiDBServerMemoryLimit); sv != nil {
-				tmp := *sv
-				tmp.Value = guardRes.SyncedTiDBLimitSpec
-				tmp.IsInitedFromConfig = true
-				variable.RegisterSysVar(&tmp)
-			}
-			memory.ServerMemoryLimitOriginText.Store(guardRes.SyncedTiDBLimitSpec)
-			memory.ServerMemoryLimit.Store(guardRes.TiDBBudgetBytes)
-		}
 		logutil.BgLogger().Info("embedded resource guard (P2) passed",
 			zap.String("tidb-budget", formatBytesIEC(guardRes.TiDBBudgetBytes)),
 			zap.String("tikv-budget", formatBytesIEC(guardRes.TiKVBudgetBytes)),

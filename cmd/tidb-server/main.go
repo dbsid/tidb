@@ -420,7 +420,13 @@ func main() {
 		}
 	}
 	terror.MustNil(diagnosticmode.Initialize(*diagnosticMode))
-	config.InitializeConfig(*configPath, *configCheck, *configStrict, overrideConfig, fset)
+	config.InitializeConfig(*configPath, *configCheck, *configStrict, func(cfg *config.Config, flags *flag.FlagSet) {
+		overrideConfig(cfg, flags)
+		// InitializeConfig exits on --config-check before normal startup.
+		if *configCheck {
+			preflightEmbeddedTiKV(cfg)
+		}
+	}, fset)
 	if kerneltype.IsNextGen() {
 		terror.MustNil(initDeployMode(config.GetGlobalConfig()))
 	}
@@ -476,6 +482,8 @@ func main() {
 	err = metricsutil.RegisterMetrics()
 	terror.MustNil(err)
 
+	// Wait for any standby config changes, but validate before spill cleanup.
+	embeddedGuard := preflightEmbeddedTiKV(config.GetGlobalConfig())
 	if vardef.EnableTmpStorageOnOOM.Load() {
 		config.GetGlobalConfig().UpdateTempStoragePath()
 		err = disk.InitializeTempDir()
@@ -486,8 +494,11 @@ func main() {
 	err = setupLog()
 	terror.MustNil(err)
 
-	err = memory.InitMemoryHook()
-	terror.MustNil(err)
+	if embeddedGuard == nil {
+		// Embedded preflight already initialized the memory hook.
+		err = memory.InitMemoryHook()
+		terror.MustNil(err)
+	}
 	_, err = setupExtensions()
 	terror.MustNil(err)
 	setupStmtSummary()
@@ -537,7 +548,7 @@ func main() {
 	keyspaceName := keyspace.GetKeyspaceNameBySettings()
 	executor.Start()
 	resourcemanager.InstanceResourceManager.Start()
-	startEmbeddedTiKV()
+	startEmbeddedTiKV(embeddedGuard)
 	storage, dom, externalWorkloadManager, err := createStoreDDLOwnerMgrAndDomain(keyspaceName)
 	if err != nil {
 		_ = stopEmbeddedTiKV()
