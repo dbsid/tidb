@@ -261,30 +261,42 @@ func validateEmbeddedStoragePaths(in embeddedGuardInput, cfg *tikvGuardTOML) err
 	if dataDir == "" {
 		dataDir = "."
 	}
-	type directory struct{ name, path string }
+	rocksTitanPath := cfg.RocksDB.Titan.Dirname
+	if rocksTitanPath != "" && !filepath.IsAbs(rocksTitanPath) {
+		rocksTitanPath = dataDir + string(filepath.Separator) + "db" + string(filepath.Separator) + rocksTitanPath
+	}
+	raftTitanPath := cfg.RaftDB.Titan.Dirname
+	if raftTitanPath != "" && !filepath.IsAbs(raftTitanPath) {
+		raftBase := cfg.RaftStore.RaftDBPath
+		if raftBase == "" {
+			raftBase = dataDir + string(filepath.Separator) + "raft"
+		}
+		raftTitanPath = raftBase + string(filepath.Separator) + raftTitanPath
+	}
+	type directory struct{ name, raw, path string }
 	storage := []directory{
-		{"data-dir", dataDir},
-		{"raftstore.raftdb-path", cfg.RaftStore.RaftDBPath},
-		{"rocksdb.wal-dir", cfg.RocksDB.WALDir},
-		{"raftdb.wal-dir", cfg.RaftDB.WALDir},
-		{"rocksdb.titan.dirname", cfg.RocksDB.Titan.Dirname},
-		{"raftdb.titan.dirname", cfg.RaftDB.Titan.Dirname},
-		{"raft-engine.dir", cfg.RaftEngine.Dir},
-		{"raft-engine.spill-dir", cfg.RaftEngine.SpillDir},
-		{"rfengine.wal-sync-dir", cfg.RFEngine.WALSyncDir},
-		{"rfengine.wal-secondary-dir", cfg.RFEngine.WALSecondaryDir},
-		{"import.import-dir", cfg.Import.ImportDir},
+		{"data-dir", dataDir, dataDir},
+		{"raftstore.raftdb-path", cfg.RaftStore.RaftDBPath, cfg.RaftStore.RaftDBPath},
+		{"rocksdb.wal-dir", cfg.RocksDB.WALDir, cfg.RocksDB.WALDir},
+		{"raftdb.wal-dir", cfg.RaftDB.WALDir, cfg.RaftDB.WALDir},
+		{"rocksdb.titan.dirname", cfg.RocksDB.Titan.Dirname, rocksTitanPath},
+		{"raftdb.titan.dirname", cfg.RaftDB.Titan.Dirname, raftTitanPath},
+		{"raft-engine.dir", cfg.RaftEngine.Dir, cfg.RaftEngine.Dir},
+		{"raft-engine.spill-dir", cfg.RaftEngine.SpillDir, cfg.RaftEngine.SpillDir},
+		{"rfengine.wal-sync-dir", cfg.RFEngine.WALSyncDir, cfg.RFEngine.WALSyncDir},
+		{"rfengine.wal-secondary-dir", cfg.RFEngine.WALSecondaryDir, cfg.RFEngine.WALSecondaryDir},
+		{"import.import-dir", cfg.Import.ImportDir, cfg.Import.ImportDir},
 	}
 	for _, path := range cfg.KVEngine.ExtraDirs {
-		storage = append(storage, directory{"kvengine.extra-dirs", path})
+		storage = append(storage, directory{"kvengine.extra-dirs", path, path})
 	}
-	for _, tmp := range []directory{{"temp-dir", in.TiDBTempDir}, {"tmp-storage-path", in.TiDBTmpStoragePath}} {
+	for _, tmp := range []directory{{"temp-dir", in.TiDBTempDir, in.TiDBTempDir}, {"tmp-storage-path", in.TiDBTmpStoragePath, in.TiDBTmpStoragePath}} {
 		if tmp.path == "" {
 			continue
 		}
 		spill, err := resolveEmbeddedDir(tmp.path)
 		if err != nil {
-			return fmt.Errorf("embedded resource guard: resolve TiDB %s %q: %w", tmp.name, tmp.path, err)
+			return fmt.Errorf("embedded resource guard: resolve TiDB %s %q: %w", tmp.name, tmp.raw, err)
 		}
 		for _, kv := range storage {
 			if kv.path == "" {
@@ -292,12 +304,12 @@ func validateEmbeddedStoragePaths(in embeddedGuardInput, cfg *tikvGuardTOML) err
 			}
 			path, err := resolveEmbeddedDir(kv.path)
 			if err != nil {
-				return fmt.Errorf("embedded resource guard: resolve TiKV %s %q: %w", kv.name, kv.path, err)
+				return fmt.Errorf("embedded resource guard: resolve TiKV %s %q: %w", kv.name, kv.raw, err)
 			}
 			if isSubPath(spill, path) || isSubPath(path, spill) ||
 				isSameDirOrAncestor(spill, path) || isSameDirOrAncestor(path, spill) {
 				return fmt.Errorf("embedded resource guard: TiDB %s (%s) overlaps embedded TiKV %s (%s); place TiDB temporary directories outside embedded storage",
-					tmp.name, describeEmbeddedDir(tmp.path, spill), kv.name, describeEmbeddedDir(kv.path, path))
+					tmp.name, describeEmbeddedDir(tmp.raw, spill), kv.name, describeEmbeddedDir(kv.raw, path))
 			}
 		}
 	}

@@ -17,14 +17,18 @@
 package server
 
 import (
+	"encoding/binary"
 	"math"
 	"strconv"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/tidbone/sessiontrack"
 )
 
@@ -161,9 +165,89 @@ func (cc *clientConn) tidbOneBeginExecute(prepStmt any, execStmt *ast.ExecuteStm
 	return cc.tidbOneBeginStmt(execStmt)
 }
 
+// tidbOneCheckDispatch guards non-query wire commands when a transaction
+// handoff start TS is armed, ensuring early returns or non-SQL commands cannot
+// leave TxnStartTSVar armed for a subsequent query. No-reply MySQL commands
+// (ComStmtClose, ComStmtSendLongData) must clear the armed TS without emitting
+// an unsolicited ERR packet.
+func (cc *clientConn) tidbOneCheckDispatch(cmd byte) (bool, error) {
+	vars := cc.ctx.GetSessionVars()
+	if sessiontrack.HandoffStartTS(vars) == 0 {
+		return false, nil
+	}
+	switch cmd {
+	case mysql.ComQuery, mysql.ComStmtExecute:
+		return false, nil
+	case mysql.ComQuit, mysql.ComResetConnection, mysql.ComChangeUser, mysql.ComStmtClose:
+		sessiontrack.ClearHandoff(vars)
+		return false, nil
+	case mysql.ComStmtSendLongData:
+		sessiontrack.ClearHandoff(vars)
+		return true, nil
+	default:
+		return true, sessiontrack.CheckHandoff(vars, nil)
+	}
+}
+
+// tidbOneCheckQuery rejects and disarms an armed handoff start TS before any
+// handleQuery early return (parse failure, empty query, multi-statement batch,
+// or point-plan prefetch) unless the packet is a single handoff BEGIN.
+func (cc *clientConn) tidbOneCheckQuery(stmts []ast.StmtNode) error {
+	vars := cc.ctx.GetSessionVars()
+	if sessiontrack.HandoffStartTS(vars) == 0 {
+		return nil
+	}
+	if len(stmts) == 1 && sessiontrack.HandoffBegin(stmts[0]) {
+		return nil
+	}
+	return sessiontrack.CheckHandoff(vars, nil)
+}
+
+// tidbOneCheckStmtExecute rejects and disarms an armed handoff start TS on
+// COM_STMT_EXECUTE before packet-length, cursor-flag, or parameter-decoding
+// early returns unless the prepared statement is a handoff BEGIN.
+func (cc *clientConn) tidbOneCheckStmtExecute(data []byte) error {
+	vars := cc.ctx.GetSessionVars()
+	if sessiontrack.HandoffStartTS(vars) == 0 {
+		return nil
+	}
+	if len(data) >= 9 {
+		stmtID := binary.LittleEndian.Uint32(data[0:4])
+		if cc.ctx.GetStatement(int(stmtID)) != nil {
+			if prep, err := vars.GetPreparedStmtByID(stmtID); err == nil {
+				if p, ok := prep.(*plannercore.PlanCacheStmt); ok && p.PreparedAst != nil && sessiontrack.HandoffBegin(p.PreparedAst.Stmt) {
+					if data[4]&(mysql.CursorTypeForUpdate|mysql.CursorTypeScrollable) == 0 {
+						return nil
+					}
+				}
+			}
+		}
+	}
+	return sessiontrack.CheckHandoff(vars, nil)
+}
+
+func (cc *clientConn) tidbOneIsHandoffBegin(vars *variable.SessionVars) bool {
+	var stmt ast.StmtNode
+	if cc.ctx.Session != nil {
+		stmt = sessiontxn.GetTxnManager(cc.ctx.Session).GetCurrentStmt()
+	}
+	if es, ok := stmt.(*ast.ExecuteStmt); ok {
+		if prep, err := plannercore.GetPreparedStmt(es, vars); err == nil && prep != nil && prep.PreparedAst != nil {
+			stmt = prep.PreparedAst.Stmt
+		}
+	}
+	if stmt == nil && vars.StmtCtx != nil && vars.StmtCtx.OriginalSQL != "" {
+		if parsed, err := parser.New().ParseOneStmt(vars.StmtCtx.OriginalSQL, "", ""); err == nil {
+			stmt = parsed
+		}
+	}
+	return sessiontrack.HandoffBegin(stmt)
+}
+
 // tidbOneOK reports the start TS of the transaction a BEGIN started in the
 // status and last-insert-id fields of an OK packet, when the router asked for
-// it (see TiDBOneStatusTxnStartTS).
+// it (see TiDBOneStatusTxnStartTS). Only BEGIN forms accepted by HandoffBegin
+// advertise a handoff start TS.
 func (cc *clientConn) tidbOneOK(status uint16, lastInsertID uint64) (uint16, uint64) {
 	vars := cc.ctx.GetSessionVars()
 	if vars.StmtCtx == nil || vars.StmtCtx.StmtType != "Begin" || !vars.InTxn() ||
@@ -172,8 +256,9 @@ func (cc *clientConn) tidbOneOK(status uint16, lastInsertID uint64) (uint16, uin
 	}
 	vars.TxnCtxMu.Lock()
 	ts := vars.TxnCtx.StartTS
+	stale := vars.TxnCtx.IsStaleness
 	vars.TxnCtxMu.Unlock()
-	if ts == 0 {
+	if ts == 0 || stale || !cc.tidbOneIsHandoffBegin(vars) {
 		return status, lastInsertID
 	}
 	return status | TiDBOneStatusTxnStartTS, ts

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/exprstatic"
@@ -673,6 +674,12 @@ func (c *index) Delete(ctx table.MutateContext, txn kv.Transaction, indexedValue
 // At this time, the index record should be locked in force
 // to make sure the serialization between the DDL and DML transactions.
 func (c *index) mayDDLMergingTempIndex() bool {
+	if (kerneltype.IsNextGen() || kerneltype.IsCSE()) && c.idxInfo.State != model.StatePublic {
+		// Next-gen and CSE enforce MVCC conflict checks on non-unique index keys,
+		// including keys backfilled after a transaction's start_ts while the index
+		// is in non-public / MDL-downgraded write-reorg state.
+		return true
+	}
 	return c.idxInfo.BackfillState == model.BackfillStateReadyToMerge ||
 		c.idxInfo.BackfillState == model.BackfillStateMerging
 }

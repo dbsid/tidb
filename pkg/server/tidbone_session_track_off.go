@@ -20,6 +20,12 @@ import "github.com/pingcap/tidb/pkg/parser/ast"
 
 // Builds without the tidbone tag have no tidb-one session tracking.
 
+func (*clientConn) tidbOneCheckDispatch(byte) (bool, error) { return false, nil }
+
+func (*clientConn) tidbOneCheckQuery([]ast.StmtNode) error { return nil }
+
+func (*clientConn) tidbOneCheckStmtExecute([]byte) error { return nil }
+
 func (*clientConn) tidbOneBeginStmt(ast.StmtNode) error { return nil }
 
 func (*clientConn) tidbOneBeginExecute(any, *ast.ExecuteStmt) error { return nil }

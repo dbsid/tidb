@@ -291,4 +291,31 @@ func TestEmbeddedStorageSameDirectory(t *testing.T) {
 	}
 	_, err := validateEmbeddedResourceGuard(in)
 	require.ErrorContains(t, err, `data-dir ("." resolved to `)
+
+	// Relative Titan dirnames are resolved under <data-dir>/db and <raftdb-path>
+	// (default <data-dir>/raft), not against os.Getwd().
+	dataDir := filepath.Join(root, "tikv-data")
+	configFile := filepath.Join(root, "titan.toml")
+	require.NoError(t, os.WriteFile(configFile, []byte(
+		"rocksdb.titan.dirname = 'titandb'\nraftdb.titan.dirname = 'titandb'\n",
+	), 0o600))
+	in.TiKVDataDirFlag = dataDir
+	in.TiKVConfigFile = configFile
+	_, err = validateEmbeddedResourceGuard(in)
+	require.NoError(t, err)
+
+	// A relative Titan dirname escaping <data-dir>/db into spill must be rejected.
+	require.NoError(t, os.WriteFile(configFile, []byte(
+		"rocksdb.titan.dirname = '../../spill/tmp/titan'\n",
+	), 0o600))
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "rocksdb.titan.dirname")
+
+	// A relative raftdb.titan.dirname escaping <raftdb-path> into spill must be rejected.
+	require.NoError(t, os.WriteFile(configFile, []byte(
+		"raftstore.raftdb-path = '"+filepath.Join(root, "custom-raft")+"'\n"+
+			"raftdb.titan.dirname = '../spill/tmp/raft-titan'\n",
+	), 0o600))
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "raftdb.titan.dirname")
 }

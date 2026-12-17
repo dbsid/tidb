@@ -17,14 +17,25 @@
 package server
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/server/internal/packetio"
+	serverutil "github.com/pingcap/tidb/pkg/server/internal/util"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/tidbone/sessiontrack"
+	"github.com/pingcap/tidb/pkg/util/arena"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
 
@@ -173,4 +184,206 @@ func TestTiDBOneTxnHandoffGuard(t *testing.T) {
 	require.Error(t, cc.tidbOneBeginStmt(parseOne(t, "SELECT 1")))
 
 	require.ErrorContains(t, sessiontrack.FinishHandoff(vars, vars.TxnCtx.StartTS+1), "not at the armed start TS")
+}
+
+// TestTiDBOneTxnHandoffSnapshotSchema checks that a handed-off transaction
+// binds its TxnInfoSchema to the snapshot at handoffTS rather than the target
+// session's latest InfoSchema after a concurrent DDL (e.g. ADD INDEX).
+func TestTiDBOneTxnHandoffSnapshotSchema(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	writer := testkit.NewTestKit(t, store)
+	writer.MustExec("use test")
+	writer.MustExec("create table t (id int primary key, v int)")
+	writer.MustExec("insert into t values (1, 10), (2, 20), (3, 30)")
+
+	src := testkit.NewTestKit(t, store)
+	src.MustExec("use test")
+	src.MustExec("set session tidb_one_session_track = ON, tidb_one_txn_handoff = ON")
+	src.MustExec("begin pessimistic")
+	startTS := src.Session().GetSessionVars().TxnCtx.StartTS
+	srcSchemaVer := domain.GetDomain(src.Session()).InfoSchema().SchemaMetaVersion()
+	require.NotZero(t, startTS)
+
+	// Concurrent DDL commits an index at T_backfill > startTS, plus a post-BEGIN row.
+	writer.MustExec("alter table t add index idx_v (v)")
+	writer.MustExec("insert into t values (4, 40)")
+	latestVer := domain.GetDomain(writer.Session()).InfoSchema().SchemaMetaVersion()
+	require.Greater(t, latestVer, srcSchemaVer)
+
+	// Hand off the empty transaction to dst at startTS.
+	dst := testkit.NewTestKit(t, store)
+	dst.MustExec("use test")
+	dst.MustExec("set session tidb_one_session_track = ON, tidb_one_txn_handoff = ON")
+	dst.MustExec(fmt.Sprintf("set session %s = %d", sessiontrack.TxnStartTSVar, startTS))
+	dst.MustExec("begin pessimistic")
+
+	require.Equal(t, startTS, dst.Session().GetSessionVars().TxnCtx.StartTS)
+	require.Zero(t, sessiontrack.HandoffStartTS(dst.Session().GetSessionVars()))
+	require.Equal(t, srcSchemaVer, sessiontxn.GetTxnManager(dst.Session()).GetTxnInfoSchema().SchemaMetaVersion())
+
+	// Index-eligible predicate on v must scan the pre-DDL snapshot schema and
+	// see all 3 rows, not 0 rows from idx_v (whose entries were written > startTS).
+	dst.MustQuery("select count(*) from t where v >= 10").Check(testkit.Rows("3"))
+	dst.MustExec("update t set v = v + 1 where v >= 10")
+	// With online MDL enabled, t remains unchanged since idx_v was added while
+	// src's snapshot predated the DDL; verify SchemaChecker raises schema
+	// changed or commits consistently according to TiDB MDL rules, and rollback src.
+	src.MustExec("rollback")
+	dst.MustExec("commit")
+	writer.MustExec("admin check table t")
+}
+
+// TestTiDBOneTxnHandoffOKFilter ensures tidbOneOK only advertises
+// TiDBOneStatusTxnStartTS (0x0020) for BEGIN forms accepted by HandoffBegin.
+func TestTiDBOneTxnHandoffOKFilter(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id int primary key)")
+	tk.MustExec("set session tidb_one_session_track = ON, tidb_one_txn_handoff = ON")
+	tk.MustExec("set session tidb_enable_noop_functions = ON")
+	cc := handoffConn(tk)
+
+	time.Sleep(50 * time.Millisecond)
+	asOf := tk.MustQuery("select now(6)").Rows()[0][0].(string)
+	time.Sleep(50 * time.Millisecond)
+
+	for _, sql := range []string{
+		"start transaction read only",
+		"start transaction with causal consistency only",
+		fmt.Sprintf("start transaction read only as of timestamp '%s'", asOf),
+	} {
+		tk.MustExec(sql)
+		status, lii := cc.tidbOneOK(0, 42)
+		require.Zero(t, status&TiDBOneStatusTxnStartTS, sql)
+		require.EqualValues(t, 42, lii, sql)
+		tk.MustExec("rollback")
+	}
+
+	// Nested non-handoff START TRANSACTION inside an open transaction also must not set 0x0020.
+	tk.MustExec("begin")
+	status, _ := cc.tidbOneOK(0, 0)
+	require.NotZero(t, status&TiDBOneStatusTxnStartTS)
+	tk.MustExec("start transaction read only")
+	status, lii := cc.tidbOneOK(0, 9)
+	require.Zero(t, status&TiDBOneStatusTxnStartTS)
+	require.EqualValues(t, 9, lii)
+	tk.MustExec("rollback")
+}
+
+// TestTiDBOneTxnHandoffWireGuard verifies that early returns in dispatch,
+// handleQuery, and handleStmtExecute always disarm tidb_one_txn_start_ts so the
+// connection is never poisoned for subsequent queries.
+func TestTiDBOneTxnHandoffWireGuard(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	var outBuf bytes.Buffer
+	cfg := serverutil.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	srv, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id int primary key)")
+	tk.MustExec("insert into t values (1)")
+	tk.MustExec("set session tidb_one_session_track = ON, tidb_one_txn_handoff = ON")
+
+	cc := &clientConn{
+		connectionID: 1,
+		server:       srv,
+		pkt:          packetio.NewForTest(bufio.NewWriter(&outBuf)),
+		collation:    mysql.DefaultCollationID,
+		peerHost:     "localhost",
+		alloc:        arena.NewAllocator(512),
+		chunkAlloc:   chunk.NewAllocator(),
+		capability:   mysql.ClientProtocol41,
+	}
+	cc.SetCtx(&TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)})
+	ctx := context.Background()
+	vars := tk.Session().GetSessionVars()
+
+	// Prepare two binary statements up front: id=1 (SELECT ?), id=2 (BEGIN).
+	require.NoError(t, cc.HandleStmtPrepare(ctx, "select ?"))
+	require.NoError(t, cc.HandleStmtPrepare(ctx, "begin"))
+	outBuf.Reset()
+
+	arm := func(ts uint64) {
+		tk.MustExec(fmt.Sprintf("set session tidb_one_txn_start_ts = %d", ts))
+		require.Equal(t, ts, sessiontrack.HandoffStartTS(vars))
+		outBuf.Reset()
+	}
+	assertClearedAndHealthy := func(label string) {
+		require.Zero(t, sessiontrack.HandoffStartTS(vars), label)
+		require.NoError(t, cc.handleQuery(ctx, "select 1"), label)
+		outBuf.Reset()
+	}
+
+	// 1. COM_QUERY early returns: syntax error, empty comment, multi-stmt disabled, multi-stmt enabled.
+	for _, q := range []string{
+		"SELEC_SYNTAX_ERR 1",
+		"/* comment only */",
+		"SELECT 1; SELECT 2",
+	} {
+		arm(5)
+		err := cc.dispatch(ctx, append([]byte{mysql.ComQuery}, q...))
+		require.ErrorContains(t, err, "must be BEGIN", q)
+		assertClearedAndHealthy(q)
+	}
+	vars.ClientCapability |= mysql.ClientMultiStatements
+	arm(5)
+	err = cc.dispatch(ctx, append([]byte{mysql.ComQuery}, "BEGIN; INSERT INTO t VALUES (2)"...))
+	require.ErrorContains(t, err, "must be BEGIN")
+	assertClearedAndHealthy("multi-stmt with BEGIN")
+	tk.MustQuery("select count(*) from t").Check(testkit.Rows("1"))
+
+	// 2. Non-query reply-bearing wire commands.
+	for _, pkt := range [][]byte{
+		{mysql.ComPing},
+		append([]byte{mysql.ComInitDB}, "test"...),
+		append([]byte{mysql.ComStmtPrepare}, "select 1"...),
+	} {
+		arm(5)
+		err := cc.dispatch(ctx, pkt)
+		require.ErrorContains(t, err, "must be BEGIN")
+		assertClearedAndHealthy(fmt.Sprintf("cmd=%d", pkt[0]))
+	}
+
+	// 3. COM_STMT_EXECUTE early returns: short packet, unknown stmt, non-BEGIN stmt with malformed params.
+	for name, payload := range map[string][]byte{
+		"short":            {0x01, 0x00},
+		"unknown_stmt":     {0x63, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00},
+		"non_begin_malpkt": {0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00},
+	} {
+		arm(5)
+		err := cc.dispatch(ctx, append([]byte{mysql.ComStmtExecute}, payload...))
+		require.ErrorContains(t, err, "must be BEGIN", name)
+		assertClearedAndHealthy(name)
+	}
+
+	// Prepared BEGIN (stmtID=2) still executes at the armed start TS.
+	src := testkit.NewTestKit(t, store)
+	src.MustExec("begin")
+	validTS := src.Session().GetSessionVars().TxnCtx.StartTS
+	arm(validTS)
+	require.NoError(t, cc.dispatch(ctx, []byte{mysql.ComStmtExecute, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00}))
+	require.Zero(t, sessiontrack.HandoffStartTS(vars))
+	require.True(t, vars.InTxn())
+	require.Equal(t, validTS, vars.TxnCtx.StartTS)
+	tk.MustExec("rollback")
+	src.MustExec("rollback")
+
+	// 4. No-reply wire commands (ComStmtSendLongData, ComStmtClose) must disarm without writing packets.
+	arm(5)
+	outBuf.Reset()
+	require.NoError(t, cc.dispatch(ctx, []byte{mysql.ComStmtSendLongData, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 'x'}))
+	require.Zero(t, outBuf.Len())
+	assertClearedAndHealthy("ComStmtSendLongData")
+
+	arm(5)
+	outBuf.Reset()
+	require.NoError(t, cc.dispatch(ctx, []byte{mysql.ComStmtClose, 0x01, 0x00, 0x00, 0x00}))
+	require.Zero(t, outBuf.Len())
+	assertClearedAndHealthy("ComStmtClose")
 }

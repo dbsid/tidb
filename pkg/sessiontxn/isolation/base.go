@@ -103,7 +103,11 @@ func (p *baseTxnContextProvider) OnInitialize(ctx context.Context, tp sessiontxn
 		}
 	case sessiontxn.EnterNewTxnWithBeginStmt:
 		handoffTS = sessiontrack.HandoffStartTS(sessVars)
-		if !canReuseTxnWhenExplicitBegin(p.sctx) {
+		if handoffTS != 0 {
+			if err := internal.CommitBeforeEnterNewTxn(p.ctx, p.sctx); err != nil {
+				return err
+			}
+		} else if !canReuseTxnWhenExplicitBegin(p.sctx) {
 			// As we will enter a new txn, we need to commit the old txn if it's still valid.
 			// There are two main steps here to enter a new txn:
 			// 1. prepareTxnWithOracleTS
@@ -155,7 +159,25 @@ func (p *baseTxnContextProvider) OnInitialize(ctx context.Context, tp sessiontxn
 		_, err = p.ActivateTxn()
 	}
 	if err == nil && handoffTS != 0 {
-		err = sessiontrack.FinishHandoff(sessVars, handoffTS)
+		if domain.GetDomain(p.sctx) != nil {
+			var snapIS infoschema.InfoSchema
+			snapIS, err = staleread.GetSessionSnapshotInfoSchema(p.sctx, handoffTS)
+			if err == nil {
+				p.infoSchema = snapIS
+				sessVars.TxnCtxMu.Lock()
+				sessVars.TxnCtx.InfoSchema = snapIS
+				sessVars.TxnCtxMu.Unlock()
+				if p.txn != nil {
+					p.txn.SetOption(kv.InfoSchema, snapIS)
+					if interceptor := temptable.SessionSnapshotInterceptor(p.sctx, snapIS); interceptor != nil {
+						p.txn.SetOption(kv.SnapInterceptor, interceptor)
+					}
+				}
+			}
+		}
+		if err == nil {
+			err = sessiontrack.FinishHandoff(sessVars, handoffTS)
+		}
 	}
 
 	return err
@@ -426,8 +448,8 @@ func (p *baseTxnContextProvider) isBeginStmtWithStaleRead() bool {
 
 // AdviseWarmup provides warmup for inner state
 func (p *baseTxnContextProvider) AdviseWarmup() error {
-	if p.isTxnPrepared || p.isBeginStmtWithStaleRead() {
-		// When executing `START TRANSACTION READ ONLY AS OF ...` no need to warmUp
+	if p.isTxnPrepared || p.isBeginStmtWithStaleRead() || sessiontrack.HandoffStartTS(p.sctx.GetSessionVars()) != 0 {
+		// When executing `START TRANSACTION READ ONLY AS OF ...` or an armed handoff BEGIN, no need to warmUp.
 		return nil
 	}
 	return p.prepareTxn()

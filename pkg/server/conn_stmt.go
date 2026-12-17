@@ -133,6 +133,9 @@ func (cc *clientConn) HandleStmtPrepare(ctx context.Context, sql string) error {
 
 func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err error) {
 	defer trace.StartRegion(ctx, "HandleStmtExecute").End()
+	if err := cc.tidbOneCheckStmtExecute(data); err != nil {
+		return err
+	}
 	if len(data) < 9 {
 		return mysql.ErrMalformPacket
 	}

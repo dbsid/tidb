@@ -1533,6 +1533,10 @@ func (cc *clientConn) dispatch(ctx context.Context, data []byte) error {
 		cc.ctx.SetProcessInfo("use "+dataStr, t, cmd, 0)
 	}
 
+	if handled, err := cc.tidbOneCheckDispatch(cmd); handled {
+		return err
+	}
+
 	switch cmd {
 	case mysql.ComQuit:
 		cc.logConnectionEvent(ctx, "logout")
@@ -1877,11 +1881,19 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 
 	warnCountBeforeParse := len(sc.GetWarnings())
 	if stmts, err = cc.ctx.Parse(ctx, sql); err != nil {
+		if herr := cc.tidbOneCheckQuery(nil); herr != nil {
+			sc.SetWarnings(sc.GetWarnings()[warnCountBeforeParse:])
+			return herr
+		}
 		cc.onExtensionSQLParseFailed(sql, err)
 
 		// If an error happened, we'll need to remove the warnings in previous execution because the `ResetContextOfStmt` will not be called.
 		// Ref https://github.com/pingcap/tidb/issues/59132
 		sc.SetWarnings(sc.GetWarnings()[warnCountBeforeParse:])
+		return err
+	}
+
+	if err := cc.tidbOneCheckQuery(stmts); err != nil {
 		return err
 	}
 
