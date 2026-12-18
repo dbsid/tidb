@@ -83,4 +83,15 @@ func TestEmbeddedPreflightBeforeCleanup(t *testing.T) {
 		require.FileExists(t, marker)
 		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
 	}
+
+	store := filepath.Join(root, "store")
+	require.NoError(t, os.MkdirAll(store, 0o700))
+	require.NoError(t, os.Symlink(kv, filepath.Join(store, "db")))
+	for _, args := range [][]string{{"--config-check"}, {}} {
+		output, err = run(append(args, "--tikv.data-dir="+store)...)
+		require.Error(t, err, output)
+		require.Contains(t, output, "overlaps embedded TiKV data-dir/db")
+		require.FileExists(t, marker)
+		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
+	}
 }

@@ -79,4 +79,18 @@ func TestEmbeddedGuardBeforeCleanup(t *testing.T) {
 		require.FileExists(t, marker)
 		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
 	}
+
+	// F3 regression: data-dir itself is outside spill, but data-dir/db is a
+	// symlink into spill. Both --config-check and startup must reject before
+	// InitializeTempDir deletes marker.
+	store := filepath.Join(root, "store")
+	require.NoError(t, os.MkdirAll(store, 0o700))
+	require.NoError(t, os.Symlink(kv, filepath.Join(store, "db")))
+	for _, args := range [][]string{{"--config-check"}, {}} {
+		output, err = run(store, args...)
+		require.Error(t, err, output)
+		require.Contains(t, output, "overlaps embedded TiKV data-dir/db")
+		require.FileExists(t, marker)
+		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
+	}
 }

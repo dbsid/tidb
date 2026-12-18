@@ -318,4 +318,36 @@ func TestEmbeddedStorageSameDirectory(t *testing.T) {
 	), 0o600))
 	_, err = validateEmbeddedResourceGuard(in)
 	require.ErrorContains(t, err, "raftdb.titan.dirname")
+
+	// Symlinked default subdirectories (db, raft, raft-engine, snap, import,
+	// tablets, log-backup-temp) and nested symlinks under data-dir must be rejected.
+	in.TiKVConfigFile = ""
+	spillSub := filepath.Join(spill, "tmp", "kv")
+	require.NoError(t, os.MkdirAll(spillSub, 0o700))
+	for _, sub := range []string{"db", "raft", "raft-engine", "snap", "import", "tablets", "log-backup-temp", filepath.Join("db", "txn")} {
+		store := filepath.Join(root, "store-"+filepath.Base(sub))
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(store, sub)), 0o700))
+		require.NoError(t, os.Symlink(spillSub, filepath.Join(store, sub)))
+		in.TiKVDataDirFlag = store
+		_, err = validateEmbeddedResourceGuard(in)
+		require.ErrorContains(t, err, "overlaps embedded TiKV")
+	}
+
+	// CSE ${data-dir} variable interpolation in rfengine WAL paths and backup temp paths.
+	cleanStore := filepath.Join(root, "cse-store")
+	require.NoError(t, os.MkdirAll(cleanStore, 0o700))
+	in.TiKVDataDirFlag = cleanStore
+	in.IsCSE = true
+	in.TiKVConfigFile = configFile
+	require.NoError(t, os.WriteFile(configFile, []byte(
+		"rfengine.wal-sync-dir = '${data-dir}/../spill/tmp/rf-wal'\n",
+	), 0o600))
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "rfengine.wal-sync-dir")
+
+	require.NoError(t, os.WriteFile(configFile, []byte(
+		"[backup-stream]\ntemp-path = '"+filepath.Join(spill, "tmp", "bs")+"'\n",
+	), 0o600))
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "backup-stream.temp-path")
 }

@@ -65,8 +65,9 @@ type embeddedGuardResult struct {
 }
 
 type embeddedDBPaths struct {
-	WALDir string `toml:"wal-dir"`
-	Titan  struct {
+	WALDir     string `toml:"wal-dir"`
+	InfoLogDir string `toml:"info-log-dir"`
+	Titan      struct {
 		Dirname string `toml:"dirname"`
 	} `toml:"titan"`
 }
@@ -99,6 +100,15 @@ type tikvGuardTOML struct {
 	Import struct {
 		ImportDir string `toml:"import-dir"`
 	} `toml:"import"`
+	LogBackup struct {
+		TempPath string `toml:"temp-path"`
+	} `toml:"log-backup"`
+	BackupStream struct {
+		TempPath string `toml:"temp-path"`
+	} `toml:"backup-stream"`
+	Backup struct {
+		TempPath string `toml:"temp-path"`
+	} `toml:"backup"`
 }
 
 // mustPassEmbeddedGuard exits before startup changes any file when the
@@ -251,9 +261,30 @@ func buildEmbeddedGuardInput(cfg *config.Config, totalMem uint64, tikvConfigFile
 	}
 }
 
+type embeddedDirEntry struct {
+	name string
+	raw  string
+	path string
+}
+
+type resolvedEmbeddedDir struct {
+	name     string
+	raw      string
+	resolved string
+}
+
 func validateEmbeddedStoragePaths(in embeddedGuardInput, cfg *tikvGuardTOML) error {
+	if in.TiDBTempDir == "" && in.TiDBTmpStoragePath == "" {
+		return nil
+	}
 	// Both engines default to the working directory. Explicit raft and
 	// WAL directories need not be under the effective storage.data-dir.
+	// Concatenate with filepath.Separator rather than filepath.Join so
+	// resolveEmbeddedDir walks components in order and follows symlinks
+	// before applying "..".
+	joinSub := func(base, sub string) string {
+		return base + string(filepath.Separator) + sub
+	}
 	dataDir := in.TiKVDataDirFlag
 	if dataDir == "" {
 		dataDir = cfg.Storage.DataDir
@@ -261,36 +292,104 @@ func validateEmbeddedStoragePaths(in embeddedGuardInput, cfg *tikvGuardTOML) err
 	if dataDir == "" {
 		dataDir = "."
 	}
-	rocksTitanPath := cfg.RocksDB.Titan.Dirname
-	if rocksTitanPath != "" && !filepath.IsAbs(rocksTitanPath) {
-		rocksTitanPath = dataDir + string(filepath.Separator) + "db" + string(filepath.Separator) + rocksTitanPath
+	dbDir := joinSub(dataDir, "db")
+	raftEntry := embeddedDirEntry{"data-dir/raft", joinSub(dataDir, "raft"), joinSub(dataDir, "raft")}
+	if cfg.RaftStore.RaftDBPath != "" {
+		raftEntry = embeddedDirEntry{"raftstore.raftdb-path", cfg.RaftStore.RaftDBPath, cfg.RaftStore.RaftDBPath}
 	}
-	raftTitanPath := cfg.RaftDB.Titan.Dirname
-	if raftTitanPath != "" && !filepath.IsAbs(raftTitanPath) {
-		raftBase := cfg.RaftStore.RaftDBPath
-		if raftBase == "" {
-			raftBase = dataDir + string(filepath.Separator) + "raft"
+	rocksTitanEntry := embeddedDirEntry{"data-dir/db/titandb", joinSub(dbDir, "titandb"), joinSub(dbDir, "titandb")}
+	if cfg.RocksDB.Titan.Dirname != "" {
+		p := cfg.RocksDB.Titan.Dirname
+		if !filepath.IsAbs(p) {
+			p = joinSub(dbDir, p)
 		}
-		raftTitanPath = raftBase + string(filepath.Separator) + raftTitanPath
+		rocksTitanEntry = embeddedDirEntry{"rocksdb.titan.dirname", cfg.RocksDB.Titan.Dirname, p}
 	}
-	type directory struct{ name, raw, path string }
-	storage := []directory{
+	raftTitanEntry := embeddedDirEntry{raftEntry.name + "/titandb", joinSub(raftEntry.path, "titandb"), joinSub(raftEntry.path, "titandb")}
+	if cfg.RaftDB.Titan.Dirname != "" {
+		p := cfg.RaftDB.Titan.Dirname
+		if !filepath.IsAbs(p) {
+			p = joinSub(raftEntry.path, p)
+		}
+		raftTitanEntry = embeddedDirEntry{"raftdb.titan.dirname", cfg.RaftDB.Titan.Dirname, p}
+	}
+	var raftEngineEntry embeddedDirEntry
+	switch {
+	case cfg.RaftEngine.Dir != "":
+		raftEngineEntry = embeddedDirEntry{"raft-engine.dir", cfg.RaftEngine.Dir, cfg.RaftEngine.Dir}
+	case !in.IsCSE && cfg.RaftStore.RaftDBPath != "":
+		// Classic TiKV inherits raftstore.raftdb-path/raft-engine when
+		// raftstore.raftdb-path is explicit and raft-engine.dir is omitted.
+		p := joinSub(cfg.RaftStore.RaftDBPath, "raft-engine")
+		raftEngineEntry = embeddedDirEntry{"raftstore.raftdb-path/raft-engine", p, p}
+	case !in.IsCSE:
+		p := joinSub(dataDir, "raft-engine")
+		raftEngineEntry = embeddedDirEntry{"data-dir/raft-engine", p, p}
+	}
+	importEntry := embeddedDirEntry{"data-dir/import", joinSub(dataDir, "import"), joinSub(dataDir, "import")}
+	if cfg.Import.ImportDir != "" {
+		importEntry = embeddedDirEntry{"import.import-dir", cfg.Import.ImportDir, cfg.Import.ImportDir}
+	}
+	expandDataDir := func(p string) string {
+		if p == "" {
+			return ""
+		}
+		return strings.ReplaceAll(p, "${data-dir}", dataDir)
+	}
+	storage := []embeddedDirEntry{
 		{"data-dir", dataDir, dataDir},
-		{"raftstore.raftdb-path", cfg.RaftStore.RaftDBPath, cfg.RaftStore.RaftDBPath},
+		{"data-dir/db", dbDir, dbDir},
+		{"data-dir/snap", joinSub(dataDir, "snap"), joinSub(dataDir, "snap")},
+		{"data-dir/log-backup-temp", joinSub(dataDir, "log-backup-temp"), joinSub(dataDir, "log-backup-temp")},
+		raftEntry,
+		raftEngineEntry,
 		{"rocksdb.wal-dir", cfg.RocksDB.WALDir, cfg.RocksDB.WALDir},
 		{"raftdb.wal-dir", cfg.RaftDB.WALDir, cfg.RaftDB.WALDir},
-		{"rocksdb.titan.dirname", cfg.RocksDB.Titan.Dirname, rocksTitanPath},
-		{"raftdb.titan.dirname", cfg.RaftDB.Titan.Dirname, raftTitanPath},
-		{"raft-engine.dir", cfg.RaftEngine.Dir, cfg.RaftEngine.Dir},
+		{"rocksdb.info-log-dir", cfg.RocksDB.InfoLogDir, cfg.RocksDB.InfoLogDir},
+		{"raftdb.info-log-dir", cfg.RaftDB.InfoLogDir, cfg.RaftDB.InfoLogDir},
+		rocksTitanEntry,
+		raftTitanEntry,
 		{"raft-engine.spill-dir", cfg.RaftEngine.SpillDir, cfg.RaftEngine.SpillDir},
-		{"rfengine.wal-sync-dir", cfg.RFEngine.WALSyncDir, cfg.RFEngine.WALSyncDir},
-		{"rfengine.wal-secondary-dir", cfg.RFEngine.WALSecondaryDir, cfg.RFEngine.WALSecondaryDir},
-		{"import.import-dir", cfg.Import.ImportDir, cfg.Import.ImportDir},
+		{"rfengine.wal-sync-dir", cfg.RFEngine.WALSyncDir, expandDataDir(cfg.RFEngine.WALSyncDir)},
+		{"rfengine.wal-secondary-dir", cfg.RFEngine.WALSecondaryDir, expandDataDir(cfg.RFEngine.WALSecondaryDir)},
+		importEntry,
+		{"log-backup.temp-path", cfg.LogBackup.TempPath, cfg.LogBackup.TempPath},
+		{"backup-stream.temp-path", cfg.BackupStream.TempPath, cfg.BackupStream.TempPath},
+		{"backup.temp-path", cfg.Backup.TempPath, cfg.Backup.TempPath},
+	}
+	if !in.IsCSE {
+		storage = append(storage, embeddedDirEntry{"data-dir/tablets", joinSub(dataDir, "tablets"), joinSub(dataDir, "tablets")})
 	}
 	for _, path := range cfg.KVEngine.ExtraDirs {
-		storage = append(storage, directory{"kvengine.extra-dirs", path, path})
+		storage = append(storage, embeddedDirEntry{"kvengine.extra-dirs", path, path})
 	}
-	for _, tmp := range []directory{{"temp-dir", in.TiDBTempDir, in.TiDBTempDir}, {"tmp-storage-path", in.TiDBTmpStoragePath, in.TiDBTmpStoragePath}} {
+
+	roots := make([]resolvedEmbeddedDir, 0, len(storage))
+	for _, kv := range storage {
+		if kv.path == "" {
+			continue
+		}
+		path, err := resolveEmbeddedDir(kv.path)
+		if err != nil {
+			return fmt.Errorf("embedded resource guard: resolve TiKV %s %q: %w", kv.name, kv.raw, err)
+		}
+		roots = append(roots, resolvedEmbeddedDir{kv.name, kv.raw, path})
+	}
+	resolvedStorage := make([]resolvedEmbeddedDir, len(roots), len(roots)+16)
+	copy(resolvedStorage, roots)
+	visitedDirs := make(map[string]struct{}, len(roots))
+	const (
+		maxWalkDepth = 6
+		maxWalkDirs  = 4096
+	)
+	walkedDirs := 0
+	for _, root := range roots {
+		if err := collectEmbeddedSubDirs(root.name, root.raw, root.resolved, 0, maxWalkDepth, maxWalkDirs, &walkedDirs, visitedDirs, &resolvedStorage); err != nil {
+			return err
+		}
+	}
+
+	for _, tmp := range []embeddedDirEntry{{"temp-dir", in.TiDBTempDir, in.TiDBTempDir}, {"tmp-storage-path", in.TiDBTmpStoragePath, in.TiDBTmpStoragePath}} {
 		if tmp.path == "" {
 			continue
 		}
@@ -298,22 +397,130 @@ func validateEmbeddedStoragePaths(in embeddedGuardInput, cfg *tikvGuardTOML) err
 		if err != nil {
 			return fmt.Errorf("embedded resource guard: resolve TiDB %s %q: %w", tmp.name, tmp.raw, err)
 		}
-		for _, kv := range storage {
-			if kv.path == "" {
-				continue
-			}
-			path, err := resolveEmbeddedDir(kv.path)
-			if err != nil {
-				return fmt.Errorf("embedded resource guard: resolve TiKV %s %q: %w", kv.name, kv.raw, err)
-			}
-			if isSubPath(spill, path) || isSubPath(path, spill) ||
-				isSameDirOrAncestor(spill, path) || isSameDirOrAncestor(path, spill) {
-				return fmt.Errorf("embedded resource guard: TiDB %s (%s) overlaps embedded TiKV %s (%s); place TiDB temporary directories outside embedded storage",
-					tmp.name, describeEmbeddedDir(tmp.raw, spill), kv.name, describeEmbeddedDir(kv.raw, path))
+		spillDirs := []string{spill}
+		if tmp.name == "tmp-storage-path" {
+			spillDirs = collectExistingSpillSubDirs(spill, maxWalkDepth, 1024)
+		}
+		for _, kv := range resolvedStorage {
+			for _, sp := range spillDirs {
+				if overlapsEmbeddedDir(sp, kv.resolved) {
+					return fmt.Errorf("embedded resource guard: TiDB %s (%s) overlaps embedded TiKV %s (%s); place TiDB temporary directories outside embedded storage",
+						tmp.name, describeEmbeddedDir(tmp.raw, sp), kv.name, describeEmbeddedDir(kv.raw, kv.resolved))
+				}
 			}
 		}
 	}
 	return nil
+}
+
+func overlapsEmbeddedDir(a, b string) bool {
+	return isSubPath(a, b) || isSubPath(b, a) || isSameDirOrAncestor(a, b) || isSameDirOrAncestor(b, a)
+}
+
+// collectEmbeddedSubDirs inspects existing subdirectories and symlinks under a
+// resolved storage directory so nested symlinks or bind-mounted subdirectories
+// pointing into TiDB temporary storage are rejected before spill cleanup.
+// Regular SST/WAL files are skipped via DirEntry.Type() without extra stats.
+func collectEmbeddedSubDirs(
+	name, rawDir, resolvedDir string,
+	depth, maxDepth, maxDirs int,
+	walked *int,
+	visited map[string]struct{},
+	out *[]resolvedEmbeddedDir,
+) error {
+	if depth >= maxDepth || *walked >= maxDirs {
+		return nil
+	}
+	clean := filepath.Clean(resolvedDir)
+	if _, seen := visited[clean]; seen {
+		return nil
+	}
+	info, err := os.Lstat(clean)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	visited[clean] = struct{}{}
+	*walked++
+	entries, err := os.ReadDir(clean)
+	if err != nil {
+		return fmt.Errorf("embedded resource guard: read TiKV %s %q: %w", name, rawDir, err)
+	}
+	for _, entry := range entries {
+		if *walked >= maxDirs {
+			break
+		}
+		typ := entry.Type()
+		if typ&os.ModeSymlink == 0 && !typ.IsDir() {
+			continue
+		}
+		childRaw := rawDir + string(filepath.Separator) + entry.Name()
+		childPath := filepath.Join(clean, entry.Name())
+		if typ&os.ModeSymlink != 0 {
+			resolvedChild, err := resolveEmbeddedDir(childPath)
+			if err != nil {
+				return fmt.Errorf("embedded resource guard: resolve TiKV %s %q: %w", name, childRaw, err)
+			}
+			*out = append(*out, resolvedEmbeddedDir{name, childRaw, resolvedChild})
+			if err := collectEmbeddedSubDirs(name, childRaw, resolvedChild, depth+1, maxDepth, maxDirs, walked, visited, out); err != nil {
+				return err
+			}
+			continue
+		}
+		*out = append(*out, resolvedEmbeddedDir{name, childRaw, childPath})
+		if err := collectEmbeddedSubDirs(name, childRaw, childPath, depth+1, maxDepth, maxDirs, walked, visited, out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// collectExistingSpillSubDirs returns spill itself plus existing subdirectories
+// and resolved symlink targets inside tmp-storage-path so a bind mount of an
+// embedded storage directory placed inside tmp-storage-path is caught before
+// disk.InitializeTempDir removes tmp-storage-path entries.
+func collectExistingSpillSubDirs(spill string, maxDepth, maxDirs int) []string {
+	out := []string{spill}
+	type item struct {
+		dir   string
+		depth int
+	}
+	visited := map[string]struct{}{filepath.Clean(spill): {}}
+	queue := []item{{filepath.Clean(spill), 0}}
+	for len(queue) > 0 && len(out) < maxDirs {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.depth >= maxDepth {
+			continue
+		}
+		entries, err := os.ReadDir(cur.dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if len(out) >= maxDirs {
+				break
+			}
+			typ := entry.Type()
+			child := filepath.Join(cur.dir, entry.Name())
+			if typ&os.ModeSymlink != 0 {
+				if target, err := filepath.EvalSymlinks(child); err == nil {
+					out = append(out, target)
+				}
+				continue
+			}
+			if !typ.IsDir() {
+				continue
+			}
+			clean := filepath.Clean(child)
+			if _, seen := visited[clean]; seen {
+				continue
+			}
+			visited[clean] = struct{}{}
+			out = append(out, clean)
+			queue = append(queue, item{clean, cur.depth + 1})
+		}
+	}
+	return out
 }
 
 // Resolve existing links without creating directories during --config-check.
