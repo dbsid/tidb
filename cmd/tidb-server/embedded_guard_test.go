@@ -16,6 +16,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -240,7 +241,8 @@ func TestEmbeddedMemoryOverride(t *testing.T) {
 		{"[", "parse --tikv.config"},
 		{"[dfs]", "defines CSE section"},
 		{"memory-usage-limit = -1", "invalid tikv memory-usage-limit"},
-		{"storage.block-cache.capacity = '7GiB'", "block-cache.capacity"},
+		// Both engines reject a block cache that does not fit an explicit limit.
+		{"memory-usage-limit = '4GiB'\nstorage.block-cache.capacity = '5GiB'", "block-cache.capacity"},
 	} {
 		require.NoError(t, os.WriteFile(in.TiKVConfigFile, []byte(tc.toml), 0o600))
 		_, err := validateEmbeddedResourceGuard(in)
@@ -415,17 +417,83 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "exceeds 85% limit")
 
-	// Classic TiKV partitioned-raft-kv defaults block-cache to 30% -> 50% memory-usage-limit.
+	// Classic TiKV partitioned-raft-kv: block cache defaults to 30% (-> 50%), but
+	// the default write-buffer-limit min(20%, 8GiB) / 0.2 * 0.75 wins below 40GiB,
+	// so the engine takes 75% and TiDB 30% overcommits.
 	raftV2TOML := writeTOML("v2.toml", "[storage]\nengine = 'partitioned-raft-kv'\n")
-	v2Res, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+	v2In := embeddedGuardInput{
 		TotalMemBytes:       10 * gib,
 		TiDBMemoryLimitSpec: "30%",
 		TiKVConfigFile:      raftV2TOML,
 		TiDBTempDir:         filepath.Join(root, "tmp"),
 		TiKVDataDirFlag:     filepath.Join(root, "kv"),
+	}
+	_, err = validateEmbeddedResourceGuard(v2In)
+	require.ErrorContains(t, err, "exceeds 85% limit")
+	v2In.AllowOvercommit = true
+	v2Res, err := validateEmbeddedResourceGuard(v2In)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7.5*float64(gib)), v2Res.TiKVBudgetBytes)
+	// With 64GiB the write buffer is capped at 8GiB (-> 30GiB), so the 30% block
+	// cache (-> 32GiB) decides.
+	v2In.TotalMemBytes, v2In.TiDBMemoryLimitSpec, v2In.AllowOvercommit = 64*gib, "16GiB", false
+	v2Res, err = validateEmbeddedResourceGuard(v2In)
+	require.NoError(t, err)
+	require.Equal(t, 32*gib, v2Res.TiKVBudgetBytes)
+
+	// TiKV ignores the deprecated storage.block-cache.shared = false: per-CF
+	// caches do not change the derived limit.
+	unsharedTOML := writeTOML("unshared.toml", "[storage.block-cache]\nshared = false\n[rocksdb.defaultcf]\nblock-cache-size = '1GiB'\n")
+	unsharedRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:   16 * gib,
+		AllowOvercommit: true,
+		TiKVConfigFile:  unsharedTOML,
+		TiDBTempDir:     filepath.Join(root, "tmp"),
+		TiKVDataDirFlag: filepath.Join(root, "kv"),
 	})
 	require.NoError(t, err)
-	require.InDelta(t, 0.80, v2Res.CombinedRatio, 0.01)
+	require.Equal(t, 12*gib, unsharedRes.TiKVBudgetBytes)
+	// CSE honours shared = false and sums its memory_limit_for_cf defaults:
+	// 25% + 15% (floored to MiB) + clamp(2%, 256MiB, 1GiB) + clamp(2%, 256MiB, 2GiB).
+	unsharedRes, err = validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:   16 * gib,
+		AllowOvercommit: true,
+		TiKVConfigFile:  writeTOML("cse-unshared.toml", "[storage.block-cache]\nshared = false\n"),
+		TiDBTempDir:     filepath.Join(root, "tmp"),
+		TiKVDataDirFlag: filepath.Join(root, "kv"),
+		IsCSE:           true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(math.Round(float64((4096+2457+327+327)<<20)/0.35*0.75)), unsharedRes.TiKVBudgetBytes)
+
+	// CSE accepts a percentage block cache (AbsoluteOrPercentSize); the limit
+	// then stays at 75% of memory.
+	csePctRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:   16 * gib,
+		AllowOvercommit: true,
+		TiKVConfigFile:  writeTOML("cse-pct.toml", "[storage.block-cache]\ncapacity = '30%'\n"),
+		TiDBTempDir:     filepath.Join(root, "tmp"),
+		TiKVDataDirFlag: filepath.Join(root, "kv"),
+		IsCSE:           true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 12*gib, csePctRes.TiKVBudgetBytes)
+	require.Equal(t, uint64(math.Round(0.3*float64(16*gib))), csePctRes.BlockCacheBytes)
+
+	// A block cache implying more than the host is capped at the host, as both
+	// engines do, instead of failing startup.
+	for _, isCSE := range []bool{false, true} {
+		bigRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+			TotalMemBytes:   10 * gib,
+			AllowOvercommit: true,
+			TiKVConfigFile:  writeTOML("big-bc.toml", "[storage.block-cache]\ncapacity = '7GiB'\n"),
+			TiDBTempDir:     filepath.Join(root, "tmp"),
+			TiKVDataDirFlag: filepath.Join(root, "kv"),
+			IsCSE:           isCSE,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 10*gib, bigRes.TiKVBudgetBytes)
+	}
 
 	// Decimal tidb_server_memory_limit ("2.5GiB") and sub-512MiB values ("128MiB")
 	// sync integer byte specs for TiDB's runtime sysvar parser and enforce the 512MiB floor.

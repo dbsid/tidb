@@ -40,6 +40,8 @@ const (
 	embeddedMaxCombinedMemoryRatio   = 0.85
 	embeddedDefaultServerMemoryLabel = "80%"
 	embeddedMinTiDBMemoryBytes       = uint64(512 << 20)
+	// WRITE_BUFFER_MEMORY_LIMIT_MAX in TiKV src/config/mod.rs.
+	embeddedRaftV2MaxWriteBufferBytes = uint64(8 << 30)
 
 	embeddedDefaultMaxWalkDepth       = 32
 	embeddedDefaultMaxStorageWalkDirs = 32768
@@ -191,9 +193,12 @@ func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, 
 	}
 
 	var err error
+	// CSE's memory-usage-limit is a ReadableSize without percentages.
 	allowEnginePct := !in.IsCSE
 	if kvCfg.Storage.BlockCache.Capacity != nil {
-		res.BlockCacheBytes, err = parseEmbeddedByteSpecWithMode(kvCfg.Storage.BlockCache.Capacity, in.TotalMemBytes, allowEnginePct, false)
+		// Both engines accept a percentage here (Classic ReadableSizeOrPercent,
+		// CSE AbsoluteOrPercentSize).
+		res.BlockCacheBytes, err = parseEmbeddedByteSpecWithMode(kvCfg.Storage.BlockCache.Capacity, in.TotalMemBytes, true, false)
 		if err != nil {
 			return res, fmt.Errorf("embedded resource guard (P2): invalid tikv storage.block-cache.capacity: %w", err)
 		}
@@ -861,93 +866,102 @@ func isSubPath(base, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// estimateDefaultEmbeddedTiKVBudget mirrors how the engine derives
+// memory-usage-limit when tikv.toml omits it:
+//
+//   - Classic TiKV (src/config/mod.rs): capacity / BLOCK_CACHE_RATE (0.45) *
+//     0.75, where an omitted capacity defaults to 45% of memory (30% for
+//     partitioned-raft-kv). partitioned-raft-kv also takes the larger of that
+//     and write-buffer-limit / 0.2 * 0.75, with write-buffer-limit defaulting
+//     to min(20% of memory, 8GiB). storage.block-cache.shared is deprecated:
+//     the cache is always shared.
+//   - CSE (src/config.rs): with a shared cache, an absolute capacity gives
+//     capacity / BLOCK_CACHE_RATE (0.35) * 0.75 and a percentage or omitted
+//     capacity gives 75% of memory; with shared = false, the per-CF caches
+//     replace the capacity.
+//
+// Both engines cap the derived limit at the container/host memory.
 func estimateDefaultEmbeddedTiKVBudget(totalMem uint64, isCSE bool, cfg *tikvGuardTOML, blockCacheBytes, writeBufBytes uint64) (uint64, error) {
-	blockCacheRate := embeddedClassicBlockCacheRatio
+	total := float64(totalMem)
+	var limit float64
 	if isCSE {
-		blockCacheRate = embeddedCSEBlockCacheRatio
-	}
-	isRaftV2 := !isCSE && strings.EqualFold(strings.TrimSpace(cfg.Storage.Engine), "partitioned-raft-kv")
-	if cfg.Storage.BlockCache.Shared != nil && !*cfg.Storage.BlockCache.Shared {
-		cfCap, err := sumUnsharedCFBlockCaches(totalMem, isCSE, cfg)
-		if err != nil {
-			return 0, err
-		}
-		derived := uint64(math.Round(float64(cfCap) / blockCacheRate * embeddedDefaultTiKVMemoryRatio))
-		if derived > totalMem {
-			derived = totalMem
-		}
-		return derived, nil
-	}
-	if blockCacheBytes > 0 {
-		derived := uint64(math.Round(float64(blockCacheBytes) / blockCacheRate * embeddedDefaultTiKVMemoryRatio))
-		if isRaftV2 && writeBufBytes > 0 {
-			wbDerived := uint64(math.Round(float64(writeBufBytes) / embeddedClassicWriteBufferRatio * embeddedDefaultTiKVMemoryRatio))
-			if wbDerived > derived {
-				derived = wbDerived
+		switch {
+		case cfg.Storage.BlockCache.Shared != nil && !*cfg.Storage.BlockCache.Shared:
+			cfCap, err := sumUnsharedCSECFBlockCaches(totalMem, cfg)
+			if err != nil {
+				return 0, err
 			}
+			limit = float64(cfCap) / embeddedCSEBlockCacheRatio * embeddedDefaultTiKVMemoryRatio
+		case blockCacheBytes > 0 && !isEmbeddedPercentSpec(cfg.Storage.BlockCache.Capacity):
+			limit = float64(blockCacheBytes) / embeddedCSEBlockCacheRatio * embeddedDefaultTiKVMemoryRatio
+		default:
+			limit = embeddedDefaultTiKVMemoryRatio * total
 		}
-		if derived > totalMem {
-			return 0, fmt.Errorf(
-				"embedded resource guard (P2): tikv storage.block-cache.capacity (%s) implies tikv memory-usage-limit (%s) exceeding container/host memory (%s)",
-				formatBytesIEC(blockCacheBytes), formatBytesIEC(derived), formatBytesIEC(totalMem),
-			)
-		}
-		return derived, nil
-	}
-	if isRaftV2 {
-		derived := uint64(math.Round(embeddedRaftV2BlockCacheRatio / embeddedClassicBlockCacheRatio * embeddedDefaultTiKVMemoryRatio * float64(totalMem)))
-		if writeBufBytes > 0 {
-			wbDerived := uint64(math.Round(float64(writeBufBytes) / embeddedClassicWriteBufferRatio * embeddedDefaultTiKVMemoryRatio))
-			if wbDerived > derived {
-				derived = wbDerived
+	} else {
+		isRaftV2 := strings.EqualFold(strings.TrimSpace(cfg.Storage.Engine), "partitioned-raft-kv")
+		capacity := float64(blockCacheBytes)
+		if blockCacheBytes == 0 {
+			rate := embeddedClassicBlockCacheRatio
+			if isRaftV2 {
+				rate = embeddedRaftV2BlockCacheRatio
 			}
+			capacity = rate * total
 		}
-		if derived > totalMem {
-			derived = totalMem
+		limit = capacity / embeddedClassicBlockCacheRatio * embeddedDefaultTiKVMemoryRatio
+		if isRaftV2 {
+			writeBuf := float64(writeBufBytes)
+			if writeBufBytes == 0 {
+				writeBuf = math.Min(embeddedClassicWriteBufferRatio*total, float64(embeddedRaftV2MaxWriteBufferBytes))
+			}
+			limit = math.Max(limit, writeBuf/embeddedClassicWriteBufferRatio*embeddedDefaultTiKVMemoryRatio)
 		}
-		return derived, nil
 	}
-	return uint64(math.Round(embeddedDefaultTiKVMemoryRatio * float64(totalMem))), nil
+	return uint64(math.Round(math.Min(limit, total))), nil
 }
 
-func sumUnsharedCFBlockCaches(totalMem uint64, isCSE bool, cfg *tikvGuardTOML) (uint64, error) {
-	const mib = uint64(1024 * 1024)
+// sumUnsharedCSECFBlockCaches adds the per-CF block caches CSE allocates with
+// storage.block-cache.shared = false, using CSE's memory_limit_for_cf defaults.
+func sumUnsharedCSECFBlockCaches(totalMem uint64, cfg *tikvGuardTOML) (uint64, error) {
+	const mib = uint64(1 << 20)
+	defaultFor := func(ratio float64, lo, hi uint64) uint64 {
+		v := uint64(float64(totalMem) * ratio)
+		v = min(max(v, lo), hi)
+		return v / mib * mib
+	}
 	resolveCF := func(label string, raw any, fallback uint64) (uint64, error) {
 		if raw == nil {
 			return fallback, nil
 		}
-		v, err := parseEmbeddedByteSpecWithMode(raw, totalMem, !isCSE, false)
+		v, err := parseEmbeddedByteSpecWithMode(raw, totalMem, false, false)
 		if err != nil {
 			return 0, fmt.Errorf("embedded resource guard (P2): invalid tikv %s: %w", label, err)
 		}
 		return v, nil
 	}
-	var defDefault, defWrite, defLock, defRaft uint64
-	if isCSE {
-		defDefault, defWrite, defLock, defRaft = 256*mib, 256*mib, 128*mib, 128*mib
-	} else {
-		defDefault = uint64(math.Round(0.25 * float64(totalMem)))
-		defWrite = uint64(math.Round(0.15 * float64(totalMem)))
-		defLock = uint64(math.Round(0.02 * float64(totalMem)))
-		defRaft = uint64(math.Round(0.02 * float64(totalMem)))
+	var sum uint64
+	for _, cf := range []struct {
+		label    string
+		raw      any
+		fallback uint64
+	}{
+		{"rocksdb.defaultcf.block-cache-size", cfg.RocksDB.DefaultCF.BlockCacheSize, defaultFor(0.25, 0, math.MaxUint64)},
+		{"rocksdb.writecf.block-cache-size", cfg.RocksDB.WriteCF.BlockCacheSize, defaultFor(0.15, 0, math.MaxUint64)},
+		{"rocksdb.lockcf.block-cache-size", cfg.RocksDB.LockCF.BlockCacheSize, defaultFor(0.02, 256*mib, 1024*mib)},
+		{"raftdb.defaultcf.block-cache-size", cfg.RaftDB.DefaultCF.BlockCacheSize, defaultFor(0.02, 256*mib, 2048*mib)},
+	} {
+		v, err := resolveCF(cf.label, cf.raw, cf.fallback)
+		if err != nil {
+			return 0, err
+		}
+		sum += v
 	}
-	c1, err := resolveCF("rocksdb.defaultcf.block-cache-size", cfg.RocksDB.DefaultCF.BlockCacheSize, defDefault)
-	if err != nil {
-		return 0, err
-	}
-	c2, err := resolveCF("rocksdb.writecf.block-cache-size", cfg.RocksDB.WriteCF.BlockCacheSize, defWrite)
-	if err != nil {
-		return 0, err
-	}
-	c3, err := resolveCF("rocksdb.lockcf.block-cache-size", cfg.RocksDB.LockCF.BlockCacheSize, defLock)
-	if err != nil {
-		return 0, err
-	}
-	c4, err := resolveCF("raftdb.defaultcf.block-cache-size", cfg.RaftDB.DefaultCF.BlockCacheSize, defRaft)
-	if err != nil {
-		return 0, err
-	}
-	return c1 + c2 + c3 + c4, nil
+	return sum, nil
+}
+
+// isEmbeddedPercentSpec reports whether a size from tikv.toml is a percentage.
+func isEmbeddedPercentSpec(raw any) bool {
+	s, ok := raw.(string)
+	return ok && strings.HasSuffix(strings.TrimSpace(s), "%")
 }
 
 func clampEmbeddedTiDBMinBudget(budget, totalMem uint64) uint64 {
