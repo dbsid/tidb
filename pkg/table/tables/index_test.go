@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/errno"
@@ -863,4 +864,58 @@ func TestPartialIndexDMLUniqueness(t *testing.T) {
 	testutil.CheckIndexKVCount(t, tk, dom, "t", "testidx", 2)
 	tk.MustGetErrCode("insert into t values (2, 4, 4)", errno.ErrDupEntry)
 	tk.MustExec("insert into t values (2, 4, 1)")
+}
+
+func TestTiDBOneCSENonPublicIndexNeedLocked(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tblInfo := buildTableInfo(t, "create table t (id int primary key, v int, index idx_v (v))")
+	require.Len(t, tblInfo.Indices, 1)
+
+	wantNonPublicLock := kerneltype.IsNextGen() || kerneltype.IsCSE()
+	cases := []struct {
+		name          string
+		state         model.SchemaState
+		backfillState model.BackfillState
+		wantLocked    bool
+	}{
+		{"public", model.StatePublic, model.BackfillStateInapplicable, false},
+		{"write_reorg_mdl_downgraded", model.StateWriteReorganization, model.BackfillStateInapplicable, wantNonPublicLock},
+		{"delete_reorg", model.StateDeleteReorganization, model.BackfillStateInapplicable, wantNonPublicLock},
+		{"write_reorg_ready_to_merge", model.StateWriteReorganization, model.BackfillStateReadyToMerge, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			idxMeta := tblInfo.Indices[0].Clone()
+			idxMeta.State = tc.state
+			idxMeta.BackfillState = tc.backfillState
+			idx, err := tables.NewIndex(tblInfo.ID, tblInfo, idxMeta)
+			require.NoError(t, err)
+
+			mockCtx := mock.NewContext()
+			sc := mockCtx.GetSessionVars().StmtCtx
+			vals := types.MakeDatums(42)
+			h := kv.IntHandle(7)
+			key, distinct, err := idx.GenIndexKey(sc.ErrCtx(), sc.TimeZone(), vals, h, nil)
+			require.NoError(t, err)
+			require.False(t, distinct)
+
+			txnCreate, err := store.Begin()
+			require.NoError(t, err)
+			_, err = idx.Create(mockCtx.GetTableCtx(), txnCreate, vals, h, nil)
+			require.NoError(t, err)
+			createFlags, err := txnCreate.GetMemBuffer().GetFlags(key)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantLocked, createFlags.HasNeedLocked(), "Create NeedLocked flag mismatch")
+			require.NoError(t, txnCreate.Rollback())
+
+			txnDelete, err := store.Begin()
+			require.NoError(t, err)
+			require.NoError(t, idx.Delete(mockCtx.GetTableCtx(), txnDelete, vals, h))
+			deleteFlags, err := txnDelete.GetMemBuffer().GetFlags(key)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantLocked, deleteFlags.HasNeedLocked(), "Delete NeedLocked flag mismatch")
+			require.NoError(t, txnDelete.Rollback())
+		})
+	}
 }

@@ -138,8 +138,8 @@ const (
 
 	// Partition group (tidb-one, ported from the partition group prototype);
 	// numbered in the downstream range until upstream assigns its own.
-	ActionCreatePartitionGroup                  ActionType = 200
-	ActionDropPartitionGroup                    ActionType = 201
+	ActionCreatePartitionGroup ActionType = 200
+	ActionDropPartitionGroup   ActionType = 201
 
 	// range [200, 256) is reserved for a downstream fork
 )

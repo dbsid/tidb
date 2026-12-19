@@ -1,0 +1,40 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "embedded",
+    srcs = [
+        "codec.go",
+        "tikv_embed.h",
+    ],
+    cgo = True,
+    importpath = "github.com/pingcap/tidb/pkg/store/embedded",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/config/kerneltype",
+        "//pkg/store/embedded/calls",
+        "//pkg/util/topsql/state",
+        "@com_github_pingcap_errors//:errors",
+        "@com_github_pingcap_kvproto//pkg/coprocessor",
+        "@com_github_pingcap_kvproto//pkg/kvrpcpb",
+        "@com_github_tikv_client_go_v2//tikv",
+    ],
+)
+
+go_test(
+    name = "embedded_test",
+    timeout = "short",
+    srcs = ["codec_test.go"],
+    embed = [":embedded"],
+    flaky = True,
+    shard_count = 16,
+    deps = [
+        "//pkg/config/kerneltype",
+        "//pkg/store/embedded/calls",
+        "//pkg/util/topsql/state",
+        "@com_github_pingcap_kvproto//pkg/coprocessor",
+        "@com_github_pingcap_kvproto//pkg/kvrpcpb",
+        "@com_github_pingcap_kvproto//pkg/metapb",
+        "@com_github_stretchr_testify//require",
+        "@com_github_tikv_client_go_v2//tikv",
+    ],
+)

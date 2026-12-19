@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	isolation_metrics "github.com/pingcap/tidb/pkg/sessiontxn/isolation/metrics"
+	"github.com/pingcap/tidb/pkg/tidbone/sessiontrack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/redact"
 	tikverr "github.com/tikv/client-go/v2/error"
@@ -260,6 +261,9 @@ func (p *PessimisticRCTxnContextProvider) handleAfterPessimisticLockError(ctx co
 
 // AdviseWarmup provides warmup for inner state
 func (p *PessimisticRCTxnContextProvider) AdviseWarmup() error {
+	if sessiontrack.HandoffStartTS(p.sctx.GetSessionVars()) != 0 {
+		return nil
+	}
 	if err := p.prepareTxn(); err != nil {
 		return err
 	}

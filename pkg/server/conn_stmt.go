@@ -133,6 +133,9 @@ func (cc *clientConn) HandleStmtPrepare(ctx context.Context, sql string) error {
 
 func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err error) {
 	defer trace.StartRegion(ctx, "HandleStmtExecute").End()
+	if err := cc.tidbOneCheckStmtExecute(data); err != nil {
+		return err
+	}
 	if len(data) < 9 {
 		return mysql.ErrMalformPacket
 	}
@@ -280,7 +283,11 @@ func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stm
 		clearConnectionAlive = cc.setSQLKillerConnectionAlive()
 		defer clearConnectionAlive()
 	}
-	cc.tidbOneBeginExecute(prepStmt, execStmt) // tidb-one: session tracking for the locality router
+	// tidb-one: session tracking and transaction handoff for the locality router.
+	if err := cc.tidbOneBeginExecute(prepStmt, execStmt); err != nil {
+		clearConnectionAlive()
+		return stmtRetryUnsafe, errors.Annotate(err, cc.preparedStmt2String(uint32(stmt.ID())))
+	}
 	rs, err := (&cc.ctx).ExecuteStmt(ctx, execStmt)
 	if rs == nil || err != nil {
 		clearConnectionAlive()

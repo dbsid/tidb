@@ -36,6 +36,7 @@ import (
 	drivertxn "github.com/pingcap/tidb/pkg/store/driver/txn"
 	"github.com/pingcap/tidb/pkg/table/temptable"
 	"github.com/pingcap/tidb/pkg/tablecodec"
+	"github.com/pingcap/tidb/pkg/tidbone/sessiontrack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/pingcap/tidb/pkg/util/tableutil"
@@ -86,6 +87,8 @@ func (p *baseTxnContextProvider) OnInitialize(ctx context.Context, tp sessiontxn
 	p.ctx = ctx
 	sessVars := p.sctx.GetSessionVars()
 	activeNow := true
+	// tidb-one: start TS armed by the locality router for a transaction handoff.
+	var handoffTS uint64
 	switch tp {
 	case sessiontxn.EnterNewTxnDefault:
 		// As we will enter a new txn, we need to commit the old txn if it's still valid.
@@ -99,7 +102,12 @@ func (p *baseTxnContextProvider) OnInitialize(ctx context.Context, tp sessiontxn
 			return err
 		}
 	case sessiontxn.EnterNewTxnWithBeginStmt:
-		if !canReuseTxnWhenExplicitBegin(p.sctx) {
+		handoffTS = sessiontrack.HandoffStartTS(sessVars)
+		if handoffTS != 0 {
+			if err := internal.CommitBeforeEnterNewTxn(p.ctx, p.sctx); err != nil {
+				return err
+			}
+		} else if !canReuseTxnWhenExplicitBegin(p.sctx) {
 			// As we will enter a new txn, we need to commit the old txn if it's still valid.
 			// There are two main steps here to enter a new txn:
 			// 1. prepareTxnWithOracleTS
@@ -142,8 +150,34 @@ func (p *baseTxnContextProvider) OnInitialize(ctx context.Context, tp sessiontxn
 		return err
 	}
 	p.isTxnPrepared = txn.Valid() || p.sctx.GetPreparedTxnFuture() != nil
+	if handoffTS != 0 {
+		if err = p.replaceTxnTsFuture(sessiontxn.ConstantFuture(handoffTS)); err != nil {
+			return err
+		}
+	}
 	if activeNow {
 		_, err = p.ActivateTxn()
+	}
+	if err == nil && handoffTS != 0 {
+		if domain.GetDomain(p.sctx) != nil {
+			var snapIS infoschema.InfoSchema
+			snapIS, err = staleread.GetSessionSnapshotInfoSchema(p.sctx, handoffTS)
+			if err == nil {
+				p.infoSchema = snapIS
+				sessVars.TxnCtxMu.Lock()
+				sessVars.TxnCtx.InfoSchema = snapIS
+				sessVars.TxnCtxMu.Unlock()
+				if p.txn != nil {
+					p.txn.SetOption(kv.InfoSchema, snapIS)
+					if interceptor := temptable.SessionSnapshotInterceptor(p.sctx, snapIS); interceptor != nil {
+						p.txn.SetOption(kv.SnapInterceptor, interceptor)
+					}
+				}
+			}
+		}
+		if err == nil {
+			err = sessiontrack.FinishHandoff(sessVars, handoffTS)
+		}
 	}
 
 	return err
@@ -414,8 +448,8 @@ func (p *baseTxnContextProvider) isBeginStmtWithStaleRead() bool {
 
 // AdviseWarmup provides warmup for inner state
 func (p *baseTxnContextProvider) AdviseWarmup() error {
-	if p.isTxnPrepared || p.isBeginStmtWithStaleRead() {
-		// When executing `START TRANSACTION READ ONLY AS OF ...` no need to warmUp
+	if p.isTxnPrepared || p.isBeginStmtWithStaleRead() || sessiontrack.HandoffStartTS(p.sctx.GetSessionVars()) != 0 {
+		// When executing `START TRANSACTION READ ONLY AS OF ...` or an armed handoff BEGIN, no need to warmUp.
 		return nil
 	}
 	return p.prepareTxn()

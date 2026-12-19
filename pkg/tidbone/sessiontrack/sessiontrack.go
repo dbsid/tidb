@@ -38,7 +38,8 @@ func MayChangeSessionState(stmt ast.StmtNode) bool {
 	switch s := stmt.(type) {
 	case nil:
 		return true
-	case *ast.SetStmt, *ast.UseStmt, *ast.PrepareStmt, *ast.DeallocateStmt,
+	case *ast.SetStmt, *ast.UseStmt, *ast.DropDatabaseStmt,
+		*ast.PrepareStmt, *ast.DeallocateStmt,
 		*ast.SetSessionStatesStmt, *ast.SetRoleStmt, *ast.SetResourceGroupStmt,
 		*ast.ExecuteStmt,
 		// DDL is rare; these can create or drop hypothetical indexes or

@@ -1533,6 +1533,10 @@ func (cc *clientConn) dispatch(ctx context.Context, data []byte) error {
 		cc.ctx.SetProcessInfo("use "+dataStr, t, cmd, 0)
 	}
 
+	if handled, err := cc.tidbOneCheckDispatch(cmd); handled {
+		return err
+	}
+
 	switch cmd {
 	case mysql.ComQuit:
 		cc.logConnectionEvent(ctx, "logout")
@@ -1699,6 +1703,7 @@ func (cc *clientConn) writeOkWith(ctx context.Context, header byte, flush bool, 
 	msg := cc.ctx.LastMessage()
 	affectedRows := cc.ctx.AffectedRows()
 	lastInsertID := cc.ctx.LastInsertID()
+	status, lastInsertID = cc.tidbOneOK(status, lastInsertID) // tidb-one: transaction handoff
 	warnCnt := cc.ctx.WarningCount()
 
 	enclen := 0
@@ -1876,11 +1881,19 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 
 	warnCountBeforeParse := len(sc.GetWarnings())
 	if stmts, err = cc.ctx.Parse(ctx, sql); err != nil {
+		if herr := cc.tidbOneCheckQuery(nil); herr != nil {
+			sc.SetWarnings(sc.GetWarnings()[warnCountBeforeParse:])
+			return herr
+		}
 		cc.onExtensionSQLParseFailed(sql, err)
 
 		// If an error happened, we'll need to remove the warnings in previous execution because the `ResetContextOfStmt` will not be called.
 		// Ref https://github.com/pingcap/tidb/issues/59132
 		sc.SetWarnings(sc.GetWarnings()[warnCountBeforeParse:])
+		return err
+	}
+
+	if err := cc.tidbOneCheckQuery(stmts); err != nil {
 		return err
 	}
 
@@ -2259,7 +2272,12 @@ func (cc *clientConn) handleStmt(
 		clearConnectionAlive = cc.setSQLKillerConnectionAlive()
 		defer clearConnectionAlive()
 	}
-	cc.tidbOneBeginStmt(stmt) // tidb-one: session tracking for the locality router
+	// tidb-one: session tracking and transaction handoff for the locality router.
+	if err := cc.tidbOneBeginStmt(stmt); err != nil {
+		clearConnectionAlive()
+		reg.End()
+		return stmtRetryUnsafe, err
+	}
 	rs, err := cc.ctx.ExecuteStmt(ctx, stmt)
 	if rs == nil || err != nil {
 		clearConnectionAlive()

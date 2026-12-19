@@ -43,6 +43,8 @@ func TestMayChangeSessionState(t *testing.T) {
 		{"SET NAMES utf8mb4", true},
 		{"SET TRANSACTION ISOLATION LEVEL READ COMMITTED", true},
 		{"USE test", true},
+		{"DROP DATABASE test", true},
+		{"DROP SCHEMA IF EXISTS test", true},
 		{"PREPARE s FROM 'SELECT 1'", true},
 		{"DEALLOCATE PREPARE s", true},
 		{"EXECUTE s", true},

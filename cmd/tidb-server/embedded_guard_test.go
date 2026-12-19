@@ -15,10 +15,14 @@
 package main
 
 import (
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -147,4 +151,553 @@ func TestEmbeddedP2ResourceGuard(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "defines Classic TiKV section [raft-engine]")
 	})
+}
+
+func TestEmbeddedStoragePaths(t *testing.T) {
+	root := t.TempDir()
+	spill := filepath.Join(root, "spill")
+	alias := filepath.Join(root, "link")
+	require.NoError(t, os.Mkdir(spill, 0o700))
+	require.NoError(t, os.Symlink(spill, alias))
+	configFile := filepath.Join(root, "tikv.toml")
+	in := embeddedGuardInput{
+		TotalMemBytes:       8 << 30,
+		TiDBMemoryLimitSpec: "5%",
+		TiDBTmpStoragePath:  filepath.Join(spill, "missing"),
+		TiKVConfigFile:      configFile,
+	}
+	require.NoError(t, os.WriteFile(configFile, []byte("[storage]\ndata-dir = '"+alias+"/missing/db'\n"), 0o600))
+	_, err := validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "overlaps embedded TiKV data-dir")
+
+	// The CLI wins over storage.data-dir. Siblings with a common prefix are safe.
+	in.TiKVDataDirFlag = filepath.Join(spill, "missing-other")
+	_, err = validateEmbeddedResourceGuard(in)
+	require.NoError(t, err)
+	require.NoDirExists(t, in.TiDBTmpStoragePath)
+
+	// A dangling link cannot be safely resolved by stripping absent suffixes.
+	broken := filepath.Join(root, "broken")
+	require.NoError(t, os.Symlink(filepath.Join(root, "absent"), broken))
+	in.TiKVDataDirFlag = filepath.Join(broken, "db")
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "resolve TiKV data-dir")
+
+	// Resolving ".." before following the link would point outside spill.
+	child := filepath.Join(spill, "child")
+	require.NoError(t, os.Mkdir(child, 0o700))
+	childLink := filepath.Join(root, "child-link")
+	require.NoError(t, os.Symlink(child, childLink))
+	in.TiKVDataDirFlag = childLink + "/../missing"
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "overlaps embedded TiKV data-dir")
+	in.TiKVDataDirFlag = filepath.Join(root, "data")
+
+	for _, tc := range []struct {
+		key string
+		cse bool
+	}{
+		{"raftstore.raftdb-path", false},
+		{"raft-engine.dir", false},
+		{"raft-engine.spill-dir", false},
+		{"rocksdb.titan.dirname", false},
+		{"raftdb.titan.dirname", false},
+		{"rocksdb.wal-dir", false},
+		{"raftdb.wal-dir", false},
+		{"rfengine.wal-sync-dir", true},
+		{"rfengine.wal-secondary-dir", true},
+		{"kvengine.extra-dirs", true},
+		{"import.import-dir", false},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			dir := "'" + alias + "/missing/wal'"
+			if tc.key == "kvengine.extra-dirs" {
+				dir = "['other', " + dir + "]"
+			}
+			require.NoError(t, os.WriteFile(configFile, []byte(tc.key+" = "+dir+"\n"), 0o600))
+			in.IsCSE = tc.cse
+			_, err := validateEmbeddedResourceGuard(in)
+			require.ErrorContains(t, err, tc.key)
+		})
+	}
+}
+
+func TestEmbeddedMemoryOverride(t *testing.T) {
+	root := t.TempDir()
+	in := embeddedGuardInput{
+		TotalMemBytes:   8 << 30,
+		AllowOvercommit: true,
+		GoMemLimitEnv:   "4GiB",
+		TiDBTempDir:     filepath.Join(root, "tmp"),
+		TiKVDataDirFlag: filepath.Join(root, "data"),
+	}
+	res, err := validateEmbeddedResourceGuard(in)
+	require.NoError(t, err)
+	require.True(t, res.Overcommitted)
+	require.NotEmpty(t, res.SyncedTiDBLimitSpec)
+
+	in.TiKVConfigFile = filepath.Join(root, "kv.toml")
+	for _, tc := range []struct{ toml, want string }{
+		{"[", "parse --tikv.config"},
+		{"[dfs]", "defines CSE section"},
+		{"memory-usage-limit = -1", "invalid tikv memory-usage-limit"},
+		// Both engines reject a block cache that does not fit an explicit limit.
+		{"memory-usage-limit = '4GiB'\nstorage.block-cache.capacity = '5GiB'", "block-cache.capacity"},
+	} {
+		require.NoError(t, os.WriteFile(in.TiKVConfigFile, []byte(tc.toml), 0o600))
+		_, err := validateEmbeddedResourceGuard(in)
+		require.ErrorContains(t, err, tc.want)
+	}
+}
+
+func TestEmbeddedPreflightTempPath(t *testing.T) {
+	cfg := config.NewConfig()
+	cfg.TempStoragePath = t.TempDir()
+	cfg.Port++
+	effective := *cfg
+	effective.UpdateTempStoragePath()
+
+	// A sibling under the configured base must remain usable. Only the
+	// instance-specific path is owned and cleaned by disk.InitializeTempDir.
+	in := buildEmbeddedGuardInput(cfg, 8<<30, "", filepath.Join(cfg.TempStoragePath, "tikv"))
+	require.Equal(t, effective.TempStoragePath, in.TiDBTmpStoragePath)
+	require.NotEqual(t, cfg.TempStoragePath, in.TiDBTmpStoragePath)
+	in.TiDBMemoryLimitSpec = "5%"
+	_, err := validateEmbeddedResourceGuard(in)
+	require.NoError(t, err)
+
+	in.TiKVDataDirFlag = filepath.Join(effective.TempStoragePath, "tikv")
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "overlaps embedded TiKV data-dir")
+}
+
+func TestEmbeddedStorageSameDirectory(t *testing.T) {
+	root := t.TempDir()
+	spill := filepath.Join(root, "spill")
+	require.NoError(t, os.Mkdir(spill, 0o700))
+	alias := filepath.Join(root, "alias")
+	require.NoError(t, os.Symlink(spill, alias))
+
+	// A bind mount behaves like this unresolved alias: different text, same
+	// directory. Only identity checks of existing ancestors can see it.
+	idx := buildEmbeddedSpillIndex([]string{spill}, newEmbeddedStatCache())
+	_, overlap := idx.findOverlap(filepath.Join(alias, "missing", "db"))
+	require.True(t, overlap)
+	_, overlap = idx.findOverlap(spill)
+	require.True(t, overlap)
+	_, overlap = idx.findOverlap(filepath.Join(root, "absent"))
+	require.False(t, overlap)
+	_, overlap = idx.findOverlap(root)
+	require.True(t, overlap)
+	idx = buildEmbeddedSpillIndex([]string{filepath.Join(alias, "missing")}, newEmbeddedStatCache())
+	_, overlap = idx.findOverlap(spill)
+	require.True(t, overlap)
+
+	// The default data-dir "." is the working directory; show what it became.
+	t.Chdir(spill)
+	in := embeddedGuardInput{
+		TotalMemBytes:       8 << 30,
+		TiDBMemoryLimitSpec: "5%",
+		TiDBTmpStoragePath:  filepath.Join(spill, "tmp"),
+	}
+	_, err := validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, `data-dir ("." resolved to `)
+
+	// Relative Titan dirnames are resolved under <data-dir>/db and <raftdb-path>
+	// (default <data-dir>/raft), not against os.Getwd().
+	dataDir := filepath.Join(root, "tikv-data")
+	configFile := filepath.Join(root, "titan.toml")
+	require.NoError(t, os.WriteFile(configFile, []byte(
+		"rocksdb.titan.dirname = 'titandb'\nraftdb.titan.dirname = 'titandb'\n",
+	), 0o600))
+	in.TiKVDataDirFlag = dataDir
+	in.TiKVConfigFile = configFile
+	_, err = validateEmbeddedResourceGuard(in)
+	require.NoError(t, err)
+
+	// A relative Titan dirname escaping <data-dir>/db into spill must be rejected.
+	require.NoError(t, os.WriteFile(configFile, []byte(
+		"rocksdb.titan.dirname = '../../spill/tmp/titan'\n",
+	), 0o600))
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "rocksdb.titan.dirname")
+
+	// A relative raftdb.titan.dirname escaping <raftdb-path> into spill must be rejected.
+	require.NoError(t, os.WriteFile(configFile, []byte(
+		"raftstore.raftdb-path = '"+filepath.Join(root, "custom-raft")+"'\n"+
+			"raftdb.titan.dirname = '../spill/tmp/raft-titan'\n",
+	), 0o600))
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "raftdb.titan.dirname")
+
+	// Symlinked default subdirectories (db, raft, raft-engine, snap, import,
+	// tablets, log-backup-temp) and nested symlinks under data-dir must be rejected.
+	in.TiKVConfigFile = ""
+	spillSub := filepath.Join(spill, "tmp", "kv")
+	require.NoError(t, os.MkdirAll(spillSub, 0o700))
+	for _, sub := range []string{"db", "raft", "raft-engine", "snap", "import", "tablets", "log-backup-temp", filepath.Join("db", "txn")} {
+		store := filepath.Join(root, "store-"+filepath.Base(sub))
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(store, sub)), 0o700))
+		require.NoError(t, os.Symlink(spillSub, filepath.Join(store, sub)))
+		in.TiKVDataDirFlag = store
+		_, err = validateEmbeddedResourceGuard(in)
+		require.ErrorContains(t, err, "overlaps embedded TiKV")
+	}
+
+	// CSE ${data-dir} variable interpolation in rfengine WAL paths and backup temp paths.
+	cleanStore := filepath.Join(root, "cse-store")
+	require.NoError(t, os.MkdirAll(cleanStore, 0o700))
+	in.TiKVDataDirFlag = cleanStore
+	in.IsCSE = true
+	in.TiKVConfigFile = configFile
+	require.NoError(t, os.WriteFile(configFile, []byte(
+		"rfengine.wal-sync-dir = '${data-dir}/../spill/tmp/rf-wal'\n",
+	), 0o600))
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "rfengine.wal-sync-dir")
+
+	require.NoError(t, os.WriteFile(configFile, []byte(
+		"[backup-stream]\ntemp-path = '"+filepath.Join(spill, "tmp", "bs")+"'\n",
+	), 0o600))
+	_, err = validateEmbeddedResourceGuard(in)
+	require.ErrorContains(t, err, "backup-stream.temp-path")
+}
+
+func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
+	const gib = uint64(1024 * 1024 * 1024)
+	root := t.TempDir()
+	writeTOML := func(name, content string) string {
+		p := filepath.Join(root, name)
+		require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+		return p
+	}
+
+	// Classic TiKV converts complete legacy CF settings to a shared cache
+	// before deriving the limit. Partial settings must keep the default.
+	const legacy = "rocksdb.defaultcf.block-cache-size='40GiB'\nrocksdb.writecf.block-cache-size='40GiB'\nrocksdb.lockcf.block-cache-size='16GiB'\n"
+	for _, tc := range []struct {
+		name string
+		toml string
+		want string
+	}{
+		{"classic legacy cache", legacy, "exceeds 85% limit"},
+		{"classic shared cache", "storage.block-cache.capacity='96GiB'", "exceeds 85% limit"},
+		{"classic legacy cache overrides shared", legacy + "storage.block-cache.capacity='1GiB'", "exceeds 85% limit"},
+		{"classic implicit cache", "memory-usage-limit='1GiB'\nrocksdb.write-buffer-limit='512MiB'", "rocksdb.write-buffer-limit"},
+		{"classic explicit cache", "memory-usage-limit='1GiB'\nrocksdb.write-buffer-limit='512MiB'\nstorage.block-cache.capacity='614MiB'", "rocksdb.write-buffer-limit"},
+		{"raft v2 implicit write buffer", "storage.engine='partitioned-raft-kv'\nmemory-usage-limit='1GiB'", "rocksdb.write-buffer-limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+				TotalMemBytes:       187 * gib,
+				TiDBMemoryLimitSpec: "9%",
+				TiKVConfigFile:      writeTOML("kv.toml", tc.toml),
+			})
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+
+	t.Run("classic optional raft cache and exact write buffer boundary", func(t *testing.T) {
+		result, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+			TotalMemBytes:       187 * gib,
+			TiDBMemoryLimitSpec: "9%",
+			TiKVConfigFile:      writeTOML("kv.toml", legacy+"raftdb.defaultcf.block-cache-size='1GiB'\nmemory-usage-limit='98GiB'\nrocksdb.write-buffer-limit='1GiB'"),
+		})
+		require.NoError(t, err)
+		require.Equal(t, 97*gib, result.BlockCacheBytes)
+	})
+
+	for _, isCSE := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tiny budget cse=%t", isCSE), func(t *testing.T) {
+			for _, spec := range []string{"0.1B", "0.0000000001%", "NaN%", "18446744073709551616B"} {
+				_, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+					TotalMemBytes:       8 * gib,
+					TiDBMemoryLimitSpec: spec,
+					IsCSE:               isCSE,
+					AllowOvercommit:     true,
+				})
+				require.ErrorContains(t, err, "invalid tidb_server_memory_limit", spec)
+			}
+		})
+	}
+
+	// F4 regression: memory-usage-high-water is an eviction ratio on top of
+	// memory-usage-limit, never the budget itself. 30% TiDB + 75% default engine
+	// = 105% > 85% must still be rejected on both Classic TiKV and CSE.
+	highWaterTOML := writeTOML("hw.toml", "memory-usage-high-water = 0.5\n")
+	for _, isCSE := range []bool{false, true} {
+		_, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+			TotalMemBytes:       16 * gib,
+			TiDBMemoryLimitSpec: "30%",
+			TiKVConfigFile:      highWaterTOML,
+			TiDBTempDir:         filepath.Join(root, "tmp"),
+			TiKVDataDirFlag:     filepath.Join(root, "kv"),
+			IsCSE:               isCSE,
+		})
+		require.ErrorContains(t, err, "exceeds 85% limit")
+	}
+
+	// Out-of-range memory-usage-high-water is rejected even with AllowOvercommit.
+	badHW := writeTOML("bad-hw.toml", "memory-usage-high-water = 1.5\n")
+	_, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:   16 * gib,
+		AllowOvercommit: true,
+		TiKVConfigFile:  badHW,
+		TiDBTempDir:     filepath.Join(root, "tmp"),
+		TiKVDataDirFlag: filepath.Join(root, "kv"),
+	})
+	require.ErrorContains(t, err, "invalid tikv memory-usage-high-water")
+
+	// Block-cache-derived engine memory limit when memory-usage-limit is omitted:
+	// Classic TiKV uses BLOCK_CACHE_RATE=0.45 (3.6GiB / 0.45 * 0.75 = 6GiB),
+	// whereas CSE uses BLOCK_CACHE_RATE=0.35 (3.6GiB / 0.35 * 0.75 = 7.71GiB).
+	bcTOML := writeTOML("bc.toml", "[storage.block-cache]\ncapacity = '3686MiB'\n")
+	classicRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:       10 * gib,
+		TiDBMemoryLimitSpec: "2GiB",
+		TiKVConfigFile:      bcTOML,
+		TiDBTempDir:         filepath.Join(root, "tmp"),
+		TiKVDataDirFlag:     filepath.Join(root, "kv"),
+		IsCSE:               false,
+	})
+	require.NoError(t, err)
+	require.LessOrEqual(t, classicRes.CombinedRatio, 0.85)
+
+	_, err = validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:       10 * gib,
+		TiDBMemoryLimitSpec: "2GiB",
+		TiKVConfigFile:      bcTOML,
+		TiDBTempDir:         filepath.Join(root, "tmp"),
+		TiKVDataDirFlag:     filepath.Join(root, "kv"),
+		IsCSE:               true,
+	})
+	require.ErrorContains(t, err, "exceeds 85% limit")
+
+	// Classic TiKV partitioned-raft-kv: block cache defaults to 30% (-> 50%), but
+	// the default write-buffer-limit min(20%, 8GiB) / 0.2 * 0.75 wins below 40GiB,
+	// so the engine takes 75% and TiDB 30% overcommits.
+	raftV2TOML := writeTOML("v2.toml", "[storage]\nengine = 'partitioned-raft-kv'\n")
+	v2In := embeddedGuardInput{
+		TotalMemBytes:       10 * gib,
+		TiDBMemoryLimitSpec: "30%",
+		TiKVConfigFile:      raftV2TOML,
+		TiDBTempDir:         filepath.Join(root, "tmp"),
+		TiKVDataDirFlag:     filepath.Join(root, "kv"),
+	}
+	_, err = validateEmbeddedResourceGuard(v2In)
+	require.ErrorContains(t, err, "exceeds 85% limit")
+	v2In.AllowOvercommit = true
+	v2Res, err := validateEmbeddedResourceGuard(v2In)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7.5*float64(gib)), v2Res.TiKVBudgetBytes)
+	// With 64GiB the write buffer is capped at 8GiB (-> 30GiB), so the 30% block
+	// cache (-> 32GiB) decides.
+	v2In.TotalMemBytes, v2In.TiDBMemoryLimitSpec, v2In.AllowOvercommit = 64*gib, "16GiB", false
+	v2Res, err = validateEmbeddedResourceGuard(v2In)
+	require.NoError(t, err)
+	// TiKV truncates to whole bytes at both the cache and limit steps.
+	require.Equal(t, 32*gib-2, v2Res.TiKVBudgetBytes)
+
+	// TiKV ignores the deprecated storage.block-cache.shared = false: per-CF
+	// caches do not change the derived limit.
+	unsharedTOML := writeTOML("unshared.toml", "[storage.block-cache]\nshared = false\n[rocksdb.defaultcf]\nblock-cache-size = '1GiB'\n")
+	unsharedRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:   16 * gib,
+		AllowOvercommit: true,
+		TiKVConfigFile:  unsharedTOML,
+		TiDBTempDir:     filepath.Join(root, "tmp"),
+		TiKVDataDirFlag: filepath.Join(root, "kv"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, 12*gib-2, unsharedRes.TiKVBudgetBytes)
+	// CSE honours shared = false and sums its memory_limit_for_cf defaults:
+	// 25% + 15% (floored to MiB) + clamp(2%, 256MiB, 1GiB) + clamp(2%, 256MiB, 2GiB).
+	unsharedRes, err = validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:   16 * gib,
+		AllowOvercommit: true,
+		TiKVConfigFile:  writeTOML("cse-unshared.toml", "[storage.block-cache]\nshared = false\n"),
+		TiDBTempDir:     filepath.Join(root, "tmp"),
+		TiKVDataDirFlag: filepath.Join(root, "kv"),
+		IsCSE:           true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(math.Round(float64((4096+2457+327+327)<<20)/0.35*0.75)), unsharedRes.TiKVBudgetBytes)
+
+	// CSE accepts a percentage block cache (AbsoluteOrPercentSize); the limit
+	// then stays at 75% of memory.
+	csePctRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:   16 * gib,
+		AllowOvercommit: true,
+		TiKVConfigFile:  writeTOML("cse-pct.toml", "[storage.block-cache]\ncapacity = '30%'\n"),
+		TiDBTempDir:     filepath.Join(root, "tmp"),
+		TiKVDataDirFlag: filepath.Join(root, "kv"),
+		IsCSE:           true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 12*gib, csePctRes.TiKVBudgetBytes)
+	require.Equal(t, uint64(math.Round(0.3*float64(16*gib))), csePctRes.BlockCacheBytes)
+
+	// A block cache implying more than the host is capped at the host, as both
+	// engines do, instead of failing startup.
+	for _, isCSE := range []bool{false, true} {
+		bigRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+			TotalMemBytes:   10 * gib,
+			AllowOvercommit: true,
+			TiKVConfigFile:  writeTOML("big-bc.toml", "[storage.block-cache]\ncapacity = '7GiB'\n"),
+			TiDBTempDir:     filepath.Join(root, "tmp"),
+			TiKVDataDirFlag: filepath.Join(root, "kv"),
+			IsCSE:           isCSE,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 10*gib, bigRes.TiKVBudgetBytes)
+	}
+
+	// Decimal tidb_server_memory_limit ("2.5GiB") and sub-512MiB values ("128MiB")
+	// sync integer byte specs for TiDB's runtime sysvar parser and enforce the 512MiB floor.
+	fixedKVTOML := writeTOML("fixed.toml", "memory-usage-limit = '3GiB'\n")
+	decRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:       8 * gib,
+		TiDBMemoryLimitSpec: "2.5GiB",
+		TiKVConfigFile:      fixedKVTOML,
+		TiDBTempDir:         filepath.Join(root, "tmp"),
+		TiKVDataDirFlag:     filepath.Join(root, "kv"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2.5*float64(gib)), decRes.TiDBBudgetBytes)
+	require.Equal(t, strconv.FormatUint(decRes.TiDBBudgetBytes, 10), decRes.SyncedTiDBLimitSpec)
+
+	floorRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:       8 * gib,
+		TiDBMemoryLimitSpec: "128MiB",
+		TiKVConfigFile:      fixedKVTOML,
+		TiDBTempDir:         filepath.Join(root, "tmp"),
+		TiKVDataDirFlag:     filepath.Join(root, "kv"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, embeddedMinTiDBMemoryBytes, floorRes.TiDBBudgetBytes)
+	require.Equal(t, strconv.FormatUint(embeddedMinTiDBMemoryBytes, 10), floorRes.SyncedTiDBLimitSpec)
+}
+
+func TestEmbeddedDeepWideAndFailClosedTraversal(t *testing.T) {
+	root := t.TempDir()
+	spill := filepath.Join(root, "spill", "instance", "tmp-storage")
+	spillEngine := filepath.Join(spill, "engine")
+	require.NoError(t, os.MkdirAll(spillEngine, 0o700))
+
+	// 1. Deep symlink (db/a/b/c/d/e/live -> spill/engine, 7 levels below db).
+	deepStore := filepath.Join(root, "deep-store")
+	deepParent := filepath.Join(deepStore, "db", "a", "b", "c", "d", "e")
+	require.NoError(t, os.MkdirAll(deepParent, 0o700))
+	require.NoError(t, os.Symlink(spillEngine, filepath.Join(deepParent, "live")))
+	_, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:       8 << 30,
+		TiDBMemoryLimitSpec: "5%",
+		AllowOvercommit:     true,
+		TiDBTmpStoragePath:  spill,
+		TiKVDataDirFlag:     deepStore,
+	})
+	require.ErrorContains(t, err, "overlaps embedded TiKV data-dir/db")
+
+	// 2. Wide directory (4,096 numbered subdirs + zlive symlink, plus regular SST files).
+	wideStore := filepath.Join(root, "wide-store")
+	wideDB := filepath.Join(wideStore, "db")
+	require.NoError(t, os.MkdirAll(wideDB, 0o700))
+	for i := range 4096 {
+		require.NoError(t, os.Mkdir(filepath.Join(wideDB, fmt.Sprintf("%04d", i)), 0o700))
+	}
+	for i := range 128 {
+		require.NoError(t, os.WriteFile(filepath.Join(wideDB, fmt.Sprintf("%06d.sst", i)), []byte("sst"), 0o600))
+	}
+	require.NoError(t, os.Symlink(spillEngine, filepath.Join(wideDB, "zlive")))
+	_, err = validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:       8 << 30,
+		TiDBMemoryLimitSpec: "5%",
+		AllowOvercommit:     true,
+		TiDBTmpStoragePath:  spill,
+		TiKVDataDirFlag:     wideStore,
+	})
+	require.ErrorContains(t, err, "overlaps embedded TiKV data-dir/db")
+
+	// Both trees can be wide. The overlap index should avoid comparing
+	// every storage directory against every spill directory.
+	require.NoError(t, os.Remove(filepath.Join(wideDB, "zlive")))
+	wideSpill := filepath.Join(root, "wide-spill")
+	require.NoError(t, os.Mkdir(wideSpill, 0o700))
+	for i := range 4096 {
+		require.NoError(t, os.Mkdir(filepath.Join(wideSpill, fmt.Sprintf("%04d", i)), 0o700))
+	}
+	_, err = validateEmbeddedResourceGuard(embeddedGuardInput{
+		TotalMemBytes:       8 << 30,
+		TiDBMemoryLimitSpec: "5%",
+		AllowOvercommit:     true,
+		TiDBTmpStoragePath:  wideSpill,
+		TiKVDataDirFlag:     wideStore,
+	})
+	require.NoError(t, err)
+
+	// 3. Fail-closed truncation: exceeding depth or directory budget on either
+	// storage or spill side rejects startup even with AllowOvercommit=true.
+	var emptyCfg tikvGuardTOML
+	in := embeddedGuardInput{
+		TotalMemBytes:      8 << 30,
+		AllowOvercommit:    true,
+		TiDBTmpStoragePath: spill,
+		TiKVDataDirFlag:    deepStore,
+	}
+	// Remove the symlink and replace with a plain directory so only depth truncation triggers.
+	require.NoError(t, os.Remove(filepath.Join(deepParent, "live")))
+	require.NoError(t, os.Mkdir(filepath.Join(deepParent, "plain"), 0o700))
+	err = validateEmbeddedStoragePathsWithLimits(in, &emptyCfg, embeddedWalkLimits{
+		maxDepth:       4,
+		maxStorageDirs: 1024,
+		maxSpillDirs:   1024,
+	})
+	require.ErrorContains(t, err, "exceeds scan depth limit (4)")
+
+	in.TiKVDataDirFlag = wideStore
+	err = validateEmbeddedStoragePathsWithLimits(in, &emptyCfg, embeddedWalkLimits{
+		maxDepth:       16,
+		maxStorageDirs: 32,
+		maxSpillDirs:   1024,
+	})
+	require.ErrorContains(t, err, "directory scan budget (32 directories) exhausted")
+
+	// Spill-side depth and budget exhaustion also fail closed.
+	require.NoError(t, os.MkdirAll(filepath.Join(spill, "s1", "s2", "s3"), 0o700))
+	safeStore := filepath.Join(root, "safe-store")
+	require.NoError(t, os.MkdirAll(safeStore, 0o700))
+	in.TiKVDataDirFlag = safeStore
+	err = validateEmbeddedStoragePathsWithLimits(in, &emptyCfg, embeddedWalkLimits{
+		maxDepth:       2,
+		maxStorageDirs: 1024,
+		maxSpillDirs:   1024,
+	})
+	require.ErrorContains(t, err, "cannot verify TiDB tmp-storage-path")
+	require.ErrorContains(t, err, "exceeds scan depth limit (2)")
+
+	err = validateEmbeddedStoragePathsWithLimits(in, &emptyCfg, embeddedWalkLimits{
+		maxDepth:       16,
+		maxStorageDirs: 1024,
+		maxSpillDirs:   2,
+	})
+	require.ErrorContains(t, err, "cannot verify TiDB tmp-storage-path")
+	require.ErrorContains(t, err, "directory scan budget (2 directories) exhausted")
+
+	if os.Geteuid() != 0 {
+		lockedDir := filepath.Join(safeStore, "db", "unreadable")
+		require.NoError(t, os.MkdirAll(lockedDir, 0o700))
+		require.NoError(t, os.Chmod(lockedDir, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+		_, err = validateEmbeddedResourceGuard(in)
+		require.ErrorContains(t, err, "read TiKV data-dir/db")
+		require.NoError(t, os.Chmod(lockedDir, 0o700))
+
+		lockedSpill := filepath.Join(spill, "unreadable-spill")
+		require.NoError(t, os.MkdirAll(lockedSpill, 0o700))
+		require.NoError(t, os.Chmod(lockedSpill, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(lockedSpill, 0o700) })
+		_, err = validateEmbeddedResourceGuard(in)
+		require.ErrorContains(t, err, "read TiDB tmp-storage-path")
+		require.NoError(t, os.Chmod(lockedSpill, 0o700))
+	}
 }
