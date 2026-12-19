@@ -57,8 +57,14 @@ import (
 //   - TiDBOneStatusTxnStartTS (0x0020, SERVER_QUERY_NO_INDEX_USED, which TiDB
 //     never sets): the last-insert-id field holds the start TS of the
 //     transaction instead of LAST_INSERT_ID().
+//
+// `tidb_one_found_rows` reads and sets the value FOUND_ROWS() returns. The
+// router sets it on the server a session moves to, ahead of the next command
+// in the same write, so that FOUND_ROWS() still describes the last result set
+// the client read on another server.
 const (
 	TiDBOneSessionTrack       = "tidb_one_session_track"
+	TiDBOneFoundRows          = "tidb_one_found_rows"
 	TiDBOneStatusUnmigratable = uint16(0x0004)
 	TiDBOneStatusTxnStartTS   = uint16(0x0020)
 	TiDBOneStatusStateChanged = uint16(0x4000)
@@ -118,6 +124,31 @@ func init() {
 			return nil
 		},
 		// A one-shot setting of the router: it never moves with the session.
+		GetStateValue: func(*variable.SessionVars) (string, bool, error) {
+			return "", false, nil
+		},
+	})
+	variable.RegisterSysVar(&variable.SysVar{
+		Scope:    vardef.ScopeSession,
+		Name:     TiDBOneFoundRows,
+		Value:    "0",
+		Type:     vardef.TypeUnsigned,
+		MinValue: 0,
+		MaxValue: math.MaxUint64,
+		SetSession: func(s *variable.SessionVars, val string) error {
+			n, err := strconv.ParseUint(val, 10, 64)
+			if err != nil {
+				return err
+			}
+			// A statement without a result set leaves LastFoundRows alone,
+			// so the SET itself does not overwrite it.
+			s.LastFoundRows = n
+			return nil
+		},
+		GetSession: func(s *variable.SessionVars) (string, error) {
+			return strconv.FormatUint(s.LastFoundRows, 10), nil
+		},
+		// The session states carry the value as found-rows.
 		GetStateValue: func(*variable.SessionVars) (string, bool, error) {
 			return "", false, nil
 		},
