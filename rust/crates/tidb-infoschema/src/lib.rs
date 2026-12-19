@@ -1850,13 +1850,59 @@ impl SessionExtendedInfoSchema {
     /// Go `Builder.Build(schemaTS)`.
     /// Go `infoschemaV2.CloneAndUpdateTS` for a V2 image.
     pub fn set_schema_ts(&mut self, ts: u64) {
-        self.schema_mut().schema_ts = ts;
-        if let Some(v2) = &mut self.schema_mut().v2 {
-            v2.ts = ts;
-        }
+        let existing_read_only = self.schema.read_only_schemas.0.get().cloned();
+        let existing_index = self.schema.latest_index_schema.get().cloned();
+        let existing_planner = self.planner_view.get().cloned();
         let mut cache = self.schema.masking_policies.clone_for_builder();
         cache.set_snapshot_ts(ts);
-        self.schema_mut().masking_policies = Arc::new(cache);
+        let schema = self.schema_mut();
+        schema.schema_ts = ts;
+        schema.masking_policies = Arc::new(cache);
+        if let Some(read_only) = existing_read_only {
+            let _ = schema.read_only_schemas.0.set(read_only);
+        }
+        if let Some(v2) = &mut schema.v2 {
+            v2.ts = ts;
+            let refreshed_v2 = v2.clone();
+            // `latest_index_schema` and `planner_view` memoize cloned
+            // `InfoSchemaV2` handles (`lazy`, `codec.lazy`, and
+            // `PlannerSchemaView.shared_lazy`). Rebind those handles to `ts`
+            // while sharing the already-built `PlannerSchemaImage`, lazy table
+            // conversions, and index maps so periodic `refresh_snapshot_ts`
+            // advances `keep_alive()` without triggering a full catalog
+            // reconversion on the next statement.
+            schema.latest_index_schema.take();
+            if let Some(old_index) = existing_index {
+                let _ = schema
+                    .latest_index_schema
+                    .set(old_index.with_v2_reader(refreshed_v2));
+            }
+            self.planner_view = match existing_planner {
+                Some(old_planner) => {
+                    let cell = tidb_goruntime::sync::OnceLock::new();
+                    let _ = cell.set(old_planner.with_schema_ts(ts));
+                    Arc::new(cell)
+                }
+                None => Arc::default(),
+            };
+        }
+    }
+
+    /// When only `schema_ts` refreshed (`schema_meta_version` unchanged) and
+    /// this published image's shared `planner_view` cell has not been warmed
+    /// yet, seeds it from `previous`'s already-warmed view rebound to
+    /// `self.schema_ts()` so neither this session nor later `refresh_snapshot_ts`
+    /// ticks rebuild `PlannerSchemaImage` on the foreground statement path.
+    pub fn seed_planner_view_from_same_version(&self, previous: &Self) {
+        if self.planner_view.get().is_none()
+            && self.schema_meta_version() == previous.schema_meta_version()
+        {
+            if let Some(old_planner) = previous.planner_view.get() {
+                let _ = self
+                    .planner_view
+                    .set(old_planner.with_schema_ts(self.schema_ts()));
+            }
+        }
     }
 
     /// Go `infoSchema.ts`.
