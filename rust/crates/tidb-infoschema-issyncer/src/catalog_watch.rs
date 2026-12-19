@@ -137,6 +137,10 @@ pub struct InfoCache {
     /// statement asks whether its catalog is still the latest, and reads
     /// one word for it.
     published_version: std::sync::atomic::AtomicI64,
+    /// [`Self::published`]'s schema reader timestamp, stored after it
+    /// alongside [`Self::published_version`] so every statement checks both
+    /// without touching `ArcSwap`'s debt slots.
+    published_ts: std::sync::atomic::AtomicU64,
     historical: Mutex<tidb_infoschema::cache::InfoCache>,
     capacity: AtomicUsize,
     gc_store: RwLock<Option<Arc<dyn tidb_kv::kv_storage::Storage>>>,
@@ -181,6 +185,7 @@ impl InfoCache {
             cross_ks: false,
             legacy_next_gen: std::sync::OnceLock::new(),
             published_version: std::sync::atomic::AtomicI64::new(built.schema_meta_version()),
+            published_ts: std::sync::atomic::AtomicU64::new(built.schema_ts()),
             published: arc_swap::ArcSwap::new(Arc::clone(&built)),
             historical: Mutex::new(historical),
             capacity: AtomicUsize::new(16),
@@ -396,11 +401,23 @@ impl InfoCache {
         self.published_version.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Publishes `schema` as the latest, then its version.
+    /// Publishes `schema` as the latest, then its timestamp and version.
     fn publish(&self, schema: Arc<SessionExtendedInfoSchema>) {
         let version = schema.schema_meta_version();
+        let ts = schema.schema_ts();
         self.published.store(schema);
+        self.published_ts.store(ts, std::sync::atomic::Ordering::Release);
         self.published_version.store(version, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Published `(schema_meta_version, schema_ts)` read from atomic words
+    /// without touching `ArcSwap`'s debt slots or cloning a V2 schema.
+    #[must_use]
+    pub fn latest_schema_version_and_ts(&self) -> (i64, u64) {
+        (
+            self.published_version.load(std::sync::atomic::Ordering::Acquire),
+            self.published_ts.load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     /// The index view of [`Self::get_latest`], read without taking a copy
@@ -626,9 +643,11 @@ impl InfoCache {
                     schema.uses_infoschema_v2() == use_v2 && self.shares_v2_data(schema)
                 })
             {
-                return Ok(ReloadedCatalog::Cached {
-                    catalog: (*found).clone(),
-                });
+                let mut catalog = (*found).clone();
+                if catalog.is_v2() {
+                    catalog.set_schema_ts(snapshot.start_ts());
+                }
+                return Ok(ReloadedCatalog::Cached { catalog });
             }
         }
         let reloaded = if changed {
