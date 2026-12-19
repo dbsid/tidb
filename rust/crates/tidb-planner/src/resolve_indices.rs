@@ -275,6 +275,14 @@ impl ResolveIndicesItself for PhysicalIndexJoin {
         }
         let outer = child_schema(&self.base, 1 - self.inner_child_idx)?;
         let inner = child_schema(&self.base, self.inner_child_idx)?;
+        let left = child_schema(&self.base, 0)?;
+        let right = child_schema(&self.base, 1)?;
+        for col in &mut self.left_join_keys {
+            bind_column(col, left)?;
+        }
+        for col in &mut self.right_join_keys {
+            bind_column(col, right)?;
+        }
         for col in self
             .outer_join_keys
             .iter_mut()
