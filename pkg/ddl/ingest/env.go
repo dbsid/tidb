@@ -96,11 +96,7 @@ func InitGlobalLightningEnv(path string) (ok bool) {
 // GetIngestTempDataDir gets the path for DDL ingest.
 // Format: ${temp-dir}/tmp_ddl-{port}
 func GetIngestTempDataDir() string {
-	tidbCfg := config.GetGlobalConfig()
-	sortPathSuffix := "/tmp_ddl-" + strconv.Itoa(int(tidbCfg.Port))
-	sortPath := filepath.Join(tidbCfg.TempDir, sortPathSuffix)
-
-	return sortPath
+	return config.GetGlobalConfig().IngestTempDataDir()
 }
 
 // GenIngestTempDataDir generates a path for DDL ingest, and create the dir if not exists.

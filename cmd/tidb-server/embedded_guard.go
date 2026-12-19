@@ -70,6 +70,7 @@ type embeddedGuardInput struct {
 	TiDBMemoryLimitSpec string
 	GoMemLimitEnv       string
 	TiDBTempDir         string
+	TiDBIngestTempDir   string
 	TiDBTmpStoragePath  string
 	TiKVConfigFile      string
 	TiKVDataDirFlag     string
@@ -222,7 +223,35 @@ func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, 
 				formatBytesIEC(res.TiKVBudgetBytes), formatBytesIEC(in.TotalMemBytes),
 			)
 		}
-	} else {
+	}
+
+	if !in.IsCSE {
+		// TiKV applies legacy CF settings first, even if the shared capacity
+		// was also provided. An incomplete triple does not trigger conversion.
+		db := &kvCfg.RocksDB
+		raftV2 := strings.EqualFold(strings.TrimSpace(kvCfg.Storage.Engine), "partitioned-raft-kv")
+		switch {
+		case db.DefaultCF.BlockCacheSize != nil && db.WriteCF.BlockCacheSize != nil && db.LockCF.BlockCacheSize != nil:
+			res.BlockCacheBytes, err = sumEmbeddedCFBlockCaches(in.TotalMemBytes, &kvCfg, false)
+			if err != nil {
+				return res, err
+			}
+		case kvCfg.Storage.BlockCache.Capacity == nil:
+			rate := embeddedClassicBlockCacheRatio
+			if raftV2 {
+				rate = embeddedRaftV2BlockCacheRatio
+			}
+			res.BlockCacheBytes = uint64(float64(in.TotalMemBytes) * rate)
+			if kvCfg.MemoryUsageLimit != nil {
+				capped := uint64(float64(res.TiKVBudgetBytes) * (rate / embeddedDefaultTiKVMemoryRatio))
+				res.BlockCacheBytes = min(res.BlockCacheBytes, capped)
+			}
+		}
+		if raftV2 && db.WriteBufferLimit == nil {
+			writeBufBytes = min(uint64(float64(in.TotalMemBytes)*embeddedClassicWriteBufferRatio), embeddedRaftV2MaxWriteBufferBytes)
+		}
+	}
+	if kvCfg.MemoryUsageLimit == nil {
 		res.TiKVBudgetBytes, err = estimateDefaultEmbeddedTiKVBudget(in.TotalMemBytes, in.IsCSE, &kvCfg, res.BlockCacheBytes, writeBufBytes)
 		if err != nil {
 			return res, err
@@ -235,7 +264,7 @@ func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, 
 			formatBytesIEC(res.BlockCacheBytes), formatBytesIEC(res.TiKVBudgetBytes),
 		)
 	}
-	if writeBufBytes > 0 && res.BlockCacheBytes+writeBufBytes > res.TiKVBudgetBytes {
+	if writeBufBytes > res.TiKVBudgetBytes-res.BlockCacheBytes {
 		return res, fmt.Errorf(
 			"embedded resource guard (P2): storage.block-cache.capacity (%s) + rocksdb.write-buffer-limit (%s) exceeds tikv memory-usage-limit (%s)",
 			formatBytesIEC(res.BlockCacheBytes), formatBytesIEC(writeBufBytes), formatBytesIEC(res.TiKVBudgetBytes),
@@ -328,6 +357,7 @@ func buildEmbeddedGuardInput(cfg *config.Config, totalMem uint64, tikvConfigFile
 		TiDBMemoryLimitSpec: cfg.Instance.ServerMemoryLimit,
 		GoMemLimitEnv:       os.Getenv("GOMEMLIMIT"),
 		TiDBTempDir:         cfg.TempDir,
+		TiDBIngestTempDir:   cfg.IngestTempDataDir(),
 		TiDBTmpStoragePath:  tmp.TempStoragePath,
 		TiKVConfigFile:      tikvConfigFile,
 		TiKVDataDirFlag:     tikvDataDir,
@@ -352,7 +382,7 @@ func validateEmbeddedStoragePaths(in embeddedGuardInput, cfg *tikvGuardTOML) err
 }
 
 func validateEmbeddedStoragePathsWithLimits(in embeddedGuardInput, cfg *tikvGuardTOML, limits embeddedWalkLimits) error {
-	if in.TiDBTempDir == "" && in.TiDBTmpStoragePath == "" {
+	if in.TiDBTempDir == "" && in.TiDBIngestTempDir == "" && in.TiDBTmpStoragePath == "" {
 		return nil
 	}
 	// Both engines default to the working directory. Explicit raft and
@@ -483,7 +513,13 @@ func validateEmbeddedStoragePathsWithLimits(in embeddedGuardInput, cfg *tikvGuar
 	}
 
 	stats := newEmbeddedStatCache()
-	for _, tmp := range []embeddedDirEntry{{"temp-dir", in.TiDBTempDir, in.TiDBTempDir}, {"tmp-storage-path", in.TiDBTmpStoragePath, in.TiDBTmpStoragePath}} {
+	// The temp-dir base can be shared. Walk only the two instance-specific
+	// cleanup roots, including bind mounts and links below them.
+	for _, tmp := range []embeddedDirEntry{
+		{"temp-dir", in.TiDBTempDir, in.TiDBTempDir},
+		{"DDL ingest", in.TiDBIngestTempDir, in.TiDBIngestTempDir},
+		{"tmp-storage-path", in.TiDBTmpStoragePath, in.TiDBTmpStoragePath},
+	} {
 		if tmp.path == "" {
 			continue
 		}
@@ -492,7 +528,7 @@ func validateEmbeddedStoragePathsWithLimits(in embeddedGuardInput, cfg *tikvGuar
 			return fmt.Errorf("embedded resource guard: resolve TiDB %s %q: %w", tmp.name, tmp.raw, err)
 		}
 		spillDirs := []string{spill}
-		if tmp.name == "tmp-storage-path" {
+		if tmp.name != "temp-dir" {
 			spillDirs, err = collectExistingSpillSubDirs(tmp.name, tmp.raw, spill, limits.maxDepth, limits.maxSpillDirs)
 			if err != nil {
 				return err
@@ -537,43 +573,64 @@ type embeddedNamedInfo struct {
 	info os.FileInfo
 }
 
+// Index both path and identity. A path may not exist on first boot, and
+// distinct paths may name the same directory through a bind mount.
+type embeddedDirIndex struct {
+	paths map[string]string
+	byID  map[[2]uint64][]embeddedNamedInfo
+}
+
+func newEmbeddedDirIndex() embeddedDirIndex {
+	return embeddedDirIndex{
+		paths: make(map[string]string),
+		byID:  make(map[[2]uint64][]embeddedNamedInfo),
+	}
+}
+
+func (idx embeddedDirIndex) add(path, spill string, stats *embeddedStatCache) {
+	idx.paths[path] = spill
+	if info, ok := stats.stat(path); ok {
+		key := embeddedIdentityKey(info)
+		idx.byID[key] = append(idx.byID[key], embeddedNamedInfo{path: spill, info: info})
+	}
+}
+
+func (idx embeddedDirIndex) lookup(path string, stats *embeddedStatCache) string {
+	if sp := idx.paths[path]; sp != "" {
+		return sp
+	}
+	if info, ok := stats.stat(path); ok {
+		for _, candidate := range idx.byID[embeddedIdentityKey(info)] {
+			if os.SameFile(info, candidate.info) {
+				return candidate.path
+			}
+		}
+	}
+	return ""
+}
+
 type embeddedSpillIndex struct {
-	dirs          []string
-	spillInfos    []embeddedNamedInfo
-	ancestorInfos []embeddedNamedInfo
-	stats         *embeddedStatCache
-	dirMatchMemo  map[string]string
+	dirs         embeddedDirIndex
+	ancestors    embeddedDirIndex
+	stats        *embeddedStatCache
+	dirMatchMemo map[string]string
 }
 
 func buildEmbeddedSpillIndex(spillDirs []string, stats *embeddedStatCache) *embeddedSpillIndex {
 	idx := &embeddedSpillIndex{
-		dirs:         make([]string, 0, len(spillDirs)),
+		dirs:         newEmbeddedDirIndex(),
+		ancestors:    newEmbeddedDirIndex(),
 		stats:        stats,
 		dirMatchMemo: make(map[string]string, 64),
 	}
-	seenDir := make(map[string]struct{}, len(spillDirs))
-	seenAnc := make(map[string]struct{}, len(spillDirs)*4)
 	for _, raw := range spillDirs {
 		sp := filepath.Clean(raw)
-		if _, dup := seenDir[sp]; dup {
+		if idx.dirs.paths[sp] != "" {
 			continue
 		}
-		seenDir[sp] = struct{}{}
-		idx.dirs = append(idx.dirs, sp)
-		if info, ok := stats.stat(sp); ok {
-			idx.spillInfos = append(idx.spillInfos, embeddedNamedInfo{path: sp, info: info})
-		}
-		for dir := sp; ; dir = filepath.Dir(dir) {
-			if _, seen := seenAnc[dir]; !seen {
-				seenAnc[dir] = struct{}{}
-				if info, ok := stats.stat(dir); ok {
-					idx.ancestorInfos = append(idx.ancestorInfos, embeddedNamedInfo{path: sp, info: info})
-				}
-			}
-			parent := filepath.Dir(dir)
-			if dir == parent {
-				break
-			}
+		idx.dirs.add(sp, sp, stats)
+		for dir := sp; idx.ancestors.paths[dir] == ""; dir = filepath.Dir(dir) {
+			idx.ancestors.add(dir, sp, stats)
 		}
 	}
 	return idx
@@ -583,42 +640,21 @@ func (idx *embeddedSpillIndex) dirOrAncestorMatchesSpill(cleanDir string) string
 	if hit, seen := idx.dirMatchMemo[cleanDir]; seen {
 		return hit
 	}
-	if info, ok := idx.stats.stat(cleanDir); ok {
-		for _, sp := range idx.spillInfos {
-			if os.SameFile(sp.info, info) {
-				idx.dirMatchMemo[cleanDir] = sp.path
-				return sp.path
-			}
-		}
+	hit := idx.dirs.lookup(cleanDir, idx.stats)
+	if parent := filepath.Dir(cleanDir); hit == "" && parent != cleanDir {
+		hit = idx.dirOrAncestorMatchesSpill(parent)
 	}
-	parent := filepath.Dir(cleanDir)
-	if parent == cleanDir {
-		idx.dirMatchMemo[cleanDir] = ""
-		return ""
-	}
-	hit := idx.dirOrAncestorMatchesSpill(parent)
 	idx.dirMatchMemo[cleanDir] = hit
 	return hit
 }
 
 func (idx *embeddedSpillIndex) findOverlap(kvResolved string) (string, bool) {
 	kv := filepath.Clean(kvResolved)
-	for _, sp := range idx.dirs {
-		if isSubPath(sp, kv) || isSubPath(kv, sp) {
-			return sp, true
-		}
-	}
 	if sp := idx.dirOrAncestorMatchesSpill(kv); sp != "" {
 		return sp, true
 	}
-	if kvInfo, ok := idx.stats.stat(kv); ok {
-		for _, anc := range idx.ancestorInfos {
-			if os.SameFile(kvInfo, anc.info) {
-				return anc.path, true
-			}
-		}
-	}
-	return "", false
+	sp := idx.ancestors.lookup(kv, idx.stats)
+	return sp, sp != ""
 }
 
 // collectEmbeddedSubDirs inspects existing subdirectories and symlinks under a
@@ -840,32 +876,6 @@ func describeEmbeddedDir(raw, resolved string) string {
 	return fmt.Sprintf("%q resolved to %q", raw, resolved)
 }
 
-// isSameDirOrAncestor reports whether an existing ancestor of target, or
-// target itself, is the same directory as base. Unlike isSubPath it also
-// catches a bind mount that exposes one directory under two paths.
-func isSameDirOrAncestor(base, target string) bool {
-	baseInfo, err := os.Stat(base)
-	if err != nil {
-		return false
-	}
-	for dir := target; ; dir = filepath.Dir(dir) {
-		if info, err := os.Stat(dir); err == nil && os.SameFile(baseInfo, info) {
-			return true
-		}
-		if dir == filepath.Dir(dir) {
-			return false
-		}
-	}
-}
-
-func isSubPath(base, target string) bool {
-	rel, err := filepath.Rel(base, target)
-	if err != nil {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
 // estimateDefaultEmbeddedTiKVBudget mirrors how the engine derives
 // memory-usage-limit when tikv.toml omits it:
 //
@@ -887,7 +897,7 @@ func estimateDefaultEmbeddedTiKVBudget(totalMem uint64, isCSE bool, cfg *tikvGua
 	if isCSE {
 		switch {
 		case cfg.Storage.BlockCache.Shared != nil && !*cfg.Storage.BlockCache.Shared:
-			cfCap, err := sumUnsharedCSECFBlockCaches(totalMem, cfg)
+			cfCap, err := sumEmbeddedCFBlockCaches(totalMem, cfg, true)
 			if err != nil {
 				return 0, err
 			}
@@ -898,32 +908,23 @@ func estimateDefaultEmbeddedTiKVBudget(totalMem uint64, isCSE bool, cfg *tikvGua
 			limit = embeddedDefaultTiKVMemoryRatio * total
 		}
 	} else {
-		isRaftV2 := strings.EqualFold(strings.TrimSpace(cfg.Storage.Engine), "partitioned-raft-kv")
-		capacity := float64(blockCacheBytes)
-		if blockCacheBytes == 0 {
-			rate := embeddedClassicBlockCacheRatio
-			if isRaftV2 {
-				rate = embeddedRaftV2BlockCacheRatio
-			}
-			capacity = rate * total
+		limit = float64(blockCacheBytes) / embeddedClassicBlockCacheRatio * embeddedDefaultTiKVMemoryRatio
+		if strings.EqualFold(strings.TrimSpace(cfg.Storage.Engine), "partitioned-raft-kv") {
+			limit = math.Max(limit, float64(writeBufBytes)/embeddedClassicWriteBufferRatio*embeddedDefaultTiKVMemoryRatio)
 		}
-		limit = capacity / embeddedClassicBlockCacheRatio * embeddedDefaultTiKVMemoryRatio
-		if isRaftV2 {
-			writeBuf := float64(writeBufBytes)
-			if writeBufBytes == 0 {
-				writeBuf = math.Min(embeddedClassicWriteBufferRatio*total, float64(embeddedRaftV2MaxWriteBufferBytes))
-			}
-			limit = math.Max(limit, writeBuf/embeddedClassicWriteBufferRatio*embeddedDefaultTiKVMemoryRatio)
-		}
+		return uint64(math.Min(limit, total)), nil
 	}
 	return uint64(math.Round(math.Min(limit, total))), nil
 }
 
-// sumUnsharedCSECFBlockCaches adds the per-CF block caches CSE allocates with
-// storage.block-cache.shared = false, using CSE's memory_limit_for_cf defaults.
-func sumUnsharedCSECFBlockCaches(totalMem uint64, cfg *tikvGuardTOML) (uint64, error) {
+// Classic adds the optional raftdb cache only when specified. CSE uses
+// memory_limit_for_cf defaults for all unspecified unshared caches.
+func sumEmbeddedCFBlockCaches(totalMem uint64, cfg *tikvGuardTOML, isCSE bool) (uint64, error) {
 	const mib = uint64(1 << 20)
 	defaultFor := func(ratio float64, lo, hi uint64) uint64 {
+		if !isCSE {
+			return 0
+		}
 		v := uint64(float64(totalMem) * ratio)
 		v = min(max(v, lo), hi)
 		return v / mib * mib
@@ -952,6 +953,9 @@ func sumUnsharedCSECFBlockCaches(totalMem uint64, cfg *tikvGuardTOML) (uint64, e
 		v, err := resolveCF(cf.label, cf.raw, cf.fallback)
 		if err != nil {
 			return 0, err
+		}
+		if v > math.MaxUint64-sum {
+			return 0, fmt.Errorf("embedded resource guard (P2): tikv CF block cache sizes overflow")
 		}
 		sum += v
 	}
@@ -1042,14 +1046,18 @@ func parseEmbeddedByteSpecWithMode(raw any, totalMem uint64, allowPercent, stric
 			pctStr := strings.TrimSpace(strings.TrimSuffix(s, "%"))
 			if strictSub100Pct {
 				if intPct, err := strconv.ParseUint(pctStr, 10, 64); err == nil && intPct > 0 && intPct < 100 && strconv.FormatUint(intPct, 10) == pctStr {
-					return totalMem * intPct / 100, nil
+					n := totalMem/100*intPct + totalMem%100*intPct/100
+					if n == 0 {
+						return 0, fmt.Errorf("percentage %q resolves to zero bytes", v)
+					}
+					return n, nil
 				}
 			}
 			pct, err := strconv.ParseFloat(pctStr, 64)
-			if err != nil || pct <= 0 || pct > 100 || (strictSub100Pct && pct >= 100) {
+			if err != nil || math.IsNaN(pct) || pct <= 0 || pct > 100 || (strictSub100Pct && pct >= 100) {
 				return 0, fmt.Errorf("invalid percentage %q", v)
 			}
-			return uint64(math.Round((pct / 100.0) * float64(totalMem))), nil
+			return checkedEmbeddedBytes((pct / 100.0) * float64(totalMem))
 		}
 		// Split numeric prefix and unit suffix (supports decimal values like 3.5GiB).
 		idx := 0
@@ -1079,10 +1087,19 @@ func parseEmbeddedByteSpecWithMode(raw any, totalMem uint64, allowPercent, stric
 		default:
 			return 0, fmt.Errorf("unknown byte unit %q in %q", unit, v)
 		}
-		return uint64(math.Round(num * mult)), nil
+		return checkedEmbeddedBytes(num * mult)
 	default:
 		return 0, fmt.Errorf("unsupported value type %T", raw)
 	}
+}
+
+// Zero can disable the runtime memory limit. Reject sub-byte or overflowing
+// sizes before converting them to uint64 or syncing them to the sysvar.
+func checkedEmbeddedBytes(bytes float64) (uint64, error) {
+	if bytes < 1 || bytes >= float64(math.MaxUint64) || math.IsNaN(bytes) {
+		return 0, fmt.Errorf("size must be at least one byte and fit in uint64")
+	}
+	return uint64(math.Round(bytes)), nil
 }
 
 func formatBytesIEC(b uint64) string {

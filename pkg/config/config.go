@@ -458,6 +458,12 @@ func (c *CSE) Valid() bool {
 	return true
 }
 
+// IngestTempDataDir returns the per-port directory that DDL ingest cleans.
+// The config check needs this path before the global configuration is installed.
+func (c *Config) IngestTempDataDir() string {
+	return filepath.Join(c.TempDir, fmt.Sprintf("/tmp_ddl-%d", c.Port))
+}
+
 // UpdateTempStoragePath is to update the `TempStoragePath` if port/statusPort was changed
 // and the `tmp-storage-path` was not specified in the conf.toml or was specified the same as the default value.
 func (c *Config) UpdateTempStoragePath() {

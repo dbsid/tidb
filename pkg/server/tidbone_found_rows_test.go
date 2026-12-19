@@ -33,7 +33,7 @@ func TestTiDBOneFoundRows(t *testing.T) {
 	tk.MustExec("create table t (id int primary key, v int)")
 	tk.MustExec("insert into t values (1, 0), (2, 0), (3, 0)")
 
-	tk.MustQuery("select id from t").Check(testkit.Rows("1", "2", "3"))
+	tk.MustQuery("select id from t order by id").Check(testkit.Rows("1", "2", "3"))
 	// The router's probe for the variable leaves the value alone.
 	tk.MustExec("set session tidb_one_found_rows = @@tidb_one_found_rows")
 	tk.MustQuery("select @@tidb_one_found_rows").Check(testkit.Rows("3"))
@@ -49,7 +49,7 @@ func TestTiDBOneFoundRows(t *testing.T) {
 
 	// The next result set replaces it.
 	tk.MustExec("set session tidb_one_found_rows = 9")
-	tk.MustQuery("select id from t where id < 3").Check(testkit.Rows("1", "2"))
+	tk.MustQuery("select id from t where id < 3 order by id").Check(testkit.Rows("1", "2"))
 	tk.MustQuery("select found_rows()").Check(testkit.Rows("2"))
 
 	// The session states carry found-rows, not the variable.

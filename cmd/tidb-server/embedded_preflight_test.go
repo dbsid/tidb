@@ -45,7 +45,9 @@ func TestEmbeddedGuardBeforeCleanup(t *testing.T) {
 	}
 	root := t.TempDir()
 	tidbConfig := filepath.Join(root, "tidb.toml")
-	require.NoError(t, os.WriteFile(tidbConfig, []byte("tmp-storage-path = '"+root+"'\n"), 0o600))
+	temp := filepath.Join(root, "temp")
+	require.NoError(t, os.Mkdir(temp, 0o700))
+	require.NoError(t, os.WriteFile(tidbConfig, []byte("tmp-storage-path = '"+root+"'\ntemp-dir = '"+temp+"'\n"), 0o600))
 	cfg := config.NewConfig()
 	cfg.TempStoragePath = root
 	cfg.Port = 27211
@@ -105,4 +107,28 @@ func TestEmbeddedGuardBeforeCleanup(t *testing.T) {
 		require.FileExists(t, marker)
 		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
 	}
+
+	// DDL ingest periodically removes numeric job directories under the
+	// effective SQL port's temp-dir/tmp_ddl-{port}, even through a symlink.
+	slots := filepath.Join(root, "slots")
+	job := filepath.Join(slots, "987654321")
+	require.NoError(t, os.MkdirAll(job, 0o700))
+	jobMarker := filepath.Join(job, "marker")
+	require.NoError(t, os.WriteFile(jobMarker, nil, 0o600))
+	require.NoError(t, os.Symlink(slots, filepath.Join(temp, "tmp_ddl-27211")))
+	for _, args := range [][]string{{"--config-check"}, {}} {
+		output, err = run(job, args...)
+		require.Error(t, err, output)
+		require.Contains(t, output, "tmp_ddl-27211")
+		require.Contains(t, output, "overlaps embedded TiKV data-dir")
+		require.FileExists(t, jobMarker)
+		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
+	}
+	// Other ports may use the shared temp-dir. Do not walk their trees.
+	sibling := filepath.Join(root, "sibling")
+	require.NoError(t, os.Mkdir(sibling, 0o700))
+	require.NoError(t, os.Symlink(sibling, filepath.Join(temp, "tmp_ddl-27212")))
+	output, err = run(sibling, "--config-check")
+	require.NoError(t, err, output)
+	require.Contains(t, output, "config check successful")
 }

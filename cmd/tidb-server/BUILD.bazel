@@ -4,6 +4,8 @@ go_library(
     name = "tidb-server_lib",
     srcs = [
         "embedded_guard.go",
+        "embedded_identity_other.go",
+        "embedded_identity_unix.go",
         "embedded_tikv_off.go",
         "main.go",
     ],

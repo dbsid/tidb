@@ -280,11 +280,18 @@ func TestEmbeddedStorageSameDirectory(t *testing.T) {
 
 	// A bind mount behaves like this unresolved alias: different text, same
 	// directory. Only identity checks of existing ancestors can see it.
-	require.False(t, isSubPath(spill, filepath.Join(alias, "db")))
-	require.True(t, isSameDirOrAncestor(spill, filepath.Join(alias, "missing", "db")))
-	require.True(t, isSameDirOrAncestor(spill, spill))
-	require.False(t, isSameDirOrAncestor(filepath.Join(root, "absent"), spill))
-	require.False(t, isSameDirOrAncestor(spill, root))
+	idx := buildEmbeddedSpillIndex([]string{spill}, newEmbeddedStatCache())
+	_, overlap := idx.findOverlap(filepath.Join(alias, "missing", "db"))
+	require.True(t, overlap)
+	_, overlap = idx.findOverlap(spill)
+	require.True(t, overlap)
+	_, overlap = idx.findOverlap(filepath.Join(root, "absent"))
+	require.False(t, overlap)
+	_, overlap = idx.findOverlap(root)
+	require.True(t, overlap)
+	idx = buildEmbeddedSpillIndex([]string{filepath.Join(alias, "missing")}, newEmbeddedStatCache())
+	_, overlap = idx.findOverlap(spill)
+	require.True(t, overlap)
 
 	// The default data-dir "." is the working directory; show what it became.
 	t.Chdir(spill)
@@ -365,6 +372,55 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 		return p
 	}
 
+	// Classic TiKV converts complete legacy CF settings to a shared cache
+	// before deriving the limit. Partial settings must keep the default.
+	const legacy = "rocksdb.defaultcf.block-cache-size='40GiB'\nrocksdb.writecf.block-cache-size='40GiB'\nrocksdb.lockcf.block-cache-size='16GiB'\n"
+	for _, tc := range []struct {
+		name string
+		toml string
+		want string
+	}{
+		{"classic legacy cache", legacy, "exceeds 85% limit"},
+		{"classic shared cache", "storage.block-cache.capacity='96GiB'", "exceeds 85% limit"},
+		{"classic legacy cache overrides shared", legacy + "storage.block-cache.capacity='1GiB'", "exceeds 85% limit"},
+		{"classic implicit cache", "memory-usage-limit='1GiB'\nrocksdb.write-buffer-limit='512MiB'", "rocksdb.write-buffer-limit"},
+		{"classic explicit cache", "memory-usage-limit='1GiB'\nrocksdb.write-buffer-limit='512MiB'\nstorage.block-cache.capacity='614MiB'", "rocksdb.write-buffer-limit"},
+		{"raft v2 implicit write buffer", "storage.engine='partitioned-raft-kv'\nmemory-usage-limit='1GiB'", "rocksdb.write-buffer-limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+				TotalMemBytes:       187 * gib,
+				TiDBMemoryLimitSpec: "9%",
+				TiKVConfigFile:      writeTOML("kv.toml", tc.toml),
+			})
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+
+	t.Run("classic optional raft cache and exact write buffer boundary", func(t *testing.T) {
+		result, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+			TotalMemBytes:       187 * gib,
+			TiDBMemoryLimitSpec: "9%",
+			TiKVConfigFile:      writeTOML("kv.toml", legacy+"raftdb.defaultcf.block-cache-size='1GiB'\nmemory-usage-limit='98GiB'\nrocksdb.write-buffer-limit='1GiB'"),
+		})
+		require.NoError(t, err)
+		require.Equal(t, 97*gib, result.BlockCacheBytes)
+	})
+
+	for _, isCSE := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tiny budget cse=%t", isCSE), func(t *testing.T) {
+			for _, spec := range []string{"0.1B", "0.0000000001%", "NaN%", "18446744073709551616B"} {
+				_, err := validateEmbeddedResourceGuard(embeddedGuardInput{
+					TotalMemBytes:       8 * gib,
+					TiDBMemoryLimitSpec: spec,
+					IsCSE:               isCSE,
+					AllowOvercommit:     true,
+				})
+				require.ErrorContains(t, err, "invalid tidb_server_memory_limit", spec)
+			}
+		})
+	}
+
 	// F4 regression: memory-usage-high-water is an eviction ratio on top of
 	// memory-usage-limit, never the budget itself. 30% TiDB + 75% default engine
 	// = 105% > 85% must still be rejected on both Classic TiKV and CSE.
@@ -439,7 +495,8 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 	v2In.TotalMemBytes, v2In.TiDBMemoryLimitSpec, v2In.AllowOvercommit = 64*gib, "16GiB", false
 	v2Res, err = validateEmbeddedResourceGuard(v2In)
 	require.NoError(t, err)
-	require.Equal(t, 32*gib, v2Res.TiKVBudgetBytes)
+	// TiKV truncates to whole bytes at both the cache and limit steps.
+	require.Equal(t, 32*gib-2, v2Res.TiKVBudgetBytes)
 
 	// TiKV ignores the deprecated storage.block-cache.shared = false: per-CF
 	// caches do not change the derived limit.
@@ -452,7 +509,7 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 		TiKVDataDirFlag: filepath.Join(root, "kv"),
 	})
 	require.NoError(t, err)
-	require.Equal(t, 12*gib, unsharedRes.TiKVBudgetBytes)
+	require.Equal(t, 12*gib-2, unsharedRes.TiKVBudgetBytes)
 	// CSE honours shared = false and sums its memory_limit_for_cf defaults:
 	// 25% + 15% (floored to MiB) + clamp(2%, 256MiB, 1GiB) + clamp(2%, 256MiB, 2GiB).
 	unsharedRes, err = validateEmbeddedResourceGuard(embeddedGuardInput{
@@ -561,13 +618,19 @@ func TestEmbeddedDeepWideAndFailClosedTraversal(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "overlaps embedded TiKV data-dir/db")
 
-	// Safe wide directory (without zlive) passes cleanly.
+	// Both trees can be wide. The overlap index should avoid comparing
+	// every storage directory against every spill directory.
 	require.NoError(t, os.Remove(filepath.Join(wideDB, "zlive")))
+	wideSpill := filepath.Join(root, "wide-spill")
+	require.NoError(t, os.Mkdir(wideSpill, 0o700))
+	for i := range 4096 {
+		require.NoError(t, os.Mkdir(filepath.Join(wideSpill, fmt.Sprintf("%04d", i)), 0o700))
+	}
 	_, err = validateEmbeddedResourceGuard(embeddedGuardInput{
 		TotalMemBytes:       8 << 30,
 		TiDBMemoryLimitSpec: "5%",
 		AllowOvercommit:     true,
-		TiDBTmpStoragePath:  spill,
+		TiDBTmpStoragePath:  wideSpill,
 		TiKVDataDirFlag:     wideStore,
 	})
 	require.NoError(t, err)
