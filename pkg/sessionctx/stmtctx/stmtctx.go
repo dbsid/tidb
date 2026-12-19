@@ -286,6 +286,9 @@ type StatementContext struct {
 	InCreateOrAlterStmt    bool
 	InSetSessionStatesStmt bool
 	InShowWarning          bool
+	// KeepPrevResult passes the result state of the previous statement
+	// (ROW_COUNT(), warnings) through this one to the next statement.
+	KeepPrevResult bool
 
 	contextutil.PlanCacheTracker
 	contextutil.RangeFallbackHandler

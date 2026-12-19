@@ -55,6 +55,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/tablecodec"
+	"github.com/pingcap/tidb/pkg/tidbone/sessiontrack"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -1236,6 +1237,12 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	if errLevels != sc.ErrLevels() {
 		sc.SetErrLevels(errLevels)
 	}
+	if sessiontrack.KeepsResultState(s) {
+		// The locality router sets FOUND_ROWS() just before a statement
+		// that may read it. Keep what that statement reads of the one before.
+		sc.KeepPrevResult = true
+		sc.SetWarnings(vars.StmtCtx.GetWarnings())
+	}
 
 	sc.SetTypeFlags(sc.TypeFlags().
 		WithSkipUTF8Check(vars.SkipUTF8Check).
@@ -1258,7 +1265,7 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	}
 	sc.LastInsertIDSet = false
 	sc.PrevAffectedRows = 0
-	if vars.StmtCtx.InSetSessionStatesStmt {
+	if vars.StmtCtx.InSetSessionStatesStmt || vars.StmtCtx.KeepPrevResult {
 		sc.PrevAffectedRows = vars.StmtCtx.PrevAffectedRows
 	} else if vars.StmtCtx.InUpdateStmt || vars.StmtCtx.InDeleteStmt || vars.StmtCtx.InInsertStmt {
 		sc.PrevAffectedRows = int64(vars.StmtCtx.AffectedRows())
@@ -1296,6 +1303,10 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	vars.FoundInPlanCache = false
 	vars.PrevFoundInBinding = vars.FoundInBinding
 	vars.FoundInBinding = false
+	if sc.KeepPrevResult {
+		vars.FoundInPlanCache = vars.PrevFoundInPlanCache
+		vars.FoundInBinding = vars.PrevFoundInBinding
+	}
 	vars.DurationWaitTS = 0
 	vars.CurrInsertBatchExtraCols = nil
 	vars.CurrInsertValues = chunk.Row{}

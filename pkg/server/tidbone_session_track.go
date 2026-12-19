@@ -58,13 +58,15 @@ import (
 //     never sets): the last-insert-id field holds the start TS of the
 //     transaction instead of LAST_INSERT_ID().
 //
-// `tidb_one_found_rows` reads and sets the value FOUND_ROWS() returns. The
-// router sets it on the server a session moves to, ahead of the next command
-// in the same write, so that FOUND_ROWS() still describes the last result set
-// the client read on another server.
+// `tidb_one_found_rows` reads and sets the value FOUND_ROWS() returns. On a
+// server the session moved to, the router sets it in the same write as the
+// next command that may read it, so that FOUND_ROWS() still describes the last
+// result set the client read on another server. A SET of only this variable
+// passes ROW_COUNT() and the warnings of the statement before it to the next
+// statement (sessiontrack.KeepsResultState).
 const (
 	TiDBOneSessionTrack       = "tidb_one_session_track"
-	TiDBOneFoundRows          = "tidb_one_found_rows"
+	TiDBOneFoundRows          = sessiontrack.FoundRowsVar
 	TiDBOneStatusUnmigratable = uint16(0x0004)
 	TiDBOneStatusTxnStartTS   = uint16(0x0020)
 	TiDBOneStatusStateChanged = uint16(0x4000)

@@ -69,3 +69,52 @@ func TestTiDBOneFoundRows(t *testing.T) {
 	tk.MustExec("set session tidb_one_found_rows = -1")
 	tk.MustQuery("select found_rows()").Check(testkit.Rows("0"))
 }
+
+// TestTiDBOneFoundRowsKeepsResultState checks that the router's SET, sent
+// between a client statement and the next one, changes only FOUND_ROWS().
+func TestTiDBOneFoundRowsKeepsResultState(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id int primary key, v int)")
+	tk.MustExec("insert into t values (1, 0), (2, 0), (3, 0)")
+
+	// ROW_COUNT() of a write, read together with FOUND_ROWS().
+	tk.MustExec("update t set v = v + 1 where id < 3")
+	tk.MustExec("set session tidb_one_found_rows = 7")
+	tk.MustQuery("select row_count(), found_rows()").Check(testkit.Rows("2 7"))
+	// ROW_COUNT() of a query is -1.
+	tk.MustQuery("select id from t order by id").Check(testkit.Rows("1", "2", "3"))
+	tk.MustExec("set @@session.tidb_one_found_rows = 8")
+	tk.MustQuery("select row_count(), found_rows()").Check(testkit.Rows("-1 8"))
+
+	// The warnings, their count and SHOW WARNINGS.
+	tk.MustExec("insert ignore into t values (1, 0)")
+	tk.MustExec("set session tidb_one_found_rows = 5")
+	tk.MustQuery("select @@warning_count, @@error_count, row_count(), found_rows()").
+		Check(testkit.Rows("1 0 0 5"))
+	tk.MustExec("insert ignore into t values (1, 0)")
+	tk.MustExec("set tidb_one_found_rows = 5")
+	warnings := tk.MustQuery("show warnings").Rows()
+	require.Len(t, warnings, 1)
+	require.Equal(t, "1062", warnings[0][1])
+
+	// Whether the previous plan came from the plan cache.
+	tk.MustExec("prepare st from 'select v from t where id < ?'")
+	tk.MustExec("set @p = 3")
+	tk.MustQuery("execute st using @p").Sort().Check(testkit.Rows("1", "1"))
+	tk.MustQuery("execute st using @p").Sort().Check(testkit.Rows("1", "1"))
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	tk.MustQuery("execute st using @p").Sort().Check(testkit.Rows("1", "1"))
+	tk.MustExec("set session tidb_one_found_rows = 2")
+	tk.MustQuery("select @@last_plan_from_cache, found_rows()").Check(testkit.Rows("1 2"))
+
+	// Every other SET replaces the result state as before, including one
+	// that also sets another variable.
+	tk.MustExec("update t set v = v + 1 where id < 3")
+	tk.MustExec("set session tidb_one_found_rows = 6, @a = 1")
+	tk.MustQuery("select row_count(), found_rows()").Check(testkit.Rows("0 6"))
+	tk.MustExec("insert ignore into t values (1, 0)")
+	tk.MustExec("set @a = 2")
+	tk.MustQuery("select @@warning_count, row_count()").Check(testkit.Rows("0 0"))
+}
