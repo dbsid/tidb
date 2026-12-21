@@ -496,6 +496,13 @@ type BackendConfig struct {
 	// default true.
 	DisableAutomaticCompactions bool
 	BlockSize                   int
+	// OnSortDirCreated runs right after LocalStoreDir is created so callers can
+	// stamp ownership markers before any sort/duplicate DB files are written.
+	OnSortDirCreated func(localStoreDir string) error
+	// VerifySortDirBeforeCleanup runs before engineManager removes files or
+	// directories under LocalStoreDir so callers can re-verify ownership markers
+	// and embedded storage non-overlap against mid-task directory swaps.
+	VerifySortDirBeforeCleanup func(localStoreDir string) error
 }
 
 // NewBackendConfig creates a new BackendConfig.

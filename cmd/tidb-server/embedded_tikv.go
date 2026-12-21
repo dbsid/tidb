@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/embedded"
+	"github.com/pingcap/tidb/pkg/tidbone/storageguard"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/tikv/client-go/v2/tikv"
@@ -111,6 +112,9 @@ func startEmbeddedTiKV(guardRes *embeddedGuardResult) {
 	if guardRes == nil {
 		return
 	}
+	if len(guardRes.ProtectedDirs) > 0 {
+		storageguard.RegisterStorageDirs(guardRes.ProtectedDirs)
+	}
 	c := embeddedTiKVConfig
 	if guardRes.SyncedTiDBLimitSpec != "" {
 		config.UpdateGlobal(func(conf *config.Config) {
@@ -178,6 +182,7 @@ func startEmbeddedTiKV(guardRes *embeddedGuardResult) {
 // stopEmbeddedTiKV stops the embedded TiKV after TiDB has closed its storage.
 func stopEmbeddedTiKV() error {
 	embeddedTiKVStopOnce.Do(func() {
+		defer storageguard.ClearStorageDirs()
 		if embeddedTiKVStore == nil {
 			return
 		}

@@ -19,11 +19,10 @@ import (
 	"io"
 	"math"
 	"net"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -138,44 +137,6 @@ func (c *Chunk) toSourceFileMeta() mydump.SourceFileMeta {
 	}
 }
 
-// prepareSortDir creates a new directory for import, remove previous sort directory if exists.
-func prepareSortDir(e *LoadDataController, id string, tidbCfg *tidb.Config) (string, error) {
-	importDir := GetImportRootDir(tidbCfg)
-	sortDir := filepath.Join(importDir, id)
-
-	if info, err := os.Stat(importDir); err != nil || !info.IsDir() {
-		if err != nil && !os.IsNotExist(err) {
-			e.logger.Error("stat import dir failed", zap.String("import_dir", importDir), zap.Error(err))
-			return "", errors.Trace(err)
-		}
-		if info != nil && !info.IsDir() {
-			e.logger.Warn("import dir is not a dir, remove it", zap.String("import_dir", importDir))
-			if err := os.RemoveAll(importDir); err != nil {
-				return "", errors.Trace(err)
-			}
-		}
-		e.logger.Info("import dir not exists, create it", zap.String("import_dir", importDir))
-		if err := os.MkdirAll(importDir, 0o700); err != nil {
-			e.logger.Error("failed to make dir", zap.String("import_dir", importDir), zap.Error(err))
-			return "", errors.Trace(err)
-		}
-	}
-
-	// todo: remove this after we support checkpoint
-	if _, err := os.Stat(sortDir); err != nil {
-		if !os.IsNotExist(err) {
-			e.logger.Error("stat sort dir failed", zap.String("sort_dir", sortDir), zap.Error(err))
-			return "", errors.Trace(err)
-		}
-	} else {
-		e.logger.Warn("sort dir already exists, remove it", zap.String("sort_dir", sortDir))
-		if err := os.RemoveAll(sortDir); err != nil {
-			return "", errors.Trace(err)
-		}
-	}
-	return sortDir, nil
-}
-
 // GetRegionSplitSizeKeys gets the region split size and keys from PD.
 func GetRegionSplitSizeKeys(ctx context.Context) (regionSplitSize int64, regionSplitKeys int64, err error) {
 	tidbCfg := tidb.GetGlobalConfig()
@@ -232,6 +193,7 @@ func NewTableImporter(
 	}
 
 	backendConfig := e.getLocalBackendCfg(kvStore.GetKeyspace(), tidbCfg.Path, dir)
+	setImportSortDirHooks(&backendConfig, tidbCfg, id)
 	pdCli := kvStore.(tidbkv.StorageWithPD).GetPDClient().(*tikv.CodecPDClient)
 	localBackend, err := ingestctrl.NewBackend(ctx, tls, backendConfig, pdCli)
 	if err != nil {
@@ -262,6 +224,19 @@ func NewTableImporter(
 	}, nil
 }
 
+// setImportSortDirHooks makes the local backend stamp the task ownership
+// marker in its sort directory and re-verify it before every removal.
+func setImportSortDirHooks(cfg *ingestctrl.BackendConfig, tidbCfg *tidb.Config, id string) {
+	importRootDir := GetImportRootDir(tidbCfg)
+	port := tidbCfg.Port
+	cfg.OnSortDirCreated = func(createdDir string) error {
+		return WriteImportTaskOwnerMarker(importRootDir, createdDir, port, id)
+	}
+	cfg.VerifySortDirBeforeCleanup = func(cleanDir string) error {
+		return VerifyImportSortDirForCleanup(importRootDir, cleanDir, port, id)
+	}
+}
+
 // TableImporter is a table importer.
 type TableImporter struct {
 	*LoadDataController
@@ -282,6 +257,9 @@ type TableImporter struct {
 	regionSplitKeys int64
 	diskQuota       int64
 	diskQuotaLock   *syncutil.RWMutex
+	// ownershipErr is the first terminal sort-directory ownership error seen
+	// by the disk quota checker. Writers and the final import stop on it.
+	ownershipErr atomic.Pointer[error]
 
 	chunkCh chan QueryChunk
 }
@@ -320,6 +298,7 @@ func NewTableImporterForTest(
 	}
 
 	backendConfig := e.getLocalBackendCfg("", tidbCfg.Path, dir)
+	setImportSortDirHooks(&backendConfig, tidbCfg, id)
 	localBackend, err := ingestctrl.NewBackendForTest(ctx, backendConfig, helper)
 	if err != nil {
 		return nil, err
@@ -604,8 +583,25 @@ func (ti *TableImporter) OpenDataEngine(ctx context.Context, engineID int32) (*b
 	return mgr.OpenEngine(ctx, dataEngineCfg, ti.FullTableName(), engineID)
 }
 
+// recordOwnershipErr keeps the first terminal sort-directory ownership error.
+func (ti *TableImporter) recordOwnershipErr(err error) {
+	ti.ownershipErr.CompareAndSwap(nil, &err)
+}
+
+// OwnershipErr returns the terminal sort-directory ownership error seen by the
+// disk quota checker, or nil.
+func (ti *TableImporter) OwnershipErr() error {
+	if p := ti.ownershipErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 // ImportAndCleanup imports the engine and cleanup the engine data.
 func (ti *TableImporter) ImportAndCleanup(ctx context.Context, closedEngine *backend.ClosedEngine) (int64, error) {
+	if err := ti.OwnershipErr(); err != nil {
+		return 0, err
+	}
 	var kvCount int64
 	importErr := closedEngine.Import(ctx, ti.regionSplitSize, ti.regionSplitKeys)
 	failpoint.InjectCall("mockDataEngineImportErr", &importErr)
@@ -718,6 +714,13 @@ func (ti *TableImporter) CheckDiskQuota(ctx context.Context) {
 				int64(config.SplitRegionSize)*int64(config.MaxSplitRegionSizeRatio),
 				int64(config.SplitRegionKeys)*int64(config.MaxSplitRegionSizeRatio),
 			); err != nil {
+				if ingestctrl.IsLocalStoreOwnershipError(err) {
+					// Retrying cannot make the directory owned again. Stop
+					// here; the deferred unlock lets writers see the error.
+					ti.recordOwnershipErr(err)
+					ti.logger.Error("sort directory failed its ownership check while reclaiming disk quota, failing the import", zap.Error(err))
+					return
+				}
 				if common.ErrFoundDuplicateKeys.Equal(err) {
 					err = ingestctrl.ConvertToErrFoundConflictRecords(err, ti.encTable)
 				}
@@ -806,6 +809,9 @@ func (ti *TableImporter) ImportSelectedRows(ctx context.Context, se sessionctx.C
 	// Stop disk quota checker before final engine close/import to avoid racing
 	// with FlushAllEngines/UnsafeImportAndReset.
 	stopDiskQuotaCheck()
+	if err == nil {
+		err = ti.OwnershipErr()
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -1119,8 +1125,7 @@ func GetBackoffWeight(plan *Plan) int {
 //
 // exported for testing.
 func GetImportRootDir(tidbCfg *tidb.Config) string {
-	sortPathSuffix := "import-" + strconv.Itoa(int(tidbCfg.Port))
-	return filepath.Join(tidbCfg.TempDir, sortPathSuffix)
+	return tidbCfg.ImportTempDataDir()
 }
 
 // FlushTableStats flushes the stats of the table.

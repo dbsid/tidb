@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -462,6 +463,13 @@ func (c *CSE) Valid() bool {
 // The config check needs this path before the global configuration is installed.
 func (c *Config) IngestTempDataDir() string {
 	return filepath.Join(c.TempDir, fmt.Sprintf("/tmp_ddl-%d", c.Port))
+}
+
+// ImportTempDataDir returns the per-port directory that IMPORT INTO uses for
+// local sorting and cleans per task.
+// The config check needs this path before the global configuration is installed.
+func (c *Config) ImportTempDataDir() string {
+	return filepath.Join(c.TempDir, "import-"+strconv.Itoa(int(c.Port)))
 }
 
 // UpdateTempStoragePath is to update the `TempStoragePath` if port/statusPort was changed

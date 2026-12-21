@@ -15,7 +15,9 @@
 package ingestctrl
 
 import (
+	"bytes"
 	"context"
+	goerrors "errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -34,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/manual"
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
+	"github.com/pingcap/tidb/pkg/tidbone/storageguard"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/tikv/client-go/v2/oracle"
 	tikvclient "github.com/tikv/client-go/v2/tikv"
@@ -58,19 +61,32 @@ type StoreHelper interface {
 
 // engineManager manages local engines. External engines are owned by their
 // callers, see Backend.IngestExternalEngine.
+const (
+	importOwnerMarkerFileName = ".tidb-import-owner"
+	maxImportOwnerMarkerBytes = 4096
+)
+
 type engineManager struct {
 	BackendConfig
 	StoreHelper
-	engines     sync.Map // sync version of map[uuid.UUID]*Engine
-	bufferPool  *membuf.Pool
-	duplicateDB *pebble.DB
-	keyAdapter  common.KeyAdapter
-	logger      log.Logger
+	engines                sync.Map // sync version of map[uuid.UUID]*Engine
+	bufferPool             *membuf.Pool
+	duplicateDB            *pebble.DB
+	keyAdapter             common.KeyAdapter
+	logger                 log.Logger
+	localStoreDirInfo      os.FileInfo
+	hasImportOwnerMarker   bool
+	importOwnerMarkerBytes []byte
 }
 
 var inMemTest = false
 
 func newEngineManager(config BackendConfig, storeHelper StoreHelper, logger log.Logger) (_ *engineManager, err error) {
+	if strings.TrimSpace(config.LocalStoreDir) == "" {
+		return nil, common.ErrInvalidSortedKVDir.GenWithStackByArgs(config.LocalStoreDir)
+	}
+	config.LocalStoreDir = filepath.Clean(config.LocalStoreDir)
+
 	var duplicateDB *pebble.DB
 	defer func() {
 		if err != nil && duplicateDB != nil {
@@ -79,6 +95,10 @@ func newEngineManager(config BackendConfig, storeHelper StoreHelper, logger log.
 	}()
 
 	if err = prepareSortDir(config); err != nil {
+		return nil, err
+	}
+	localStoreDirInfo, hasOwnerMarker, ownerMarkerBytes, err := snapshotLocalStoreDirIdentity(config.LocalStoreDir)
+	if err != nil {
 		return nil, err
 	}
 
@@ -101,13 +121,16 @@ func newEngineManager(config BackendConfig, storeHelper StoreHelper, logger log.
 		opts = append(opts, membuf.WithAllocator(alloc))
 	}
 	return &engineManager{
-		BackendConfig: config,
-		StoreHelper:   storeHelper,
-		engines:       sync.Map{},
-		bufferPool:    membuf.NewPool(opts...),
-		duplicateDB:   duplicateDB,
-		keyAdapter:    keyAdapter,
-		logger:        logger,
+		BackendConfig:          config,
+		StoreHelper:            storeHelper,
+		engines:                sync.Map{},
+		bufferPool:             membuf.NewPool(opts...),
+		duplicateDB:            duplicateDB,
+		keyAdapter:             keyAdapter,
+		logger:                 logger,
+		localStoreDirInfo:      localStoreDirInfo,
+		hasImportOwnerMarker:   hasOwnerMarker,
+		importOwnerMarkerBytes: ownerMarkerBytes,
 	}, nil
 }
 
@@ -229,17 +252,36 @@ func (em *engineManager) openEngineDB(engineUUID uuid.UUID, readOnly bool) (*peb
 }
 
 // openEngine must be called with holding mutex of Engine.
-func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConfig, engineUUID uuid.UUID) error {
+func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConfig, engineUUID uuid.UUID) (err error) {
+	if err := em.requireOwnedLocalStoreDir(); err != nil {
+		return err
+	}
+
 	db, err := em.openEngineDB(engineUUID, false)
 	if err != nil {
 		return err
 	}
+	dbStored := false
+	defer func() {
+		if err != nil && !dbStored {
+			_ = db.Close()
+		}
+	}()
 
 	sstDir := engineSSTDir(em.LocalStoreDir, engineUUID)
 	if !cfg.KeepSortDir {
-		if err := os.RemoveAll(sstDir); err != nil {
-			return errors.Trace(err)
+		if exists, verifyErr := em.verifyLocalStoreDirForCleanup(); verifyErr != nil {
+			return verifyErr
+		} else if exists {
+			if err := verifyPathNotSymlink(sstDir); err != nil {
+				return ownershipError(err)
+			}
+			if err := os.RemoveAll(sstDir); err != nil {
+				return errors.Trace(err)
+			}
 		}
+	} else if err := verifyPathNotSymlink(sstDir); err != nil {
+		return ownershipError(err)
 	}
 	if !common.IsDirExists(sstDir) {
 		if err := os.Mkdir(sstDir, 0o750); err != nil {
@@ -266,6 +308,7 @@ func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConf
 	engine.lock(importMutexStateOpen)
 	defer engine.unlock()
 	engine.db.Store(db)
+	dbStored = true
 	engine.sstIngester = dbSSTIngester{e: engine}
 	if err = engine.loadEngineMeta(); err != nil {
 		return errors.Trace(err)
@@ -346,6 +389,11 @@ func (em *engineManager) resetEngine(
 		return nil
 	}
 	defer localEngine.unlock()
+	// Verify before closing the DB, so a rejected reset leaves the engine open:
+	// writers and flushes keep a valid DB until the terminal error fails the task.
+	if err := em.requireOwnedLocalStoreDir(em.engineCleanupPaths(localEngine)...); err != nil {
+		return err
+	}
 	if err := localEngine.Close(); err != nil {
 		return err
 	}
@@ -404,9 +452,18 @@ func (em *engineManager) cleanupEngine(ctx context.Context, engineUUID uuid.UUID
 	if err != nil {
 		return err
 	}
-	err = localEngine.Cleanup(em.LocalStoreDir)
-	if err != nil {
-		return err
+	if exists, verifyErr := em.verifyLocalStoreDirForCleanup(); verifyErr != nil {
+		return verifyErr
+	} else if exists {
+		for _, path := range em.engineCleanupPaths(localEngine) {
+			if err := verifyPathNotSymlink(path); err != nil {
+				return ownershipError(err)
+			}
+		}
+		err = localEngine.Cleanup(em.LocalStoreDir)
+		if err != nil {
+			return err
+		}
 	}
 	localEngine.TotalSize.Store(0)
 	localEngine.Length.Store(0)
@@ -497,8 +554,19 @@ func (em *engineManager) close() {
 		// If checkpoint is disabled, or we don't detect any duplicate, then this duplicate
 		// db dir will be useless, so we clean up this dir.
 		if allIsWell && (!em.CheckpointEnabled || !hasDuplicates) {
-			if err := os.RemoveAll(filepath.Join(em.LocalStoreDir, duplicateDBName)); err != nil {
-				em.logger.Warn("remove duplicate db file failed", zap.Error(err))
+			if exists, verifyErr := em.verifyLocalStoreDirForCleanup(); verifyErr != nil {
+				em.logger.Warn("refuse to remove duplicate db dir on close", zap.String("dir", em.LocalStoreDir), zap.Error(verifyErr))
+			} else if exists {
+				dupDir := filepath.Join(em.LocalStoreDir, duplicateDBName)
+				if dupInfo, statErr := os.Lstat(dupDir); statErr == nil {
+					if dupInfo.Mode()&os.ModeSymlink != 0 {
+						em.logger.Warn("refuse to remove symlink duplicate db dir on close", zap.String("dir", dupDir))
+					} else if err := os.RemoveAll(dupDir); err != nil {
+						em.logger.Warn("remove duplicate db file failed", zap.Error(err))
+					}
+				} else if !os.IsNotExist(statErr) {
+					em.logger.Warn("lstat duplicate db dir failed", zap.String("dir", dupDir), zap.Error(statErr))
+				}
 			}
 		}
 		em.duplicateDB = nil
@@ -506,7 +574,9 @@ func (em *engineManager) close() {
 
 	// if checkpoint is disabled, or we finish load all data successfully, then files in this
 	// dir will be useless, so we clean up this dir and all files in it.
-	if !em.CheckpointEnabled || common.IsEmptyDir(em.LocalStoreDir) {
+	if exists, verifyErr := em.verifyLocalStoreDirForCleanup(); verifyErr != nil {
+		em.logger.Warn("refuse to remove local store dir on close", zap.String("dir", em.LocalStoreDir), zap.Error(verifyErr))
+	} else if exists && (!em.CheckpointEnabled || common.IsEmptyDir(em.LocalStoreDir)) {
 		err := os.RemoveAll(em.LocalStoreDir)
 		if err != nil {
 			em.logger.Warn("remove local db file failed", zap.Error(err))
@@ -571,13 +641,196 @@ func openDuplicateDB(storeDir string) (*pebble.DB, error) {
 	return pebble.Open(dbPath, opts)
 }
 
+// LocalStoreOwnershipError reports that the local sort directory failed an
+// identity, ownership or storage-overlap check before files under it were
+// created or removed. It is terminal: retrying cannot make the directory owned
+// again, so callers must fail the task instead of retrying.
+type LocalStoreOwnershipError struct {
+	Err error
+}
+
+// Error implements the error interface.
+func (e *LocalStoreOwnershipError) Error() string {
+	return "local sort directory ownership check failed: " + e.Err.Error()
+}
+
+// Unwrap returns the underlying check failure.
+func (e *LocalStoreOwnershipError) Unwrap() error {
+	return e.Err
+}
+
+// IsLocalStoreOwnershipError reports whether err contains a
+// LocalStoreOwnershipError.
+func IsLocalStoreOwnershipError(err error) bool {
+	var target *LocalStoreOwnershipError
+	return goerrors.As(err, &target)
+}
+
+func ownershipError(err error) error {
+	if err == nil || IsLocalStoreOwnershipError(err) {
+		return err
+	}
+	return &LocalStoreOwnershipError{Err: err}
+}
+
+func snapshotLocalStoreDirIdentity(localStoreDir string) (os.FileInfo, bool, []byte, error) {
+	if strings.TrimSpace(localStoreDir) == "" {
+		return nil, false, nil, errors.New("empty local store directory")
+	}
+	localStoreDir = filepath.Clean(localStoreDir)
+	dirInfo, err := os.Lstat(localStoreDir)
+	if err != nil {
+		return nil, false, nil, errors.Trace(err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, false, nil, errors.Errorf("local store directory %q is not a regular directory (mode %s)", localStoreDir, dirInfo.Mode())
+	}
+	markerPath := filepath.Join(localStoreDir, importOwnerMarkerFileName)
+	markerInfo, markerErr := os.Lstat(markerPath)
+	if markerErr != nil {
+		if os.IsNotExist(markerErr) {
+			return dirInfo, false, nil, nil
+		}
+		return nil, false, nil, errors.Trace(markerErr)
+	}
+	if !markerInfo.Mode().IsRegular() || markerInfo.Size() <= 0 || markerInfo.Size() > maxImportOwnerMarkerBytes {
+		return nil, false, nil, errors.Errorf("local store directory %q has invalid %q ownership marker", localStoreDir, importOwnerMarkerFileName)
+	}
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		return nil, false, nil, errors.Trace(err)
+	}
+	return dirInfo, true, raw, nil
+}
+
+func verifyPathNotSymlink(path string) error {
+	if path == "" {
+		return nil
+	}
+	path = filepath.Clean(path)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return errors.Trace(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.Errorf("local engine path %q is a symbolic link; refusing cleanup", path)
+	}
+	return nil
+}
+
+func (em *engineManager) engineCleanupPaths(localEngine *Engine) []string {
+	uuidStr := localEngine.UUID.String()
+	paths := make([]string, 0, 4)
+	if localEngine.sstDir != "" {
+		paths = append(paths, localEngine.sstDir)
+	}
+	paths = append(paths,
+		filepath.Join(em.LocalStoreDir, uuidStr),
+		filepath.Join(em.LocalStoreDir, uuidStr+DupDetectDirSuffix),
+		filepath.Join(em.LocalStoreDir, uuidStr+DupResultDirSuffix),
+	)
+	return paths
+}
+
+// verifyLocalStoreDirForCleanup re-verifies LocalStoreDir before the manager
+// creates or removes files under it. It reports false with no error when the
+// directory is gone, and wraps every rejection in LocalStoreOwnershipError.
+func (em *engineManager) verifyLocalStoreDirForCleanup() (bool, error) {
+	exists, err := em.checkLocalStoreDirForCleanup()
+	return exists, ownershipError(err)
+}
+
+// requireOwnedLocalStoreDir is verifyLocalStoreDirForCleanup for operations
+// that need LocalStoreDir to exist, and also rejects symlinks at paths.
+func (em *engineManager) requireOwnedLocalStoreDir(paths ...string) error {
+	exists, err := em.verifyLocalStoreDirForCleanup()
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return ownershipError(errors.Errorf("local store directory %q does not exist", em.LocalStoreDir))
+	}
+	for _, path := range paths {
+		if err := verifyPathNotSymlink(path); err != nil {
+			return ownershipError(err)
+		}
+	}
+	return nil
+}
+
+func (em *engineManager) checkLocalStoreDirForCleanup() (bool, error) {
+	if strings.TrimSpace(em.LocalStoreDir) == "" {
+		return false, errors.New("empty local store directory")
+	}
+	localStoreDir := filepath.Clean(em.LocalStoreDir)
+	if em.localStoreDirInfo == nil {
+		return false, errors.Errorf("local store directory %q identity snapshot is missing; refusing cleanup", localStoreDir)
+	}
+	info, err := os.Lstat(localStoreDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, errors.Trace(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, errors.Errorf("local store directory %q is not a regular directory (mode %s); refusing cleanup", em.LocalStoreDir, info.Mode())
+	}
+	if !os.SameFile(em.localStoreDirInfo, info) {
+		return false, errors.Errorf("local store directory %q identity changed mid-task; refusing cleanup", em.LocalStoreDir)
+	}
+	if protected := storageguard.ProtectedStorageDirs(); len(protected) > 0 {
+		cleanup := []storageguard.DirEntry{{
+			Name:        "local sort dir",
+			Raw:         em.LocalStoreDir,
+			Path:        em.LocalStoreDir,
+			WalkSubtree: true,
+		}}
+		if err := storageguard.VerifyNoOverlapWithLimits(protected, cleanup, storageguard.DefaultWalkLimits); err != nil {
+			return false, err
+		}
+	}
+	if em.hasImportOwnerMarker {
+		markerPath := filepath.Join(em.LocalStoreDir, importOwnerMarkerFileName)
+		markerInfo, markerErr := os.Lstat(markerPath)
+		if markerErr != nil {
+			return false, errors.Annotatef(markerErr, "local store directory %q missing %q before cleanup", em.LocalStoreDir, importOwnerMarkerFileName)
+		}
+		if !markerInfo.Mode().IsRegular() || markerInfo.Size() != int64(len(em.importOwnerMarkerBytes)) {
+			return false, errors.Errorf("local store directory %q ownership marker %q changed type or size; refusing cleanup", em.LocalStoreDir, importOwnerMarkerFileName)
+		}
+		raw, readErr := os.ReadFile(markerPath)
+		if readErr != nil {
+			return false, errors.Trace(readErr)
+		}
+		if !bytes.Equal(raw, em.importOwnerMarkerBytes) {
+			return false, errors.Errorf("local store directory %q ownership marker %q content changed; refusing cleanup", em.LocalStoreDir, importOwnerMarkerFileName)
+		}
+	}
+	if em.VerifySortDirBeforeCleanup != nil {
+		if err := em.VerifySortDirBeforeCleanup(em.LocalStoreDir); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 func prepareSortDir(config BackendConfig) error {
+	if strings.TrimSpace(config.LocalStoreDir) == "" {
+		return common.ErrInvalidSortedKVDir.GenWithStackByArgs(config.LocalStoreDir)
+	}
+	config.LocalStoreDir = filepath.Clean(config.LocalStoreDir)
 	shouldCreate := true
 	if config.CheckpointEnabled {
-		if info, err := os.Stat(config.LocalStoreDir); err != nil {
+		if info, err := os.Lstat(config.LocalStoreDir); err != nil {
 			if !os.IsNotExist(err) {
 				return err
 			}
+		} else if info.Mode()&os.ModeSymlink != 0 {
+			return common.ErrInvalidSortedKVDir.GenWithStackByArgs(config.LocalStoreDir)
 		} else if info.IsDir() {
 			shouldCreate = false
 		}
@@ -587,6 +840,11 @@ func prepareSortDir(config BackendConfig) error {
 		err := os.Mkdir(config.LocalStoreDir, 0o700)
 		if err != nil {
 			return common.ErrInvalidSortedKVDir.Wrap(err).GenWithStackByArgs(config.LocalStoreDir)
+		}
+		if config.OnSortDirCreated != nil {
+			if err := config.OnSortDirCreated(config.LocalStoreDir); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/stretchr/testify/require"
 )
 
@@ -699,5 +700,125 @@ func TestEmbeddedDeepWideAndFailClosedTraversal(t *testing.T) {
 		_, err = validateEmbeddedResourceGuard(in)
 		require.ErrorContains(t, err, "read TiDB tmp-storage-path")
 		require.NoError(t, os.Chmod(lockedSpill, 0o700))
+	}
+}
+
+func TestEmbeddedImportIntoStorageProtection(t *testing.T) {
+	for _, isCSE := range []bool{false, true} {
+		t.Run(fmt.Sprintf("IsCSE=%t", isCSE), func(t *testing.T) {
+			root := t.TempDir()
+			tmp := filepath.Join(root, "tmp")
+			storageParent := filepath.Join(root, "storage")
+			data := filepath.Join(storageParent, "1")
+			require.NoError(t, os.MkdirAll(tmp, 0o700))
+			require.NoError(t, os.MkdirAll(data, 0o700))
+			marker := filepath.Join(data, "kv.marker")
+			require.NoError(t, os.WriteFile(marker, []byte("live-kv"), 0o600))
+
+			cfg := config.NewConfig()
+			cfg.TempDir = tmp
+			cfg.Port = 4000
+			cfg.TempStoragePath = filepath.Join(root, "tmp-storage")
+			cfg.Instance.ServerMemoryLimit = "5%"
+
+			// Single source of truth between config and importer.GetImportRootDir.
+			importRoot := importer.GetImportRootDir(cfg)
+			require.Equal(t, cfg.ImportTempDataDir(), importRoot)
+
+			buildIn := func(dataDir string) embeddedGuardInput {
+				in := buildEmbeddedGuardInput(cfg, 8<<30, "", dataDir)
+				in.IsCSE = isCSE
+				// Memory exemption must never relax storage path protection.
+				in.AllowOvercommit = true
+				return in
+			}
+
+			// 1. Safe sibling baseline passes.
+			_, err := validateEmbeddedResourceGuard(buildIn(data))
+			require.NoError(t, err)
+
+			// 2. Exact import_identity.py scenario: import-4000 -> storage parent, task 1 -> storage/1.
+			require.NoError(t, os.Symlink(storageParent, importRoot))
+			sortDir := filepath.Join(importRoot, strconv.FormatInt(1, 10))
+			aInfo, err := os.Stat(data)
+			require.NoError(t, err)
+			bInfo, err := os.Stat(sortDir)
+			require.NoError(t, err)
+			require.True(t, os.SameFile(aInfo, bInfo))
+
+			_, err = validateEmbeddedResourceGuard(buildIn(data))
+			require.ErrorContains(t, err, "TiDB IMPORT INTO")
+			require.ErrorContains(t, err, "overlaps embedded TiKV data-dir")
+			require.FileExists(t, marker)
+
+			// Also rejected when caller omits TiDBImportTempDir but supplies TiDBTempDir + TiDBIngestTempDir.
+			_, err = validateEmbeddedResourceGuard(embeddedGuardInput{
+				TotalMemBytes:      8 << 30,
+				AllowOvercommit:    true,
+				TiDBTempDir:        tmp,
+				TiDBIngestTempDir:  cfg.IngestTempDataDir(),
+				TiDBTmpStoragePath: filepath.Join(root, "other-tmp-storage"),
+				TiKVDataDirFlag:    data,
+				IsCSE:              isCSE,
+			})
+			require.ErrorContains(t, err, "TiDB IMPORT INTO")
+			require.NoError(t, os.Remove(importRoot))
+
+			// 3. Same directory: import-4000 resolves to the exact same directory as data-dir.
+			require.NoError(t, os.Symlink(data, importRoot))
+			_, err = validateEmbeddedResourceGuard(buildIn(data))
+			require.ErrorContains(t, err, "TiDB IMPORT INTO")
+			require.NoError(t, os.Remove(importRoot))
+			// Direct data-dir == temp-dir/import-4000 is also rejected before cleanup.
+			_, err = validateEmbeddedResourceGuard(buildIn(importRoot))
+			require.ErrorContains(t, err, "overlaps embedded TiKV data-dir")
+
+			// 4. Parent/child: data-dir nested inside absent import-4000 target on first boot.
+			firstBootImport := filepath.Join(root, "first-boot-import")
+			require.NoError(t, os.MkdirAll(firstBootImport, 0o700))
+			require.NoError(t, os.Symlink(firstBootImport, importRoot))
+			_, err = validateEmbeddedResourceGuard(buildIn(filepath.Join(firstBootImport, "1")))
+			require.ErrorContains(t, err, "TiDB IMPORT INTO")
+			require.NoError(t, os.Remove(importRoot))
+
+			// 5. Child/parent: import-4000 symlinked inside data-dir.
+			require.NoError(t, os.Symlink(filepath.Join(data, "import-sub"), importRoot))
+			_, err = validateEmbeddedResourceGuard(buildIn(data))
+			require.ErrorContains(t, err, "TiDB IMPORT INTO")
+			require.NoError(t, os.Remove(importRoot))
+
+			// 6. Parent symlink alias (simulating symlink/mount aliasing of storage parent).
+			realShared := filepath.Join(root, "real-shared")
+			require.NoError(t, os.MkdirAll(realShared, 0o700))
+			aliasShared := filepath.Join(root, "alias-shared")
+			require.NoError(t, os.Symlink(realShared, aliasShared))
+			require.NoError(t, os.Symlink(filepath.Join(aliasShared, "import-vol"), importRoot))
+			_, err = validateEmbeddedResourceGuard(buildIn(filepath.Join(realShared, "import-vol", "kv")))
+			require.ErrorContains(t, err, "TiDB IMPORT INTO")
+			require.NoError(t, os.Remove(importRoot))
+
+			// 7. Leaf symlink inside import-4000 pointing to data-dir/db.
+			dbDir := filepath.Join(data, "db")
+			require.NoError(t, os.MkdirAll(dbDir, 0o700))
+			require.NoError(t, os.MkdirAll(importRoot, 0o700))
+			require.NoError(t, os.Symlink(dbDir, filepath.Join(importRoot, "1")))
+			_, err = validateEmbeddedResourceGuard(buildIn(data))
+			require.ErrorContains(t, err, "TiDB IMPORT INTO")
+			require.ErrorContains(t, err, "overlaps embedded TiKV data-dir")
+			require.NoError(t, os.Remove(filepath.Join(importRoot, "1")))
+
+			// 8. Broken symlink inside import-4000 fails closed.
+			require.NoError(t, os.Symlink(filepath.Join(root, "missing-target"), filepath.Join(importRoot, "broken")))
+			_, err = validateEmbeddedResourceGuard(buildIn(data))
+			require.ErrorContains(t, err, "resolve TiDB IMPORT INTO")
+			require.NoError(t, os.Remove(filepath.Join(importRoot, "broken")))
+
+			// 9. Shared temp-dir with another instance's import-4001 symlink is not walked by port 4000.
+			otherPortLink := filepath.Join(tmp, "import-4001")
+			require.NoError(t, os.Symlink(data, otherPortLink))
+			_, err = validateEmbeddedResourceGuard(buildIn(data))
+			require.NoError(t, err)
+			require.FileExists(t, marker)
+		})
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/tidbone/storageguard"
 )
 
 const (
@@ -71,6 +72,7 @@ type embeddedGuardInput struct {
 	GoMemLimitEnv       string
 	TiDBTempDir         string
 	TiDBIngestTempDir   string
+	TiDBImportTempDir   string
 	TiDBTmpStoragePath  string
 	TiKVConfigFile      string
 	TiKVDataDirFlag     string
@@ -86,6 +88,7 @@ type embeddedGuardResult struct {
 	CombinedRatio       float64
 	SyncedTiDBLimitSpec string
 	Overcommitted       bool
+	ProtectedDirs       []storageguard.DirEntry
 }
 
 type embeddedCFBlockCache struct {
@@ -153,6 +156,9 @@ func mustPassEmbeddedGuard(in embeddedGuardInput) *embeddedGuardResult {
 		fmt.Fprintln(os.Stderr, "embedded TiKV startup rejected by P2 resource guard:", err)
 		os.Exit(exitCodeErr)
 	}
+	if configCheck == nil || !*configCheck {
+		storageguard.RegisterStorageDirs(result.ProtectedDirs)
+	}
 	return &result
 }
 
@@ -183,6 +189,7 @@ func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, 
 		highWaterIsSet = md.IsDefined("memory-usage-high-water")
 	}
 
+	res.ProtectedDirs = buildEmbeddedProtectedStorageDirs(in, &kvCfg)
 	if err := validateEmbeddedStoragePaths(in, &kvCfg); err != nil {
 		return res, err
 	}
@@ -358,11 +365,29 @@ func buildEmbeddedGuardInput(cfg *config.Config, totalMem uint64, tikvConfigFile
 		GoMemLimitEnv:       os.Getenv("GOMEMLIMIT"),
 		TiDBTempDir:         cfg.TempDir,
 		TiDBIngestTempDir:   cfg.IngestTempDataDir(),
+		TiDBImportTempDir:   cfg.ImportTempDataDir(),
 		TiDBTmpStoragePath:  tmp.TempStoragePath,
 		TiKVConfigFile:      tikvConfigFile,
 		TiKVDataDirFlag:     tikvDataDir,
 		IsCSE:               kerneltype.IsCSE(),
 	}
+}
+
+func effectiveEmbeddedImportTempDir(in embeddedGuardInput) string {
+	if in.TiDBImportTempDir != "" {
+		return in.TiDBImportTempDir
+	}
+	if in.TiDBTempDir != "" && in.TiDBIngestTempDir != "" {
+		const prefix = "tmp_ddl-"
+		base := filepath.Base(in.TiDBIngestTempDir)
+		if strings.HasPrefix(base, prefix) {
+			if port, err := strconv.ParseUint(strings.TrimPrefix(base, prefix), 10, 32); err == nil {
+				c := config.Config{TempDir: in.TiDBTempDir, Port: uint(port)}
+				return c.ImportTempDataDir()
+			}
+		}
+	}
+	return ""
 }
 
 type embeddedDirEntry struct {
@@ -381,10 +406,7 @@ func validateEmbeddedStoragePaths(in embeddedGuardInput, cfg *tikvGuardTOML) err
 	return validateEmbeddedStoragePathsWithLimits(in, cfg, defaultEmbeddedWalkLimits)
 }
 
-func validateEmbeddedStoragePathsWithLimits(in embeddedGuardInput, cfg *tikvGuardTOML, limits embeddedWalkLimits) error {
-	if in.TiDBTempDir == "" && in.TiDBIngestTempDir == "" && in.TiDBTmpStoragePath == "" {
-		return nil
-	}
+func buildEmbeddedStorageEntries(in embeddedGuardInput, cfg *tikvGuardTOML) []embeddedDirEntry {
 	// Both engines default to the working directory. Explicit raft and
 	// WAL directories need not be under the effective storage.data-dir.
 	// Concatenate with filepath.Separator rather than filepath.Join so
@@ -471,6 +493,37 @@ func validateEmbeddedStoragePathsWithLimits(in embeddedGuardInput, cfg *tikvGuar
 	for _, path := range cfg.KVEngine.ExtraDirs {
 		storage = append(storage, embeddedDirEntry{"kvengine.extra-dirs", path, path})
 	}
+	return storage
+}
+
+func buildEmbeddedProtectedStorageDirs(in embeddedGuardInput, cfg *tikvGuardTOML) []storageguard.DirEntry {
+	entries := buildEmbeddedStorageEntries(in, cfg)
+	out := make([]storageguard.DirEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.path == "" {
+			continue
+		}
+		path := e.path
+		if !filepath.IsAbs(path) {
+			if cwd, err := os.Getwd(); err == nil {
+				path = cwd + string(filepath.Separator) + path
+			}
+		}
+		out = append(out, storageguard.DirEntry{
+			Name: e.name,
+			Raw:  e.raw,
+			Path: path,
+		})
+	}
+	return out
+}
+
+func validateEmbeddedStoragePathsWithLimits(in embeddedGuardInput, cfg *tikvGuardTOML, limits embeddedWalkLimits) error {
+	importTempDir := effectiveEmbeddedImportTempDir(in)
+	if in.TiDBTempDir == "" && in.TiDBIngestTempDir == "" && importTempDir == "" && in.TiDBTmpStoragePath == "" {
+		return nil
+	}
+	storage := buildEmbeddedStorageEntries(in, cfg)
 
 	roots := make([]resolvedEmbeddedDir, 0, len(storage))
 	for _, kv := range storage {
@@ -513,11 +566,12 @@ func validateEmbeddedStoragePathsWithLimits(in embeddedGuardInput, cfg *tikvGuar
 	}
 
 	stats := newEmbeddedStatCache()
-	// The temp-dir base can be shared. Walk only the two instance-specific
+	// The temp-dir base can be shared. Walk only the instance-specific
 	// cleanup roots, including bind mounts and links below them.
 	for _, tmp := range []embeddedDirEntry{
 		{"temp-dir", in.TiDBTempDir, in.TiDBTempDir},
 		{"DDL ingest", in.TiDBIngestTempDir, in.TiDBIngestTempDir},
+		{"IMPORT INTO", importTempDir, importTempDir},
 		{"tmp-storage-path", in.TiDBTmpStoragePath, in.TiDBTmpStoragePath},
 	} {
 		if tmp.path == "" {

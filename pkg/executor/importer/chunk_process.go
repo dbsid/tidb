@@ -475,6 +475,9 @@ type dataDeliver struct {
 	diskQuotaLock *syncutil.RWMutex
 	dataWriter    backend.EngineWriter
 	indexWriter   backend.EngineWriter
+	// ownershipErr, when set, reports a terminal sort-directory ownership
+	// error; the deliver loop stops before writing the next batch.
+	ownershipErr func() error
 
 	deliverTotalDur time.Duration
 }
@@ -526,6 +529,11 @@ func (p *dataDeliver) deliverLoop(ctx context.Context) error {
 		err := func() error {
 			p.diskQuotaLock.RLock()
 			defer p.diskQuotaLock.RUnlock()
+			if p.ownershipErr != nil {
+				if err := p.ownershipErr(); err != nil {
+					return err
+				}
+			}
 
 			start := time.Now()
 			if err := p.dataWriter.AppendRows(ctx, nil, kv.MakeRowsFromKvPairs(kvBatch.dataKVs)); err != nil {
