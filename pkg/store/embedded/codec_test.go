@@ -17,6 +17,7 @@ package embedded
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/stretchr/testify/require"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/tikv"
 )
 
@@ -447,4 +449,183 @@ func TestCanUseFastCopRequestDynamicCapabilities(t *testing.T) {
 	} else {
 		require.False(t, canUseFastCopRequestWithCaps(ctx, maxKeysReq, CapFastSyncRead|CapFastCopSync|CapCopMaxKeysRead))
 	}
+}
+
+func TestClassifyPrewriteSubmitRCAndUnwrapResultContract(t *testing.T) {
+	// 1. Pre-submit rejections (`codePreSubmitError`, `codeBadRequest`) release token
+	// via NoCallback and wrap with WrapLocalPreSubmitError (NOT ErrResultUndetermined).
+	for _, rc := range []int32{codePreSubmitError, codeBadRequest} {
+		var p calls.Pending
+		tok, _ := p.Add()
+		handled, waitPending, err := classifyPrewriteSubmitRC(&p, tok, rc, 0, "cluster mismatch", nil, nil)
+		require.True(t, handled)
+		require.False(t, waitPending)
+		require.Error(t, err)
+		_, isPreSubmit := tikv.UnwrapLocalPreSubmitError(err)
+		require.True(t, isPreSubmit)
+		require.False(t, tikverr.IsErrorUndetermined(err))
+		require.Zero(t, p.AsyncInFlight())
+		require.Zero(t, p.AbandonedCount())
+	}
+
+	// 2. Outer error without pre-submit proof (`codeError`) and explicit post-async_write
+	// failure with no live callback (`codeUndetermined`) MUST release token via
+	// NoCallback and return ErrResultUndetermined (NEVER WrapLocalPreSubmitError!).
+	for _, rc := range []int32{codeError, codeUndetermined} {
+		var p calls.Pending
+		tok, _ := p.Add()
+		handled, waitPending, err := classifyPrewriteSubmitRC(&p, tok, rc, 0, "panic after async_write", nil, nil)
+		require.True(t, handled)
+		require.False(t, waitPending)
+		require.ErrorIs(t, err, tikverr.ErrResultUndetermined)
+		require.True(t, tikverr.IsErrorUndetermined(err))
+		_, isPreSubmit := tikv.UnwrapLocalPreSubmitError(err)
+		require.False(t, isPreSubmit)
+		require.NotErrorIs(t, err, tikv.ErrLocalStoreUnavailable)
+		require.Zero(t, p.AsyncInFlight())
+		require.Zero(t, p.AbandonedCount())
+	}
+
+	// 3. `codeUndeterminedCallbackPending` MUST Abandon(token) (NOT NoCallback!)
+	// and return ErrResultUndetermined; late callback or DrainAfterFence reclaims it.
+	{
+		var p calls.Pending
+		tokLate, _ := p.Add()
+		handled, waitPending, err := classifyPrewriteSubmitRC(&p, tokLate, codeUndeterminedCallbackPending, 0, "outer panic with live task", nil, nil)
+		require.True(t, handled)
+		require.False(t, waitPending)
+		require.ErrorIs(t, err, tikverr.ErrResultUndetermined)
+		_, isPreSubmit := tikv.UnwrapLocalPreSubmitError(err)
+		require.False(t, isPreSubmit)
+		require.Zero(t, p.Waiters())
+		require.EqualValues(t, 1, p.AbandonedCount())
+		require.EqualValues(t, 1, p.AsyncInFlight())
+		// Late callback arrives -> Take drops response and decrements to 0.
+		dispatchCompletion(&p, tokLate, codeUndetermined, []byte("late panic fallback"))
+		require.Zero(t, p.AbandonedCount())
+		require.Zero(t, p.AsyncInFlight())
+
+		// Lost callback stays held until DrainAfterFence after stop.
+		tokLost, _ := p.Add()
+		_, _, err = classifyPrewriteSubmitRC(&p, tokLost, codeUndeterminedCallbackPending, 0, "lost callback", nil, nil)
+		require.ErrorIs(t, err, tikverr.ErrResultUndetermined)
+		require.EqualValues(t, 1, p.AbandonedCount())
+		require.Equal(t, 1, p.DrainAfterFence())
+		require.Zero(t, p.AbandonedCount())
+		require.Zero(t, p.AsyncInFlight())
+	}
+
+	// 4. Unrecognized synchronous return code fails closed with ErrResultUndetermined
+	// and Abandon(token).
+	{
+		var p calls.Pending
+		tok, _ := p.Add()
+		handled, waitPending, err := classifyPrewriteSubmitRC(&p, tok, 999, 0, "unknown", nil, nil)
+		require.True(t, handled)
+		require.False(t, waitPending)
+		require.ErrorIs(t, err, tikverr.ErrResultUndetermined)
+		_, isPreSubmit := tikv.UnwrapLocalPreSubmitError(err)
+		require.False(t, isPreSubmit)
+		require.EqualValues(t, 1, p.AbandonedCount())
+		require.Equal(t, 1, p.DrainAfterFence())
+		require.Zero(t, p.AsyncInFlight())
+	}
+
+	// 5. Zero commit_ts on both synchronous codeOK and async codePrewriteOK MUST
+	// return ErrResultUndetermined.
+	{
+		var p calls.Pending
+		tok, _ := p.Add()
+		handled, _, err := classifyPrewriteSubmitRC(&p, tok, codeOK, 0, "", nil, nil)
+		require.True(t, handled)
+		require.ErrorIs(t, err, tikverr.ErrResultUndetermined)
+		require.Zero(t, p.AsyncInFlight())
+
+		var resp tikv.LocalDirectPrewriteResp
+		handled, err = unwrapPrewriteResult(calls.Result{Code: codePrewriteOK, Meta: [8]uint64{0, 10}}, &resp)
+		require.True(t, handled)
+		require.ErrorIs(t, err, tikverr.ErrResultUndetermined)
+	}
+
+	// 6. Async unwrapPrewriteResult on codeUndetermined, codeError, and unknown codes
+	// MUST return ErrResultUndetermined and never fall back or mark pre-submit.
+	for _, code := range []int32{codeError, codeUnavailable, codeUndetermined, codeUndeterminedCallbackPending, 777} {
+		var resp tikv.LocalDirectPrewriteResp
+		handled, err := unwrapPrewriteResult(calls.Result{Code: code, Data: []byte("post-submit failure")}, &resp)
+		require.True(t, handled)
+		require.ErrorIs(t, err, tikverr.ErrResultUndetermined)
+		require.NotErrorIs(t, err, tikv.ErrLocalStoreUnavailable)
+		_, isPreSubmit := tikv.UnwrapLocalPreSubmitError(err)
+		require.False(t, isPreSubmit)
+	}
+}
+
+type testPrewriteReqHookWrapper struct {
+	*tikv.LocalDirectPrewriteReq
+	fn func() error
+}
+
+func (w *testPrewriteReqHookWrapper) RunBeforeSubmit() error {
+	if w == nil || w.fn == nil {
+		return nil
+	}
+	return w.fn()
+}
+
+func TestRunPrewriteBeforeSubmitHook(t *testing.T) {
+	// 1. Plain struct without RunBeforeSubmit passes when ctx is live and
+	// wraps ctx.Err() as LocalPreSubmitError when canceled.
+	baseReq := &tikv.LocalDirectPrewriteReq{}
+	require.NoError(t, runPrewriteBeforeSubmitHook(context.Background(), baseReq))
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := runPrewriteBeforeSubmitHook(canceledCtx, baseReq)
+	require.Error(t, err)
+	preErr, ok := tikv.UnwrapLocalPreSubmitError(err)
+	require.True(t, ok)
+	require.ErrorIs(t, preErr, context.Canceled)
+
+	// 2. RunBeforeSubmit error aborts pre-submit wrapped in LocalPreSubmitError.
+	errThrottle := errors.New("rc wait throttled")
+	err = runPrewriteBeforeSubmitHook(context.Background(), &testPrewriteReqHookWrapper{
+		LocalDirectPrewriteReq: baseReq,
+		fn: func() error {
+			return errThrottle
+		},
+	})
+	require.Error(t, err)
+	preErr, ok = tikv.UnwrapLocalPreSubmitError(err)
+	require.True(t, ok)
+	require.ErrorIs(t, preErr, errThrottle)
+
+	// 3. Context expiring during RunBeforeSubmit wait is caught before submit.
+	waitCtx, waitCancel := context.WithCancel(context.Background())
+	defer waitCancel()
+	err = runPrewriteBeforeSubmitHook(waitCtx, &testPrewriteReqHookWrapper{
+		LocalDirectPrewriteReq: baseReq,
+		fn: func() error {
+			waitCancel()
+			return nil
+		},
+	})
+	require.Error(t, err)
+	preErr, ok = tikv.UnwrapLocalPreSubmitError(err)
+	require.True(t, ok)
+	require.ErrorIs(t, preErr, context.Canceled)
+
+	// 4. Successful RunBeforeSubmit mutates priority and penalty fields in place.
+	mutReq := &tikv.LocalDirectPrewriteReq{}
+	require.NoError(t, runPrewriteBeforeSubmitHook(context.Background(), &testPrewriteReqHookWrapper{
+		LocalDirectPrewriteReq: mutReq,
+		fn: func() error {
+			mutReq.OverridePriority = 16
+			mutReq.PenaltyTotalCpuTimeMs = 12.5
+			mutReq.PenaltyWriteBytes = 4096
+			return nil
+		},
+	}))
+	require.EqualValues(t, 16, mutReq.OverridePriority)
+	require.InDelta(t, 12.5, mutReq.PenaltyTotalCpuTimeMs, 1e-9)
+	require.InDelta(t, 4096.0, mutReq.PenaltyWriteBytes, 1e-9)
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/tikv"
 )
 
@@ -725,6 +726,9 @@ func durationMillis(d time.Duration) uint64 {
 // dispatchCompletion delivers one async completion to the waiting caller in p.
 // payload is borrowed and must not be retained after dispatchCompletion returns.
 func dispatchCompletion(p *calls.Pending, token uint64, code int32, payload []byte) {
+	if p == nil {
+		return
+	}
 	ch := p.Take(token)
 	if ch == nil {
 		return
@@ -750,4 +754,132 @@ func dispatchCompletion(p *calls.Pending, token uint64, code int32, payload []by
 		copy(data, payload)
 	}
 	ch <- calls.Result{Code: code, Data: data}
+}
+
+func undeterminedPrewriteErrorf(format string, args ...any) error {
+	msg := fmt.Sprintf(format, args...)
+	return fmt.Errorf("%s: %w", msg, tikverr.ErrResultUndetermined)
+}
+
+// classifyPrewriteSubmitRC enforces the P1-I 1PC commit result & callback
+// ownership contract for synchronous return codes from tikv_embed_prewrite_submit.
+func classifyPrewriteSubmitRC(
+	p *calls.Pending,
+	token uint64,
+	rc int32,
+	commitTS uint64,
+	errMsg string,
+	decodeConflict func() error,
+	fillOK func(),
+) (handled bool, waitPending bool, err error) {
+	switch rc {
+	case codePending:
+		return false, true, nil
+	case codeOK:
+		p.NoCallback(token)
+		if commitTS == 0 {
+			return true, false, undeterminedPrewriteErrorf("embedded TiKV sync prewrite returned zero commit_ts")
+		}
+		if fillOK != nil {
+			fillOK()
+		}
+		return true, false, nil
+	case codeWriteConflict:
+		p.NoCallback(token)
+		if decodeConflict != nil {
+			if decErr := decodeConflict(); decErr != nil {
+				return true, false, undeterminedPrewriteErrorf("embedded TiKV malformed prewrite conflict: %v", decErr)
+			}
+		}
+		return true, false, nil
+	case codeWouldBlock:
+		p.NoCallback(token)
+		return false, false, nil
+	case codeUnavailable:
+		p.NoCallback(token)
+		return true, false, tikv.ErrLocalStoreUnavailable
+	case codePreSubmitError, codeBadRequest:
+		p.NoCallback(token)
+		return true, false, tikv.WrapLocalPreSubmitError(
+			errors.Errorf("embedded TiKV pre-submit rejection (code %d): %s", int(rc), errMsg),
+		)
+	case codeError, codeUndetermined:
+		// Legacy outer error without pre-submit proof (`codeError`) or explicit
+		// post-async_write failure with no live callback (`codeUndetermined`):
+		// no callback will fire, and commit status is undetermined.
+		p.NoCallback(token)
+		return true, false, undeterminedPrewriteErrorf(
+			"embedded TiKV 1PC prewrite outcome undetermined (code %d): %s",
+			int(rc), errMsg,
+		)
+	case codeUndeterminedCallbackPending:
+		// A background task may still invoke the completion callback for `token`.
+		// Abandon (do NOT NoCallback) so `token` stays tracked until Take or
+		// post-stop DrainAfterFence.
+		p.Abandon(token)
+		return true, false, undeterminedPrewriteErrorf(
+			"embedded TiKV 1PC prewrite outcome undetermined with callback pending (code %d): %s",
+			int(rc), errMsg,
+		)
+	default:
+		// Fail closed on any unrecognized return code: never mark pre-submit, and
+		// use Abandon so a newer-ABI code with a pending callback cannot corrupt
+		// token state (reclaimed cleanly by DrainAfterFence on Stop).
+		p.Abandon(token)
+		return true, false, undeterminedPrewriteErrorf(
+			"embedded TiKV returned unrecognized prewrite code %d: %s",
+			int(rc), errMsg,
+		)
+	}
+}
+
+func unwrapPrewriteResult(r calls.Result, resp *tikv.LocalDirectPrewriteResp) (bool, error) {
+	switch r.Code {
+	case codePrewriteOK:
+		if r.Meta[0] == 0 {
+			return true, undeterminedPrewriteErrorf("embedded TiKV async prewrite returned zero commit_ts")
+		}
+		*resp = tikv.LocalDirectPrewriteResp{
+			OnePcCommitTS:         r.Meta[0],
+			TotalRPCWallTimeNs:    r.Meta[1],
+			ProcessWallTimeNs:     r.Meta[2],
+			WaitWallTimeNs:        r.Meta[3],
+			GetSnapshotNanos:      r.Meta[4],
+			TotalVersions:         r.Meta[5],
+			ProcessedVersions:     r.Meta[6],
+			ProcessedVersionsSize: r.Meta[7],
+		}
+		return true, nil
+	case codeWouldBlock:
+		// Guaranteed-uncommitted pre-apply Raft/region rejection
+		// (`WriteEvent::RejectedBeforeAppend`): zero MVCC writes can commit on any
+		// replica, so safely fall back (`handled = false`).
+		return false, nil
+	case codeError, codeUnavailable, codeUndetermined, codeUndeterminedCallbackPending:
+		return true, undeterminedPrewriteErrorf(
+			"embedded TiKV async prewrite failed after proposal (code %d): %s",
+			int(r.Code), r.Data,
+		)
+	default:
+		return true, undeterminedPrewriteErrorf(
+			"embedded TiKV returned unrecognized async prewrite code %d: %s",
+			int(r.Code), r.Data,
+		)
+	}
+}
+
+// runPrewriteBeforeSubmitHook invokes req.RunBeforeSubmit() when available
+// (client-go deferred direct-prewrite RC precharge hook) and re-checks ctx
+// cancellation/deadline before local FFI submission, wrapping any failure as a
+// guaranteed-uncommitted LocalPreSubmitError.
+func runPrewriteBeforeSubmitHook(ctx context.Context, req any) error {
+	if hook, ok := req.(interface{ RunBeforeSubmit() error }); ok {
+		if err := hook.RunBeforeSubmit(); err != nil {
+			return tikv.WrapLocalPreSubmitError(err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return tikv.WrapLocalPreSubmitError(errors.WithStack(err))
+	}
+	return nil
 }

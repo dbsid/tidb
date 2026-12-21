@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // Package calls tracks the local calls submitted to the embedded TiKV until
-// its completion callback answers them.
+// its completion callback answers them or the Rust shutdown callback fence
+// confirms no further callbacks can fire.
 package calls
 
 import (
@@ -30,16 +31,24 @@ type Result struct {
 
 const shards = 64
 
+// globalNextToken assigns process-wide unique, monotonically increasing async
+// call tokens across all Pending instances so a late C/Rust callback from an
+// earlier uncleanly stopped Store can never collide with any token in a later
+// Store's Pending table.
+var globalNextToken atomic.Uint64
+
 // Pending maps the token of every submitted call to the channel its caller
 // waits on. The callback runs on TiKV threads, so lookups are sharded.
 type Pending struct {
-	next     atomic.Uint64
-	inFlight atomic.Int64
-	shards   [shards]shard
+	inFlight       atomic.Int64
+	waitersCount   atomic.Int64
+	abandonedCount atomic.Int64
+	shards         [shards]shard
 }
 
 type shard struct {
 	mu        sync.Mutex
+	fenced    bool
 	waiters   map[uint64]chan Result
 	abandoned map[uint64]struct{}
 }
@@ -70,7 +79,8 @@ func (p *Pending) Add() (uint64, chan Result) {
 }
 
 // AddIfBelow atomically reserves an in-flight slot if maxInFlight <= 0 or
-// InFlight() < maxInFlight. Returns (0, nil, false) when the cap is reached.
+// InFlight() < maxInFlight. Returns (0, nil, false) when the cap is reached or
+// when DrainAfterFence has fenced the tracker.
 func (p *Pending) AddIfBelow(maxInFlight int64) (uint64, chan Result, bool) {
 	if maxInFlight > 0 {
 		for {
@@ -85,14 +95,21 @@ func (p *Pending) AddIfBelow(maxInFlight int64) (uint64, chan Result, bool) {
 	} else {
 		p.inFlight.Add(1)
 	}
-	token := p.next.Add(1)
+	token := globalNextToken.Add(1)
 	ch := chanPool.Get().(chan Result)
 	s := p.shard(token)
 	s.mu.Lock()
+	if s.fenced {
+		s.mu.Unlock()
+		p.inFlight.Add(-1)
+		Release(ch)
+		return 0, nil, false
+	}
 	if s.waiters == nil {
 		s.waiters = make(map[uint64]chan Result)
 	}
 	s.waiters[token] = ch
+	p.waitersCount.Add(1)
 	s.mu.Unlock()
 	return token, ch, true
 }
@@ -103,6 +120,7 @@ func (p *Pending) remove(token uint64) chan Result {
 	ch, ok := s.waiters[token]
 	if ok {
 		delete(s.waiters, token)
+		p.waitersCount.Add(-1)
 	}
 	s.mu.Unlock()
 	return ch
@@ -113,23 +131,38 @@ func (p *Pending) remove(token uint64) chan Result {
 func (p *Pending) NoCallback(token uint64) {
 	if ch := p.remove(token); ch != nil {
 		p.inFlight.Add(-1)
-		chanPool.Put(ch)
+		Release(ch)
 	}
 }
 
 // Abandon removes the waiter of a submitted call whose caller stopped
-// waiting. The call stays in flight until its callback arrives.
-func (p *Pending) Abandon(token uint64) {
+// waiting. It returns true if the waiter was still active and is now abandoned,
+// or false if Take already claimed the waiter channel (meaning a completion
+// result has been or is about to be sent on ch). While Rust is running, an
+// abandoned call stays accounted in AsyncInFlight / AbandonedCount until its
+// callback arrives via Take or until DrainAfterFence runs after the Rust
+// shutdown callback fence completes.
+func (p *Pending) Abandon(token uint64) bool {
 	s := p.shard(token)
 	s.mu.Lock()
 	if _, ok := s.waiters[token]; ok {
 		delete(s.waiters, token)
+		p.waitersCount.Add(-1)
+		if s.fenced {
+			s.mu.Unlock()
+			p.inFlight.Add(-1)
+			return true
+		}
 		if s.abandoned == nil {
 			s.abandoned = make(map[uint64]struct{})
 		}
 		s.abandoned[token] = struct{}{}
+		p.abandonedCount.Add(1)
+		s.mu.Unlock()
+		return true
 	}
 	s.mu.Unlock()
+	return false
 }
 
 // Take is called once by the completion callback of a submitted call. It
@@ -141,6 +174,7 @@ func (p *Pending) Take(token uint64) chan<- Result {
 	s.mu.Lock()
 	if ch, ok := s.waiters[token]; ok {
 		delete(s.waiters, token)
+		p.waitersCount.Add(-1)
 		s.mu.Unlock()
 		p.inFlight.Add(-1)
 		return ch
@@ -148,6 +182,7 @@ func (p *Pending) Take(token uint64) chan<- Result {
 	if s.abandoned != nil {
 		if _, ok := s.abandoned[token]; ok {
 			delete(s.abandoned, token)
+			p.abandonedCount.Add(-1)
 			s.mu.Unlock()
 			p.inFlight.Add(-1)
 			return nil
@@ -157,6 +192,41 @@ func (p *Pending) Take(token uint64) chan<- Result {
 	return nil
 }
 
-// InFlight returns the number of registered calls that have not been answered
-// (synchronously or by the callback), including abandoned ones.
+// DrainAfterFence reclaims any remaining abandoned tokens strictly AFTER the
+// Rust shutdown callback fence (`tikv_embed_stop` returning `TIKV_EMBED_OK`)
+// has completed, proving zero callbacks can ever fire again. Never call this on
+// a timer while the embedded engine is still running.
+func (p *Pending) DrainAfterFence() int {
+	drained := 0
+	for i := range p.shards {
+		s := &p.shards[i]
+		s.mu.Lock()
+		s.fenced = true
+		n := len(s.abandoned)
+		if n > 0 {
+			clear(s.abandoned)
+		}
+		s.mu.Unlock()
+		if n > 0 {
+			p.abandonedCount.Add(-int64(n))
+			p.inFlight.Add(-int64(n))
+			drained += n
+		}
+	}
+	return drained
+}
+
+// Waiters returns the number of active callers currently waiting on an async
+// completion channel.
+func (p *Pending) Waiters() int64 { return p.waitersCount.Load() }
+
+// AbandonedCount returns the number of async tokens whose caller stopped
+// waiting and whose Rust callback has not yet arrived.
+func (p *Pending) AbandonedCount() int64 { return p.abandonedCount.Load() }
+
+// AsyncInFlight returns the number of registered async calls not yet completed
+// (Waiters + AbandonedCount).
+func (p *Pending) AsyncInFlight() int64 { return p.inFlight.Load() }
+
+// InFlight is an alias for AsyncInFlight.
 func (p *Pending) InFlight() int64 { return p.inFlight.Load() }
