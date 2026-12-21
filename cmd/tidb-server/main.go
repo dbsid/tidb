@@ -582,36 +582,57 @@ func main() {
 	}
 
 	exited := make(chan struct{})
-	exitCode := exitCodeOK
+	runDone := make(chan struct{})
+	var exitCode atomic.Int32
+	exitCode.Store(int32(exitCodeOK))
 	signal.SetupSignalHandler(func(sig os.Signal) {
-		svr.Close()
-		resourcemanager.InstanceResourceManager.Stop()
-		closeExtWorkload()
-		cleanup(svr, storage, dom)
-		stopErr := stopEmbeddedTiKV()
+		shutdownClean := true
+		var stopErr error
+		if isEmbeddedTiKVActive() {
+			summary := executeEmbeddedServerShutdown(svr, storage, dom, closeExtWorkload)
+			shutdownClean = summary.Clean
+			stopErr = summary.FirstErr
+		} else {
+			svr.Close()
+			resourcemanager.InstanceResourceManager.Stop()
+			closeExtWorkload()
+			cleanup(svr, storage, dom)
+			stopErr = stopEmbeddedTiKV()
+		}
 		cpuprofile.StopCPUProfiler()
 		executor.Stop()
-		exitCode = exitCodeForSignal(sig)
-		if stopErr != nil && exitCode == exitCodeOK {
-			exitCode = exitCodeErr
-		}
+		code := exitCodeForEmbeddedShutdown(sig, shutdownClean, stopErr)
+		exitCode.Store(int32(code))
 		close(exited)
+		if !shutdownClean {
+			// If CloseHTTPAndListeners timed out and Server.Run is still blocked,
+			// do not leave the process hanging indefinitely after shutdown completed.
+			select {
+			case <-runDone:
+			case <-time.After(200 * time.Millisecond):
+				_ = syncLog()
+				os.Exit(code)
+			}
+		}
 	})
 	topsql.SetupTopProfiling(keyspace.GetKeyspaceNameBytesBySettings(), svr, dom)
-	if err := svr.Run(dom); err != nil {
+	runErr := svr.Run(dom)
+	close(runDone)
+	if runErr != nil {
 		closeExtWorkload()
 		cleanup(svr, storage, dom)
 		_ = stopEmbeddedTiKV()
-		terror.MustNil(err)
+		terror.MustNil(runErr)
 	}
 	<-exited
+	code := int(exitCode.Load())
 	if err := syncLog(); err != nil {
 		// Log sync failure means shutdown did not finish cleanly, so keep
 		// reporting it as a generic non-zero exit instead of a successful exit.
-		exitCode = exitCodeErr
+		code = exitCodeErr
 	}
-	if exitCode != exitCodeOK {
-		os.Exit(exitCode)
+	if code != exitCodeOK {
+		os.Exit(code)
 	}
 }
 
@@ -1366,17 +1387,27 @@ func setupTracing() error {
 }
 
 func closeDDLOwnerMgrDomainAndStorage(storage kv.Storage, dom *domain.Domain) {
+	_ = closeDDLOwnerMgrDomainAndStorageWithErr(storage, dom)
+}
+
+// closeDDLOwnerMgrDomainAndStorageWithErr is closeDDLOwnerMgrDomainAndStorage
+// that also returns the first storage close error it logs.
+func closeDDLOwnerMgrDomainAndStorageWithErr(storage kv.Storage, dom *domain.Domain) error {
 	tikv.StoreShuttingDown(1)
 	dom.Close()
 	ddl.CloseOwnerManager(storage)
 	copr.GlobalMPPFailedStoreProber.Stop()
 	mppcoordmanager.InstanceMPPCoordinatorManager.Stop()
-	err := storage.Close()
-	terror.Log(errors.Trace(err))
+	err := errors.Trace(storage.Close())
+	terror.Log(err)
 	if kv.IsUserKS(storage) {
-		err = kvstore.GetSystemStorage().Close()
-		terror.Log(errors.Annotate(err, "close system storage"))
+		sysErr := errors.Annotate(kvstore.GetSystemStorage().Close(), "close system storage")
+		terror.Log(sysErr)
+		if err == nil {
+			err = sysErr
+		}
 	}
+	return err
 }
 
 func cleanup(svr *server.Server, storage kv.Storage, dom *domain.Domain) {

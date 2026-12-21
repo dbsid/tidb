@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"net"
@@ -85,12 +86,24 @@ func (s *Server) startStatusHTTP() error {
 	if !s.cfg.Status.ReportStatus {
 		return nil
 	}
+	if s.isShuttingDown() {
+		return nil
+	}
 	if diagnosticmode.Enabled() {
-		return s.startDiagnosticHTTP()
+		if err := s.startDiagnosticHTTP(); err != nil && !stderrors.Is(err, errServerShuttingDown) {
+			return err
+		}
+		return nil
 	}
 	err := s.initHTTPListener()
 	if err != nil {
+		if stderrors.Is(err, errServerShuttingDown) {
+			return nil
+		}
 		return err
+	}
+	if s.isShuttingDown() {
+		return nil
 	}
 	go s.startHTTPServer()
 	return nil
@@ -112,10 +125,16 @@ func (s *Server) startDiagnosticHTTP() error {
 	router.HandleFunc("/debug/pprof/trace", withProfilingRequestLog(pprof.Trace)).Methods(http.MethodGet)
 	router.PathPrefix("/debug/pprof/").HandlerFunc(withProfilingRequestLog(pprof.Index)).Methods(http.MethodGet)
 
+	s.closeMu.Lock()
+	if s.isShuttingDownLocked() || s.statusListener == nil {
+		s.closeMu.Unlock()
+		return errServerShuttingDown
+	}
 	statusServer := &http.Server{Addr: s.statusAddr, Handler: util2.NewCorsHandler(router, s.cfg)}
-	// Publish before Serve starts so closeListener also handles early shutdown.
+	// Publish before Serve starts under closeMu so closeListener also handles early shutdown.
 	s.statusServer.Store(statusServer)
 	listener := s.statusListener
+	s.closeMu.Unlock()
 	go util.WithRecovery(func() {
 		if err := statusServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 			logutil.BgLogger().Warn("diagnostic http server error", zap.Error(err))
@@ -141,12 +160,20 @@ func sleepWithCtx(ctx context.Context, d time.Duration) {
 }
 
 func (s *Server) listenStatusHTTPServer() error {
-	s.statusAddr = net.JoinHostPort(s.cfg.Status.StatusHost, strconv.Itoa(int(s.cfg.Status.StatusPort)))
-	if s.cfg.Status.StatusPort == 0 && !RunInGoTest {
-		s.statusAddr = net.JoinHostPort(s.cfg.Status.StatusHost, strconv.Itoa(defaultStatusPort))
+	s.closeMu.Lock()
+	if s.isShuttingDownLocked() {
+		s.closeMu.Unlock()
+		return errServerShuttingDown
+	}
+	configuredPort := s.cfg.Status.StatusPort
+	s.closeMu.Unlock()
+
+	statusAddr := net.JoinHostPort(s.cfg.Status.StatusHost, strconv.Itoa(int(configuredPort)))
+	if configuredPort == 0 && !RunInGoTest {
+		statusAddr = net.JoinHostPort(s.cfg.Status.StatusHost, strconv.Itoa(defaultStatusPort))
 	}
 
-	logutil.BgLogger().Info("for status and metrics report", zap.String("listening on addr", s.statusAddr))
+	logutil.BgLogger().Info("for status and metrics report", zap.String("listening on addr", statusAddr))
 	clusterSecurity := s.cfg.Security.ClusterSecurity()
 	tlsConfig, err := clusterSecurity.ToTLSConfig()
 	if err != nil {
@@ -155,29 +182,41 @@ func (s *Server) listenStatusHTTPServer() error {
 	}
 	tlsConfig = s.SetCNChecker(tlsConfig)
 
+	var ln net.Listener
 	if tlsConfig != nil {
 		tlsConfig.NextProtos = []string{"http/1.1"}
 		if !diagnosticmode.Enabled() {
 			// Match the order used by cmux to dispatch HTTP and gRPC connections.
 			tlsConfig.NextProtos = append(tlsConfig.NextProtos, "h2")
 		}
-		s.statusListener, err = tls.Listen("tcp", s.statusAddr, tlsConfig)
+		ln, err = tls.Listen("tcp", statusAddr, tlsConfig)
 	} else {
-		s.statusListener, err = net.Listen("tcp", s.statusAddr)
+		ln, err = net.Listen("tcp", statusAddr)
 	}
 	if err != nil {
 		logutil.BgLogger().Info("listen failed", zap.Error(err))
 		return errors.Trace(err)
-	} else if RunInGoTest && s.cfg.Status.StatusPort == 0 {
-		s.statusAddr = s.statusListener.Addr().String()
-		s.cfg.Status.StatusPort = uint(s.statusListener.Addr().(*net.TCPAddr).Port)
 	}
 	// Diagnostic HTTP bypasses cmux and tracks connections itself. Leave its
 	// TLS connections unwrapped so net/http can recognize them.
 	if !diagnosticmode.Enabled() {
 		// Track connections before cmux can block reading their protocol prefix.
-		s.statusListener = newStatusListener(s.statusListener)
+		ln = newStatusListener(ln)
 	}
+
+	s.closeMu.Lock()
+	if s.isShuttingDownLocked() {
+		s.closeMu.Unlock()
+		_ = ln.Close()
+		return errServerShuttingDown
+	}
+	s.statusAddr = statusAddr
+	if RunInGoTest && s.cfg.Status.StatusPort == 0 {
+		s.statusAddr = ln.Addr().String()
+		s.cfg.Status.StatusPort = uint(ln.Addr().(*net.TCPAddr).Port)
+	}
+	s.statusListener = ln
+	s.closeMu.Unlock()
 	return nil
 }
 
@@ -655,8 +694,8 @@ func (s *Server) startHTTPServer() {
 	s.startStatusServerAndRPCServer(serverMux)
 }
 
-// setupAutoIDService initializes and registers the AutoID service for TiKV stores
-func (s *Server) setupAutoIDService(grpcServer *grpc.Server) {
+// setupAutoIDService initializes and registers the AutoID service for TiKV stores.
+func (s *Server) setupAutoIDService(grpcServer *grpc.Server, statusPort uint) *autoid.Service {
 	keyspaceName := config.GetGlobalKeyspaceName()
 
 	var fullPath string
@@ -669,43 +708,66 @@ func (s *Server) setupAutoIDService(grpcServer *grpc.Server) {
 	store, err := store.New(fullPath)
 	if err != nil {
 		logutil.BgLogger().Error("new tikv store fail", zap.Error(err))
-		return
+		return nil
 	}
 
 	ebd, ok := store.(kv.EtcdBackend)
 	if !ok {
-		return
+		return nil
 	}
 
 	etcdAddr, err := ebd.EtcdAddrs()
 	if err != nil {
 		logutil.BgLogger().Error("tikv store not etcd background", zap.Error(err))
-		return
+		return nil
 	}
 
-	selfAddr := net.JoinHostPort(s.cfg.AdvertiseAddress, strconv.Itoa(int(s.cfg.Status.StatusPort)))
+	selfAddr := net.JoinHostPort(s.cfg.AdvertiseAddress, strconv.Itoa(int(statusPort)))
 	service := autoid.New(selfAddr, etcdAddr, store, ebd.TLSConfig())
 	logutil.BgLogger().Info("register auto service at", zap.String("addr", selfAddr))
 	pb.RegisterAutoIDAllocServer(grpcServer, service)
-	s.autoIDService = service
+	return service
 }
 
 func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
-	m := cmux.New(s.statusListener)
+	s.closeMu.Lock()
+	if s.isShuttingDownLocked() || s.statusListener == nil {
+		s.closeMu.Unlock()
+		return
+	}
+	statusLn := s.statusListener
+	statusAddr := s.statusAddr
+	statusPort := s.cfg.Status.StatusPort
+	s.closeMu.Unlock()
+
+	m := cmux.New(statusLn)
 	// Match connections in order:
 	// First HTTP, and otherwise grpc.
 	httpL := m.Match(cmux.HTTP1Fast())
 	grpcL := m.Match(cmux.Any())
 
-	statusServer := &http.Server{Addr: s.statusAddr, Handler: util2.NewCorsHandler(serverMux, s.cfg)}
+	statusServer := &http.Server{Addr: statusAddr, Handler: util2.NewCorsHandler(serverMux, s.cfg)}
 	grpcServer := NewRPCServer(s.cfg, s.dom, s)
 	service.RegisterChannelzServiceToServer(grpcServer)
+	var autoIDSvc *autoid.Service
 	if s.cfg.Store == config.StoreTypeTiKV {
-		s.setupAutoIDService(grpcServer)
+		autoIDSvc = s.setupAutoIDService(grpcServer, statusPort)
 	}
 
-	s.statusServer.Store(statusServer)
+	s.closeMu.Lock()
+	if s.isShuttingDownLocked() {
+		s.closeMu.Unlock()
+		if autoIDSvc != nil {
+			autoIDSvc.Close()
+		}
+		grpcServer.Stop()
+		_ = statusServer.Close()
+		return
+	}
+	s.autoIDService = autoIDSvc
 	s.grpcServer = grpcServer
+	s.statusServer.Store(statusServer)
+	s.closeMu.Unlock()
 
 	go util.WithRecovery(func() {
 		err := grpcServer.Serve(grpcL)

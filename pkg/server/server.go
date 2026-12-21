@@ -136,8 +136,13 @@ type Server struct {
 	socket            net.Listener
 	concurrentLimiter *util.TokenLimiter
 
-	rwlock  sync.RWMutex
-	clients map[uint64]*clientConn
+	rwlock           sync.RWMutex
+	closeMu          sync.Mutex // serializes listener/RPC lifecycle and closeListener() without holding rwlock
+	closed           bool
+	shutdownNotifyMu sync.Mutex
+	shutdownCh       chan struct{}
+	shutdownSignaled bool
+	clients          map[uint64]*clientConn
 	// gracefulShutdownCond is used by Starter graceful shutdown to wait until all connections are closed.
 	gracefulShutdownCond *sync.Cond
 
@@ -183,24 +188,70 @@ func NewTestServer(cfg *config.Config) *Server {
 	return s
 }
 
+var errServerShuttingDown = stderrors.New("server is shutting down")
+
+func (s *Server) isShuttingDownLocked() bool {
+	return s.closed || (s.inShutdownMode != nil && s.inShutdownMode.Load())
+}
+
+func (s *Server) isShuttingDown() bool {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	return s.isShuttingDownLocked()
+}
+
+func (s *Server) getShutdownCh() <-chan struct{} {
+	s.shutdownNotifyMu.Lock()
+	defer s.shutdownNotifyMu.Unlock()
+	if s.shutdownCh == nil {
+		s.shutdownCh = make(chan struct{})
+		if s.shutdownSignaled {
+			close(s.shutdownCh)
+		}
+	}
+	return s.shutdownCh
+}
+
+func (s *Server) signalShutdown() {
+	s.shutdownNotifyMu.Lock()
+	defer s.shutdownNotifyMu.Unlock()
+	if s.shutdownSignaled {
+		return
+	}
+	s.shutdownSignaled = true
+	if s.shutdownCh != nil {
+		close(s.shutdownCh)
+	}
+}
+
 // Socket returns the server's socket file.
 func (s *Server) Socket() net.Listener {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
 	return s.socket
 }
 
 // Listener returns the server's listener.
 func (s *Server) Listener() net.Listener {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
 	return s.listener
 }
 
 // ListenAddr returns the server's listener's network address.
 func (s *Server) ListenAddr() net.Addr {
-	return s.listener.Addr()
+	s.closeMu.Lock()
+	ln := s.listener
+	s.closeMu.Unlock()
+	return ln.Addr()
 }
 
 // StatusListenerAddr returns the server's status listener's network address.
 func (s *Server) StatusListenerAddr() net.Addr {
-	return s.statusListener.Addr()
+	s.closeMu.Lock()
+	ln := s.statusListener
+	s.closeMu.Unlock()
+	return ln.Addr()
 }
 
 // BitwiseXorCapability gets the capability of the server.
@@ -218,13 +269,16 @@ func (s *Server) GetStatusServerAddr() (on bool, addr string) {
 	if !s.fullStatusServerEnabled() {
 		return false, ""
 	}
-	if strings.Contains(s.statusAddr, config.DefStatusHost) {
+	s.closeMu.Lock()
+	statusAddr := s.statusAddr
+	s.closeMu.Unlock()
+	if strings.Contains(statusAddr, config.DefStatusHost) {
 		if len(s.cfg.AdvertiseAddress) != 0 {
-			return true, strings.ReplaceAll(s.statusAddr, config.DefStatusHost, s.cfg.AdvertiseAddress)
+			return true, strings.ReplaceAll(statusAddr, config.DefStatusHost, s.cfg.AdvertiseAddress)
 		}
 		return false, ""
 	}
-	return true, s.statusAddr
+	return true, statusAddr
 }
 
 type normalCloseConnKey struct {
@@ -374,7 +428,16 @@ func (s *Server) InitTiDBListener() error {
 	return s.initTiDBListener()
 }
 
-func (s *Server) initTiDBListener() (err error) {
+func (s *Server) initTiDBListener() error {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	return s.initTiDBListenerLocked()
+}
+
+func (s *Server) initTiDBListenerLocked() (err error) {
+	if s.isShuttingDownLocked() {
+		return errServerShuttingDown
+	}
 	socketOnly := diagnosticmode.Enabled() && s.cfg.Security.SkipGrantTable
 	needTCPListener := s.cfg.Host != "" && (s.cfg.Port != 0 || (RunInGoTest && !socketOnly))
 	needUnixSocket := s.cfg.Socket != ""
@@ -439,8 +502,14 @@ func (s *Server) initTiDBListener() (err error) {
 }
 
 func (s *Server) initHTTPListener() (err error) {
+	if s.isShuttingDown() {
+		return errServerShuttingDown
+	}
 	if s.cfg.Status.ReportStatus {
 		if err = s.listenStatusHTTPServer(); err != nil {
+			if stderrors.Is(err, errServerShuttingDown) {
+				return errServerShuttingDown
+			}
 			return errors.Trace(err)
 		}
 	}
@@ -450,15 +519,23 @@ func (s *Server) initHTTPListener() (err error) {
 		var (
 			timeInterval time.Duration
 			err          error
-			ctx          context.Context
 		)
 		if timeInterval, err = time.ParseDuration(s.cfg.Security.AuthTokenRefreshInterval); err != nil {
 			logutil.BgLogger().Error("Fail to parse security.auth-token-refresh-interval. Use default value",
 				zap.String("security.auth-token-refresh-interval", s.cfg.Security.AuthTokenRefreshInterval))
 			timeInterval = config.DefAuthTokenRefreshInterval
 		}
-		ctx, s.authTokenCancelFunc = context.WithCancel(context.Background())
-		if err = privileges.GlobalJWKS.LoadJWKS4AuthToken(ctx, &s.wg, s.cfg.Security.AuthTokenJWKS, timeInterval); err != nil {
+		ctx, cancelFunc := context.WithCancel(context.Background())
+		s.closeMu.Lock()
+		if s.isShuttingDownLocked() {
+			s.closeMu.Unlock()
+			cancelFunc()
+			return errServerShuttingDown
+		}
+		s.authTokenCancelFunc = cancelFunc
+		loadErr := privileges.GlobalJWKS.LoadJWKS4AuthToken(ctx, &s.wg, s.cfg.Security.AuthTokenJWKS, timeInterval)
+		s.closeMu.Unlock()
+		if loadErr != nil {
 			logutil.BgLogger().Error("Fail to load JWKS from the path", zap.String("jwks", s.cfg.Security.AuthTokenJWKS))
 		}
 	}
@@ -512,23 +589,55 @@ func (s *Server) Run(dom *domain.Domain) error {
 	metrics.ServerEventCounter.WithLabelValues(metrics.ServerStart).Inc()
 	s.reportConfig()
 
+	if s.isShuttingDown() {
+		s.closeMu.Lock()
+		s.closeSQLListenersLocked()
+		s.closeMu.Unlock()
+		s.notifyRunInGoTestReady()
+		return nil
+	}
+
 	// Start HTTP API to report tidb info such as TPS.
 	if s.cfg.Status.ReportStatus {
 		err := s.startStatusHTTP()
 		if err != nil {
+			if stderrors.Is(err, errServerShuttingDown) {
+				s.notifyRunInGoTestReady()
+				return nil
+			}
 			log.Error("failed to create the server", zap.Error(err), zap.Stack("stack"))
 			return err
 		}
 		mppcoordmanager.InstanceMPPCoordinatorManager.InitServerAddr(s.GetStatusServerAddr())
 	}
-	if config.GetGlobalConfig().Performance.ForceInitStats && dom != nil {
-		<-dom.StatsHandle().InitStatsDone
+	if config.GetGlobalConfig().Performance.ForceInitStats && dom != nil && dom.StatsHandle() != nil {
+		select {
+		case <-dom.StatsHandle().InitStatsDone:
+		case <-s.getShutdownCh():
+			s.closeMu.Lock()
+			s.closeSQLListenersLocked()
+			s.closeMu.Unlock()
+			s.notifyRunInGoTestReady()
+			return nil
+		}
 	}
 	// If error should be reported and exit the server it can be sent on this
 	// channel. Otherwise, end with sending a nil error to signal "done"
 	errChan := make(chan error, 2)
-	err := s.initTiDBListener()
+	s.closeMu.Lock()
+	if s.isShuttingDownLocked() {
+		s.closeSQLListenersLocked()
+		s.closeMu.Unlock()
+		s.notifyRunInGoTestReady()
+		return nil
+	}
+	err := s.initTiDBListenerLocked()
 	if err != nil {
+		s.closeMu.Unlock()
+		if stderrors.Is(err, errServerShuttingDown) {
+			s.notifyRunInGoTestReady()
+			return nil
+		}
 		log.Error("failed to create the server", zap.Error(err), zap.Stack("stack"))
 		return err
 	}
@@ -536,28 +645,45 @@ func (s *Server) Run(dom *domain.Domain) error {
 	// To prevent misuse, set a flag to indicate that register new error will panic immediately.
 	// For regression of issue like https://github.com/pingcap/tidb/issues/28190
 	terror.RegisterFinish()
-	go s.startNetworkListener(s.listener, false, errChan)
-	go s.startNetworkListener(s.socket, true, errChan)
+	tcpListener := s.listener
+	unixSocket := s.socket
+	statusLn := s.statusListener
+	go s.startNetworkListener(tcpListener, false, errChan)
+	go s.startNetworkListener(unixSocket, true, errChan)
+	s.closeMu.Unlock()
+
+	// Fence health publication under s.rwlock.RLock against Close/CloseWithin
+	// (which flip health=false and inShutdownMode=true under s.rwlock.Lock)
+	// without nesting s.rwlock and s.closeMu.
+	s.rwlock.RLock()
+	if (s.inShutdownMode == nil || !s.inShutdownMode.Load()) && s.health != nil {
+		s.health.Store(true)
+	}
+	s.rwlock.RUnlock()
+
 	// The diagnostic HTTP allowlist does not expose /info for this identity check.
-	if s.fullStatusServerEnabled() {
+	if s.fullStatusServerEnabled() && s.dom != nil && s.dom.DDL() != nil {
 		endpointCheckCtx, cancelEndpointCheck := context.WithCancel(context.Background())
 		defer cancelEndpointCheck()
 		advertisedstatus.Start(endpointCheckCtx, advertisedstatus.Options{
 			ReportStatus:     s.cfg.Status.ReportStatus,
-			StatusListener:   s.statusListener,
+			StatusListener:   statusLn,
 			AdvertiseAddress: s.cfg.AdvertiseAddress,
 			LocalID:          s.dom.DDL().GetID(),
 		})
 	}
-	if RunInGoTest && !isClosed(RunInGoTestChan) {
-		close(RunInGoTestChan)
-	}
-	s.health.Store(true)
+	s.notifyRunInGoTestReady()
 	err = <-errChan
 	if err != nil {
 		return err
 	}
 	return <-errChan
+}
+
+func (s *Server) notifyRunInGoTestReady() {
+	if RunInGoTest && RunInGoTestChan != nil && !isClosed(RunInGoTestChan) {
+		close(RunInGoTestChan)
+	}
 }
 
 // isClosed is to check if the channel is closed
@@ -581,7 +707,7 @@ func (s *Server) startNetworkListener(listener net.Listener, isUnixSocket bool, 
 		if err != nil {
 			if opErr, ok := err.(*net.OpError); ok {
 				if opErr.Err.Error() == "use of closed network connection" {
-					if s.inShutdownMode.Load() {
+					if s.inShutdownMode != nil && s.inShutdownMode.Load() {
 						errChan <- nil
 					} else {
 						errChan <- err
@@ -602,6 +728,11 @@ func (s *Server) startNetworkListener(listener net.Listener, isUnixSocket bool, 
 		}
 
 		logutil.BgLogger().Debug("accept new connection success")
+		if s.inShutdownMode != nil && s.inShutdownMode.Load() {
+			logutil.BgLogger().Info("close connection directly when shutting down")
+			terror.Log(conn.Close())
+			continue
+		}
 
 		clientConn := s.newConn(conn)
 		if isUnixSocket {
@@ -671,11 +802,24 @@ func (*Server) checkAuditPlugin(clientConn *clientConn) error {
 }
 
 func (s *Server) startShutdown() {
+	s.startShutdownWithin(-1)
+}
+
+// startShutdownWithin is startShutdown with the graceful wait capped at
+// maxWait; a negative maxWait means no cap.
+func (s *Server) startShutdownWithin(maxWait time.Duration) {
 	logutil.BgLogger().Info("setting tidb-server to report unhealthy (shutting-down)")
-	s.health.Store(false)
+	if s.health != nil {
+		s.health.Store(false)
+	}
 	// give the load balancer a chance to receive a few unhealthy health reports
 	// before acquiring the s.rwlock and blocking connections.
 	waitTime := time.Duration(s.cfg.GracefulWaitBeforeShutdown) * time.Second
+	if maxWait >= 0 && waitTime > maxWait {
+		logutil.BgLogger().Warn("capping graceful-wait-before-shutdown to fit the shutdown budget",
+			zap.Duration("configured", waitTime), zap.Duration("cap", maxWait))
+		waitTime = maxWait
+	}
 	if waitTime > 0 {
 		logutil.BgLogger().Info("waiting for stray connections before starting shutdown process", zap.Duration("waitTime", waitTime))
 		time.Sleep(waitTime)
@@ -686,14 +830,21 @@ func (s *Server) startShutdown() {
 	}
 }
 
-func (s *Server) enterShutdownMode() {
+func (s *Server) enterShutdownModeLocked() {
 	if s.inShutdownMode == nil {
 		s.inShutdownMode = uatomic.NewBool(false)
 	}
 	s.inShutdownMode.Store(true)
+	s.signalShutdown()
 }
 
-func (s *Server) closeListener() {
+func (s *Server) enterShutdownMode() {
+	s.rwlock.Lock()
+	s.enterShutdownModeLocked()
+	s.rwlock.Unlock()
+}
+
+func (s *Server) closeSQLListenersLocked() {
 	if s.listener != nil {
 		err := s.listener.Close()
 		terror.Log(errors.Trace(err))
@@ -704,6 +855,21 @@ func (s *Server) closeListener() {
 		terror.Log(errors.Trace(err))
 		s.socket = nil
 	}
+}
+
+func (s *Server) closeAutoIDServiceLocked() {
+	if s.autoIDService != nil {
+		s.autoIDService.Close()
+		s.autoIDService = nil
+	}
+}
+
+func (s *Server) closeListener() {
+	s.signalShutdown()
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	s.closed = true
+	s.closeSQLListenersLocked()
 	if s.statusListener != nil {
 		if err := s.statusListener.Close(); err != nil && !stderrors.Is(err, net.ErrClosed) {
 			terror.Log(errors.Trace(err))
@@ -719,10 +885,11 @@ func (s *Server) closeListener() {
 		s.grpcServer = nil
 	}
 	if !deploymode.IsStarter() || s.StandbyController == nil {
-		s.AutoIDServiceClose()
+		s.closeAutoIDServiceLocked()
 	}
 	if s.authTokenCancelFunc != nil {
 		s.authTokenCancelFunc()
+		s.authTokenCancelFunc = nil
 	}
 	s.wg.Wait()
 	metrics.ServerEventCounter.WithLabelValues(metrics.ServerStop).Inc()
@@ -751,9 +918,27 @@ func (s *Server) GetNeedRequestMgrFree() bool {
 // Close closes the server.
 func (s *Server) Close() {
 	s.startShutdown()
-	s.rwlock.Lock() // // prevent new connections
-	defer s.rwlock.Unlock()
-	s.enterShutdownMode()
+	s.rwlock.Lock() // fence health and inShutdownMode against any in-progress registerConn
+	if s.health != nil {
+		s.health.Store(false)
+	}
+	s.enterShutdownModeLocked()
+	s.rwlock.Unlock()
+	s.closeListener()
+}
+
+// CloseWithin is Close with health flipped unhealthy and connection admission
+// closed up front, and graceful-wait-before-shutdown capped at maxWait, for
+// callers that must close the listeners within a deadline. A negative maxWait
+// means no cap.
+func (s *Server) CloseWithin(maxWait time.Duration) {
+	s.rwlock.Lock() // fence health and inShutdownMode against any in-progress registerConn
+	if s.health != nil {
+		s.health.Store(false)
+	}
+	s.enterShutdownModeLocked()
+	s.rwlock.Unlock()
+	s.startShutdownWithin(maxWait)
 	s.closeListener()
 }
 
@@ -762,7 +947,7 @@ func (s *Server) registerConn(conn *clientConn) bool {
 	defer s.rwlock.Unlock()
 
 	logger := logutil.BgLogger()
-	if s.inShutdownMode.Load() {
+	if s.inShutdownMode != nil && s.inShutdownMode.Load() {
 		logger.Info("close connection directly when shutting down")
 		terror.Log(closeConn(conn))
 		return false
@@ -779,6 +964,11 @@ func (s *Server) notifyGracefulShutdownCondIfNeededLocked() {
 
 // onConn runs in its own goroutine, handles queries from this connection.
 func (s *Server) onConn(conn *clientConn) {
+	if s.inShutdownMode != nil && s.inShutdownMode.Load() {
+		logutil.BgLogger().Info("close connection directly when shutting down")
+		terror.Log(conn.Close())
+		return
+	}
 	if s.StandbyController != nil {
 		s.StandbyController.OnConnActive()
 	}
@@ -1173,6 +1363,12 @@ func (s *Server) KillAllConnections() {
 // DrainClients drain all connections in drainWait.
 // After drainWait duration, we kill all connections still not quit explicitly and wait for cancelWait.
 func (s *Server) DrainClients(drainWait time.Duration, cancelWait time.Duration) {
+	_ = s.DrainClientsWithin(drainWait, cancelWait)
+}
+
+// DrainClientsWithin is DrainClients that returns an error when some sessions
+// have not quit cancelWait after they were killed.
+func (s *Server) DrainClientsWithin(drainWait time.Duration, cancelWait time.Duration) error {
 	logger := logutil.BgLogger()
 	logger.Info("start drain clients")
 
@@ -1227,8 +1423,10 @@ func (s *Server) DrainClients(drainWait time.Duration, cancelWait time.Duration)
 
 	select {
 	case <-allDone:
+		return nil
 	case <-time.After(cancelWait):
 		logger.Warn("some sessions do not quit in cancel wait time")
+		return errors.Errorf("some sessions did not quit within %s after being killed", cancelWait)
 	}
 }
 
@@ -1380,14 +1578,17 @@ func (s *Server) Health() bool {
 
 // AutoIDServiceClose closes the auto ID service.
 func (s *Server) AutoIDServiceClose() {
-	if s.autoIDService != nil {
-		s.autoIDService.Close()
-	}
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	s.closeAutoIDServiceLocked()
 }
 
 // IsAutoIDOwner checks if the auto ID service is the owner.
 func (s *Server) IsAutoIDOwner() bool {
-	return s.autoIDService != nil && s.autoIDService.IsOwner()
+	s.closeMu.Lock()
+	svc := s.autoIDService
+	s.closeMu.Unlock()
+	return svc != nil && svc.IsOwner()
 }
 
 // WaitZeroConn waits until all client connections are closed.
