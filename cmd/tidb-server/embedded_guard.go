@@ -25,6 +25,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/store/embedded"
 	"github.com/pingcap/tidb/pkg/tidbone/storageguard"
 	"github.com/pingcap/tidb/pkg/util/memory"
 )
@@ -67,6 +68,20 @@ var defaultEmbeddedWalkLimits = embeddedWalkLimits{
 // check that ordering without the static library.
 var embeddedPreflight = preflightEmbeddedTiKV
 
+// verifyEmbeddedEngineIdentity verifies that the linked libtikv_embed.a matches
+// the Go binary flavor, ABI version, struct layout sizes, and baseline
+// capabilities before any startup cleanup touches disk.
+var verifyEmbeddedEngineIdentity = embedded.VerifyEngineIdentity
+
+func mustVerifyEmbeddedEngineIdentity(expectCSE bool) embedded.EngineInfo {
+	info, err := verifyEmbeddedEngineIdentity(expectCSE)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "embedded TiKV startup rejected by engine identity check:", err)
+		os.Exit(exitCodeErr)
+	}
+	return info
+}
+
 type embeddedGuardInput struct {
 	TotalMemBytes       uint64
 	TiDBMemoryLimitSpec string
@@ -91,6 +106,7 @@ type embeddedGuardResult struct {
 	Overcommitted       bool
 	AllowOvercommit     bool
 	ProtectedDirs       []storageguard.DirEntry
+	EngineInfo          embedded.EngineInfo
 }
 
 type embeddedCFBlockCache struct {

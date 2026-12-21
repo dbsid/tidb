@@ -21,8 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/tikvpb"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
@@ -208,4 +210,102 @@ func TestWaitPendingCallFirstPollDrainAndBoundaryDeadline(t *testing.T) {
 	require.NotErrorIs(t, err, tikv.ErrLocalStoreUnavailable)
 	require.Nil(t, sStop.calls.Take(tok3))
 	require.Zero(t, sStop.calls.InFlight())
+}
+
+func TestVerifyEngineIdentityMatchesStaticLib(t *testing.T) {
+	info, err := VerifyEngineIdentity(kerneltype.IsCSE())
+	require.NoError(t, err)
+	require.Equal(t, uint32(expectedABIVersion), info.ABIVersion)
+	require.Equal(t, uint32(expectedAPIVersion), info.APIVersion)
+	require.NotEmpty(t, info.EngineGitHash)
+	if kerneltype.IsCSE() {
+		require.Equal(t, EngineKindCSE, info.EngineKind)
+		require.Equal(t, EngineNameCSE, info.EngineName)
+		require.Zero(t, info.Capabilities&CapCopMaxKeysRead)
+	} else {
+		require.Equal(t, EngineKindClassicTiKV, info.EngineKind)
+		require.Equal(t, EngineNameClassicTiKV, info.EngineName)
+		require.NotZero(t, info.Capabilities&CapCopMaxKeysRead)
+	}
+
+	_, mismatchErr := VerifyEngineIdentity(!kerneltype.IsCSE())
+	require.Error(t, mismatchErr)
+	require.Contains(t, mismatchErr.Error(), "embedded engine artifact mismatch")
+
+	abiErr, layoutErr, boundedLen := checkRawEngineInfoPointerSafetyForTest()
+	require.ErrorContains(t, abiErr, "embedded engine info ABI version mismatch")
+	require.ErrorContains(t, layoutErr, "embedded engine C ABI struct layout mismatch")
+	require.Equal(t, maxEngineInfoStringBytes, boundedLen)
+}
+
+func TestStoreDynamicCapabilityGating(t *testing.T) {
+	ctx := context.Background()
+	reqCtx := validFastContext()
+
+	// Store with only baseline CapFastSyncRead: all optional optimizations fall back cleanly.
+	sBase := &Store{
+		calls:        &calls.Pending{},
+		stopCh:       make(chan struct{}),
+		capabilities: CapFastSyncRead,
+	}
+
+	var directGetResp tikv.LocalDirectGetResp
+	handled, err := sBase.CallGetDirectSync(ctx, &tikv.LocalDirectGetReq{Key: []byte("k")}, &directGetResp)
+	require.False(t, handled)
+	require.NoError(t, err)
+
+	var directPrewriteResp tikv.LocalDirectPrewriteResp
+	pwReq := &tikv.LocalDirectPrewriteReq{
+		MutationsLen: 1,
+		PrimaryLock:  []byte("k"),
+	}
+	pwReq.Mutations[0] = tikv.LocalDirectPrewriteMutation{Op: int32(kvrpcpb.Op_Put), Key: []byte("k"), Value: []byte("v")}
+	handled, err = sBase.CallPrewriteDirectSync(ctx, pwReq, &directPrewriteResp)
+	require.False(t, handled)
+	require.NoError(t, err)
+
+	copResp, handled, err := sBase.CallCopSync(ctx, reqCtx, &coprocessor.Request{Tp: 103})
+	require.Nil(t, copResp)
+	require.False(t, handled)
+	require.NoError(t, err)
+
+	fb, dur, err := sBase.HealthFeedback()
+	require.Nil(t, fb)
+	require.Zero(t, dur)
+	require.ErrorIs(t, err, tikv.ErrLocalStoreUnavailable)
+
+	// Missing CapCopMaxKeysRead gates MaxKeysRead != 0 on Store.CallCopSync.
+	sCopNoMaxKeys := &Store{
+		calls:        &calls.Pending{},
+		stopCh:       make(chan struct{}),
+		capabilities: CapFastSyncRead | CapFastCopSync,
+	}
+	copResp, handled, err = sCopNoMaxKeys.CallCopSync(ctx, reqCtx, &coprocessor.Request{Tp: 103, MaxKeysRead: 5})
+	require.Nil(t, copResp)
+	require.False(t, handled)
+	require.NoError(t, err)
+
+	// Missing CapFastSyncRead gates sync Get / BatchGet / PessimisticLock cleanly.
+	sNoSync := &Store{
+		calls:        &calls.Pending{},
+		stopCh:       make(chan struct{}),
+		capabilities: 0,
+	}
+	getResp, handled, err := sNoSync.CallGetSync(ctx, reqCtx, &kvrpcpb.GetRequest{Key: []byte("k"), Version: 1})
+	require.Nil(t, getResp)
+	require.False(t, handled)
+	require.NoError(t, err)
+
+	bgetResp, handled, err := sNoSync.CallBatchGetSync(ctx, reqCtx, &kvrpcpb.BatchGetRequest{Keys: [][]byte{[]byte("k")}, Version: 1})
+	require.Nil(t, bgetResp)
+	require.False(t, handled)
+	require.NoError(t, err)
+
+	pessResp, handled, err := sNoSync.CallPessimisticLockSync(ctx, reqCtx, &kvrpcpb.PessimisticLockRequest{
+		PrimaryLock: []byte("k"),
+		Mutations:   []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_PessimisticLock, Key: []byte("k")}},
+	})
+	require.Nil(t, pessResp)
+	require.False(t, handled)
+	require.NoError(t, err)
 }

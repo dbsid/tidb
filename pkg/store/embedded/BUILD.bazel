@@ -4,6 +4,7 @@ go_library(
     name = "embedded",
     srcs = [
         "codec.go",
+        "identity_stub.go",
         "tikv_embed.h",
     ],
     cgo = True,
@@ -26,7 +27,7 @@ go_test(
     srcs = ["codec_test.go"],
     embed = [":embedded"],
     flaky = True,
-    shard_count = 16,
+    shard_count = 20,
     deps = [
         "//pkg/config/kerneltype",
         "//pkg/store/embedded/calls",

@@ -356,3 +356,95 @@ func TestDispatchCompletionMalformedPrewriteOK(t *testing.T) {
 	require.EqualValues(t, 4242, res2.Meta[0])
 	require.EqualValues(t, 999, res2.Meta[7])
 }
+
+func TestValidateEngineInfoIdentityLayoutAndBaselineCaps(t *testing.T) {
+	sizes := abiLayoutSizes{InfoSize: 48, CtxSize: 160, SyncMetaSize: 104}
+	validClassic := EngineInfo{
+		ABIVersion:    expectedABIVersion,
+		APIVersion:    expectedAPIVersion,
+		EngineKind:    EngineKindClassicTiKV,
+		InfoSize:      sizes.InfoSize,
+		CtxSize:       sizes.CtxSize,
+		SyncMetaSize:  sizes.SyncMetaSize,
+		Capabilities:  CapFastSyncRead | CapFastCopSync | CapDirectGet | CapDirect1PCPrewrite | CapHealthFeedback | CapCopMaxKeysRead,
+		EngineName:    EngineNameClassicTiKV,
+		EngineGitHash: "e71bb25aa3",
+	}
+	validCSE := EngineInfo{
+		ABIVersion:    expectedABIVersion,
+		APIVersion:    expectedAPIVersion,
+		EngineKind:    EngineKindCSE,
+		InfoSize:      sizes.InfoSize,
+		CtxSize:       sizes.CtxSize,
+		SyncMetaSize:  sizes.SyncMetaSize,
+		Capabilities:  CapFastSyncRead | CapFastCopSync | CapDirectGet | CapDirect1PCPrewrite | CapHealthFeedback,
+		EngineName:    EngineNameCSE,
+		EngineGitHash: "425de768cf",
+	}
+
+	require.NoError(t, validateEngineInfo(expectedABIVersion, validClassic, false, sizes))
+	require.NoError(t, validateEngineInfo(expectedABIVersion, validCSE, true, sizes))
+
+	// Reverse cross-link mismatches must fail closed.
+	err := validateEngineInfo(expectedABIVersion, validCSE, false, sizes)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "embedded engine artifact mismatch")
+
+	err = validateEngineInfo(expectedABIVersion, validClassic, true, sizes)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "embedded engine artifact mismatch")
+
+	// Engine kind/name inconsistency must fail closed.
+	inconsistent := validClassic
+	inconsistent.EngineName = EngineNameCSE
+	require.ErrorContains(t, validateEngineInfo(expectedABIVersion, inconsistent, false, sizes), "artifact mismatch")
+
+	// ABI and API mismatches must fail closed.
+	require.ErrorContains(t, validateEngineInfo(4, validClassic, false, sizes), "ABI version mismatch")
+	badABI := validClassic
+	badABI.ABIVersion = 4
+	require.ErrorContains(t, validateEngineInfo(expectedABIVersion, badABI, false, sizes), "ABI version mismatch")
+	badAPI := validClassic
+	badAPI.APIVersion = 99
+	require.ErrorContains(t, validateEngineInfo(expectedABIVersion, badAPI, false, sizes), "API version mismatch")
+
+	// Struct layout size mismatches must fail closed.
+	badInfoSz := validClassic
+	badInfoSz.InfoSize += 8
+	require.ErrorContains(t, validateEngineInfo(expectedABIVersion, badInfoSz, false, sizes), "struct layout mismatch")
+	badCtxSz := validClassic
+	badCtxSz.CtxSize += 8
+	require.ErrorContains(t, validateEngineInfo(expectedABIVersion, badCtxSz, false, sizes), "struct layout mismatch")
+	badMetaSz := validClassic
+	badMetaSz.SyncMetaSize += 8
+	require.ErrorContains(t, validateEngineInfo(expectedABIVersion, badMetaSz, false, sizes), "struct layout mismatch")
+
+	// Missing git hash or missing baseline capability must fail closed.
+	noHash := validClassic
+	noHash.EngineGitHash = "   "
+	require.ErrorContains(t, validateEngineInfo(expectedABIVersion, noHash, false, sizes), "missing engine_git_hash")
+
+	noBaseCap := validClassic
+	noBaseCap.Capabilities = CapDirectGet | CapHealthFeedback
+	require.ErrorContains(t, validateEngineInfo(expectedABIVersion, noBaseCap, false, sizes), "missing required baseline capabilities")
+}
+
+func TestCanUseFastCopRequestDynamicCapabilities(t *testing.T) {
+	ctx := validFastContext()
+	plainReq := &coprocessor.Request{Tp: 103}
+	maxKeysReq := &coprocessor.Request{Tp: 103, MaxKeysRead: 16}
+
+	// Missing CapFastCopSync disables fast Coprocessor completely.
+	require.False(t, canUseFastCopRequestWithCaps(ctx, plainReq, CapFastSyncRead))
+
+	// With CapFastCopSync but without CapCopMaxKeysRead, plain Coprocessor is
+	// enabled while MaxKeysRead != 0 falls back cleanly.
+	require.True(t, canUseFastCopRequestWithCaps(ctx, plainReq, CapFastSyncRead|CapFastCopSync))
+	require.False(t, canUseFastCopRequestWithCaps(ctx, maxKeysReq, CapFastSyncRead|CapFastCopSync))
+
+	if !kerneltype.IsCSE() {
+		require.True(t, canUseFastCopRequestWithCaps(ctx, maxKeysReq, CapFastSyncRead|CapFastCopSync|CapCopMaxKeysRead))
+	} else {
+		require.False(t, canUseFastCopRequestWithCaps(ctx, maxKeysReq, CapFastSyncRead|CapFastCopSync|CapCopMaxKeysRead))
+	}
+}
