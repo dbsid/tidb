@@ -41,6 +41,7 @@ import (
 	disttaskutil "github.com/pingcap/tidb/pkg/util/disttask"
 	"github.com/pingcap/tidb/pkg/util/gcutil"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/tikv/client-go/v2/oracle/oracles"
@@ -166,9 +167,16 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 	}
 
 	if v.IsGlobal || v.IsInstance {
-		valStr, err := e.getVarValue(ctx, v, sysVar)
-		if err != nil {
-			return err
+		embeddedInstanceDefaultUnpin := v.IsInstance && v.IsDefault && name == vardef.TiDBServerMemoryLimit && memory.IsEmbeddedMemoryBudgetActive()
+		var (
+			valStr string
+			err    error
+		)
+		if !embeddedInstanceDefaultUnpin {
+			valStr, err = e.getVarValue(ctx, v, sysVar)
+			if err != nil {
+				return err
+			}
 		}
 		if v.IsGlobal {
 			err = sessionVars.GlobalVarsAccessor.SetGlobalSysVar(ctx, name, valStr)
@@ -176,9 +184,16 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 				return err
 			}
 		} else if v.IsInstance {
-			err = sessionVars.GlobalVarsAccessor.SetInstanceSysVar(ctx, name, valStr)
+			instCtx := ctx
+			if embeddedInstanceDefaultUnpin {
+				instCtx = memory.WithEmbeddedInstanceDefaultUnpin(ctx)
+			}
+			err = sessionVars.GlobalVarsAccessor.SetInstanceSysVar(instCtx, name, valStr)
 			if err != nil {
 				return err
+			}
+			if embeddedInstanceDefaultUnpin {
+				valStr = memory.ServerMemoryLimitOriginText.Load()
 			}
 		}
 		err = plugin.ForeachPlugin(plugin.Audit, func(p *plugin.Plugin) error {

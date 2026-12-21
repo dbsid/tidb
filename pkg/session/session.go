@@ -271,6 +271,12 @@ type session struct {
 
 	// Used to wait for all async commit background jobs to finish.
 	commitWaitGroup sync.WaitGroup
+
+	// embeddedPendingClosed is a standalone heap-allocated flag set to true in
+	// Close() so tentative embedded memory limit writes from a closed local
+	// session are provably abandoned and reclaimable without pinning *session in
+	// the process-level pending writer registry.
+	embeddedPendingClosed *atomic.Bool
 }
 
 // GetTraceCtx returns the trace context of the session.
@@ -1413,14 +1419,667 @@ func (s *session) getTableValue(ctx context.Context, tblName string, varName str
 
 // replaceGlobalVariablesTableValue executes restricted sql updates the variable value
 // It will then notify the etcd channel that the value has changed.
+type lockedPrevGlobalVarKey struct{}
+
+type lockedPrevGlobalVar struct {
+	val string
+	had bool
+	ok  bool
+}
+
+var embeddedMemLimitSnapshotGetter = func(se *session) (kv.Snapshot, error) {
+	return sessiontxn.GetTxnManager(se).GetSnapshotWithStmtForUpdateTS()
+}
+
+var (
+	embeddedMemLimitBeforeForUpdateHook      atomic.Pointer[func(*session)]
+	embeddedMemLimitAfterForUpdateHook       atomic.Pointer[func(*session, lockedPrevGlobalVar)]
+	embeddedMemLimitAfterRollbackAttemptHook atomic.Pointer[func(int, error)]
+	embeddedMemLimitRebuildSysVarCacheHook   atomic.Pointer[func(*domain.Domain) (error, error)]
+)
+
+func rebuildEmbeddedSysVarCacheWithRetry(dom *domain.Domain) error {
+	backoffs := [...]time.Duration{0, 10 * time.Millisecond, 30 * time.Millisecond}
+	var lastErr error
+	for attempt, delay := range backoffs {
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		var (
+			memLimitErr error
+			rebuildErr  error
+		)
+		if hook := embeddedMemLimitRebuildSysVarCacheHook.Load(); hook != nil {
+			memLimitErr, rebuildErr = (*hook)(dom)
+		} else {
+			memLimitErr, rebuildErr = dom.RebuildSysVarCacheSync(nil)
+		}
+		if memLimitErr == nil && rebuildErr == nil {
+			return nil
+		}
+		switch {
+		case rebuildErr != nil && memLimitErr != nil:
+			lastErr = fmt.Errorf("sysvar cache rebuild failed: %w (memory limit apply error: %v)", rebuildErr, memLimitErr)
+		case rebuildErr != nil:
+			lastErr = rebuildErr
+		default:
+			lastErr = memLimitErr
+		}
+		logutil.BgLogger().Warn(
+			"rebuild local sysvar cache for embedded memory limit failed; retrying",
+			zap.Int("attempt", attempt+1),
+			zap.Int("maxAttempts", len(backoffs)),
+			zap.Error(lastErr),
+		)
+	}
+	logutil.BgLogger().Error(
+		"rebuild local sysvar cache for embedded memory limit exhausted retries",
+		zap.Error(lastErr),
+	)
+	return lastErr
+}
+
+// getResolvedEmbeddedGlobalServerMemoryLimit reads mysql.global_variables and
+// mysql.tidb from a single MVCC snapshot and resolves any unconfirmed pending
+// tidb_server_memory_limit row back to the last confirmed accepted baseline
+// only when the pending tip still owns the current physical table row and MVCC
+// commit version.
+func (s *session) getResolvedEmbeddedGlobalServerMemoryLimit(ctx context.Context) (string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !memory.IsEmbeddedMemoryBudgetActive() {
+		val, err := s.getTableValue(ctx, mysql.GlobalVariablesTable, vardef.TiDBServerMemoryLimit)
+		if err != nil {
+			if errors.ErrorEqual(err, errResultIsEmpty) {
+				return "", false, nil
+			}
+			return "", false, err
+		}
+		return val, true, nil
+	}
+	if ctx.Value(kv.RequestSourceKey) == nil {
+		ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnSysVar)
+	}
+	var (
+		resolvedVal string
+		hasResolved bool
+	)
+	_, _, err := s.withRestrictedSQLExecutor(ctx, nil, func(ctx context.Context, se *session) ([]chunk.Row, []*resolve.ResultField, error) {
+		execStmt := func(sql string, args ...any) (sqlexec.RecordSet, error) {
+			return se.ExecuteInternal(ctx, sql, args...)
+		}
+		if rs, err := execStmt("BEGIN OPTIMISTIC"); err != nil {
+			return nil, nil, err
+		} else if rs != nil {
+			_ = rs.Close()
+		}
+		defer func() {
+			if rbRS, rbErr := execStmt("ROLLBACK"); rbErr == nil && rbRS != nil {
+				_ = rbRS.Close()
+			}
+		}()
+
+		var fallbackIS infoschema.InfoSchema
+		if dom := domain.GetDomain(se); dom != nil {
+			fallbackIS = dom.InfoSchema()
+		}
+		gvTblInfo, err := domain.LookupSystemTableInfo(ctx, se, fallbackIS, mysql.GlobalVariablesTable, "before resolved embedded limit read")
+		if err != nil {
+			return nil, nil, err
+		}
+		readGV := func(tblInfo *model.TableInfo) ([]chunk.Row, error) {
+			query := `SELECT VARIABLE_VALUE, _tidb_rowid FROM %n.%n WHERE VARIABLE_NAME = %?`
+			if tblInfo.IsCommonHandle {
+				query = `SELECT VARIABLE_NAME, VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME = %?`
+			}
+			rs, qErr := execStmt(query, mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBServerMemoryLimit)
+			if qErr != nil {
+				return nil, qErr
+			}
+			rows, dErr := drainRecordSet(ctx, se, rs, nil)
+			_ = rs.Close()
+			return rows, dErr
+		}
+		gvRows, err := readGV(gvTblInfo)
+		if err != nil {
+			postGV, pErr := domain.LookupSystemTableInfo(ctx, se, fallbackIS, mysql.GlobalVariablesTable, "retry resolved embedded limit read")
+			if pErr != nil {
+				return nil, nil, fmt.Errorf("resolved embedded limit read failed: %w (metadata retry lookup also failed: %w)", err, pErr)
+			}
+			if postGV.IsCommonHandle != gvTblInfo.IsCommonHandle {
+				gvTblInfo = postGV
+				gvRows, err = readGV(gvTblInfo)
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		postGV, err := domain.LookupSystemTableInfo(ctx, se, fallbackIS, mysql.GlobalVariablesTable, "after resolved embedded limit read")
+		if err != nil {
+			return nil, nil, err
+		}
+		if postGV.ID != gvTblInfo.ID {
+			needReselect := postGV.IsCommonHandle != gvTblInfo.IsCommonHandle
+			gvTblInfo = postGV
+			if needReselect {
+				gvRows, err = readGV(gvTblInfo)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		snapTS1 := se.GetSessionVars().TxnCtx.StartTS
+
+		var (
+			hasGV   bool
+			gvVal   string
+			gvName  string
+			gvRowID int64
+		)
+		if len(gvRows) > 0 {
+			hasGV = true
+			if gvTblInfo.IsCommonHandle {
+				gvName = gvRows[0].GetString(0)
+				if !gvRows[0].IsNull(1) {
+					gvVal = gvRows[0].GetString(1)
+				}
+			} else {
+				if !gvRows[0].IsNull(0) {
+					gvVal = gvRows[0].GetString(0)
+				}
+				gvRowID = gvRows[0].GetInt64(1)
+			}
+		}
+
+		tidbTblInfo, err := domain.LookupSystemTableInfo(ctx, se, fallbackIS, mysql.TiDBTable, "before resolved embedded state read")
+		if err != nil {
+			return nil, nil, err
+		}
+		var (
+			stRows    []chunk.Row
+			tidbRowID int64
+		)
+		if tidbTblInfo.IsCommonHandle {
+			rs, qErr := execStmt(
+				`SELECT VARIABLE_VALUE, COMMENT FROM %n.%n WHERE VARIABLE_NAME = %?`,
+				mysql.SystemDB,
+				mysql.TiDBTable,
+				memory.EmbeddedMemoryLimitStateKey,
+			)
+			if qErr != nil {
+				return nil, nil, qErr
+			}
+			stRows, err = drainRecordSet(ctx, se, rs, nil)
+			_ = rs.Close()
+			if err != nil {
+				return nil, nil, err
+			}
+		} else {
+			rs, qErr := execStmt(
+				`SELECT VARIABLE_VALUE, COMMENT, _tidb_rowid FROM %n.%n WHERE VARIABLE_NAME = %?`,
+				mysql.SystemDB,
+				mysql.TiDBTable,
+				memory.EmbeddedMemoryLimitStateKey,
+			)
+			if qErr != nil {
+				return nil, nil, qErr
+			}
+			stRows, err = drainRecordSet(ctx, se, rs, nil)
+			_ = rs.Close()
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(stRows) > 0 {
+				tidbRowID = stRows[0].GetInt64(2)
+			}
+		}
+		snapTS2 := se.GetSessionVars().TxnCtx.StartTS
+		if snapTS1 == 0 || snapTS2 != snapTS1 {
+			return nil, nil, fmt.Errorf("embedded memory limit resolved read snapshot mismatch: startTS1=%d startTS2=%d", snapTS1, snapTS2)
+		}
+
+		resolvedVal = gvVal
+		hasResolved = hasGV
+		if len(stRows) == 0 || stRows[0].IsNull(0) {
+			domain.ReconcileLocalEmbeddedPendingWritersFromState(snapTS1, memory.EmbeddedMemoryLimitPersistState{}, false)
+			return nil, nil, nil
+		}
+		raw := stRows[0].GetString(0)
+		if raw == "" {
+			domain.ReconcileLocalEmbeddedPendingWritersFromState(snapTS1, memory.EmbeddedMemoryLimitPersistState{}, false)
+			return nil, nil, nil
+		}
+		stateComment := ""
+		if !stRows[0].IsNull(1) {
+			stateComment = stRows[0].GetString(1)
+		}
+		state, decErr := memory.DecodeEmbeddedMemoryLimitPersistState(raw)
+		if decErr != nil {
+			return nil, nil, decErr
+		}
+		if len(state.Pending) > 0 {
+			var curLiveKey kv.Key
+			if hasGV {
+				var keyErr error
+				curLiveKey, keyErr = domain.EncodeSystemTableVarRowKey(se, gvTblInfo, gvName, gvRowID)
+				if keyErr != nil {
+					return nil, nil, keyErr
+				}
+			}
+			postTiDB, postTiDBErr := domain.LookupSystemTableInfo(ctx, se, fallbackIS, mysql.TiDBTable, "after resolved embedded state read")
+			if postTiDBErr != nil {
+				return nil, nil, postTiDBErr
+			}
+			stateKey, skErr := domain.EncodeEmbeddedMemoryLimitStateRowKey(se, postTiDB, tidbRowID)
+			if skErr != nil {
+				return nil, nil, skErr
+			}
+			snap := se.store.GetSnapshot(kv.NewVersion(snapTS1))
+			if hErr := domain.HydrateEmbeddedMemoryLimitTipFromStateKey(ctx, snap, stateKey, stateComment, &state, hasGV, gvTblInfo.ID, curLiveKey); hErr != nil {
+				return nil, nil, hErr
+			}
+			if hasGV {
+				tip := state.Pending[len(state.Pending)-1]
+				owns, _, ownsErr := domain.OwnsPendingEntryLiveRowAtSnapshot(ctx, snap, tip, hasGV, gvVal, gvTblInfo.ID, curLiveKey)
+				if ownsErr != nil {
+					return nil, nil, ownsErr
+				}
+				if owns {
+					resolvedVal = state.AcceptedVal
+					hasResolved = state.AcceptedHad
+				}
+			}
+		}
+		domain.ReconcileLocalEmbeddedPendingWritersFromState(snapTS1, state, true)
+		return nil, nil, nil
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return resolvedVal, hasResolved, nil
+}
+
+func isEmbeddedMemoryLimitCommitAlreadyConfirmed(
+	state memory.EmbeddedMemoryLimitPersistState,
+	hasState bool,
+	myCommitTS uint64,
+	candidateVal string,
+) bool {
+	return hasState &&
+		myCommitTS != 0 &&
+		state.AcceptedHad &&
+		state.AcceptedTS == myCommitTS &&
+		state.AcceptedVal == candidateVal
+}
+
+func sessionEmbeddedStateSnapshotTS(se *session) uint64 {
+	if se == nil || se.GetSessionVars() == nil || se.GetSessionVars().TxnCtx == nil {
+		return 0
+	}
+	if ts := se.GetSessionVars().TxnCtx.GetForUpdateTS(); ts != 0 {
+		return ts
+	}
+	return se.GetSessionVars().TxnCtx.StartTS
+}
+
+func findPendingEmbeddedMemoryLimitIndex(
+	pending []memory.PendingEmbeddedMemoryLimitEntry,
+	myKeyHex string,
+	myCommitTS uint64,
+	val string,
+) int {
+	if myCommitTS > 0 {
+		for i := len(pending) - 1; i >= 0; i-- {
+			p := pending[i]
+			if p.OrigCommitTS != 0 && p.OrigCommitTS == myCommitTS && p.OrigKeyHex == myKeyHex && p.Val == val {
+				return i
+			}
+		}
+	}
+	for i := len(pending) - 1; i >= 0; i-- {
+		p := pending[i]
+		if p.OrigCommitTS == 0 && p.OrigKeyHex == myKeyHex && p.Val == val {
+			return i
+		}
+	}
+	return -1
+}
+
+func getSnapshotCommitTS(ctx context.Context, snap kv.Snapshot, key kv.Key) (uint64, bool, error) {
+	entry, getErr := snap.Get(ctx, key, kv.WithReturnCommitTS())
+	if getErr != nil {
+		if kv.IsErrNotFound(getErr) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("read embedded memory limit MVCC key %x: %w", []byte(key), getErr)
+	}
+	return entry.CommitTS, true, nil
+}
+
+func domainInfoSchemaForSession(se *session) infoschema.InfoSchema {
+	if dom := domain.GetDomain(se); dom != nil {
+		return dom.InfoSchema()
+	}
+	return nil
+}
+
+func collectPendingCommitTSs(entries []memory.PendingEmbeddedMemoryLimitEntry) []uint64 {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]uint64, 0, len(entries))
+	for _, entry := range entries {
+		if entry.OrigCommitTS != 0 {
+			out = append(out, entry.OrigCommitTS)
+		}
+	}
+	return out
+}
+
+func unregisterPendingCommitTSs(tsList []uint64) {
+	for _, ts := range tsList {
+		memory.UnregisterLocalEmbeddedPendingWriter(ts)
+	}
+}
+
 func (s *session) replaceGlobalVariablesTableValue(ctx context.Context, varName, val string, updateLocal bool) error {
+	if strings.EqualFold(varName, vardef.TiDBServerMemoryLimit) && memory.IsEmbeddedMemoryBudgetActive() {
+		_, _, err := s.replaceGlobalVariablesTableValueWithToken(ctx, varName, val, updateLocal)
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnSysVar)
 	_, _, err := s.ExecRestrictedSQL(ctx, nil, `REPLACE INTO %n.%n (variable_name, variable_value) VALUES (%?, %?)`, mysql.SystemDB, mysql.GlobalVariablesTable, varName, val)
 	if err != nil {
 		return err
 	}
-	domain.GetDomain(s).NotifyUpdateSysVarCache(updateLocal)
-	return err
+	if dom := domain.GetDomain(s); dom != nil {
+		dom.NotifyUpdateSysVarCache(updateLocal)
+	}
+	return nil
+}
+
+func (s *session) replaceGlobalVariablesTableValueWithToken(ctx context.Context, varName, val string, updateLocal bool) (kv.Key, uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnSysVar)
+	capturedOuter, _ := ctx.Value(lockedPrevGlobalVarKey{}).(*lockedPrevGlobalVar)
+	isTentativeWrite := capturedOuter != nil
+	var (
+		rowKey   kv.Key
+		commitTS uint64
+	)
+	_, _, err := s.withRestrictedSQLExecutor(ctx, nil, func(ctx context.Context, se *session) ([]chunk.Row, []*resolve.ResultField, error) {
+		execStmt := func(sql string, args ...any) error {
+			rs, execErr := se.ExecuteInternal(ctx, sql, args...)
+			if execErr != nil {
+				return execErr
+			}
+			if rs != nil {
+				return rs.Close()
+			}
+			return nil
+		}
+		if err := execStmt("BEGIN PESSIMISTIC"); err != nil {
+			return nil, nil, err
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				if rbRS, rbErr := se.ExecuteInternal(ctx, "ROLLBACK"); rbErr == nil && rbRS != nil {
+					_ = rbRS.Close()
+				}
+			}
+		}()
+		fallbackIS := domainInfoSchemaForSession(se)
+		// Lock and capture the authoritative previous row inside the pessimistic
+		// transaction before DELETE + INSERT so a concurrent peer commit between an
+		// unlocked pre-read and our write lock is never overwritten on rollback.
+		if hook := embeddedMemLimitBeforeForUpdateHook.Load(); hook != nil {
+			(*hook)(se)
+		}
+		hasCurRow, curRowVal, curRowKey, gvTableID, err := domain.LockGlobalVariablesRowForUpdate(ctx, se, fallbackIS, varName)
+		if err != nil {
+			return nil, nil, err
+		}
+		captured, isTentativeWrite := ctx.Value(lockedPrevGlobalVarKey{}).(*lockedPrevGlobalVar)
+		if captured != nil {
+			captured.val = curRowVal
+			captured.had = hasCurRow
+			captured.ok = true
+			if hook := embeddedMemLimitAfterForUpdateHook.Load(); hook != nil {
+				(*hook)(se, *captured)
+			}
+		} else {
+			isTentativeWrite = false
+		}
+		curRowKeyHex := ""
+		if len(curRowKey) > 0 {
+			curRowKeyHex = hex.EncodeToString(curRowKey)
+		}
+		// Execute DELETE + INSERT inside the pessimistic transaction so even a
+		// same-value rewrite always dirties the MemBuffer and commits a strictly
+		// newer MVCC CommitTS in storage.
+		if err := execStmt(`DELETE FROM %n.%n WHERE VARIABLE_NAME = %?`, mysql.SystemDB, mysql.GlobalVariablesTable, varName); err != nil {
+			return nil, nil, err
+		}
+		if err := execStmt(`INSERT INTO %n.%n (variable_name, variable_value) VALUES (%?, %?)`, mysql.SystemDB, mysql.GlobalVariablesTable, varName, val); err != nil {
+			return nil, nil, err
+		}
+		txn, err := se.Txn(false)
+		if err != nil {
+			return nil, nil, err
+		}
+		innerTxn := se.txn.Transaction
+		it, err := txn.GetMemBuffer().Iter(nil, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		for ; it.Valid(); err = it.Next() {
+			if err != nil {
+				it.Close()
+				return nil, nil, err
+			}
+			if len(it.Value()) > 0 && tablecodec.IsRecordKey(it.Key()) &&
+				tablecodec.DecodeTableID(it.Key()) == gvTableID {
+				rowKey = slices.Clone([]byte(it.Key()))
+				break
+			}
+		}
+		it.Close()
+		var (
+			savedStateSeq uint64
+			newKeyHex     string
+			prunedTSs     []uint64
+		)
+		isMemLimit := strings.EqualFold(varName, vardef.TiDBServerMemoryLimit) && memory.IsEmbeddedMemoryBudgetActive()
+		if isMemLimit && len(rowKey) > 0 {
+			state, stateKey, stateComment, hasState, stateErr := domain.LoadEmbeddedMemoryLimitStateForUpdate(ctx, se, fallbackIS)
+			if stateErr != nil {
+				return nil, nil, stateErr
+			}
+			var curRowCommitTS uint64
+			if len(curRowKey) > 0 || (hasState && len(state.Pending) > 0) {
+				snap, snapErr := embeddedMemLimitSnapshotGetter(se)
+				if snapErr != nil {
+					return nil, nil, snapErr
+				}
+				if hasState && len(stateKey) > 0 {
+					if hErr := domain.HydrateEmbeddedMemoryLimitTipFromStateKey(ctx, snap, stateKey, stateComment, &state, hasCurRow, gvTableID, curRowKey); hErr != nil {
+						return nil, nil, hErr
+					}
+				}
+				if len(curRowKey) > 0 {
+					ts, exists, tsErr := getSnapshotCommitTS(ctx, snap, curRowKey)
+					if tsErr != nil {
+						return nil, nil, tsErr
+					}
+					if exists {
+						curRowCommitTS = ts
+					}
+				}
+			}
+			domain.ReconcileLocalEmbeddedPendingWritersFromState(sessionEmbeddedStateSnapshotTS(se), state, hasState)
+			newKeyHex = hex.EncodeToString(rowKey)
+			curMatchesPendingTip := false
+			if hasCurRow && hasState && len(state.Pending) > 0 {
+				tip := &state.Pending[len(state.Pending)-1]
+				if tip.ActiveKeyHex == curRowKeyHex && tip.Val == curRowVal &&
+					tip.ActiveCommitTS != 0 && curRowCommitTS == tip.ActiveCommitTS {
+					curMatchesPendingTip = true
+				}
+			}
+			if isTentativeWrite {
+				newEntry := memory.PendingEmbeddedMemoryLimitEntry{
+					OrigKeyHex:   newKeyHex,
+					ActiveKeyHex: newKeyHex,
+					Val:          val,
+				}
+				var nextState memory.EmbeddedMemoryLimitPersistState
+				if curMatchesPendingTip {
+					kept := make([]memory.PendingEmbeddedMemoryLimitEntry, 0, len(state.Pending)+1)
+					for _, item := range state.Pending {
+						if item.Rejected {
+							if item.OrigCommitTS != 0 {
+								prunedTSs = append(prunedTSs, item.OrigCommitTS)
+							}
+							continue
+						}
+						kept = append(kept, item)
+					}
+					kept = append(kept, newEntry)
+					nextState = memory.EmbeddedMemoryLimitPersistState{
+						AcceptedHad: state.AcceptedHad,
+						AcceptedVal: state.AcceptedVal,
+						AcceptedTS:  state.AcceptedTS,
+						Pending:     kept,
+					}
+				} else {
+					prunedTSs = collectPendingCommitTSs(state.Pending)
+					acceptedTS := curRowCommitTS
+					if hasState && hasCurRow && state.AcceptedHad && state.AcceptedVal == curRowVal && state.AcceptedTS > acceptedTS {
+						acceptedTS = state.AcceptedTS
+					}
+					nextState = memory.EmbeddedMemoryLimitPersistState{
+						AcceptedHad: hasCurRow,
+						AcceptedVal: curRowVal,
+						AcceptedTS:  acceptedTS,
+						Pending:     []memory.PendingEmbeddedMemoryLimitEntry{newEntry},
+					}
+				}
+				// Verify worst-case post-write expansion fits inside mysql.tidb
+				// VARCHAR(1024) BEFORE saving/committing. If capacity is reached,
+				// reclaim only provably abandoned writers (closed local sessions
+				// or cluster-wide PD TSO TTL-expired entries) while preserving
+				// all live writers untouched.
+				capErr := memory.ValidateEmbeddedMemoryLimitPersistStateCapacity(nextState)
+				if capErr != nil && curMatchesPendingTip && len(nextState.Pending) > 1 {
+					curForUpdateTS := se.GetSessionVars().TxnCtx.GetForUpdateTS()
+					if curForUpdateTS == 0 {
+						curForUpdateTS = se.GetSessionVars().TxnCtx.StartTS
+					}
+					nowPhysicalMs := oracle.ExtractPhysical(curForUpdateTS)
+					ttlMs := memory.EmbeddedMemoryLimitPendingTTL().Milliseconds()
+					if ttlMs <= 0 {
+						ttlMs = 1
+					}
+					isPendingEntryExpiredByTSO := func(origCommitTS uint64) bool {
+						if origCommitTS == 0 || nowPhysicalMs <= 0 {
+							return false
+						}
+						origPhysicalMs := oracle.ExtractPhysical(origCommitTS)
+						return origPhysicalMs > 0 && nowPhysicalMs-origPhysicalMs >= ttlMs
+					}
+					existing := nextState.Pending[:len(nextState.Pending)-1]
+					reclaimed := make([]memory.PendingEmbeddedMemoryLimitEntry, 0, len(existing)+1)
+					for _, item := range existing {
+						reclaim := false
+						if item.Rejected {
+							reclaim = true
+						} else {
+							switch memory.GetLocalEmbeddedPendingWriterStatus(item.OrigCommitTS) {
+							case memory.LocalPendingWriterClosed:
+								reclaim = true
+							case memory.LocalPendingWriterAlive:
+								// Open, live local session in this process: never evict regardless of age.
+								reclaim = false
+							case memory.LocalPendingWriterUnknown:
+								// Remote node or post-restart writer: reclaim only after tentative lease TTL.
+								reclaim = isPendingEntryExpiredByTSO(item.OrigCommitTS)
+							}
+						}
+						if reclaim {
+							if item.OrigCommitTS != 0 {
+								prunedTSs = append(prunedTSs, item.OrigCommitTS)
+							}
+							continue
+						}
+						reclaimed = append(reclaimed, item)
+					}
+					if len(reclaimed) < len(existing) {
+						reclaimed = append(reclaimed, newEntry)
+						nextState.Pending = reclaimed
+						capErr = memory.ValidateEmbeddedMemoryLimitPersistStateCapacity(nextState)
+					}
+				}
+				if capErr != nil {
+					return nil, nil, capErr
+				}
+				var saveErr error
+				savedStateSeq, saveErr = domain.SaveEmbeddedMemoryLimitStateInTxn(ctx, se, state.StateSeq, nextState)
+				if saveErr != nil {
+					return nil, nil, saveErr
+				}
+			} else {
+				prunedTSs = collectPendingCommitTSs(state.Pending)
+				acceptedTS := curRowCommitTS
+				if hasState && state.AcceptedTS > acceptedTS {
+					acceptedTS = state.AcceptedTS
+				}
+				nextState := memory.EmbeddedMemoryLimitPersistState{
+					AcceptedHad: true,
+					AcceptedVal: val,
+					AcceptedTS:  acceptedTS,
+				}
+				var saveErr error
+				savedStateSeq, saveErr = domain.SaveEmbeddedMemoryLimitStateInTxn(ctx, se, state.StateSeq, nextState)
+				if saveErr != nil {
+					return nil, nil, saveErr
+				}
+			}
+		}
+		if err := execStmt("COMMIT"); err != nil {
+			return nil, nil, err
+		}
+		committed = true
+		commitTS = se.txn.lastCommitTS
+		if commitTS == 0 && innerTxn != nil {
+			commitTS = innerTxn.CommitTS()
+		}
+		unregisterPendingCommitTSs(prunedTSs)
+		if isTentativeWrite && isMemLimit && len(rowKey) > 0 && commitTS != 0 {
+			if s.embeddedPendingClosed != nil {
+				memory.RegisterLocalEmbeddedPendingWriter(commitTS, s.embeddedPendingClosed)
+			}
+			if bindErr := domain.BindEmbeddedMemoryLimitTipCommitTS(ctx, se, fallbackIS, savedStateSeq, newKeyHex, commitTS); bindErr != nil {
+				logutil.BgLogger().Warn("bind pending embedded memory limit tip commitTS failed", zap.Error(bindErr))
+			}
+		}
+		return nil, nil, nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	if !isTentativeWrite {
+		if dom := domain.GetDomain(s); dom != nil {
+			dom.NotifyUpdateSysVarCache(updateLocal)
+		}
+	}
+	return rowKey, commitTS, nil
 }
 
 // GetGlobalSysVar implements GlobalVarAccessor.GetGlobalSysVar interface.
@@ -1446,9 +2105,17 @@ func (s *session) GetGlobalSysVar(name string) (string, error) {
 		// In which case it is safe to return the default, but we can also
 		// update the cache for the future.
 		logutil.BgLogger().Info("sysvar not in cache yet. sysvar cache may be stale", zap.String("name", name))
-		sysVar, err = s.getTableValue(context.TODO(), mysql.GlobalVariablesTable, name)
-		if err != nil {
-			return sv.Value, nil
+		if sv.Name == vardef.TiDBServerMemoryLimit && memory.IsEmbeddedMemoryBudgetActive() {
+			resolvedVal, hasResolved, rErr := s.getResolvedEmbeddedGlobalServerMemoryLimit(context.TODO())
+			if rErr != nil || !hasResolved {
+				return sv.Value, nil
+			}
+			sysVar = resolvedVal
+		} else {
+			sysVar, err = s.getTableValue(context.TODO(), mysql.GlobalVariablesTable, name)
+			if err != nil {
+				return sv.Value, nil
+			}
 		}
 	}
 	// It might have been written from an earlier TiDB version, so we should do type validation
@@ -1477,6 +2144,9 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 		if err = variable.UpdateExternalWorkloadTTLJobEnable(ctx, variable.TiDBOptOn(value)); err != nil {
 			return err
 		}
+	}
+	if sv.Name == vardef.TiDBServerMemoryLimit && memory.IsEmbeddedMemoryBudgetActive() {
+		return s.setEmbeddedGlobalServerMemoryLimit(ctx, sv, value)
 	}
 	if err = sv.SetGlobalFromHook(ctx, s.sessionVars, value, false); err != nil {
 		return err
@@ -1507,10 +2177,1031 @@ func (s *session) SetInstanceSysVar(ctx context.Context, name string, value stri
 	if sv == nil {
 		return variable.ErrUnknownSystemVar.GenWithStackByArgs(name)
 	}
+	if sv.Name == vardef.TiDBServerMemoryLimit && memory.IsEmbeddedMemoryBudgetActive() {
+		if memory.IsEmbeddedInstanceDefaultUnpin(ctx) {
+			return s.unpinEmbeddedInstanceServerMemoryLimit(ctx, sv)
+		}
+		memory.LockEmbeddedServerMemoryLimitOp()
+		defer memory.UnlockEmbeddedServerMemoryLimitOp()
+		if value, err = sv.Validate(s.sessionVars, value, vardef.ScopeInstance); err != nil {
+			return err
+		}
+		func() {
+			memory.LockEmbeddedServerMemoryLimitPublish()
+			defer memory.UnlockEmbeddedServerMemoryLimitPublish()
+			if err = sv.SetGlobalFromHook(memory.WithEmbeddedInstanceLimitApply(ctx), s.sessionVars, value, false); err != nil {
+				return
+			}
+			memory.PinEmbeddedInstanceServerMemoryLimit(value)
+		}()
+		if err != nil {
+			return err
+		}
+		if dom := domain.GetDomain(s); dom != nil {
+			if _, rebuildErr := dom.RebuildSysVarCacheSync(nil); rebuildErr != nil {
+				logutil.BgLogger().Warn("refresh local sysvar cache after SET INSTANCE failed", zap.String("name", sv.Name), zap.Error(rebuildErr))
+			}
+		}
+		return nil
+	}
 	if value, err = sv.Validate(s.sessionVars, value, vardef.ScopeInstance); err != nil {
 		return err
 	}
 	return sv.SetGlobalFromHook(ctx, s.sessionVars, value, false)
+}
+
+func (s *session) unpinEmbeddedInstanceServerMemoryLimit(ctx context.Context, sv *variable.SysVar) error {
+	memory.LockEmbeddedServerMemoryLimitOp()
+	defer memory.UnlockEmbeddedServerMemoryLimitOp()
+
+	tableCtx := ctx
+	if tableCtx == nil {
+		tableCtx = context.Background()
+	}
+	if cur := variable.GetSysVar(sv.Name); cur != nil {
+		sv = cur
+	}
+	var (
+		persistedVal string
+		hasPersisted bool
+	)
+	if !sv.IsInitedFromConfig {
+		val, ok, err := s.getResolvedEmbeddedGlobalServerMemoryLimit(tableCtx)
+		if err != nil {
+			return err
+		}
+		if ok {
+			persistedVal = val
+			hasPersisted = true
+		}
+	}
+
+	var (
+		prevPinVal     string
+		wasPinned      bool
+		prevOrigin     string
+		prevLimitBytes uint64
+		applyErr       error
+	)
+	func() {
+		memory.LockEmbeddedServerMemoryLimitPublish()
+		defer memory.UnlockEmbeddedServerMemoryLimitPublish()
+		if cur := variable.GetSysVar(sv.Name); cur != nil {
+			sv = cur
+		}
+		prevPinVal, wasPinned = memory.EmbeddedInstanceServerMemoryLimit()
+		prevOrigin = memory.ServerMemoryLimitOriginText.Load()
+		prevLimitBytes = memory.ServerMemoryLimit.Load()
+		target := sv.Value
+		if !sv.IsInitedFromConfig && hasPersisted {
+			target = persistedVal
+		}
+		validated, err := sv.Validate(s.sessionVars, target, vardef.ScopeInstance)
+		if err != nil {
+			applyErr = err
+			return
+		}
+		if err = sv.SetGlobalFromHook(memory.WithEmbeddedInstanceLimitApply(tableCtx), s.sessionVars, validated, false); err != nil {
+			applyErr = err
+			return
+		}
+		memory.UnpinEmbeddedInstanceServerMemoryLimit()
+	}()
+	if applyErr != nil {
+		return applyErr
+	}
+	if dom := domain.GetDomain(s); dom != nil {
+		memLimitErr, rebuildErr := dom.RebuildSysVarCacheSync(nil)
+		if rebuildErr != nil || memLimitErr != nil {
+			func() {
+				memory.LockEmbeddedServerMemoryLimitPublish()
+				defer memory.UnlockEmbeddedServerMemoryLimitPublish()
+				if cur := variable.GetSysVar(sv.Name); cur != nil {
+					sv = cur
+				}
+				if wasPinned {
+					if restoreErr := sv.SetGlobalFromHook(memory.WithEmbeddedInstanceLimitApply(context.Background()), s.sessionVars, prevPinVal, false); restoreErr != nil {
+						logutil.BgLogger().Warn("restore previous embedded memory limit pin after failed SET INSTANCE DEFAULT failed; reverting runtime snapshot", zap.String("name", sv.Name), zap.Error(restoreErr))
+						variable.RestoreOrDegradeServerMemoryLimitSnapshot(prevOrigin, prevLimitBytes)
+					}
+					memory.PinEmbeddedInstanceServerMemoryLimit(prevPinVal)
+				} else if prevOrigin != "" {
+					if restoreErr := sv.SetGlobalFromHook(memory.WithEmbeddedInstanceLimitApply(context.Background()), s.sessionVars, prevOrigin, false); restoreErr != nil {
+						logutil.BgLogger().Warn("restore previous embedded memory limit after failed SET INSTANCE DEFAULT failed; reverting runtime snapshot", zap.String("name", sv.Name), zap.Error(restoreErr))
+						variable.RestoreOrDegradeServerMemoryLimitSnapshot(prevOrigin, prevLimitBytes)
+					}
+				} else {
+					variable.RestoreOrDegradeServerMemoryLimitSnapshot(prevOrigin, prevLimitBytes)
+				}
+			}()
+			compErr := rebuildEmbeddedSysVarCacheWithRetry(dom)
+			if compErr != nil {
+				dom.SyncLocalEmbeddedServerMemoryLimitCacheFromRuntime()
+				if rebuildErr != nil {
+					return fmt.Errorf("%w (compensation sysvar cache rebuild failed: %v)", rebuildErr, compErr)
+				}
+				return fmt.Errorf("%w (compensation sysvar cache rebuild failed: %v)", memLimitErr, compErr)
+			}
+			if rebuildErr != nil {
+				return rebuildErr
+			}
+			return memLimitErr
+		}
+	}
+	return nil
+}
+
+func (s *session) rollbackGlobalVariablesTableValueIfOwned(
+	varName string,
+	myRowKey kv.Key,
+	myCommitTS uint64,
+	attemptedVal, prevVal string,
+	hadPrev bool,
+) (bool, error) {
+	rolledBack, _, err := s.rollbackGlobalVariablesTableValueIfOwnedEx(
+		varName,
+		myRowKey,
+		myCommitTS,
+		attemptedVal,
+		prevVal,
+		hadPrev,
+	)
+	return rolledBack, err
+}
+
+func (s *session) rollbackGlobalVariablesTableValueIfOwnedEx(
+	varName string,
+	myRowKey kv.Key,
+	myCommitTS uint64,
+	attemptedVal, prevVal string,
+	hadPrev bool,
+) (bool, bool, error) {
+	if len(myRowKey) == 0 || myCommitTS == 0 {
+		return false, false, nil
+	}
+	rbCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnSysVar)
+	var (
+		affected         uint64
+		alreadyConfirmed bool
+	)
+	myKeyHex := hex.EncodeToString(myRowKey)
+	_, _, err := s.withRestrictedSQLExecutor(rbCtx, nil, func(ctx context.Context, se *session) ([]chunk.Row, []*resolve.ResultField, error) {
+		execStmt := func(sql string, args ...any) (sqlexec.RecordSet, error) {
+			return se.ExecuteInternal(ctx, sql, args...)
+		}
+		if rs, err := execStmt("BEGIN PESSIMISTIC"); err != nil {
+			return nil, nil, err
+		} else if rs != nil {
+			_ = rs.Close()
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				if rbRS, rbErr := execStmt("ROLLBACK"); rbErr == nil && rbRS != nil {
+					_ = rbRS.Close()
+				}
+			}
+		}()
+
+		fallbackIS := domainInfoSchemaForSession(se)
+		hasLiveRow, curVal, curLiveKey, curTableID, err := domain.LockGlobalVariablesRowForUpdate(ctx, se, fallbackIS, varName)
+		if err != nil {
+			return nil, nil, err
+		}
+		isMemLimit := strings.EqualFold(varName, vardef.TiDBServerMemoryLimit) && memory.IsEmbeddedMemoryBudgetActive()
+		var (
+			state        memory.EmbeddedMemoryLimitPersistState
+			stateKey     kv.Key
+			stateComment string
+			hasState     bool
+		)
+		if isMemLimit {
+			var stateErr error
+			state, stateKey, stateComment, hasState, stateErr = domain.LoadEmbeddedMemoryLimitStateForUpdate(ctx, se, fallbackIS)
+			if stateErr != nil {
+				return nil, nil, stateErr
+			}
+		}
+		snap, snapErr := embeddedMemLimitSnapshotGetter(se)
+		if snapErr != nil {
+			return nil, nil, snapErr
+		}
+		if isMemLimit && hasState && len(stateKey) > 0 {
+			if hErr := domain.HydrateEmbeddedMemoryLimitTipFromStateKey(ctx, snap, stateKey, stateComment, &state, hasLiveRow, curTableID, curLiveKey); hErr != nil {
+				return nil, nil, hErr
+			}
+		}
+		if isMemLimit {
+			domain.ReconcileLocalEmbeddedPendingWritersFromState(sessionEmbeddedStateSnapshotTS(se), state, hasState)
+		}
+		origTS, origExists, getErr := getSnapshotCommitTS(ctx, snap, myRowKey)
+		if getErr != nil {
+			return nil, nil, getErr
+		}
+		ownsOriginalKey := hasLiveRow &&
+			curVal == attemptedVal &&
+			tablecodec.DecodeTableID(myRowKey) == curTableID &&
+			bytes.Equal(curLiveKey, myRowKey) &&
+			origExists &&
+			origTS == myCommitTS
+
+		saveNextState := false
+		var (
+			nextState                memory.EmbeddedMemoryLimitPersistState
+			activeRowKeyHex          string
+			restoredPrevLiveCommitTS uint64
+			unregisterTSs            []uint64
+		)
+
+		if isMemLimit {
+			pendingIdx := -1
+			if hasState {
+				pendingIdx = findPendingEmbeddedMemoryLimitIndex(state.Pending, myKeyHex, myCommitTS, attemptedVal)
+			}
+
+			if pendingIdx >= 0 && pendingIdx < len(state.Pending)-1 {
+				// Before mutating a non-tip entry, verify that the stack tip still
+				// owns the currently locked live row in the current physical table.
+				// If the table was swapped or externally mutated, clear stale
+				// Pending preserving the authoritative live row instead of leaving
+				// stale pending state alive.
+				tip := state.Pending[len(state.Pending)-1]
+				tipOwnsLive, _, tipErr := domain.OwnsPendingEntryLiveRowAtSnapshot(ctx, snap, tip, hasLiveRow, curVal, curTableID, curLiveKey)
+				if tipErr != nil {
+					return nil, nil, tipErr
+				}
+				if !tipOwnsLive {
+					clearedTSs := collectPendingCommitTSs(state.Pending)
+					if _, err := domain.SaveEmbeddedMemoryLimitStateOnlyInTxn(ctx, se, state.StateSeq, memory.EmbeddedMemoryLimitPersistState{
+						AcceptedHad: hasLiveRow,
+						AcceptedVal: curVal,
+						AcceptedTS:  state.AcceptedTS,
+					}); err != nil {
+						return nil, nil, err
+					}
+					if rs, err := execStmt("COMMIT"); err != nil {
+						return nil, nil, err
+					} else if rs != nil {
+						_ = rs.Close()
+					}
+					committed = true
+					unregisterPendingCommitTSs(clearedTSs)
+					return nil, nil, nil
+				}
+				// A newer tentative writer already owns mysql.global_variables; remove
+				// only our failed entry from Pending so the newer writer never rolls back
+				// to our rejected value.
+				removedTS := state.Pending[pendingIdx].OrigCommitTS
+				state.Pending = append(slices.Clone(state.Pending[:pendingIdx]), state.Pending[pendingIdx+1:]...)
+				if _, err := domain.SaveEmbeddedMemoryLimitStateOnlyInTxn(ctx, se, state.StateSeq, state); err != nil {
+					return nil, nil, err
+				}
+				if rs, err := execStmt("COMMIT"); err != nil {
+					return nil, nil, err
+				} else if rs != nil {
+					_ = rs.Close()
+				}
+				committed = true
+				memory.UnregisterLocalEmbeddedPendingWriter(removedTS)
+				memory.UnregisterLocalEmbeddedPendingWriter(myCommitTS)
+				return nil, nil, nil
+			}
+
+			if pendingIdx == len(state.Pending)-1 && pendingIdx >= 0 {
+				tip := state.Pending[pendingIdx]
+				activeRowKeyHex = tip.ActiveKeyHex
+				ownsLiveTip, tipLiveCommitTS, tipErr := domain.OwnsPendingEntryLiveRowAtSnapshot(ctx, snap, tip, hasLiveRow, curVal, curTableID, curLiveKey)
+				if tipErr != nil {
+					return nil, nil, tipErr
+				}
+				if !ownsLiveTip {
+					// An external raw SQL statement replaced or deleted our pending row;
+					// clear pending state without clobbering the external mutation.
+					clearedTSs := collectPendingCommitTSs(state.Pending)
+					if _, err := domain.SaveEmbeddedMemoryLimitStateOnlyInTxn(ctx, se, state.StateSeq, memory.EmbeddedMemoryLimitPersistState{
+						AcceptedHad: hasLiveRow,
+						AcceptedVal: curVal,
+						AcceptedTS:  state.AcceptedTS,
+					}); err != nil {
+						return nil, nil, err
+					}
+					if rs, err := execStmt("COMMIT"); err != nil {
+						return nil, nil, err
+					} else if rs != nil {
+						_ = rs.Close()
+					}
+					committed = true
+					unregisterPendingCommitTSs(clearedTSs)
+					return nil, nil, nil
+				}
+
+				if tip.OrigCommitTS != 0 {
+					unregisterTSs = append(unregisterTSs, tip.OrigCommitTS)
+				}
+				unregisterTSs = append(unregisterTSs, myCommitTS)
+				rem := slices.Clone(state.Pending[:pendingIdx])
+				for len(rem) > 0 && rem[len(rem)-1].Rejected {
+					if rem[len(rem)-1].OrigCommitTS != 0 {
+						unregisterTSs = append(unregisterTSs, rem[len(rem)-1].OrigCommitTS)
+					}
+					rem = rem[:len(rem)-1]
+				}
+				if len(rem) > 0 {
+					pred := &rem[len(rem)-1]
+					pred.ActiveKeyHex = activeRowKeyHex
+					pred.Restored = true
+					restoredPrevLiveCommitTS = tipLiveCommitTS
+					if pred.Val == attemptedVal {
+						pred.ActiveCommitTS = tipLiveCommitTS
+					} else {
+						pred.ActiveCommitTS = 0
+					}
+					prevVal = pred.Val
+					hadPrev = true
+					nextState = memory.EmbeddedMemoryLimitPersistState{
+						AcceptedHad: state.AcceptedHad,
+						AcceptedVal: state.AcceptedVal,
+						AcceptedTS:  state.AcceptedTS,
+						Pending:     rem,
+					}
+				} else {
+					prevVal = state.AcceptedVal
+					hadPrev = state.AcceptedHad
+					nextState = memory.EmbeddedMemoryLimitPersistState{
+						AcceptedHad: state.AcceptedHad,
+						AcceptedVal: state.AcceptedVal,
+						AcceptedTS:  state.AcceptedTS,
+					}
+				}
+				saveNextState = true
+			} else {
+				if isEmbeddedMemoryLimitCommitAlreadyConfirmed(state, hasState, myCommitTS, attemptedVal) {
+					alreadyConfirmed = true
+					memory.UnregisterLocalEmbeddedPendingWriter(myCommitTS)
+					return nil, nil, nil
+				}
+				if hasState {
+					// replaceGlobalVariablesTableValueWithToken inserts every tentative
+					// write into state.Pending atomically with mysql.global_variables.
+					// If hasState is true and our entry is absent (pendingIdx < 0), it
+					// has already been resolved (superseded, pruned, or previously
+					// rolled back — potentially transferring physical CommitTS ownership
+					// to a same-value predecessor). Never touch mysql.global_variables,
+					// AcceptedVal, or state.Pending on a retry.
+					memory.UnregisterLocalEmbeddedPendingWriter(myCommitTS)
+					return nil, nil, nil
+				}
+				if !ownsOriginalKey {
+					return nil, nil, nil
+				}
+				unregisterTSs = append(unregisterTSs, myCommitTS)
+			}
+		} else if !ownsOriginalKey {
+			return nil, nil, nil
+		}
+
+		if hadPrev && prevVal == attemptedVal {
+			if saveNextState {
+				if _, err := domain.SaveEmbeddedMemoryLimitStateOnlyInTxn(ctx, se, state.StateSeq, nextState); err != nil {
+					return nil, nil, err
+				}
+				if rs, err := execStmt("COMMIT"); err != nil {
+					return nil, nil, err
+				} else if rs != nil {
+					_ = rs.Close()
+				}
+				committed = true
+				unregisterPendingCommitTSs(unregisterTSs)
+			}
+			return nil, nil, nil
+		}
+		var rs sqlexec.RecordSet
+		if hadPrev {
+			rs, err = execStmt(
+				`UPDATE %n.%n SET VARIABLE_VALUE = %? WHERE VARIABLE_NAME = %? AND CAST(VARIABLE_VALUE AS BINARY) = CAST(%? AS BINARY)`,
+				mysql.SystemDB,
+				mysql.GlobalVariablesTable,
+				prevVal,
+				varName,
+				attemptedVal,
+			)
+		} else {
+			rs, err = execStmt(
+				`DELETE FROM %n.%n WHERE VARIABLE_NAME = %? AND CAST(VARIABLE_VALUE AS BINARY) = CAST(%? AS BINARY)`,
+				mysql.SystemDB,
+				mysql.GlobalVariablesTable,
+				varName,
+				attemptedVal,
+			)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if rs != nil {
+			if closeErr := rs.Close(); closeErr != nil {
+				return nil, nil, closeErr
+			}
+		}
+		affected = se.AffectedRows()
+		var (
+			savedSeq             uint64
+			restoredTipNeedsBind bool
+			restoredTipKeyHex    string
+		)
+		if saveNextState {
+			if affected == 0 && len(nextState.Pending) > 0 && nextState.Pending[len(nextState.Pending)-1].ActiveCommitTS == 0 {
+				nextState.Pending[len(nextState.Pending)-1].ActiveCommitTS = restoredPrevLiveCommitTS
+			}
+			if len(nextState.Pending) > 0 && nextState.Pending[len(nextState.Pending)-1].ActiveCommitTS == 0 {
+				restoredTipNeedsBind = true
+				restoredTipKeyHex = nextState.Pending[len(nextState.Pending)-1].ActiveKeyHex
+			}
+			var saveErr error
+			if affected > 0 {
+				savedSeq, saveErr = domain.SaveEmbeddedMemoryLimitStateInTxn(ctx, se, state.StateSeq, nextState)
+			} else {
+				savedSeq, saveErr = domain.SaveEmbeddedMemoryLimitStateOnlyInTxn(ctx, se, state.StateSeq, nextState)
+			}
+			if saveErr != nil {
+				return nil, nil, saveErr
+			}
+		}
+		innerTxn := se.txn.Transaction
+		if rs, err := execStmt("COMMIT"); err != nil {
+			return nil, nil, err
+		} else if rs != nil {
+			_ = rs.Close()
+		}
+		committed = true
+		unregisterPendingCommitTSs(unregisterTSs)
+		if restoredTipNeedsBind {
+			rbCommitTS := se.txn.lastCommitTS
+			if rbCommitTS == 0 && innerTxn != nil {
+				rbCommitTS = innerTxn.CommitTS()
+			}
+			if bindErr := domain.BindEmbeddedMemoryLimitTipCommitTS(ctx, se, fallbackIS, savedSeq, restoredTipKeyHex, rbCommitTS); bindErr != nil {
+				logutil.BgLogger().Warn("bind restored embedded memory limit tip commitTS after rollback failed", zap.Error(bindErr))
+			}
+		}
+		return nil, nil, nil
+	})
+	if err != nil {
+		return false, false, err
+	}
+	rolledBack := affected > 0
+	if rolledBack {
+		if dom := domain.GetDomain(s); dom != nil {
+			dom.NotifyUpdateSysVarCache(false)
+		}
+	}
+	return rolledBack, alreadyConfirmed, nil
+}
+
+// setEmbeddedGlobalServerMemoryLimit handles SET GLOBAL tidb_server_memory_limit
+// on a node with an embedded engine. The value is persisted first and applied
+// through the Domain sysvar cache rebuild under rebuildLock, rolling back the
+// mysql.global_variables write if rebuild, local budget publication, or
+// confirmation fails so a rejected or unconfirmed update never takes effect on
+// a later reload or restart. A node whose limit comes from its config or a
+// SET INSTANCE pin keeps it: SET GLOBAL then only changes the cluster default.
+func (s *session) setEmbeddedGlobalServerMemoryLimit(ctx context.Context, sv *variable.SysVar, value string) error {
+	memory.LockEmbeddedServerMemoryLimitOp()
+	defer memory.UnlockEmbeddedServerMemoryLimitOp()
+
+	tableCtx := ctx
+	if tableCtx == nil {
+		tableCtx = context.Background()
+	}
+	prevVal, prevErr := s.getTableValue(tableCtx, mysql.GlobalVariablesTable, sv.Name)
+	hadPrev := prevErr == nil
+	if prevErr != nil && !errors.ErrorEqual(prevErr, errResultIsEmpty) {
+		return prevErr
+	}
+	var lockedPrev lockedPrevGlobalVar
+	tableCtx = context.WithValue(tableCtx, lockedPrevGlobalVarKey{}, &lockedPrev)
+	myRowKey, myCommitTS, err := s.replaceGlobalVariablesTableValueWithToken(tableCtx, sv.Name, value, false)
+	if err != nil {
+		return err
+	}
+	if lockedPrev.ok {
+		prevVal = lockedPrev.val
+		hadPrev = lockedPrev.had
+	}
+	if dom := domain.GetDomain(s); dom != nil {
+		publishSnap, memLimitErr, rebuildErr := dom.RebuildSysVarCacheSyncForEmbeddedLimit(nil, myCommitTS, value)
+		if cur := variable.GetSysVar(sv.Name); cur != nil {
+			sv = cur
+		}
+		_, pinned := memory.EmbeddedInstanceServerMemoryLimit()
+		failedErr := rebuildErr
+		if failedErr == nil && !pinned && !sv.IsInitedFromConfig {
+			if memLimitErr != nil {
+				failedErr = memLimitErr
+			} else if _, valErr := sv.Validate(s.sessionVars, value, vardef.ScopeGlobal); valErr != nil {
+				failedErr = valErr
+			}
+		}
+		if failedErr != nil {
+			_, rbErr := s.rollbackEmbeddedGlobalServerMemoryLimitWithRetry(sv.Name, myRowKey, myCommitTS, value, prevVal, hadPrev)
+			compErr := rebuildEmbeddedSysVarCacheWithRetry(dom)
+			if compErr != nil {
+				if !pinned && !sv.IsInitedFromConfig {
+					dom.RevertLocalEmbeddedServerMemoryLimitIfUnchanged(
+						publishSnap.PublishSeq,
+						publishSnap.EffectiveVal,
+						publishSnap.PrevOrigin,
+						publishSnap.PrevLimitBytes,
+					)
+				}
+				if rbErr != nil {
+					return fmt.Errorf("%w (rollback of pending global variable %s failed: %v; compensation sysvar cache rebuild failed: %v)", failedErr, sv.Name, rbErr, compErr)
+				}
+				return fmt.Errorf("%w (compensation sysvar cache rebuild failed: %v)", failedErr, compErr)
+			}
+			if rbErr != nil {
+				return fmt.Errorf("%w (rollback of pending global variable %s failed: %v)", failedErr, sv.Name, rbErr)
+			}
+			return failedErr
+		}
+		confirmOutcome, supersededVal, confirmErr := s.confirmEmbeddedGlobalServerMemoryLimitWithRetry(sv.Name, myRowKey, myCommitTS, value)
+		if confirmErr != nil {
+			alreadyConfirmed, rbErr := s.rollbackEmbeddedGlobalServerMemoryLimitWithRetry(sv.Name, myRowKey, myCommitTS, value, prevVal, hadPrev)
+			if alreadyConfirmed && rbErr == nil {
+				postErr := rebuildEmbeddedSysVarCacheWithRetry(dom)
+				dom.NotifyUpdateSysVarCache(false)
+				if postErr != nil {
+					logutil.BgLogger().Warn("post-confirm local sysvar cache rebuild failed after late confirmation", zap.String("name", sv.Name), zap.Error(postErr))
+					return fmt.Errorf("global variable %s=%q persisted and confirmed, but synchronous local apply failed: %w", sv.Name, value, postErr)
+				}
+				return nil
+			}
+			compErr := rebuildEmbeddedSysVarCacheWithRetry(dom)
+			if compErr != nil && !pinned && !sv.IsInitedFromConfig {
+				dom.RevertLocalEmbeddedServerMemoryLimitIfUnchanged(
+					publishSnap.PublishSeq,
+					publishSnap.EffectiveVal,
+					publishSnap.PrevOrigin,
+					publishSnap.PrevLimitBytes,
+				)
+			}
+			switch {
+			case rbErr != nil && compErr != nil:
+				return fmt.Errorf("confirm global variable %s failed: %w (rollback of pending global variable %s failed: %v; compensation sysvar cache rebuild failed: %v)", sv.Name, confirmErr, sv.Name, rbErr, compErr)
+			case rbErr != nil:
+				return fmt.Errorf("confirm global variable %s failed: %w (rollback of pending global variable %s failed: %v)", sv.Name, confirmErr, sv.Name, rbErr)
+			case compErr != nil:
+				return fmt.Errorf("confirm global variable %s failed: %w (compensation sysvar cache rebuild failed: %v)", sv.Name, confirmErr, compErr)
+			default:
+				return fmt.Errorf("confirm global variable %s failed: %w", sv.Name, confirmErr)
+			}
+		}
+		if confirmOutcome == embeddedConfirmSuperseded {
+			dom.NotifyUpdateSysVarCache(false)
+			postErr := rebuildEmbeddedSysVarCacheWithRetry(dom)
+			if postErr != nil {
+				logutil.BgLogger().Warn(
+					"post-superseded local sysvar cache refresh failed",
+					zap.String("name", sv.Name),
+					zap.String("value", value),
+					zap.String("supersededBy", supersededVal),
+					zap.Error(postErr),
+				)
+				return fmt.Errorf("global variable %s=%q was superseded by a newer update (%q), and synchronous local cache refresh failed: %w", sv.Name, value, supersededVal, postErr)
+			}
+			return nil
+		}
+		postErr := rebuildEmbeddedSysVarCacheWithRetry(dom)
+		dom.NotifyUpdateSysVarCache(false)
+		if postErr != nil {
+			logutil.BgLogger().Warn("post-confirm local sysvar cache rebuild failed", zap.String("name", sv.Name), zap.Error(postErr))
+			return fmt.Errorf("global variable %s=%q persisted and confirmed, but synchronous local apply failed: %w", sv.Name, value, postErr)
+		}
+		return nil
+	}
+	memory.LockEmbeddedServerMemoryLimitPublish()
+	defer memory.UnlockEmbeddedServerMemoryLimitPublish()
+	if cur := variable.GetSysVar(sv.Name); cur != nil {
+		sv = cur
+	}
+	if _, pinned := memory.EmbeddedInstanceServerMemoryLimit(); pinned || sv.IsInitedFromConfig {
+		if _, _, confirmErr := s.confirmEmbeddedGlobalServerMemoryLimitWithRetry(sv.Name, myRowKey, myCommitTS, value); confirmErr != nil {
+			alreadyConfirmed, rbErr := s.rollbackEmbeddedGlobalServerMemoryLimitWithRetry(sv.Name, myRowKey, myCommitTS, value, prevVal, hadPrev)
+			if alreadyConfirmed && rbErr == nil {
+				return nil
+			}
+			if rbErr != nil {
+				return fmt.Errorf("confirm global variable %s failed: %w (rollback of pending global variable %s failed: %v)", sv.Name, confirmErr, sv.Name, rbErr)
+			}
+			return fmt.Errorf("confirm global variable %s failed: %w", sv.Name, confirmErr)
+		}
+		return nil
+	}
+	prevOrigin := memory.ServerMemoryLimitOriginText.Load()
+	prevLimitBytes := memory.ServerMemoryLimit.Load()
+	if err := sv.SetGlobalFromHook(memory.WithEmbeddedInstanceLimitApply(tableCtx), s.sessionVars, value, false); err != nil {
+		if _, rbErr := s.rollbackEmbeddedGlobalServerMemoryLimitWithRetry(sv.Name, myRowKey, myCommitTS, value, prevVal, hadPrev); rbErr != nil {
+			return fmt.Errorf("%w (rollback of pending global variable %s failed: %v)", err, sv.Name, rbErr)
+		}
+		return err
+	}
+	if _, _, confirmErr := s.confirmEmbeddedGlobalServerMemoryLimitWithRetry(sv.Name, myRowKey, myCommitTS, value); confirmErr != nil {
+		alreadyConfirmed, rbErr := s.rollbackEmbeddedGlobalServerMemoryLimitWithRetry(sv.Name, myRowKey, myCommitTS, value, prevVal, hadPrev)
+		if alreadyConfirmed && rbErr == nil {
+			return nil
+		}
+		variable.RestoreOrDegradeServerMemoryLimitSnapshot(prevOrigin, prevLimitBytes)
+		if rbErr != nil {
+			return fmt.Errorf("confirm global variable %s failed: %w (rollback of pending global variable %s failed: %v)", sv.Name, confirmErr, sv.Name, rbErr)
+		}
+		return fmt.Errorf("confirm global variable %s failed: %w", sv.Name, confirmErr)
+	}
+	return nil
+}
+
+func (s *session) markEmbeddedMemoryLimitPendingRejected(
+	myRowKey kv.Key,
+	myCommitTS uint64,
+	attemptedVal string,
+) {
+	if !memory.IsEmbeddedMemoryBudgetActive() || len(myRowKey) == 0 || myCommitTS == 0 {
+		return
+	}
+	markCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnSysVar)
+	myKeyHex := hex.EncodeToString(myRowKey)
+	_, _, err := s.withRestrictedSQLExecutor(markCtx, nil, func(ctx context.Context, se *session) ([]chunk.Row, []*resolve.ResultField, error) {
+		execStmt := func(sql string, args ...any) (sqlexec.RecordSet, error) {
+			return se.ExecuteInternal(ctx, sql, args...)
+		}
+		if rs, err := execStmt("BEGIN PESSIMISTIC"); err != nil {
+			return nil, nil, err
+		} else if rs != nil {
+			_ = rs.Close()
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				if rbRS, rbErr := execStmt("ROLLBACK"); rbErr == nil && rbRS != nil {
+					_ = rbRS.Close()
+				}
+			}
+		}()
+
+		fallbackIS := domainInfoSchemaForSession(se)
+		// Attempt to lock mysql.global_variables first (preserving the global_variables ->
+		// tidb lock order) so an unbound tip can be verified against the live business row
+		// under I8. If mysql.global_variables is temporarily unavailable (the very reason
+		// rollback exhausted retries), still proceed when the pending tip is already bound
+		// so Rejected=true is durably recorded for the next reload healer, while failing
+		// closed if the tip is unbound and cannot be verified.
+		hasLiveRow, _, curLiveKey, curTableID, gvErr := domain.LockGlobalVariablesRowForUpdate(ctx, se, fallbackIS, vardef.TiDBServerMemoryLimit)
+		state, stateKey, stateComment, hasState, err := domain.LoadEmbeddedMemoryLimitStateForUpdate(ctx, se, fallbackIS)
+		if err != nil || !hasState || len(state.Pending) == 0 {
+			if err == nil {
+				domain.ReconcileLocalEmbeddedPendingWritersFromState(sessionEmbeddedStateSnapshotTS(se), state, hasState)
+			}
+			return nil, nil, err
+		}
+		tip := state.Pending[len(state.Pending)-1]
+		tipNeedsHydrate := tip.ActiveCommitTS == 0 || (!tip.Restored && tip.OrigCommitTS == 0)
+		if tipNeedsHydrate {
+			if gvErr != nil {
+				return nil, nil, fmt.Errorf("cannot verify unbound pending embedded memory limit tip while marking rejected: %w", gvErr)
+			}
+			if len(stateKey) > 0 {
+				snap, snapErr := embeddedMemLimitSnapshotGetter(se)
+				if snapErr != nil {
+					return nil, nil, snapErr
+				}
+				if hErr := domain.HydrateEmbeddedMemoryLimitTipFromStateKey(ctx, snap, stateKey, stateComment, &state, hasLiveRow, curTableID, curLiveKey); hErr != nil {
+					return nil, nil, hErr
+				}
+			}
+		}
+		domain.ReconcileLocalEmbeddedPendingWritersFromState(sessionEmbeddedStateSnapshotTS(se), state, hasState)
+		updated := false
+		if idx := findPendingEmbeddedMemoryLimitIndex(state.Pending, myKeyHex, myCommitTS, attemptedVal); idx >= 0 {
+			state.Pending[idx].Rejected = true
+			updated = true
+		}
+		if !updated {
+			return nil, nil, nil
+		}
+		if _, err := domain.SaveEmbeddedMemoryLimitStateOnlyInTxn(ctx, se, state.StateSeq, state); err != nil {
+			return nil, nil, err
+		}
+		if rs, err := execStmt("COMMIT"); err != nil {
+			return nil, nil, err
+		} else if rs != nil {
+			_ = rs.Close()
+		}
+		committed = true
+		return nil, nil, nil
+	})
+	if err != nil {
+		logutil.BgLogger().Warn("mark pending embedded memory limit rejected failed", zap.Error(err))
+	}
+}
+
+func (s *session) rollbackEmbeddedGlobalServerMemoryLimitWithRetry(
+	varName string,
+	myRowKey kv.Key,
+	myCommitTS uint64,
+	attemptedVal, prevVal string,
+	hadPrev bool,
+) (bool, error) {
+	backoffs := [...]time.Duration{0, 25 * time.Millisecond, 75 * time.Millisecond}
+	var lastErr error
+	for attempt, delay := range backoffs {
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		_, alreadyConfirmed, rbErr := s.rollbackGlobalVariablesTableValueIfOwnedEx(varName, myRowKey, myCommitTS, attemptedVal, prevVal, hadPrev)
+		if hook := embeddedMemLimitAfterRollbackAttemptHook.Load(); hook != nil {
+			(*hook)(attempt+1, rbErr)
+		}
+		if rbErr == nil {
+			return alreadyConfirmed, nil
+		}
+		lastErr = rbErr
+		logutil.BgLogger().Warn(
+			"rollback global variable after failed embedded memory limit update failed; retrying",
+			zap.String("name", varName),
+			zap.Int("attempt", attempt+1),
+			zap.Int("maxAttempts", len(backoffs)),
+			zap.Error(rbErr),
+		)
+	}
+	if strings.EqualFold(varName, vardef.TiDBServerMemoryLimit) {
+		s.markEmbeddedMemoryLimitPendingRejected(myRowKey, myCommitTS, attemptedVal)
+	}
+	logutil.BgLogger().Error(
+		"rollback global variable after failed embedded memory limit update exhausted retries",
+		zap.String("name", varName),
+		zap.Error(lastErr),
+	)
+	return false, lastErr
+}
+
+type embeddedConfirmOutcome uint8
+
+const (
+	embeddedConfirmConfirmed embeddedConfirmOutcome = iota + 1
+	embeddedConfirmSuperseded
+)
+
+var errEmbeddedMemLimitOwnershipMismatch = stderrs.New("pending tip row modified externally")
+
+func (s *session) confirmEmbeddedGlobalServerMemoryLimitWithRetry(
+	varName string,
+	myRowKey kv.Key,
+	myCommitTS uint64,
+	acceptedVal string,
+) (embeddedConfirmOutcome, string, error) {
+	backoffs := [...]time.Duration{0, 10 * time.Millisecond, 30 * time.Millisecond}
+	var lastErr error
+	for attempt, delay := range backoffs {
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		outcome, supersededVal, err := s.confirmEmbeddedGlobalServerMemoryLimitEx(varName, myRowKey, myCommitTS, acceptedVal)
+		if err == nil {
+			return outcome, supersededVal, nil
+		}
+		lastErr = err
+		if stderrs.Is(err, errEmbeddedMemLimitOwnershipMismatch) {
+			break
+		}
+		logutil.BgLogger().Warn(
+			"confirm accepted embedded memory limit state failed; retrying",
+			zap.String("name", varName),
+			zap.Int("attempt", attempt+1),
+			zap.Int("maxAttempts", len(backoffs)),
+			zap.Error(err),
+		)
+	}
+	logutil.BgLogger().Error(
+		"confirm accepted embedded memory limit state exhausted retries",
+		zap.String("name", varName),
+		zap.Error(lastErr),
+	)
+	return 0, "", lastErr
+}
+
+func (s *session) confirmEmbeddedGlobalServerMemoryLimit(
+	varName string,
+	myRowKey kv.Key,
+	myCommitTS uint64,
+	acceptedVal string,
+) error {
+	_, _, err := s.confirmEmbeddedGlobalServerMemoryLimitEx(varName, myRowKey, myCommitTS, acceptedVal)
+	return err
+}
+
+func (s *session) confirmEmbeddedGlobalServerMemoryLimitEx(
+	varName string,
+	myRowKey kv.Key,
+	myCommitTS uint64,
+	acceptedVal string,
+) (embeddedConfirmOutcome, string, error) {
+	if !memory.IsEmbeddedMemoryBudgetActive() || !strings.EqualFold(varName, vardef.TiDBServerMemoryLimit) || len(myRowKey) == 0 || myCommitTS == 0 {
+		return embeddedConfirmConfirmed, "", nil
+	}
+	confirmCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnSysVar)
+	myKeyHex := hex.EncodeToString(myRowKey)
+	var (
+		outcome       embeddedConfirmOutcome
+		supersededVal string
+	)
+	_, _, err := s.withRestrictedSQLExecutor(confirmCtx, nil, func(ctx context.Context, se *session) ([]chunk.Row, []*resolve.ResultField, error) {
+		execStmt := func(sql string, args ...any) (sqlexec.RecordSet, error) {
+			return se.ExecuteInternal(ctx, sql, args...)
+		}
+		if rs, err := execStmt("BEGIN PESSIMISTIC"); err != nil {
+			return nil, nil, err
+		} else if rs != nil {
+			_ = rs.Close()
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				if rbRS, rbErr := execStmt("ROLLBACK"); rbErr == nil && rbRS != nil {
+					_ = rbRS.Close()
+				}
+			}
+		}()
+
+		fallbackIS := domainInfoSchemaForSession(se)
+		hasLiveRow, curVal, curLiveKey, curTableID, err := domain.LockGlobalVariablesRowForUpdate(ctx, se, fallbackIS, varName)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		state, stateKey, stateComment, hasState, err := domain.LoadEmbeddedMemoryLimitStateForUpdate(ctx, se, fallbackIS)
+		if err != nil {
+			return nil, nil, err
+		}
+		snap, snapErr := embeddedMemLimitSnapshotGetter(se)
+		if snapErr != nil {
+			return nil, nil, snapErr
+		}
+		if hasState && len(stateKey) > 0 {
+			if hErr := domain.HydrateEmbeddedMemoryLimitTipFromStateKey(ctx, snap, stateKey, stateComment, &state, hasLiveRow, curTableID, curLiveKey); hErr != nil {
+				return nil, nil, hErr
+			}
+		}
+		domain.ReconcileLocalEmbeddedPendingWritersFromState(sessionEmbeddedStateSnapshotTS(se), state, hasState)
+		origTS, origExists, getErr := getSnapshotCommitTS(ctx, snap, myRowKey)
+		if getErr != nil {
+			return nil, nil, getErr
+		}
+		ownsOriginalKey := hasLiveRow &&
+			curVal == acceptedVal &&
+			tablecodec.DecodeTableID(myRowKey) == curTableID &&
+			bytes.Equal(curLiveKey, myRowKey) &&
+			origExists &&
+			origTS == myCommitTS
+
+		pendingIdx := -1
+		if hasState {
+			pendingIdx = findPendingEmbeddedMemoryLimitIndex(state.Pending, myKeyHex, myCommitTS, acceptedVal)
+		}
+
+		if pendingIdx == len(state.Pending)-1 && pendingIdx >= 0 {
+			tip := state.Pending[pendingIdx]
+			ownsLiveTip, _, tipErr := domain.OwnsPendingEntryLiveRowAtSnapshot(ctx, snap, tip, hasLiveRow, curVal, curTableID, curLiveKey)
+			if tipErr != nil {
+				return nil, nil, tipErr
+			}
+			if !ownsLiveTip {
+				return nil, nil, fmt.Errorf(
+					"confirm global variable %s=%q (commitTS=%d) failed: %w",
+					varName,
+					acceptedVal,
+					myCommitTS,
+					errEmbeddedMemLimitOwnershipMismatch,
+				)
+			}
+			clearedTSs := collectPendingCommitTSs(state.Pending)
+			nextState := memory.EmbeddedMemoryLimitPersistState{
+				AcceptedHad: true,
+				AcceptedVal: acceptedVal,
+				AcceptedTS:  myCommitTS,
+			}
+			if _, err := domain.SaveEmbeddedMemoryLimitStateOnlyInTxn(ctx, se, state.StateSeq, nextState); err != nil {
+				return nil, nil, err
+			}
+			if rs, err := execStmt("COMMIT"); err != nil {
+				return nil, nil, err
+			} else if rs != nil {
+				_ = rs.Close()
+			}
+			committed = true
+			unregisterPendingCommitTSs(clearedTSs)
+			memory.UnregisterLocalEmbeddedPendingWriter(myCommitTS)
+			outcome = embeddedConfirmConfirmed
+			return nil, nil, nil
+		}
+
+		if pendingIdx >= 0 && pendingIdx < len(state.Pending)-1 {
+			tip := state.Pending[len(state.Pending)-1]
+			tipOwnsLive, _, tipErr := domain.OwnsPendingEntryLiveRowAtSnapshot(ctx, snap, tip, hasLiveRow, curVal, curTableID, curLiveKey)
+			if tipErr != nil {
+				return nil, nil, tipErr
+			}
+			if !tipOwnsLive {
+				clearedTSs := collectPendingCommitTSs(state.Pending)
+				cleared := memory.EmbeddedMemoryLimitPersistState{
+					AcceptedHad: hasLiveRow,
+					AcceptedVal: curVal,
+					AcceptedTS:  state.AcceptedTS,
+				}
+				if _, err := domain.SaveEmbeddedMemoryLimitStateOnlyInTxn(ctx, se, state.StateSeq, cleared); err != nil {
+					return nil, nil, err
+				}
+				if rs, err := execStmt("COMMIT"); err != nil {
+					return nil, nil, err
+				} else if rs != nil {
+					_ = rs.Close()
+				}
+				committed = true
+				unregisterPendingCommitTSs(clearedTSs)
+				return nil, nil, fmt.Errorf(
+					"confirm global variable %s=%q (commitTS=%d) failed: %w",
+					varName,
+					acceptedVal,
+					myCommitTS,
+					errEmbeddedMemLimitOwnershipMismatch,
+				)
+			}
+			poppedTSs := collectPendingCommitTSs(state.Pending[:pendingIdx+1])
+			if myCommitTS >= state.AcceptedTS {
+				state.AcceptedHad = true
+				state.AcceptedVal = acceptedVal
+				state.AcceptedTS = myCommitTS
+				outcome = embeddedConfirmConfirmed
+			} else {
+				outcome = embeddedConfirmSuperseded
+				supersededVal = state.AcceptedVal
+			}
+			state.Pending = slices.Clone(state.Pending[pendingIdx+1:])
+			if _, err := domain.SaveEmbeddedMemoryLimitStateOnlyInTxn(ctx, se, state.StateSeq, state); err != nil {
+				return nil, nil, err
+			}
+			if rs, err := execStmt("COMMIT"); err != nil {
+				return nil, nil, err
+			} else if rs != nil {
+				_ = rs.Close()
+			}
+			committed = true
+			unregisterPendingCommitTSs(poppedTSs)
+			memory.UnregisterLocalEmbeddedPendingWriter(myCommitTS)
+			return nil, nil, nil
+		}
+
+		if !hasState && ownsOriginalKey {
+			nextState := memory.EmbeddedMemoryLimitPersistState{
+				AcceptedHad: true,
+				AcceptedVal: acceptedVal,
+				AcceptedTS:  myCommitTS,
+			}
+			if _, err := domain.SaveEmbeddedMemoryLimitStateOnlyInTxn(ctx, se, state.StateSeq, nextState); err != nil {
+				return nil, nil, err
+			}
+			if rs, err := execStmt("COMMIT"); err != nil {
+				return nil, nil, err
+			} else if rs != nil {
+				_ = rs.Close()
+			}
+			committed = true
+			memory.UnregisterLocalEmbeddedPendingWriter(myCommitTS)
+			outcome = embeddedConfirmConfirmed
+			return nil, nil, nil
+		}
+
+		if isEmbeddedMemoryLimitCommitAlreadyConfirmed(state, hasState, myCommitTS, acceptedVal) {
+			memory.UnregisterLocalEmbeddedPendingWriter(myCommitTS)
+			outcome = embeddedConfirmConfirmed
+			return nil, nil, nil
+		}
+
+		if hasState && state.AcceptedTS > myCommitTS {
+			memory.UnregisterLocalEmbeddedPendingWriter(myCommitTS)
+			outcome = embeddedConfirmSuperseded
+			supersededVal = state.AcceptedVal
+			return nil, nil, nil
+		}
+
+		return nil, nil, fmt.Errorf(
+			"confirm global variable %s=%q (commitTS=%d) failed: pending state lost or tentative lease expired before confirmation",
+			varName,
+			acceptedVal,
+			myCommitTS,
+		)
+	})
+	if err != nil {
+		return 0, "", err
+	}
+	return outcome, supersededVal, nil
 }
 
 // SetTiDBTableValue implements GlobalVarAccessor.SetTiDBTableValue interface.
@@ -3575,6 +5266,9 @@ type inCloseSession struct{}
 // Close function does some clean work when session end.
 // Close should release the table locks which hold by the session.
 func (s *session) Close() {
+	if s.embeddedPendingClosed != nil {
+		s.embeddedPendingClosed.Store(true)
+	}
 	// TODO: do clean table locks when session exited without execute Close.
 	// TODO: do clean table locks when tidb-server was `kill -9`.
 	if s.HasLockedTables() && config.TableLockEnabled() {
@@ -5146,6 +6840,7 @@ func createSessionWithOpt(
 		mppClient:             store.GetMPPClient(),
 		stmtStats:             stmtstats.CreateStatementStats(),
 		sessionStatesHandlers: make(map[sessionstates.SessionStateType]sessionctx.SessionStatesHandler),
+		embeddedPendingClosed: new(atomic.Bool),
 	}
 	s.sessionVars = variable.NewSessionVars(s)
 	s.exprctx = sessionexpr.NewExprContext(s)

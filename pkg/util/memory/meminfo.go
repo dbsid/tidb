@@ -33,6 +33,15 @@ var MemTotal func() (uint64, error)
 // MemUsed returns the total used amount of RAM on this system
 var MemUsed func() (uint64, error)
 
+var (
+	memClockNow       = time.Now
+	readVirtualMemory = mem.VirtualMemory
+	detectInContainer = cgroup.InContainer
+	readCgroupLimit   = cgroup.GetMemoryLimit
+	readCgroupUsage   = cgroup.GetMemoryUsage
+	registerSysMemCap = sysutil.RegisterGetMemoryCapacity
+)
+
 // GetMemTotalIgnoreErr returns the total amount of RAM on this system/container. If error occurs, return 0.
 func GetMemTotalIgnoreErr() uint64 {
 	if memTotal, err := MemTotal(); err == nil {
@@ -48,33 +57,33 @@ func GetMemTotalIgnoreErr() uint64 {
 
 // MemTotalNormal returns the total amount of RAM on this system in non-container environment.
 func MemTotalNormal() (uint64, error) {
-	total, t := memLimit.get()
-	if time.Since(t) < 60*time.Second {
+	total, t := normalMemLimit.get()
+	if !t.IsZero() && memClockNow().Sub(t) < 60*time.Second {
 		return total, nil
 	}
 	return memTotalNormal()
 }
 
 func memTotalNormal() (uint64, error) {
-	v, err := mem.VirtualMemory()
+	v, err := readVirtualMemory()
 	if err != nil {
 		return 0, err
 	}
-	memLimit.set(v.Total, time.Now())
+	normalMemLimit.set(v.Total, memClockNow())
 	return v.Total, nil
 }
 
 // MemUsedNormal returns the total used amount of RAM on this system in non-container environment.
 func MemUsedNormal() (uint64, error) {
-	used, t := memUsage.get()
-	if time.Since(t) < 500*time.Millisecond {
+	used, t := normalMemUsage.get()
+	if !t.IsZero() && memClockNow().Sub(t) < 500*time.Millisecond {
 		return used, nil
 	}
-	v, err := mem.VirtualMemory()
+	v, err := readVirtualMemory()
 	if err != nil {
 		return 0, err
 	}
-	memUsage.set(v.Used, time.Now())
+	normalMemUsage.set(v.Used, memClockNow())
 	return v.Used, nil
 }
 
@@ -82,6 +91,10 @@ type memInfoCache struct {
 	updateTime time.Time
 	mu         *sync.RWMutex
 	mem        uint64
+}
+
+func newMemInfoCache() *memInfoCache {
+	return &memInfoCache{mu: &sync.RWMutex{}}
 }
 
 func (c *memInfoCache) get() (memo uint64, t time.Time) {
@@ -97,72 +110,108 @@ func (c *memInfoCache) set(memo uint64, t time.Time) {
 	c.mem, c.updateTime = memo, t
 }
 
-// expiration time is 60s
-var memLimit *memInfoCache
+func (c *memInfoCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mem = 0
+	c.updateTime = time.Time{}
+}
 
-// expiration time is 500ms
-var memUsage *memInfoCache
+// Keep physical and cgroup caches isolated so physical host reads during
+// InitMemoryHook never poison cgroup limit/usage queries (and vice versa).
+var (
+	// expiration time is 60s
+	normalMemLimit *memInfoCache
+	cgroupMemLimit *memInfoCache
 
-// expiration time is 500ms
-// save the memory usage of the server process
-var serverMemUsage *memInfoCache
+	// expiration time is 500ms
+	normalMemUsage *memInfoCache
+	cgroupMemUsage *memInfoCache
+
+	// expiration time is 500ms
+	// save the memory usage of the server process
+	serverMemUsage *memInfoCache
+)
+
+func resetMemoryCaches() {
+	if normalMemLimit != nil {
+		normalMemLimit.reset()
+	}
+	if normalMemUsage != nil {
+		normalMemUsage.reset()
+	}
+	if cgroupMemLimit != nil {
+		cgroupMemLimit.reset()
+	}
+	if cgroupMemUsage != nil {
+		cgroupMemUsage.reset()
+	}
+}
+
+// RefreshMemTotal drops the cached memory limit and reads it again, so a live
+// cgroup change is seen at once. Usage sampling keeps its own cache.
+func RefreshMemTotal() (uint64, error) {
+	if normalMemLimit != nil {
+		normalMemLimit.reset()
+	}
+	if cgroupMemLimit != nil {
+		cgroupMemLimit.reset()
+	}
+	return MemTotal()
+}
 
 // MemTotalCGroup returns the total amount of RAM on this system in container environment.
 func MemTotalCGroup() (uint64, error) {
-	memo, t := memLimit.get()
-	if time.Since(t) < 60*time.Second {
+	memo, t := cgroupMemLimit.get()
+	if !t.IsZero() && memClockNow().Sub(t) < 60*time.Second {
 		return memo, nil
 	}
-	memo, err := cgroup.GetMemoryLimit()
+	memo, err := readCgroupLimit()
 	if err != nil {
 		return memo, err
 	}
-	v, err := mem.VirtualMemory()
+	v, err := readVirtualMemory()
 	if err != nil {
 		return 0, err
 	}
 	memo = min(v.Total, memo)
-	memLimit.set(memo, time.Now())
+	cgroupMemLimit.set(memo, memClockNow())
 	return memo, nil
 }
 
 // MemUsedCGroup returns the total used amount of RAM on this system in container environment.
 func MemUsedCGroup() (uint64, error) {
-	memo, t := memUsage.get()
-	if time.Since(t) < 500*time.Millisecond {
+	memo, t := cgroupMemUsage.get()
+	if !t.IsZero() && memClockNow().Sub(t) < 500*time.Millisecond {
 		return memo, nil
 	}
-	memo, err := cgroup.GetMemoryUsage()
+	memo, err := readCgroupUsage()
 	if err != nil {
 		return memo, err
 	}
-	v, err := mem.VirtualMemory()
+	v, err := readVirtualMemory()
 	if err != nil {
 		return 0, err
 	}
 	memo = min(v.Used, memo)
-	memUsage.set(memo, time.Now())
+	cgroupMemUsage.set(memo, memClockNow())
 	return memo, nil
 }
 
 // it is for test and init.
 func init() {
-	if cgroup.InContainer() {
+	normalMemLimit = newMemInfoCache()
+	normalMemUsage = newMemInfoCache()
+	cgroupMemLimit = newMemInfoCache()
+	cgroupMemUsage = newMemInfoCache()
+	serverMemUsage = newMemInfoCache()
+	if detectInContainer() {
 		MemTotal = MemTotalCGroup
 		MemUsed = MemUsedCGroup
-		sysutil.RegisterGetMemoryCapacity(MemTotalCGroup)
+		registerSysMemCap(MemTotalCGroup)
 	} else {
 		MemTotal = MemTotalNormal
 		MemUsed = MemUsedNormal
-	}
-	memLimit = &memInfoCache{
-		mu: &sync.RWMutex{},
-	}
-	memUsage = &memInfoCache{
-		mu: &sync.RWMutex{},
-	}
-	serverMemUsage = &memInfoCache{
-		mu: &sync.RWMutex{},
 	}
 	_, err := MemTotal()
 	terror.MustNil(err)
@@ -175,11 +224,19 @@ func init() {
 // so if we are not in the container, we compare the cgroup memory limit and the physical memory,
 // the cgroup memory limit is smaller, we use the cgroup memory hook.
 func InitMemoryHook() error {
-	if cgroup.InContainer() {
+	resetMemoryCaches()
+	if detectInContainer() {
+		MemTotal = MemTotalCGroup
+		MemUsed = MemUsedCGroup
+		registerSysMemCap(MemTotalCGroup)
 		logutil.BgLogger().Info("use cgroup memory hook because TiDB is in the container")
-		return nil
+		if _, err := MemTotal(); err != nil {
+			return err
+		}
+		_, err := MemUsed()
+		return err
 	}
-	cgroupValue, err := cgroup.GetMemoryLimit()
+	cgroupValue, err := readCgroupLimit()
 	if err != nil {
 		return err
 	}
@@ -190,9 +247,12 @@ func InitMemoryHook() error {
 	if physicalValue > cgroupValue && cgroupValue != 0 {
 		MemTotal = MemTotalCGroup
 		MemUsed = MemUsedCGroup
-		sysutil.RegisterGetMemoryCapacity(MemTotalCGroup)
+		registerSysMemCap(MemTotalCGroup)
 		logutil.BgLogger().Info("use cgroup memory hook", zap.Int64("cgroupMemorySize", int64(cgroupValue)), zap.Int64("physicalMemorySize", int64(physicalValue)))
 	} else {
+		MemTotal = MemTotalNormal
+		MemUsed = MemUsedNormal
+		registerSysMemCap(MemTotalNormal)
 		logutil.BgLogger().Info("use physical memory hook", zap.Int64("cgroupMemorySize", int64(cgroupValue)), zap.Int64("physicalMemorySize", int64(physicalValue)))
 	}
 	_, err = MemTotal()
@@ -206,12 +266,12 @@ func InitMemoryHook() error {
 // InstanceMemUsed returns the memory usage of this TiDB server
 func InstanceMemUsed() (uint64, error) {
 	used, t := serverMemUsage.get()
-	if time.Since(t) < 500*time.Millisecond {
+	if !t.IsZero() && memClockNow().Sub(t) < 500*time.Millisecond {
 		return used, nil
 	}
 	var memoryUsage uint64
 	instanceStats := ReadMemStats()
 	memoryUsage = instanceStats.HeapAlloc
-	serverMemUsage.set(memoryUsage, time.Now())
+	serverMemUsage.set(memoryUsage, memClockNow())
 	return memoryUsage, nil
 }

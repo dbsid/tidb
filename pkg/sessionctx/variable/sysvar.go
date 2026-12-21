@@ -1374,23 +1374,59 @@ var defaultSysVars = []*SysVar{
 			return memory.ServerMemoryLimitOriginText.Load(), nil
 		},
 		Validation: func(s *SessionVars, normalizedValue string, originalValue string, scope vardef.ScopeFlag) (string, error) {
-			_, str, err := parseMemoryLimit(s, normalizedValue, originalValue)
+			refreshEmbeddedMemTotal()
+			bt, str, err := parseMemoryLimit(s, normalizedValue, originalValue)
 			if err != nil {
 				return "", err
 			}
+			if err := memory.ValidateEmbeddedServerMemoryLimit(bt); err != nil {
+				return str, err
+			}
 			return str, nil
 		},
-		SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
+		SetGlobal: func(ctx context.Context, s *SessionVars, val string) error {
+			isDirectApply := memory.IsEmbeddedInstanceLimitApply(ctx)
+			pinnedOnReload := false
+			if !isDirectApply {
+				memory.LockEmbeddedServerMemoryLimitPublish()
+				defer memory.UnlockEmbeddedServerMemoryLimitPublish()
+				if memory.IsEmbeddedMemoryBudgetActive() {
+					if pinnedSpec, pinned := memory.EmbeddedInstanceServerMemoryLimit(); pinned {
+						val = pinnedSpec
+						pinnedOnReload = true
+					}
+				}
+			}
+			refreshEmbeddedMemTotal()
 			bt, str, err := parseMemoryLimit(s, val, val)
 			if err != nil {
 				return err
 			}
-			memory.ServerMemoryLimitOriginText.Store(str)
-			memory.ServerMemoryLimit.Store(bt)
-			threshold := float64(bt) * vardef.GOGCTunerThreshold.Load()
-			gctuner.Tuning(uint64(threshold))
-			gctuner.GlobalMemoryLimitTuner.UpdateMemoryLimit()
-			memory.AjustGlobalMemArbitratorLimit()
+			if err := memory.ValidateEmbeddedServerMemoryLimit(bt); err != nil {
+				if !isDirectApply {
+					curBytes := memory.ServerMemoryLimit.Load()
+					curInvalid := curBytes > 0 && memory.ValidateEmbeddedServerMemoryLimit(curBytes) != nil
+					if curInvalid || pinnedOnReload || memory.IsEmbeddedServerMemoryLimitDegraded() {
+						if safeBytes, safeText, ok := memory.MaxSafeEmbeddedServerMemoryLimit(); ok {
+							publishDegradedServerMemoryLimit(safeText, safeBytes)
+						} else if floorBytes, floorText, floorOK := memory.EmergencyFloorEmbeddedServerMemoryLimit(); floorOK {
+							if curBytes == 0 || curBytes > floorBytes {
+								logutil.BgLogger().Warn(
+									"embedded memory budget exceeds 85% even at TiDB minimum floor; clamping effective tidb_server_memory_limit until cgroup capacity recovers",
+									zap.String("candidate", str),
+									zap.Uint64("previousBytes", curBytes),
+									zap.Uint64("clampedBytes", floorBytes),
+								)
+								publishDegradedServerMemoryLimit(floorText, floorBytes)
+							} else {
+								memory.SetEmbeddedServerMemoryLimitDegraded(true)
+							}
+						}
+					}
+				}
+				return err
+			}
+			PublishServerMemoryLimit(str, bt)
 			return nil
 		},
 	},
@@ -4590,6 +4626,57 @@ func setPipelinedDmlResourcePolicy(s *SessionVars, val string) error {
 // sessions and for the global scope, given the rows of mysql.global_variables.
 // A sysvar initialized from config keeps the value of this instance. On Starter,
 // it also replaces max_allowed_packet in tableContents with the config value.
+// PublishServerMemoryLimit stores the effective tidb_server_memory_limit text
+// and byte budget and updates the GC tuner, Go runtime memory limit tuner, and
+// global memory arbitrator. Callers must hold
+// memory.LockEmbeddedServerMemoryLimitPublish when an embedded engine is active.
+func PublishServerMemoryLimit(originText string, limitBytes uint64) {
+	memory.SetEmbeddedServerMemoryLimitDegraded(false)
+	memory.ServerMemoryLimitOriginText.Store(originText)
+	memory.ServerMemoryLimit.Store(limitBytes)
+	threshold := float64(limitBytes) * vardef.GOGCTunerThreshold.Load()
+	gctuner.Tuning(uint64(threshold))
+	gctuner.GlobalMemoryLimitTuner.UpdateMemoryLimit()
+	memory.AjustGlobalMemArbitratorLimit()
+	memory.NextEmbeddedServerMemoryLimitPublishSeq()
+}
+
+func publishDegradedServerMemoryLimit(originText string, limitBytes uint64) {
+	PublishServerMemoryLimit(originText, limitBytes)
+	memory.SetEmbeddedServerMemoryLimitDegraded(true)
+}
+
+// RestoreOrDegradeServerMemoryLimitSnapshot restores (originText, limitBytes)
+// if limitBytes still satisfies the active embedded memory budget, degrades to
+// MaxSafeEmbeddedServerMemoryLimit when a concurrent cgroup shrink made the
+// pre-command snapshot over-budget while a valid safe cap still exists, or
+// clamps down to TiDB's 512 MiB minimum floor when no feasible 85% cap exists.
+func RestoreOrDegradeServerMemoryLimitSnapshot(originText string, limitBytes uint64) {
+	if memory.ValidateEmbeddedServerMemoryLimit(limitBytes) != nil {
+		if safeBytes, safeText, ok := memory.MaxSafeEmbeddedServerMemoryLimit(); ok {
+			publishDegradedServerMemoryLimit(safeText, safeBytes)
+			return
+		}
+		if floorBytes, floorText, ok := memory.EmergencyFloorEmbeddedServerMemoryLimit(); ok {
+			clampBytes := floorBytes
+			clampText := floorText
+			if limitBytes > 0 && limitBytes < floorBytes {
+				clampBytes = limitBytes
+				clampText = fmt.Sprintf("%d", clampBytes)
+			}
+			logutil.BgLogger().Warn(
+				"embedded memory budget exceeds 85% even at TiDB minimum floor; clamping effective tidb_server_memory_limit until cgroup capacity recovers",
+				zap.String("snapshotOrigin", originText),
+				zap.Uint64("snapshotBytes", limitBytes),
+				zap.Uint64("clampedBytes", clampBytes),
+			)
+			publishDegradedServerMemoryLimit(clampText, clampBytes)
+			return
+		}
+	}
+	PublishServerMemoryLimit(originText, limitBytes)
+}
+
 func SysVarCacheValues(tableContents map[string]string) (session, global map[string]string) {
 	if deploymode.IsStarter() {
 		overrideSysVarWithConfig(tableContents)
@@ -4600,6 +4687,11 @@ func SysVarCacheValues(tableContents map[string]string) (session, global map[str
 		value := sv.Value
 		if tableValue, ok := tableContents[sv.Name]; ok && !sv.IsInitedFromConfig {
 			value = tableValue
+		}
+		if sv.Name == vardef.TiDBServerMemoryLimit {
+			if pinned, ok := memory.EmbeddedInstanceServerMemoryLimit(); ok {
+				value = pinned
+			}
 		}
 		// session cache stores non-skippable variables, which essentially means session scope.
 		// for historical purposes there are some globals, but these should eventually be removed.

@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/tidbone/storageguard"
+	"github.com/pingcap/tidb/pkg/util/memory"
 )
 
 const (
@@ -88,6 +89,7 @@ type embeddedGuardResult struct {
 	CombinedRatio       float64
 	SyncedTiDBLimitSpec string
 	Overcommitted       bool
+	AllowOvercommit     bool
 	ProtectedDirs       []storageguard.DirEntry
 }
 
@@ -158,6 +160,7 @@ func mustPassEmbeddedGuard(in embeddedGuardInput) *embeddedGuardResult {
 	}
 	if configCheck == nil || !*configCheck {
 		storageguard.RegisterStorageDirs(result.ProtectedDirs)
+		memory.RegisterEmbeddedMemoryBudget(result.TiKVBudgetBytes, result.AllowOvercommit)
 	}
 	return &result
 }
@@ -168,6 +171,7 @@ func validateEmbeddedResourceGuard(in embeddedGuardInput) (embeddedGuardResult, 
 		return res, fmt.Errorf("embedded resource guard (P2): unable to determine container/host memory total")
 	}
 	res.TotalMemBytes = in.TotalMemBytes
+	res.AllowOvercommit = in.AllowOvercommit
 
 	// 1. Resolve TiKV memory limit, block-cache capacity, and data-dir from tikv.toml.
 	var (

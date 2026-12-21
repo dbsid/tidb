@@ -822,3 +822,45 @@ func TestEmbeddedImportIntoStorageProtection(t *testing.T) {
 		})
 	}
 }
+
+func TestEmbeddedCgroupBudgetAndAllowOvercommitPathInvariance(t *testing.T) {
+	const gib = uint64(1 << 30)
+
+	for _, isCSE := range []bool{false, true} {
+		t.Run(fmt.Sprintf("IsCSE=%t", isCSE), func(t *testing.T) {
+			root := t.TempDir()
+			kvTOML := filepath.Join(root, "tikv.toml")
+			require.NoError(t, os.WriteFile(kvTOML, []byte("memory-usage-limit = '3GiB'\n[storage.block-cache]\ncapacity = '1GiB'\n"), 0o600))
+
+			cfg := config.NewConfig()
+			cfg.TempDir = filepath.Join(root, "tmp")
+			cfg.TempStoragePath = filepath.Join(root, "tmp-storage")
+			cfg.Port = 4000
+			kvDir := filepath.Join(root, "kv")
+
+			// Under 8 GiB effective cgroup limit + 3 GiB TiKV: 5GiB TiDB (100%) is rejected, 3GiB (75%) passes.
+			cfg.Instance.ServerMemoryLimit = "5GiB"
+			in := buildEmbeddedGuardInput(cfg, 8*gib, kvTOML, kvDir)
+			in.IsCSE = isCSE
+			_, err := validateEmbeddedResourceGuard(in)
+			require.ErrorContains(t, err, "exceeds 85% limit")
+
+			cfg.Instance.ServerMemoryLimit = "3GiB"
+			in = buildEmbeddedGuardInput(cfg, 8*gib, kvTOML, kvDir)
+			in.IsCSE = isCSE
+			res, err := validateEmbeddedResourceGuard(in)
+			require.NoError(t, err)
+			require.Equal(t, 3*gib, res.TiDBBudgetBytes)
+			require.Equal(t, 3*gib, res.TiKVBudgetBytes)
+
+			// Illegal IMPORT INTO storage overlap is still rejected even when AllowOvercommit is enabled.
+			require.NoError(t, os.MkdirAll(cfg.TempDir, 0o700))
+			require.NoError(t, os.MkdirAll(kvDir, 0o700))
+			require.NoError(t, os.Symlink(kvDir, cfg.ImportTempDataDir()))
+			in.AllowOvercommit = true
+			_, err = validateEmbeddedResourceGuard(in)
+			require.ErrorContains(t, err, "TiDB IMPORT INTO")
+			require.ErrorContains(t, err, "overlaps embedded TiKV data-dir")
+		})
+	}
+}
