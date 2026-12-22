@@ -534,7 +534,7 @@ impl SnapshotRuntimeStats {
         Self::merge_exec_detail(&mut inner, detail);
     }
 
-    fn record_rpc_and_point_response(
+    pub(crate) fn record_rpc_and_point_response(
         &self,
         rpc: Option<(SnapshotRpcCommand, Duration)>,
         point: Option<(Option<&kvrpcpb::ExecDetailsV2>, u64)>,

@@ -1284,6 +1284,8 @@ pub struct AffinityGroup {
     pub voter_store_ids: Vec<u64>,
     #[serde(rename = "balance_policy", skip_serializing_if = "String::is_empty")]
     pub balance_policy: String,
+    #[serde(rename = "leader_source", skip_serializing_if = "String::is_empty")]
+    pub leader_source: String,
 }
 
 /// Go `AffinityGroupState`: the runtime state of an affinity group. Go embeds

@@ -233,6 +233,7 @@ mod common;
 mod compat;
 pub mod config;
 pub mod kv;
+pub mod local;
 mod locate;
 pub mod oracle;
 mod pd;
