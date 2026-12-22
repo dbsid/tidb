@@ -116,6 +116,35 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     /// `not_found`, which the caller turns into [`StorageError::NotFound`].
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError>;
 
+    /// Reads one key with its commit_ts (`kv.WithReturnCommitTS()`).
+    fn get_with_commit_ts(&self, key: &Key) -> Result<Option<(Vec<u8>, u64)>, StorageError> {
+        Ok(self.get(key)?.map(|v| (v, 0)))
+    }
+
+    /// True if this snapshot is backed by a registered in-process local engine.
+    fn has_local_backend(&self) -> bool {
+        false
+    }
+
+    /// True if `key`'s cached region leader is the local embedded store.
+    fn is_key_cached_local_leader_for_write(&self, _key: &[u8]) -> bool {
+        false
+    }
+
+    /// Performs a non-activating speculative MaxTS read with commit_ts overlapping
+    /// with an in-flight PD TSO future. Returns `None` if unsupported or ineligible.
+    fn try_speculative_max_ts_get_with_commit_ts(
+        &self,
+        _key: &Key,
+    ) -> Option<Result<Option<(Vec<u8>, u64)>, StorageError>> {
+        None
+    }
+
+    /// Sets `ExpectedPrevCommitTS(key, commit_ts)` on the underlying writable transaction.
+    fn set_expected_prev_commit_ts(&self, _key: Vec<u8>, _commit_ts: u64) -> bool {
+        false
+    }
+
     /// Reads several keys at one snapshot timestamp. The default preserves
     /// correctness for lightweight test snapshots; the production transaction
     /// snapshot overrides it with one region-grouped BatchCommands request.

@@ -68,7 +68,7 @@ pub(crate) fn stored_columns(output_columns: &[HandleOutputColumn]) -> impl Iter
 /// Go `DecodeRowValToChunk` + `fillRowChecksum` for one row: the physical
 /// plan's output columns of `row`, the row `handle` names on `physical_id`.
 #[allow(clippy::too_many_arguments)]
-fn append_point_row(
+pub(crate) fn append_point_row(
     table: &TableCommon,
     output_columns: &[HandleOutputColumn],
     physical_id: Option<i64>,
@@ -141,6 +141,8 @@ pub struct PointGetExecutor {
     produced: tidb_executor_internal_exec::RowCount,
     /// Go `MaskingExprs`.
     masking: Option<PointMasking>,
+    /// Optional session `LastPointGetSpec` cache cell for standalone autocommit MaxTS PointGet.
+    spec_read_cache: Option<std::sync::Arc<std::sync::Mutex<tidb_sessionctx::LastPointGetSpec>>>,
 }
 
 /// What the builder hands a kept point-get tree for its next execution
@@ -184,6 +186,7 @@ pub(crate) struct PointGetInit {
     pub(crate) consistency_report: Option<crate::admin_check::ReportContext>,
     pub(crate) decode_context: tidb_table::tables::RowDecodeContext,
     pub(crate) masking: Option<PointMasking>,
+    pub(crate) spec_read_cache: Option<std::sync::Arc<std::sync::Mutex<tidb_sessionctx::LastPointGetSpec>>>,
 }
 
 /// A kept point get runs only once recreated.
@@ -292,7 +295,18 @@ impl PointGetExecutor {
             done: false,
             produced: tidb_executor_internal_exec::RowCount::default(),
             masking: None,
+            spec_read_cache: None,
         }
+    }
+
+    /// Enables standalone MaxTS read caching into `LastPointGetSpec`.
+    #[must_use]
+    pub(crate) fn with_spec_read_cache(
+        mut self,
+        cell: Option<std::sync::Arc<std::sync::Mutex<tidb_sessionctx::LastPointGetSpec>>>,
+    ) -> Self {
+        self.spec_read_cache = cell;
+        self
     }
 
     /// Go `partitionNames`: a global index entry whose row lives elsewhere
@@ -482,12 +496,52 @@ impl PointGetExecutor {
             lock.lock(self.store.as_deref().ok_or_else(released)?, keys, lock.read_committed)?;
         }
         let store = self.store.as_deref().ok_or_else(released)?;
-        let value = match partition {
-            Some(id) => self.table.stored_record_in_partition(store, id, &handle),
-            None => self.table.stored_record(store, &handle),
-        }
-        .map_err(ExecError::from)?
-        .map(|(_, bytes)| bytes);
+        let value = if let Some(spec_cell) = self.spec_read_cache.as_ref().filter(|_| {
+            partition.is_none()
+                && self.lock.is_none()
+                && store.start_ts() == u64::MAX
+                && store.has_local_backend()
+        }) {
+            if let Ok(mut spec) = spec_cell.lock() {
+                spec.valid = false;
+            }
+            let rec = self
+                .table
+                .stored_record_with_commit_ts(store, &handle)
+                .map_err(ExecError::from)?;
+            if let Some((ref key, ref bytes, commit_ts)) = rec {
+                const MAX_SPEC_KEY_LEN: usize = 256;
+                const MAX_SPEC_VAL_LEN: usize = 4096;
+                if commit_ts > 0
+                    && !key.as_bytes().is_empty()
+                    && key.as_bytes().len() <= MAX_SPEC_KEY_LEN
+                    && !bytes.is_empty()
+                    && bytes.len() <= MAX_SPEC_VAL_LEN
+                {
+                    let meta_handle = self.table.meta();
+                    let meta = meta_handle.read();
+                    if let Ok(mut spec) = spec_cell.lock() {
+                        spec.tbl_id = meta.id;
+                        spec.tbl_update_ts = meta.update_ts;
+                        spec.tbl_revision = meta.revision;
+                        spec.commit_ts = commit_ts;
+                        spec.key_buf.clear();
+                        spec.key_buf.extend_from_slice(key.as_bytes());
+                        spec.val_buf.clear();
+                        spec.val_buf.extend_from_slice(bytes);
+                        spec.valid = true;
+                    }
+                }
+            }
+            rec.map(|(_, bytes, _)| bytes)
+        } else {
+            match partition {
+                Some(id) => self.table.stored_record_in_partition(store, id, &handle),
+                None => self.table.stored_record(store, &handle),
+            }
+            .map_err(ExecError::from)?
+            .map(|(_, bytes)| bytes)
+        };
         let Some(value) = value else {
             // Go: a unique index entry that is not a clustered PRIMARY named
             // a row the table does not hold.
@@ -568,7 +622,7 @@ impl Executor for PointGetExecutor {
         let Some(init) = parts.point.take() else {
             return false;
         };
-        let PointGetInit { table, alloc_pool, store, handle, idx, lock, consistency_report, decode_context, masking } = init;
+        let PointGetInit { table, alloc_pool, store, handle, idx, lock, consistency_report, decode_context, masking, spec_read_cache } = init;
         let same_key_kind = match (&self.idx, &idx) {
             (Some((kept, _)), Some((index_id, _))) => kept == index_id,
             (None, None) => self.handle.is_some() && handle.is_some(),
@@ -585,6 +639,7 @@ impl Executor for PointGetExecutor {
         self.consistency_report = consistency_report;
         self.decode_context = Some(decode_context);
         self.masking = masking;
+        self.spec_read_cache = spec_read_cache;
         self.done = false;
         self.produced.set(0);
         true
@@ -600,6 +655,7 @@ impl Executor for PointGetExecutor {
         self.consistency_report = None;
         self.decode_context = None;
         self.masking = None;
+        self.spec_read_cache = None;
         true
     }
 }
@@ -614,7 +670,7 @@ impl tidb_executor_internal_exec::table_access::TableAccess for PointGetExecutor
 /// `BatchPointGetExec.rowDecoder`. A cached plan keeps it, so its executions
 /// share one.
 pub struct PointOutput {
-    columns: Box<[HandleOutputColumn]>,
+    pub(crate) columns: Box<[HandleOutputColumn]>,
     decoder: Option<tidb_table::tables::ChunkDecoder>,
 }
 

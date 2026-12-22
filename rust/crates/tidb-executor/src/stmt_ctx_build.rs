@@ -2159,6 +2159,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     )
                     // What it records.
                     .with_column_stats_usage(self.column_stats_usage_updater())
+                    .with_last_point_get_spec(self.last_point_get_spec())
+                    .with_spec_update_flags(self.spec_update_flags())
                     .with_index_usage_collector_of(
                         self.session_index_usage_collector_ref().as_ref().filter(|_| collect_execution_info),
                     )
@@ -2669,6 +2671,14 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// The TiFlash cluster Go's `handleFineGrainedShuffle` asks, where the
     /// session has one.
     fn tiflash_cluster_info(&self) -> Option<&Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>;
+    /// Session's shared `LastPointGetSpec` cache cell for speculative 1PC UPDATE.
+    fn last_point_get_spec(&self) -> Option<Arc<std::sync::Mutex<tidb_sessionctx::LastPointGetSpec>>> {
+        None
+    }
+    /// Session-level speculative 1PC UPDATE eligibility flags.
+    fn spec_update_flags(&self) -> tidb_sessionctx::SpeculativeUpdateFlags {
+        tidb_sessionctx::SpeculativeUpdateFlags::default()
+    }
     /// Go `StmtCtx.WeakConsistency`, decided when the statement started.
     fn stmt_weak_consistency(&self) -> bool;
     /// Go `SessionVars.IsAutocommit()`: whether each statement stands on its

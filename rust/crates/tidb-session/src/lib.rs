@@ -936,6 +936,8 @@ pub struct Session {
     /// The session transaction provider's `AdviseOptimizeWithPlan` advisor,
     /// published at statement start (`OnStmtStart`).
     stmt_txn_plan_advisor: Option<std::sync::Arc<dyn tidb_sessionctx::TxnPlanAdvisor>>,
+    /// Speculative last-read record buffer (Go `SessionVars.LastPointGetSpec`).
+    last_point_get_spec: std::sync::Arc<std::sync::Mutex<tidb_sessionctx::LastPointGetSpec>>,
     /// The statement's provider has had its `OnStmtStart` (Go calls it once,
     /// in `ExecuteStmt`, before `Compile`).
     stmt_provider_started: bool,
@@ -1343,6 +1345,9 @@ impl Session {
             retrying_statement: false,
             stmt_rc_check_ts: false,
             stmt_txn_plan_advisor: None,
+            last_point_get_spec: std::sync::Arc::new(std::sync::Mutex::new(
+                tidb_sessionctx::LastPointGetSpec::default(),
+            )),
             stmt_provider_started: false,
             lent_txn: None,
             last_commit_ts_cell: std::sync::Arc::default(),
@@ -1494,8 +1499,16 @@ pub fn register_may_change_session_state_hook(hook: fn(&tidb_ast::Stmt) -> bool)
 }
 
 impl Session {
-    /// Records before `stmt` executes whether it may mutate migratable session state.
+    /// Records before `stmt` executes whether it may mutate migratable session state,
+    /// and clears `LastPointGetSpec` on every non-UPDATE statement (Go `ResetContextOfStmt`).
     pub fn tidb_one_begin_stmt(&mut self, stmt: Option<&tidb_ast::Stmt>) {
+        let is_update = matches!(
+            stmt,
+            Some(tidb_ast::Stmt::Dml(dml)) if matches!(dml.as_ref(), tidb_ast::DmlStmt::Update(_))
+        );
+        if !is_update {
+            self.clear_last_point_get_spec();
+        }
         if !self.vars.tidb_one_session_track {
             self.vars.tidb_one_state_changed = false;
             return;
@@ -1505,6 +1518,13 @@ impl Session {
             (None, Some(_)) => true,
             _ => false,
         };
+    }
+
+    /// Invalidates any cached `LastPointGetSpec` entry on this session.
+    pub fn clear_last_point_get_spec(&self) {
+        if let Ok(mut spec) = self.last_point_get_spec.lock() {
+            spec.valid = false;
+        }
     }
 
     /// Clears the per-statement `0x4000` bit (e.g., on `COM_PING`).

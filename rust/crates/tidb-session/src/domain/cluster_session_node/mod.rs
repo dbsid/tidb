@@ -822,6 +822,7 @@ impl<'s> ClusterServerSession<'s> {
     /// API rather than a statement, so nothing reaches the statement
     /// observers (slow log, statement summary), as nothing does in Go.
     pub fn new_txn(&mut self, mode: tidb_ast::TransactionMode) -> Result<(), SqlQueryError> {
+        self.session.clear_last_point_get_spec();
         let begin = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Begin(Box::new(
             tidb_ast::BeginStmt {
                 mode,

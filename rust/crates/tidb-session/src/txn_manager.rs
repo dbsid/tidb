@@ -606,12 +606,16 @@ impl TxnManager {
             resource_group: owned_group(resource_group),
             read_ts,
         });
+        let speculative_source = (!pessimistic).then(|| {
+            (Arc::clone(&self.transactions), resource_group.to_owned())
+        });
         let txn: Box<dyn OpenClusterTransaction> = Box::new(LazyClusterTransaction::new_unprepared_implicit(
             pessimistic,
             options,
             self.buffer.clone(),
             oracle,
             constant,
+            speculative_source,
         ));
         debug_assert!(self.txn.is_none(), "a transaction entered over another");
         self.txn = Some(EnteredTxn {

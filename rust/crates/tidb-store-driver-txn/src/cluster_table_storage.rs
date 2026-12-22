@@ -580,6 +580,26 @@ impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
         Ok(value)
     }
 
+    fn get_with_commit_ts(&self, key: &Key) -> Result<Option<(Vec<u8>, u64)>, StorageError> {
+        self.consume()?;
+        let call = self.cancellation.clone();
+        let (entry, rpc_count) = self
+            .opener
+            .snapshot_get_at_max_ts_with_commit_ts(key.as_bytes(), &call, &self.take_read_options())
+            .map_err(classify)?;
+        self.get_rpc_count
+            .fetch_add(rpc_count, std::sync::atomic::Ordering::AcqRel);
+        Ok(entry)
+    }
+
+    fn has_local_backend(&self) -> bool {
+        self.opener.has_local_backend()
+    }
+
+    fn is_key_cached_local_leader_for_write(&self, key: &[u8]) -> bool {
+        self.opener.is_key_cached_local_leader_for_write(key)
+    }
+
     fn scan(
         &self,
         start: &Key,
@@ -1220,6 +1240,18 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// (Go `txn.SetOption(kv.SchemaChecker, domain.NewSchemaChecker(...))`,
     /// `base.go:606-615`). The physical tables the checker is asked about are
     /// taken from the mutations at commit time.
+    /// Go `txn.SetOption(kv.ExpectedPrevCommitTS, ...)`.
+    pub fn set_expected_prev_commit_ts(&self, key: Vec<u8>, commit_ts: u64) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let SessionTransactionState::Optimistic(transaction) = &mut *state {
+            transaction.set_expected_prev_commit_ts(key, commit_ts);
+        }
+    }
+
     pub fn set_schema_lease_checker(&mut self, checker: Arc<dyn SchemaLeaseChecker>) {
         self.schema_lease_checker = Some(checker);
     }
