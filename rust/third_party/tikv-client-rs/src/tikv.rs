@@ -1248,6 +1248,18 @@ impl<PdC: PdClient> Clone for KvStore<PdC> {
     }
 }
 
+impl<PdC: PdClient> KvStore<PdC> {
+    /// Returns true if an in-process embedded local backend is registered.
+    pub fn has_local_backend(&self) -> bool {
+        self.inner.has_local_backend()
+    }
+
+    /// Returns true if `key`'s cached region leader is the registered local store.
+    pub fn is_key_cached_local_leader_for_write(&self, key: impl Into<crate::Key>) -> bool {
+        self.inner.is_key_cached_local_leader_for_write(key)
+    }
+}
+
 impl KvStore {
     pub async fn new<S: Into<String>>(pd_endpoints: Vec<S>) -> Result<Self> {
         Self::new_with_config(pd_endpoints, Config::default()).await

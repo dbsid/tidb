@@ -535,6 +535,7 @@ set_global! {
     set_tidb_ignore_inlist_plan_digest => |s| tidb_vardef::IGNORE_INLIST_PLAN_DIGEST.store(on(s), SeqCst);
     set_tidb_enable_connection_event_log => |s| tidb_vardef::ENABLE_CONNECTION_EVENT_LOG.store(on(s), SeqCst);
     set_tidb_enable_dist_task => |s| tidb_vardef::ENABLE_DIST_TASK.store(on(s), SeqCst);
+    set_tidb_enable_partition_group => |s| tidb_vardef::ENABLE_PARTITION_GROUP.store(on(s), SeqCst);
     set_validate_password_length => |s| tidb_vardef::PASSWORD_VALIDATION_LENGTH.store(crate::varsutil::tidb_opt_int64(s, 8 as i64) as i32, SeqCst);
     set_validate_password_mixed_case_count => |s| tidb_vardef::PASSWORD_VALIDATION_MIXED_CASE_COUNT.store(crate::varsutil::tidb_opt_int64(s, 1 as i64) as i32, SeqCst);
     set_validate_password_number_count => |s| tidb_vardef::PASSWORD_VALIDTAION_NUMBER_COUNT.store(crate::varsutil::tidb_opt_int64(s, 1 as i64) as i32, SeqCst);
@@ -578,6 +579,7 @@ get_global! {
     get_tidb_ignore_inlist_plan_digest => on_off(tidb_vardef::IGNORE_INLIST_PLAN_DIGEST.load(SeqCst));
     get_tidb_enable_connection_event_log => on_off(tidb_vardef::ENABLE_CONNECTION_EVENT_LOG.load(SeqCst));
     get_tidb_enable_dist_task => on_off(tidb_vardef::ENABLE_DIST_TASK.load(SeqCst));
+    get_tidb_enable_partition_group => on_off(tidb_vardef::ENABLE_PARTITION_GROUP.load(SeqCst));
     get_validate_password_length => tidb_vardef::PASSWORD_VALIDATION_LENGTH.load(SeqCst).to_string();
     get_validate_password_mixed_case_count => tidb_vardef::PASSWORD_VALIDATION_MIXED_CASE_COUNT.load(SeqCst).to_string();
     get_validate_password_number_count => tidb_vardef::PASSWORD_VALIDTAION_NUMBER_COUNT.load(SeqCst).to_string();

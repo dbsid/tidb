@@ -2603,6 +2603,7 @@ pub mod rename_table;
 pub(crate) mod step_savepoint;
 pub mod repair_table;
 pub mod reorganize_partition;
+pub mod partition_group;
 pub mod resource_group;
 pub mod table_lock;
 pub mod table_mode;
@@ -2667,6 +2668,8 @@ pub fn supports_persisted_ddl_job(action: ActionType) -> bool {
             | ActionType::ACTION_CREATE_RESOURCE_GROUP
             | ActionType::ACTION_ALTER_RESOURCE_GROUP
             | ActionType::ACTION_DROP_RESOURCE_GROUP
+            | ActionType::ACTION_CREATE_PARTITION_GROUP
+            | ActionType::ACTION_DROP_PARTITION_GROUP
             | ActionType::ACTION_CREATE_MASKING_POLICY
             | ActionType::ACTION_ALTER_MASKING_POLICY
             | ActionType::ACTION_DROP_MASKING_POLICY
@@ -2887,6 +2890,12 @@ fn dispatch_persisted_action(
         }
         ActionType::ACTION_DROP_RESOURCE_GROUP => {
             resource_group::on_drop_resource_group(txn, catalog, active)
+        }
+        ActionType::ACTION_CREATE_PARTITION_GROUP => {
+            partition_group::on_create_partition_group(txn, active)
+        }
+        ActionType::ACTION_DROP_PARTITION_GROUP => {
+            partition_group::on_drop_partition_group(txn, active)
         }
         ActionType::ACTION_CREATE_MASKING_POLICY => {
             masking_policy::on_create_masking_policy(txn, catalog, active)
@@ -4997,6 +5006,7 @@ fn plan_cancel_persisted_ddl_job(
         | ActionType::ACTION_CREATE_RESOURCE_GROUP
         | ActionType::ACTION_ALTER_RESOURCE_GROUP
         | ActionType::ACTION_DROP_RESOURCE_GROUP
+        | ActionType::ACTION_CREATE_PARTITION_GROUP
         | ActionType::ACTION_CREATE_MASKING_POLICY
         | ActionType::ACTION_ALTER_MASKING_POLICY
         | ActionType::ACTION_DROP_MASKING_POLICY
@@ -5006,7 +5016,8 @@ fn plan_cancel_persisted_ddl_job(
         ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE
         | ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT
         | ActionType::ACTION_REPAIR_TABLE
-        | ActionType::ACTION_RECOVER_SCHEMA => {
+        | ActionType::ACTION_RECOVER_SCHEMA
+        | ActionType::ACTION_DROP_PARTITION_GROUP => {
             active.job.schema_state == SchemaState::NONE
         }
         ActionType::ACTION_RENAME_TABLE | ActionType::ACTION_RENAME_TABLES => {
@@ -5806,6 +5817,12 @@ fn check_exchange_tables(
         return Err(exchange_refusal(
             &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL,
             "Unsupported EXCHANGE PARTITION of a table with AFFINITY option",
+        ));
+    }
+    if standalone.partition_group.is_some() || partitioned.partition_group.is_some() {
+        return Err(exchange_refusal(
+            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL,
+            "Unsupported EXCHANGE PARTITION of a partition group member table",
         ));
     }
     if !standalone.foreign_keys.is_empty() {

@@ -822,6 +822,7 @@ impl<'s> ClusterServerSession<'s> {
     /// API rather than a statement, so nothing reaches the statement
     /// observers (slow log, statement summary), as nothing does in Go.
     pub fn new_txn(&mut self, mode: tidb_ast::TransactionMode) -> Result<(), SqlQueryError> {
+        self.session.clear_last_point_get_spec();
         let begin = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Begin(Box::new(
             tidb_ast::BeginStmt {
                 mode,
@@ -1604,7 +1605,9 @@ impl Session {
     /// Go `session.LastInsertID`: the OK packet's id, not `LAST_INSERT_ID()`
     /// ([`Session::last_insert_id`]).
     pub fn statement_last_insert_id(&self) -> u64 {
-        self.node().ok_packet.last_insert_id
+        self.node
+            .as_deref()
+            .map_or(0, |node| node.ok_packet.last_insert_id)
     }
 
     /// Go `ctx.Value(LoadDataVarKey)` / `ctx.Value(LoadStatsVarKey)`: the
@@ -1835,6 +1838,51 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         })
     }
 
+    fn probe_partition_group_job(
+        &mut self,
+        ddl: &tidb_ast::DdlStmt,
+        sql: &str,
+    ) -> Result<Option<tidb_ddl::JobWrapper>, SqlQueryError> {
+        let context = self.session.ddl_statement_context().with_ddl_query(sql);
+        let domain = self
+            .session
+            .domain_handle()
+            .ok_or_else(|| SqlQueryError::unknown("session has no domain".to_owned()))?;
+        let ts = domain
+            .transactions
+            .fresh_timestamp()
+            .map_err(SqlQueryError::unknown)?;
+        let mut snapshot = domain
+            .get_snapshot_meta(ts)
+            .map_err(SqlQueryError::unknown)?;
+        let mut warnings = Vec::new();
+        let job = match ddl {
+            tidb_ast::DdlStmt::CreatePartitionGroup(create) => {
+                tidb_ddl::cluster_ddl::partition_group::create_partition_group_job(
+                    &mut snapshot,
+                    create,
+                    &context,
+                    &mut warnings,
+                )
+                .map_err(|e| tidb_ddl::real_tikv_ddl::cluster_ddl_error(tidb_ddl::real_tikv_ddl::ClusterDdlError::Plan(e)))?
+            }
+            tidb_ast::DdlStmt::DropPartitionGroup(drop) => {
+                tidb_ddl::cluster_ddl::partition_group::drop_partition_group_job(
+                    &mut snapshot,
+                    drop,
+                    &context,
+                    &mut warnings,
+                )
+                .map_err(|e| tidb_ddl::real_tikv_ddl::cluster_ddl_error(tidb_ddl::real_tikv_ddl::ClusterDdlError::Plan(e)))?
+            }
+            _ => None,
+        };
+        for w in warnings {
+            self.session.append_sql_warning(w);
+        }
+        Ok(job)
+    }
+
     fn flashback_cluster_job(
         &mut self,
         stmt: &tidb_ast::FlashbackToTimestampStmt,
@@ -1842,7 +1890,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
     ) -> Result<tidb_ddl::JobWrapper, SqlQueryError> {
         // Go `executeFlashBackCluster` and `executor.FlashbackCluster`
         // (Go master 872f496b83): refused before any job is submitted.
-        if tidb_config_kerneltype::is_next_gen() {
+        if tidb_config_kerneltype::is_next_gen() || tidb_config_kerneltype::is_cse() {
             return Err(SqlQueryError::from(tidb_terror::MysqlError::from_terror(
                 &tidb_variable::variable_errors::ERR_NOT_SUPPORTED_IN_NEXT_GEN
                     .gen_with_stack_by_args(&["FLASHBACK CLUSTER".into()]),
@@ -2249,6 +2297,12 @@ impl<'s> ClusterServerSession<'s> {
     ) -> Result<GeneralExecuteOutcome<'s>, SqlQueryError> {
         // Go builds a fresh statement context per statement, so the previous
         // statement's counts (`session.AffectedRows`) end here.
+        let prepared_stmt = statement
+            .prepared_ast()
+            .map(crate::PreparedAst::statement)
+            .or_else(|| statement.template())
+            .or_else(|| statement.transaction_control());
+        self.session.tidb_one_begin_stmt(prepared_stmt);
         self.node.ok_packet = WriteOutcome::default();
         self.node.txn.events_mut().begin_stmt();
         self.session.restore_statement_variables();

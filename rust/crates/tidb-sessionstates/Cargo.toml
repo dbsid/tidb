@@ -26,7 +26,7 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-log = { path = "../tidb-log" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
-x509-parser = { version = "=0.18.1", default-features = false }
+x509-parser = { version = "0.18.1", default-features = false }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

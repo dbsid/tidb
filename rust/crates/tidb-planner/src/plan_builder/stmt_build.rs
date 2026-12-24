@@ -859,6 +859,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         .gen_with_stack_by_args(&["split table".into()]),
                 ));
             }
+            if info.partition_group.is_some() {
+                return Err(PlanError::from(
+                    tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
+                        "SPLIT TABLE of a partition group member table".into(),
+                    ]),
+                ));
+            }
             if split.partition_syntax && info.partition.is_none() {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
@@ -1435,7 +1442,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             DdlStmt::CreatePlacementPolicy(_)
             | DdlStmt::AlterPlacementPolicy(_)
-            | DdlStmt::DropPlacementPolicy(_) => self.visit_info.push(dynamic_visit(
+            | DdlStmt::DropPlacementPolicy(_)
+            | DdlStmt::CreatePartitionGroup(_)
+            | DdlStmt::DropPartitionGroup(_) => self.visit_info.push(dynamic_visit(
                 &["PLACEMENT_ADMIN"],
                 false,
                 specific("SUPER or PLACEMENT_ADMIN"),

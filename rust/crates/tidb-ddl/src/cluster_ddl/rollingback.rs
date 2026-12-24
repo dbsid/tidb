@@ -47,6 +47,7 @@ pub(super) fn delete_affinity_groups_of_cancelled_job(txn: &mut JobTxn<'_>, job:
             Err(error) => Err(error.to_string()),
         },
         ActionType::ACTION_ALTER_TABLE_AFFINITY => delete_alter_table_affinity_new_groups(txn, job),
+        ActionType::ACTION_CREATE_PARTITION_GROUP => super::partition_group::delete_cancelled_create_partition_group_affinity(txn, job),
         ActionType::ACTION_TRUNCATE_TABLE => delete_truncate_table_replacement_affinity_groups(txn, job),
         ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
             delete_truncate_partition_replacement_affinity_groups(txn, job)

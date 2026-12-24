@@ -930,6 +930,23 @@ impl<PdC: PdClient> Client<PdC> {
         self.lock_resolver_context.clone()
     }
 
+    /// Returns whether an embedded local KV backend is currently registered and ready.
+    pub fn has_local_backend(&self) -> bool {
+        crate::local::has_local_backend()
+    }
+
+    /// Returns whether `key` (logical key; encoded with this client's keyspace)
+    /// is currently cached with its region leader on the embedded local store.
+    pub fn is_key_cached_local_leader_for_write(&self, key: impl Into<crate::Key>) -> bool {
+        let Some(reg) = crate::local::active_local_backend() else {
+            return false;
+        };
+        let encoded = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+        self.pd
+            .try_get_cached_local_leader(&encoded, reg.store_id())
+            .is_some()
+    }
+
     /// Go `KVStore.GetCodec`: the immutable keyspace codec selection.
     pub fn keyspace(&self) -> Keyspace {
         self.keyspace

@@ -2020,6 +2020,23 @@ impl EncodedBatchCommand {
         &self.framed
     }
 
+    /// Unwraps the inner `batch_commands_request::Request` bytes in place by
+    /// stripping the outer repeated-field key (`0x0a`) and length varint.
+    pub(crate) fn into_element_bytes(mut self) -> Vec<u8> {
+        if self.framed.first() == Some(&0x0a) {
+            let mut idx = 1;
+            while idx < self.framed.len() {
+                let b = self.framed[idx];
+                idx += 1;
+                if b & 0x80 == 0 {
+                    self.framed.drain(..idx);
+                    return self.framed;
+                }
+            }
+        }
+        self.framed
+    }
+
     /// client-go `ToBatchCommandsRequest` over `request`, with the
     /// resource-control interceptor's `patch` and the default request origin
     /// applied to what is sent (client-go's `tikvrpc.Request` carries them in

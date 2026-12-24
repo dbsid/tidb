@@ -808,6 +808,8 @@ struct CommitSettingsFields {
     kv_filter: Option<Arc<dyn KvFilter>>,
     commit_wait_until_tso: u64,
     commit_wait_until_tso_timeout: Duration,
+    expected_prev_commit_ts: u64,
+    expected_prev_commit_ts_key: Vec<u8>,
 }
 
 impl Default for CommitSettingsFields {
@@ -836,6 +838,8 @@ impl Default for CommitSettingsFields {
             kv_filter: None,
             commit_wait_until_tso: 0,
             commit_wait_until_tso_timeout: Duration::from_secs(1),
+            expected_prev_commit_ts: 0,
+            expected_prev_commit_ts_key: Vec::new(),
         }
     }
 }
@@ -5798,6 +5802,20 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     pub fn set_enable_one_pc(&mut self, enabled: bool) {
         self.options.try_one_pc = enabled;
+    }
+
+    /// Sets the expected previous commit timestamp for speculative 1PC `UPDATE`.
+    /// When non-zero, 1PC commit only succeeds via the local fast path if the
+    /// primary key's latest committed version matches `ts`; any mismatch or
+    /// fast-path fallback produces a hard `WriteConflict` so the caller retries
+    /// via standard pessimistic locking.
+    pub fn set_expected_prev_commit_ts(&mut self, key: Vec<u8>, ts: u64) {
+        self.commit_settings.expected_prev_commit_ts_key = key;
+        self.commit_settings.expected_prev_commit_ts = ts;
+    }
+
+    pub fn expected_prev_commit_ts(&self) -> u64 {
+        self.commit_settings.expected_prev_commit_ts
     }
 
     pub fn set_pessimistic(&mut self, pessimistic: bool) {
@@ -11244,6 +11262,148 @@ impl<PdC: PdClient> Committer<PdC> {
         // Go `actionPrewrite.handleSingleBatch` applies this after the async-commit TTL bound.
         if self.settings.session_id > 0 && crate::util::eval_failpoint_blocking("twoPCShortLockTTL", crate::util::FailpointValue).ok().flatten().is_some() {
             lock_ttl = 1;
+        }
+        // Direct zero-protobuf local 1PC Prewrite fast path (also enforces
+        // `expected_prev_commit_ts` for speculative 1PC UPDATE).
+        let expected_prev = self.settings.expected_prev_commit_ts;
+        let expected_prev_key_matches = expected_prev == 0
+            || (self.mutations.len() == 1
+                && (self.settings.expected_prev_commit_ts_key.is_empty()
+                    || self.mutations[0].key == self.settings.expected_prev_commit_ts_key));
+        let direct_local_eligible = self.options.try_one_pc
+            && matches!(self.options.kind, TransactionKind::Optimistic)
+            && !self.mutations.is_empty()
+            && self.mutations.len() <= 8
+            && expected_prev_key_matches
+            && self
+                .rpc_interceptor
+                .as_ref()
+                .is_none_or(|i| i.is_passthrough())
+            && self.resource_control.is_none()
+            && self.settings.binlog.is_none()
+            && self.settings.resource_group_tag.is_none()
+            && self.settings.commit_timestamp_upper_bound.is_none()
+            && self.settings.disk_full_option == kvrpcpb::DiskFullOpt::NotAllowedOnFull
+            && self.settings.transaction_source == 0;
+        if direct_local_eligible {
+            if let Some(reg) = crate::local::active_local_backend() {
+                let key_slices: Vec<&[u8]> =
+                    self.mutations.iter().map(|m| m.key.as_slice()).collect();
+                if let Some(region) = self
+                    .rpc
+                    .try_get_cached_local_leader_for_keys(&key_slices, reg.store_id())
+                {
+                    let started = Instant::now();
+                    let (has_keyspace_id, keyspace_id) = match self.keyspace {
+                        Keyspace::Enable { keyspace_id } => (true, keyspace_id),
+                        Keyspace::ApiV2NoPrefix => (true, 0),
+                        Keyspace::Disable | Keyspace::V1Ttl => (false, 0),
+                    };
+                    let min_commit_ts = prewrite_min_commit_ts(
+                        self.start_version.version(),
+                        0,
+                        self.min_commit_ts.get(),
+                    );
+                    let req_source = self.settings.request_source.context_value();
+                    let rg_name = self.resource_group_name.as_deref().unwrap_or("");
+                    let direct_req = crate::local::LocalDirectPrewriteReq {
+                        region: &region,
+                        cluster_id: 0,
+                        mutations: &self.mutations,
+                        primary_lock: <&[u8]>::from(&primary_lock),
+                        start_version: self.start_version.version(),
+                        lock_ttl,
+                        txn_size: self.mutations.len() as u64,
+                        min_commit_ts,
+                        max_commit_ts: self.max_commit_ts,
+                        expected_prev_commit_ts: expected_prev,
+                        assertion_level: self.settings.assertion_level as i32,
+                        skip_constraint_check: false,
+                        priority: self.options.priority.to_pb() as i32,
+                        api_version: self.keyspace.api_version() as i32,
+                        keyspace_id,
+                        has_keyspace_id,
+                        sync_log: self.settings.force_sync_log,
+                        max_execution_duration_ms: 0,
+                        request_source: &req_source,
+                        resource_group_name: rg_name,
+                    };
+                    match crate::go::block_on(reg.backend().try_direct_prewrite_one_pc(direct_req))
+                    {
+                        Ok(crate::local::LocalDirectPrewriteOutcome::Committed {
+                            one_pc_commit_ts,
+                        }) => {
+                            let elapsed = started.elapsed();
+                            crate::stats::record_local_request_ok("Prewrite", elapsed);
+                            reg.maybe_poll_health_feedback(false, |fb| {
+                                self.rpc.record_local_health_feedback(fb);
+                            });
+                            self.tried_one_pc = true;
+                            return Ok(Some(Timestamp::from_version(one_pc_commit_ts)));
+                        }
+                        Ok(crate::local::LocalDirectPrewriteOutcome::WriteConflict {
+                            start_ts,
+                            conflict_ts,
+                            conflict_commit_ts,
+                            reason,
+                            key,
+                            primary,
+                        }) => {
+                            let elapsed = started.elapsed();
+                            crate::stats::record_local_request_ok("Prewrite", elapsed);
+                            return Err(Error::WriteConflict(crate::error::WriteConflictError {
+                                conflict: kvrpcpb::WriteConflict {
+                                    start_ts,
+                                    conflict_ts,
+                                    key,
+                                    primary,
+                                    conflict_commit_ts,
+                                    reason,
+                                },
+                            }));
+                        }
+                        Ok(crate::local::LocalDirectPrewriteOutcome::WriteError(msg)) => {
+                            crate::stats::record_local_request_err("Prewrite");
+                            self.undetermined = true;
+                            return Err(Error::StringError(msg));
+                        }
+                        Ok(crate::local::LocalDirectPrewriteOutcome::Fallback) => {
+                            crate::stats::record_local_request_fallback("Prewrite");
+                            if expected_prev > 0 {
+                                return Err(Error::WriteConflict(
+                                    crate::error::WriteConflictError {
+                                        conflict: kvrpcpb::WriteConflict {
+                                            start_ts: self.start_version.version(),
+                                            conflict_ts: expected_prev,
+                                            key: <&[u8]>::from(&primary_lock).to_vec(),
+                                            primary: <&[u8]>::from(&primary_lock).to_vec(),
+                                            conflict_commit_ts: 0,
+                                            reason: kvrpcpb::write_conflict::Reason::Optimistic
+                                                as i32,
+                                        },
+                                    },
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            crate::stats::record_local_request_err("Prewrite");
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+        if expected_prev > 0 {
+            return Err(Error::WriteConflict(crate::error::WriteConflictError {
+                conflict: kvrpcpb::WriteConflict {
+                    start_ts: self.start_version.version(),
+                    conflict_ts: expected_prev,
+                    key: <&[u8]>::from(&primary_lock).to_vec(),
+                    primary: <&[u8]>::from(&primary_lock).to_vec(),
+                    conflict_commit_ts: 0,
+                    reason: kvrpcpb::write_conflict::Reason::Optimistic as i32,
+                },
+            }));
         }
         let pessimistic_for_update_ts = match &self.options.kind {
             TransactionKind::Pessimistic(for_update_ts)

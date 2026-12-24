@@ -219,6 +219,22 @@ impl<S: PdClient> TikvSnapshot<S> {
         })
     }
 
+    /// Go `tikvSnapshot.Get(ctx, key, kv.WithReturnCommitTS())`.
+    pub fn get_with_commit_ts(
+        &self,
+        key: &[u8],
+        call: &tidb_gocontext::Context,
+    ) -> Result<(Option<(Vec<u8>, u64)>, u64), tidb_kv::Error> {
+        self.prepare_read(call);
+        let before = self.snapshot_point_rpc_counts().0;
+        let opts = [tikv_client::GetOption::ReturnCommitTs];
+        let entry = self
+            .read(|store| store.get_with_options_blocking(key.to_vec(), &opts))
+            .map_err(TikvTxn::<S>::client_read_error)?;
+        let rpc_count = self.snapshot_point_rpc_counts().0.saturating_sub(before);
+        Ok((entry.map(|e| (e.value, e.commit_ts)), rpc_count))
+    }
+
     /// Go `tikvSnapshot.BatchGet` at this snapshot's timestamp.
     pub fn batch_get(
         &self,

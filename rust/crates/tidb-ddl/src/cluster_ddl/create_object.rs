@@ -502,6 +502,7 @@ fn build_create_table_like_info(
                 .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
         ));
     };
+    super::partition_group::reject_partition_group_member(&source, "CREATE TABLE ... LIKE")?;
     // Go `BuildTableInfoWithLike` runs after the executor has found the
     // target database, but before target-name collision handling.
     let mut info = tidb_ddl_build::table_info_build::build_table_info_with_like(

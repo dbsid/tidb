@@ -355,6 +355,7 @@ fn preprocess_with(
         in_prepare,
         stmt_tp: StmtType::Invalid,
         vars_mutable: std::collections::HashSet::new(),
+        cte_scope: CteScope::default(),
         result: PreprocessorReturn::default(),
         err: None,
     };
@@ -384,6 +385,7 @@ struct Preprocessor<'a> {
     stmt_tp: StmtType,
     /// Go `varsMutable`.
     vars_mutable: std::collections::HashSet<String>,
+    cte_scope: CteScope,
     result: PreprocessorReturn,
     err: Option<PlanError>,
 }
@@ -592,6 +594,7 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
             // statements are not walked, so they may hold parameter markers.
             return true;
         }
+        self.cte_scope.enter(node);
         if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
             // Go `foundRowsPreprocessor.Enter`, before the preprocessor's own.
             match self.found_rows.check_select(self.ctx.noop_funcs_mode(), select) {
@@ -633,7 +636,9 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
             if table_ref.as_of.is_some() {
                 self.result.has_as_of = true;
             }
-            self.collect_table_name(&table_ref.name);
+            if !self.cte_scope.contains(&table_ref.name) {
+                self.collect_table_name(&table_ref.name);
+            }
         } else if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
             match expr {
                 tidb_ast::Expr::ParamMarker { .. } => self.result.has_param_marker = true,
@@ -691,6 +696,7 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
         }
         // Go `Leave`'s `p.checkSchemaReadOnlyInStmt(in)` (bf712cf67f6).
         self.check_schema_read_only_in_stmt(node);
+        self.cte_scope.leave(node);
         self.err.is_none()
     }
 }
@@ -1085,6 +1091,7 @@ pub fn schema_read_only_checker(stmt: &mut tidb_ast::Stmt, ctx: &dyn PreprocessC
         in_prepare: false,
         stmt_tp: StmtType::Invalid,
         vars_mutable: std::collections::HashSet::new(),
+        cte_scope: CteScope::default(),
         result: PreprocessorReturn::default(),
         err: None,
     });

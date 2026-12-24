@@ -41,17 +41,18 @@ REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SCRATCH_DIR="$REPO_ROOT/third_party/.scratch/tikv-client-rs-src"
 VENDOR_DIR="$REPO_ROOT/third_party/tikv-client-rs"
 PATCH_DIR="$REPO_ROOT/third_party/patches/tikv-client-rs"
-UPSTREAM_URL="https://github.com/ngaut/client-rust.git"
+UPSTREAM_URL="${CLIENT_RUST_URL:-https://github.com/ngaut/client-rust.git}"
+UPSTREAM_BRANCH="${CLIENT_RUST_BRANCH:-master}"
 
 mkdir -p "$REPO_ROOT/third_party/.scratch"
 
 if [ -d "$SCRATCH_DIR/.git" ]; then
-  git -C "$SCRATCH_DIR" fetch origin master
-  git -C "$SCRATCH_DIR" reset --hard origin/master
+  git -C "$SCRATCH_DIR" fetch origin "$UPSTREAM_BRANCH"
+  git -C "$SCRATCH_DIR" reset --hard "origin/$UPSTREAM_BRANCH"
   git -C "$SCRATCH_DIR" clean -fdx -e target/
 else
   rm -rf "$SCRATCH_DIR"
-  git clone "$UPSTREAM_URL" "$SCRATCH_DIR"
+  git clone --branch "$UPSTREAM_BRANCH" "$UPSTREAM_URL" "$SCRATCH_DIR"
 fi
 
 SYNCED_COMMIT=$(git -C "$SCRATCH_DIR" rev-parse HEAD)

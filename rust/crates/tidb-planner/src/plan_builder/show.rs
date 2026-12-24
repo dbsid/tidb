@@ -73,6 +73,7 @@ fn show_contents(show: &ShowStmt) -> ShowContents {
         import_job_id: show.import_job_id,
         import_group_key: show.show_group_key.clone(),
         distribution_job_id: show.distribution_job_id,
+        partition_group_name: show.partition_group_name.clone(),
     }
 }
 
@@ -157,7 +158,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         match show.tp {
             T::Databases | T::Variables | T::Tables | T::MaterializedViews | T::MaterializedViewLogs
-            | T::Columns | T::TableStatus | T::Collation | T::Affinity => {
+            | T::Columns | T::TableStatus | T::Collation | T::Affinity | T::PartitionGroups => {
                 if matches!(show.tp, T::Tables | T::TableStatus | T::MaterializedViews | T::MaterializedViewLogs)
                     && show.db_name.is_empty()
                 {

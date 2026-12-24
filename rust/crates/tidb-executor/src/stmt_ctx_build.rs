@@ -2089,7 +2089,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_user(vars.current_user.as_ref(), vars.login_user.as_ref())
                     .with_connection_info(vars.connection_info.as_ref(), &vars.auth_plugin)
                     .with_active_roles(vars.current_user.as_ref().map(|_| &vars.active_roles))
-                    .with_connection_id(vars.connection_id)
+                    .with_connection_id(vars.effective_connection_id_opt())
                     .with_user_vars(self.user_vars())
                     .with_readonly_user_vars(self.readonly_user_vars_ref())
                     .with_previous_statement(vars.last_insert_id, vars.prev_row_count)
@@ -2159,6 +2159,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     )
                     // What it records.
                     .with_column_stats_usage(self.column_stats_usage_updater())
+                    .with_last_point_get_spec(self.last_point_get_spec())
+                    .with_spec_update_flags(self.spec_update_flags())
                     .with_index_usage_collector_of(
                         self.session_index_usage_collector_ref().as_ref().filter(|_| collect_execution_info),
                     )
@@ -2669,6 +2671,14 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// The TiFlash cluster Go's `handleFineGrainedShuffle` asks, where the
     /// session has one.
     fn tiflash_cluster_info(&self) -> Option<&Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>;
+    /// Session's shared `LastPointGetSpec` cache cell for speculative 1PC UPDATE.
+    fn last_point_get_spec(&self) -> Option<Arc<std::sync::Mutex<tidb_sessionctx::LastPointGetSpec>>> {
+        None
+    }
+    /// Session-level speculative 1PC UPDATE eligibility flags.
+    fn spec_update_flags(&self) -> tidb_sessionctx::SpeculativeUpdateFlags {
+        tidb_sessionctx::SpeculativeUpdateFlags::default()
+    }
     /// Go `StmtCtx.WeakConsistency`, decided when the statement started.
     fn stmt_weak_consistency(&self) -> bool;
     /// Go `SessionVars.IsAutocommit()`: whether each statement stands on its

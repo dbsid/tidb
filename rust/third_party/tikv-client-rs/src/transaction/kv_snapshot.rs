@@ -421,6 +421,129 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             }
             let leader_read = !mu.replica_read_config.read_type.is_follower_read()
                 && !mu.replica_read_config.stale_read;
+            let is_killed = mu.variables.killed.load(std::sync::atomic::Ordering::Acquire) != 0
+                || mu
+                    .variables
+                    .kill_signal_handler
+                    .as_ref()
+                    .is_some_and(|h| h.handle_signal().is_err());
+            if leader_read
+                && matches!(mu.replica_read_config.read_type, crate::ReplicaReadType::Leader)
+                && !is_killed
+                && crate::trace::current_client_span_context().is_none()
+                && mu
+                    .effective_rpc_interceptor
+                    .as_ref()
+                    .is_none_or(|i| i.is_passthrough())
+                && mu.resource_control.is_none()
+                && mu.resource_group_tag.is_none()
+                && mu.read_lock_context.is_empty()
+            {
+                let snapshot_version = mu.timestamp.version();
+                let ts_cached_ok = match self.read_timestamp_validator(&mu) {
+                    None => true,
+                    Some(validator) => {
+                        let opt = crate::oracle::OracleOption::of_scope(&mu.read_replica_scope);
+                        match validator.validate_read_timestamp_cached(snapshot_version, false, &opt)
+                        {
+                            Some(Ok(())) => true,
+                            Some(Err(err)) => {
+                                drop(mu);
+                                return Err(crate::Error::Oracle(err));
+                            }
+                            None => false,
+                        }
+                    }
+                };
+                if ts_cached_ok {
+                    if let Some(reg) = crate::local::active_local_backend() {
+                        if let Some(region) = self
+                            .store
+                            .rpc
+                            .try_get_cached_local_leader(&key, reg.store_id())
+                        {
+                            let started = std::time::Instant::now();
+                            let (has_keyspace_id, keyspace_id) = match self.store.keyspace {
+                                Keyspace::Enable { keyspace_id } => (true, keyspace_id),
+                                Keyspace::ApiV2NoPrefix => (true, 0),
+                                Keyspace::Disable | Keyspace::V1Ttl => (false, 0),
+                            };
+                            let rg_name = mu
+                                .snapshot_resource_group_name
+                                .as_deref()
+                                .or(mu.resource_group_name.as_deref())
+                                .unwrap_or("");
+                            let max_exec_ms = mu
+                                .read_timeout
+                                .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
+                            let direct_req = crate::local::LocalDirectGetReq {
+                                region: &region,
+                                cluster_id: 0,
+                                key: <&[u8]>::from(&key),
+                                version: snapshot_version,
+                                need_commit_ts: return_commit_ts,
+                                priority: mu.priority.to_pb() as i32,
+                                isolation_level: mu.isolation_level as i32,
+                                api_version: self.store.keyspace.api_version() as i32,
+                                keyspace_id,
+                                has_keyspace_id,
+                                not_fill_cache: mu.not_fill_cache,
+                                task_id: mu.task_id,
+                                max_execution_duration_ms: max_exec_ms,
+                                resolved_locks: &[],
+                                request_source: &mu.request_source.get_request_source(),
+                                resource_group_name: rg_name,
+                            };
+                            match reg.backend().try_direct_get_fast(direct_req) {
+                                crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
+                                    let elapsed = started.elapsed();
+                                    crate::stats::record_local_request_ok("Get", elapsed);
+                                    reg.maybe_poll_health_feedback(false, |fb| {
+                                        self.store.rpc.record_local_health_feedback(fb);
+                                    });
+                                    if let Some(stats) = mu.runtime_stats.as_ref() {
+                                        stats.record_rpc_and_point_response(
+                                            Some((crate::SnapshotRpcCommand::Get, elapsed)),
+                                            None,
+                                        );
+                                    }
+                                    let visibility = mu.visibility_validator.clone();
+                                    let cache_key =
+                                        (snapshot_version != u64::MAX).then(|| key.clone());
+                                    let entry = resp.value.map(|v| {
+                                        ValueEntry::new(
+                                            v,
+                                            if return_commit_ts { resp.commit_ts } else { 0 },
+                                        )
+                                    });
+                                    drop(mu);
+                                    let _timer =
+                                        crate::stats::snapshot_command_timer("get", internal);
+                                    if let Some(validator) = visibility {
+                                        validator.check_visibility(snapshot_version)?;
+                                    }
+                                    if let Some(cache_key) = cache_key {
+                                        self.write_mu().cache.update_point(cache_key, entry.clone());
+                                    }
+                                    crate::transaction::transaction::ensure_snapshot_commit_ts(
+                                        return_commit_ts,
+                                        entry.as_ref(),
+                                    )?;
+                                    return Ok(entry);
+                                }
+                                crate::local::LocalCallOutcome::Handled(Err(err)) => {
+                                    crate::stats::record_local_request_err("Get");
+                                    drop(mu);
+                                    return Err(err);
+                                }
+                                crate::local::LocalCallOutcome::Fallback => {
+                                    crate::local::arm_skip_once_local_fast_get();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if leader_read && crate::trace::current_client_span_context().is_none() {
                 let trace = snapshot_read_trace_context_of(
                     mu.exec_details.as_ref(),

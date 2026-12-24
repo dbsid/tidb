@@ -35,7 +35,8 @@ pub fn create_table_job<S: MetaSnapshot>(
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
     let mut warnings = Vec::new();
-    let info = build_create_table_info(&catalog, schema, table, build)?;
+    let mut info = build_create_table_info(&catalog, schema, table, build)?;
+    super::partition_group::check_partition_group_member(snapshot, &mut info)?;
     // Go's partition sugar rewrites `QueryString` before the job copies it;
     // a text without the sugar is `rewritePartitionQueryString`'s error.
     if let Some((original, _)) = build.context.ddl_query_rewrite() {
@@ -101,6 +102,13 @@ pub(super) fn get_shared_involving_schema_info(
             ..tidb_model::InvolvingSchemaInfo::default()
         });
     }
+    if let Some(pg) = &info.partition_group {
+        involving.push(tidb_model::InvolvingSchemaInfo {
+            partition_group: pg.read().name.lowercase().to_owned().into(),
+            mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
+            ..tidb_model::InvolvingSchemaInfo::default()
+        });
+    }
     involving
 }
 
@@ -121,6 +129,9 @@ pub(super) fn create_table(
 ) -> Result<(), DdlPlanError> {
     let database_id = database.read().id;
     let schema = database.read().name.original().to_owned();
+    if let Err(err) = super::partition_group::check_partition_group_member_on_owner(txn, info) {
+        return Err(cancel_ddl_job(active, err));
+    }
     // Go: `checkTableNotExists`, then `checkConstraintNamesNotExists`, then
     // `checkTableForeignKeyValidInOwner` and `allocateFKIndexID`.
     info.state = SchemaState::NONE;

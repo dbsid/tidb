@@ -52,6 +52,7 @@ mod security;
 mod server_identity;
 mod sql_behavior;
 mod statistics;
+mod tidb_one;
 mod transactions;
 mod ttl;
 mod types_and_expressions;
@@ -82,6 +83,7 @@ const SLICES: &[&[SysVarDef]] = &[
     &server_identity::ENTRIES,
     &sql_behavior::ENTRIES,
     &statistics::ENTRIES,
+    &tidb_one::ENTRIES,
     &transactions::ENTRIES,
     &ttl::ENTRIES,
     &types_and_expressions::ENTRIES,
@@ -112,6 +114,7 @@ const TOTAL: usize = concurrency::ENTRIES.len()
     + server_identity::ENTRIES.len()
     + sql_behavior::ENTRIES.len()
     + statistics::ENTRIES.len()
+    + tidb_one::ENTRIES.len()
     + transactions::ENTRIES.len()
     + ttl::ENTRIES.len()
     + types_and_expressions::ENTRIES.len();
@@ -333,11 +336,17 @@ mod registry_tests {
                 .collect();
         assert!(master_mview.is_disjoint(&go), "a materialized view variable reached this branch's Go");
         let rust: std::collections::BTreeSet<String> = rust.difference(&master_mview).cloned().collect();
-        let rust_only: Vec<_> = rust.difference(&go).collect();
-        let go_only: Vec<_> = go.difference(&rust).collect();
+        // TiDB One adds these controls to the upstream registry. Check each
+        // name explicitly so a missing or unexpected control also fails.
+        let mut expected = go;
+        assert!(expected.insert("tidb_enable_partition_group".to_owned()));
+        assert!(expected.insert("tidb_one_session_group".to_owned()));
+        assert!(expected.insert("tidb_one_session_track".to_owned()));
+        let rust_only: Vec<_> = rust.difference(&expected).collect();
+        let missing: Vec<_> = expected.difference(&rust).collect();
         assert!(
-            rust_only.is_empty() && go_only.is_empty(),
-            "registry differs from this branch's Go: rust-only {rust_only:?}, go-only {go_only:?}"
+            rust_only.is_empty() && missing.is_empty(),
+            "registry differs from Go plus TiDB One: extra {rust_only:?}, missing {missing:?}"
         );
     }
 }

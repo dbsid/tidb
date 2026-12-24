@@ -523,6 +523,9 @@ fn apply_schema_diff<S: MetaSnapshot>(
         // Go `applyCreateOrAlterResourceGroup` (`builder_misc.go:74-86`):
         // the group the diff names, read back from meta, replaces the one of
         // that name.
+        ActionType::ACTION_CREATE_PARTITION_GROUP | ActionType::ACTION_DROP_PARTITION_GROUP => {
+            Ok(Ok(Vec::new()))
+        }
         ActionType::ACTION_CREATE_RESOURCE_GROUP | ActionType::ACTION_ALTER_RESOURCE_GROUP => {
             let group = with_meta_reader(snapshot, |meta| meta.resource_group(diff.schema_id))?;
             catalog.set_resource_group((*group).clone());

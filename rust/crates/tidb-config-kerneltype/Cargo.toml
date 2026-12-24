@@ -13,6 +13,8 @@ workspace = true
 [features]
 # Go build tag `nextgen`: selects the Next Generation kernel type.
 nextgen = []
+# TiDB-One CSE embedded engine guardrails.
+cse = []
 
 [dependencies]
 

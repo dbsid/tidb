@@ -99,6 +99,8 @@ pub enum ShowStmtType {
     Distributions,
     DistributionJobs,
     Affinity,
+    PartitionGroups,
+    PartitionGroupStatus,
 }
 
 /// Go `ast.ShowStmt`.
@@ -159,6 +161,8 @@ pub struct ShowStmt {
     pub import_job_raw: bool,
     /// Go `DistributionJobID`, for SHOW DISTRIBUTION JOB <id>.
     pub distribution_job_id: Option<i64>,
+    /// Go `PartitionGroupName`, for `SHOW PARTITION GROUP STATUS <name>`.
+    pub partition_group_name: String,
 }
 
 impl ShowStmt {
@@ -217,6 +221,7 @@ impl ShowStmt {
             import_job_id: None,
             import_job_raw: false,
             distribution_job_id: None,
+            partition_group_name: String::new(),
         }
     }
 
@@ -562,6 +567,12 @@ impl ShowStmt {
                     T::SessionStates => out.push_str("SESSION_STATES"),
                     T::ReplicaStatus => out.push_str("REPLICA STATUS"),
                     T::Affinity => out.push_str("AFFINITY"),
+                    T::PartitionGroups => out.push_str("PARTITION GROUPS"),
+                    T::PartitionGroupStatus => {
+                        out.push_str("PARTITION GROUP STATUS ");
+                        crate::util::push_back_quoted(out, &self.partition_group_name);
+                        return;
+                    }
                     // Go: "Unknown ShowStmt type".
                     _ => {}
                 }

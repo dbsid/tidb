@@ -1334,12 +1334,14 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             {
                 // Go executes this local expression before numeric ID/config gates.
                 if let Some(registry) = registry {
+                    let eff = self.session_vars().effective_connection_id();
                     kill_by_sql_stmt(
                         &registry,
                         self.session_vars().connection_id.unwrap_or(0),
                         kill.query,
                         false,
                     );
+                    self.kill_group(&registry, eff, self.server_id(), kill.query);
                 }
                 return Ok(Some(StmtOutput::Affected(0)));
             }
@@ -1387,9 +1389,60 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                         format!("KILL remote connection failed: {error}"),
                     ));
                 }
+                self.kill_group(&registry, target, id.server_id, kill.query);
             }
         }
         Ok(Some(StmtOutput::Affected(0)))
+    }
+
+    fn kill_group(
+        &mut self,
+        registry: &tidb_sessmgr::ProcessRegistry,
+        group: u64,
+        target_server: u64,
+        query: bool,
+    ) {
+        if !tidb_variable::session_track_hook::groups_enabled() || group == 0 {
+            return;
+        }
+        kill_group_local(registry, group, query, false);
+        let (Some(client), Some(syncer)) = (self.cluster_peer(), self.server_info_syncer()) else {
+            return;
+        };
+        let servers: Vec<_> = match syncer.get_all_server_info() {
+            Ok(map) => map.into_values().collect(),
+            Err(error) => {
+                self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                    tidb_context::WarningLevel::Warning,
+                    1105,
+                    format!("KILL session group: {error}"),
+                ));
+                return;
+            }
+        };
+        let self_id = self.server_id();
+        let stmt_ctx = self.statement_context(false);
+        let zone = self.session_time_zone();
+        let mut warnings = Vec::new();
+        for info in &servers {
+            let sid = info.static_info.server_id_getter.as_ref().map_or(0, |g| g());
+            if sid == 0 || sid == self_id || sid == target_server {
+                continue;
+            }
+            if let Err(error) = client.kill_on_server(&servers, sid, group, query, &stmt_ctx, &zone) {
+                warnings.push(format!(
+                    "KILL session group on server {}: {error}",
+                    info.static_info.id
+                ));
+            }
+        }
+        for msg in warnings {
+            self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                tidb_context::WarningLevel::Warning,
+                1105,
+                msg,
+            ));
+        }
     }
 
     /// Go `killRemoteConn`: asks the TiDB server that owns `id` to kill the
@@ -1902,6 +1955,21 @@ pub fn execute_alter_range(
 
 /// Go `killBySQLStmt`: a SQL `KILL` of a connection (not `KILL QUERY`) marks
 /// it as normally closed.
+/// Kills all local connections in `tidb-one` session `group` (excluding `group` itself).
+pub fn kill_group_local(
+    registry: &tidb_sessmgr::ProcessRegistry,
+    group: u64,
+    query: bool,
+    from_remote: bool,
+) {
+    if !tidb_variable::session_track_hook::groups_enabled() || group == 0 {
+        return;
+    }
+    for id in tidb_variable::session_track_hook::group_members(group) {
+        kill_by_sql_stmt(registry, id, query, from_remote);
+    }
+}
+
 pub fn kill_by_sql_stmt(
     registry: &tidb_sessmgr::ProcessRegistry,
     connection_id: u64,

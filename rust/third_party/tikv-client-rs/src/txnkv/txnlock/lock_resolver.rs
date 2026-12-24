@@ -1991,6 +1991,11 @@ impl ReadLockContext {
         self.state.write().unwrap().committed.insert(txn_id);
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        let state = self.state.read().unwrap();
+        state.resolved.is_empty() && state.committed.is_empty()
+    }
+
     pub(crate) fn snapshot(&self) -> (Vec<u64>, Vec<u64>) {
         let state = self.state.read().unwrap();
         (

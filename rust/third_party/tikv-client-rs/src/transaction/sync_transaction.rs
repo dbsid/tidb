@@ -83,6 +83,11 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
         self.inner.set_priority(priority);
     }
 
+    /// Enforce speculative-read commit_ts validation on local 1PC prewrite.
+    pub fn set_expected_prev_commit_ts(&mut self, key: Vec<u8>, commit_ts: u64) {
+        self.inner.set_expected_prev_commit_ts(key, commit_ts);
+    }
+
     /// Replace the RPC interceptor used by this transaction.
     pub fn set_rpc_interceptor(&mut self, interceptor: RpcInterceptorHandle) {
         self.inner.set_rpc_interceptor(interceptor);
@@ -254,6 +259,15 @@ impl<PdC: PdClient> SyncKvSnapshot<PdC> {
         safe_block_on(&self.runtime, self.snapshot.get(key))
     }
 
+    /// client-go `KVSnapshot.Get` with `GetOption`s (e.g. `ReturnCommitTs`).
+    pub fn get_with_options(
+        &self,
+        key: impl Into<Key>,
+        options: &[crate::GetOption],
+    ) -> Result<Option<crate::ValueEntry>> {
+        safe_block_on(&self.runtime, self.snapshot.get_with_options(key, options))
+    }
+
     /// client-go `KVSnapshot.BatchGet`.
     pub fn batch_get(&self, keys: impl IntoIterator<Item = impl Into<Key>>) -> Result<Vec<KvPair>> {
         safe_block_on(&self.runtime, self.snapshot.batch_get(keys))
@@ -282,6 +296,15 @@ impl<PdC: PdClient> Clone for SyncUnionStore<PdC> {
 }
 
 impl<PdC: PdClient> SyncUnionStore<PdC> {
+    /// client-go `KVUnionStore.Get` with `GetOption`s (e.g. `ReturnCommitTs`).
+    pub fn get_with_options(
+        &self,
+        key: impl Into<Key>,
+        options: &[crate::GetOption],
+    ) -> Result<Option<crate::ValueEntry>> {
+        safe_block_on(&self.runtime, self.store.get_with_options(key, options))
+    }
+
     /// The store, for its snapshot's settings.
     pub fn inner(&self) -> &crate::UnionStore<PdC> {
         &self.store

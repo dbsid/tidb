@@ -101,6 +101,8 @@ pub struct ShowContents {
     pub import_group_key: String,
     /// Go `DistributionJobID`.
     pub distribution_job_id: Option<i64>,
+    /// Go `PartitionGroupName`.
+    pub partition_group_name: String,
 }
 
 impl ShowContents {

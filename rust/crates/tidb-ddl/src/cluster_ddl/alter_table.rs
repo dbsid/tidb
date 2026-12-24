@@ -827,6 +827,7 @@ pub(crate) fn alter_table_placement<S: MetaSnapshot>(
                 "`placement` is unsupported on temporary tables.".to_owned(),
             ));
         }
+        super::partition_group::reject_partition_group_member(&stored, "ALTER TABLE ... PLACEMENT POLICY")?;
         let reference = check_and_normalize_placement_policy(snapshot, policy_ref_named(policy))?;
         shared_policy = reference
             .as_ref()
@@ -872,6 +873,7 @@ pub(crate) fn alter_table_partition_placement<S: MetaSnapshot>(
     let (action, schema, table, args) = {
         let (_, stored) = locate_table(catalog, schema, table)?;
         let stored = stored.read();
+        super::partition_group::reject_partition_group_member(&stored, "ALTER TABLE ... PARTITION ... PLACEMENT POLICY")?;
         let partition_id = find_partition_id(&stored, partition)?;
         if let Some(ignored) = check_ignore_placement_ddl(job_context) {
             return Ok(Some(ignored));
@@ -1033,6 +1035,7 @@ pub(crate) fn alter_table_affinity<S: MetaSnapshot>(
         let (_, stored) = locate_table(catalog, schema, table)?;
         let stored = stored.read();
         refuse_non_base_table(&stored, schema, table)?;
+        super::partition_group::reject_partition_group_member(&stored, "ALTER TABLE ... AFFINITY")?;
         let affinity = tidb_ddl_build::table_affinity(level).map_err(driver_refusal)?;
         tidb_ddl_build::validate_table_affinity(
             stored.temp_table_type != tidb_model::TempTableType::NONE,

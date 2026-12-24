@@ -18,6 +18,7 @@ use crate::util::{back_quote, escape_string_literal, push_name_path};
 use crate::{Expr, RestoreContext};
 
 const FEATURE_AFFINITY: &str = "affinity";
+const FEATURE_PARTITION_GROUP: &str = "partition_group";
 const FEATURE_AUTO_ID_CACHE: &str = "auto_id_cache";
 const FEATURE_AUTO_RANDOM_BASE: &str = "auto_rand_base";
 const FEATURE_FORCE_AUTO_INCREMENT: &str = "force_inc";
@@ -179,6 +180,8 @@ pub enum TableOption {
     /// (`none`, `table`, or `partition`) belongs to its later DDL layer, not
     /// to the shared parser production.
     Affinity(String),
+    /// `PARTITION_GROUP [=] 'name'`.
+    PartitionGroup(String),
 }
 
 impl TableOption {
@@ -337,6 +340,11 @@ impl TableOption {
             Self::Affinity(v) => {
                 context.write_with_tidb_special_comment(out, FEATURE_AFFINITY, |out| {
                     push_table_option_string(out, "AFFINITY", v)
+                })
+            }
+            Self::PartitionGroup(v) => {
+                context.write_with_tidb_special_comment(out, FEATURE_PARTITION_GROUP, |out| {
+                    push_table_option_string(out, "PARTITION_GROUP", v)
                 })
             }
         }
@@ -540,6 +548,9 @@ impl crate::Visitable for TableOption {
             Self::Affinity(field_0) => {
                 let _ = field_0;
             }
+            Self::PartitionGroup(field_0) => {
+                let _ = field_0;
+            }
         }
         visitor.leave(self)
     }
@@ -549,6 +560,9 @@ impl crate::Visitable for TableOption {
             return visitor.leave(self);
         }
         match self {
+            Self::PartitionGroup(field_0) => {
+                let _ = field_0;
+            }
             Self::Engine(field_0) => {
                 let _ = field_0;
             }

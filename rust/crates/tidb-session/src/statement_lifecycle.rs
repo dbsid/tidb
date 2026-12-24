@@ -567,11 +567,25 @@ impl StatementLifecycle<'_> {
         // compiles itself: the transaction statements (a `BEGIN`'s own
         // timestamp request is its warm-up). Queries and DML warm up in the
         // planner.
-        if node.is_some_and(|node| {
+        let warmup_eagerly = node.is_some_and(|node| {
             matches!(node, tidb_ast::Stmt::Session(control)
                 if !matches!(&**control, tidb_ast::SessionStmt::Begin(_)))
-        }) && !self.session.vars.bulk_dml_enabled()
-        {
+                || (!in_txn
+                    && self.session.is_autocommit()
+                    && !self.session.statement_is_pessimistic()
+                    && !self.session.txn_is_stale_read()
+                    && self.session.historical_read_ts().is_none()
+                    && matches!(
+                        node,
+                        tidb_ast::Stmt::Dml(dml) if matches!(
+                            dml.as_ref(),
+                            tidb_ast::DmlStmt::Update(_)
+                                | tidb_ast::DmlStmt::Delete(_)
+                                | tidb_ast::DmlStmt::Insert(_)
+                        )
+                    ))
+        });
+        if warmup_eagerly && !self.session.vars.bulk_dml_enabled() {
             if let Some(advisor) = self.session.txn_plan_advisor() {
                 advisor.advise_warmup();
             }

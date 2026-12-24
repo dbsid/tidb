@@ -538,6 +538,59 @@ pub fn get_resource_group_args(
     get_or_decode_args(job)
 }
 
+/// Go `PartitionGroupArgs`: arguments for `ActionCreatePartitionGroup` and
+/// `ActionDropPartitionGroup`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PartitionGroupArgs {
+    /// Go `PGInfo`.
+    #[serde(
+        rename = "pg_info",
+        default,
+        skip_serializing_if = "field_shared_pointer_is_none"
+    )]
+    pub pg_info: GoField<Option<GoShared<crate::PartitionGroupInfo>>>,
+}
+
+impl JobArgs for PartitionGroupArgs {
+    fn into_job_args_value(value: Option<GoShared<Self>>) -> JobArgsValue {
+        JobArgsValue::PartitionGroup(value)
+    }
+
+    fn from_job_args_value(value: &JobArgsValue) -> Option<Option<GoShared<Self>>> {
+        match value {
+            JobArgsValue::PartitionGroup(value) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    fn get_args_v1(value: Option<&GoShared<Self>>, _job: &Job) -> GoSharedSlice<GoAny> {
+        let value = value.expect("nil *PartitionGroupArgs receiver").read();
+        let info = value.pg_info.get();
+        GoSharedSlice::from_vec(vec![typed_pointer_any(
+            model_type("PartitionGroupInfo", GoTypeKind::Struct),
+            info,
+        )])
+    }
+
+    fn decode_v1(job: &mut Job) -> Result<Option<GoShared<Self>>, serde_json::Error> {
+        let info = GoShared::new(crate::PartitionGroupInfo::default());
+        let value = GoShared::new(Self {
+            pg_info: GoField::new(Some(info.clone())),
+        });
+        let mut decoder = V1Decoder::new(job)?;
+        decoder.decode_pointee(&info, model_type("PartitionGroupInfo", GoTypeKind::Struct))?;
+        decoder.finish(job);
+        Ok(Some(value))
+    }
+}
+
+/// Go `GetPartitionGroupArgs`.
+pub fn get_partition_group_args(
+    job: &mut Job,
+) -> Result<Option<GoShared<PartitionGroupArgs>>, serde_json::Error> {
+    get_or_decode_args(job)
+}
+
 /// Go `DropSchemaArgs`.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct DropSchemaArgs {

@@ -1286,7 +1286,7 @@ fn retrieval_error(error: DriverError) -> crate::ExecError {
 /// Go's executors take the plan's `*IndexInfo`; a plan here names its index
 /// by id, so a session's hypothetical index (which only a plain EXPLAIN
 /// builds) joins the table it indexes for the build.
-fn table_with_plan_index<'a>(
+pub(crate) fn table_with_plan_index<'a>(
     mut table: std::borrow::Cow<'a, Arc<crate::TableCommon>>,
     index_id: Option<i64>,
     ctx: &crate::StmtContext,
@@ -4280,7 +4280,7 @@ fn retained_table_id(plan: &PhysicalPlan) -> Result<i64, DriverError> {
 
 /// The plan's [`crate::point_get::PointOutput`], kept in its memo for the
 /// table it was derived over: an execution over the same table shares it.
-fn point_output(
+pub(crate) fn point_output(
     memo: &tidb_planner_core_operator_physicalop::ExecMemo,
     schema: &Schema,
     table: &Arc<crate::TableCommon>,
@@ -4390,7 +4390,7 @@ fn point_range_values(
     Ok(&range.low_val)
 }
 
-fn point_handles(
+pub(crate) fn point_handles(
     table: &crate::TableCommon,
     ranges: &tidb_ranger::types::Ranges,
     ctx: &crate::StmtContext,
@@ -4495,7 +4495,7 @@ fn unique_index_point_values(
 
 /// The physical table a point get reads, or `None` when Go's
 /// `PrunePartitions` turns it into a TableDual.
-fn point_partition_id(
+pub(crate) fn point_partition_id(
     point: &PointGetPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
@@ -5122,6 +5122,13 @@ fn build_point_get(
             .partition
             .as_ref()
             .and_then(|partition| partition_ids_named(&table, &partition.names));
+        let allow_spec_cache = ctx.spec_update_flags().allow_spec_read_cache
+            && !point.lock
+            && point.select_lock.is_none()
+            && !ctx.in_explain_analyze_stmt()
+            && table.cache_status() != tidb_model::TableCacheStatusType::ENABLE
+            && table.meta().read().temp_table_type == tidb_model::TempTableType::NONE
+            && crate::point_get::is_common_handle_read(&table, index_id);
         let child = Box::new(
             PointGetExecutor::new_by_unique_index(
                 executor_meta,
@@ -5135,7 +5142,8 @@ fn build_point_get(
             .with_partition_names(allowed)
             .with_lock(point_lock(&table, point.lock, point.select_lock, ctx))
             .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
-            .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx))),
+            .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx)))
+            .with_spec_read_cache(allow_spec_cache.then(|| ctx.last_point_get_spec_cell()).flatten()),
         );
         return Ok(wrap_point_index_usage(
             child,
@@ -5153,6 +5161,12 @@ fn build_point_get(
             "a physical PointGet does not retain exactly one key",
         ));
     }
+    let allow_spec_cache = ctx.spec_update_flags().allow_spec_read_cache
+        && !point.lock
+        && point.select_lock.is_none()
+        && !ctx.in_explain_analyze_stmt()
+        && table.cache_status() != tidb_model::TableCacheStatusType::ENABLE
+        && table.meta().read().temp_table_type == tidb_model::TempTableType::NONE;
     let child = Box::new(
         PointGetExecutor::new_by_handle(
             executor_meta,
@@ -5163,7 +5177,8 @@ fn build_point_get(
             RowDecodeContext::for_query(ctx),
         )
         .with_lock(point_lock(&table, point.lock, point.select_lock, ctx))
-            .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
+        .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
+        .with_spec_read_cache(allow_spec_cache.then(|| ctx.last_point_get_spec_cell()).flatten()),
     );
     Ok(wrap_point_index_usage(
         child,
@@ -8484,17 +8499,27 @@ fn recreate_point_get(
             top_profiling: ctx.statement_hooks(),
         }),
         registration: point_snapshot_registration(ctx, snapshot_stats.as_ref()),
-        point: Some(crate::point_get::PointGetInit {
-            alloc_pool: ctx.chunk_allocator(),
-            store: point_store(table, ctx),
-            consistency_report: (point.index_id.is_some() && !ctx.weak_consistency())
-                .then(|| crate::admin_check::ReportContext::of(ctx)),
-            table: Arc::as_ptr(table),
-            handle,
-            idx,
-            lock: point_lock(table, point.lock, point.select_lock, ctx),
-            decode_context: RowDecodeContext::for_query(ctx),
-            masking: point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())),
+        point: Some({
+            let allow_spec_cache = ctx.spec_update_flags().allow_spec_read_cache
+                && !point.lock
+                && point.select_lock.is_none()
+                && !ctx.in_explain_analyze_stmt()
+                && table.cache_status() != tidb_model::TableCacheStatusType::ENABLE
+                && table.meta().read().temp_table_type == tidb_model::TempTableType::NONE
+                && point.index_id.is_none_or(|index_id| crate::point_get::is_common_handle_read(table, index_id));
+            crate::point_get::PointGetInit {
+                alloc_pool: ctx.chunk_allocator(),
+                store: point_store(table, ctx),
+                consistency_report: (point.index_id.is_some() && !ctx.weak_consistency())
+                    .then(|| crate::admin_check::ReportContext::of(ctx)),
+                table: Arc::as_ptr(table),
+                handle,
+                idx,
+                lock: point_lock(table, point.lock, point.select_lock, ctx),
+                decode_context: RowDecodeContext::for_query(ctx),
+                masking: point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())),
+                spec_read_cache: allow_spec_cache.then(|| ctx.last_point_get_spec_cell()).flatten(),
+            }
         }),
     };
     let mut recreate = tidb_executor_internal_exec::Recreate {

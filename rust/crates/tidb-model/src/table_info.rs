@@ -254,6 +254,9 @@ pub struct TableInfo {
     /// The affinity configuration.
     #[serde(rename = "affinity", default, skip_serializing_if = "Option::is_none")]
     pub affinity: Option<GoShared<TableAffinityInfo>>,
+    /// The partition group reference (`None` if not a member).
+    #[serde(rename = "partition_group", default, skip_serializing_if = "Option::is_none")]
+    pub partition_group: Option<GoShared<crate::PartitionGroupRefInfo>>,
     /// The persistent region-split policy.
     #[serde(
         rename = "table_split_policy",
@@ -431,6 +434,10 @@ impl TableInfo {
             softdelete_info: self.softdelete_info.clone(),
             affinity: self
                 .affinity
+                .as_ref()
+                .map(|pointer| GoShared::new(pointer.read().clone())),
+            partition_group: self
+                .partition_group
                 .as_ref()
                 .map(|pointer| GoShared::new(pointer.read().clone())),
             table_split_policy: self.table_split_policy.as_ref().map(|pointer| {

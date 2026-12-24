@@ -170,6 +170,15 @@ pub trait DdlExec {
         ddl: &tidb_ast::DdlStmt,
         sql: &str,
     ) -> Result<Option<tidb_ddl::JobWrapper>, SqlQueryError>;
+
+    /// Builds a `CREATE PARTITION GROUP` or `DROP PARTITION GROUP` job.
+    fn probe_partition_group_job(
+        &mut self,
+        _ddl: &tidb_ast::DdlStmt,
+        _sql: &str,
+    ) -> Result<Option<tidb_ddl::JobWrapper>, SqlQueryError> {
+        Ok(None)
+    }
     /// Go `DDLExec.executeFlashBackCluster` and `executor.FlashbackCluster`
     /// up to the job: the `TO TSO` value or the `TO TIMESTAMP` expression's
     /// timestamp, and the warning for a local clock away from PD's.
@@ -338,6 +347,45 @@ pub trait DdlExec {
                 if let Some(job) = self.probe_resource_group_job(ddl, sql)? {
                     self.run_ddl_job_wrapper(sql, stmt, job)
                         .map_err(map_error)?;
+                }
+                return Ok(());
+            }
+            if matches!(
+                &**ddl,
+                tidb_ast::DdlStmt::CreatePartitionGroup(_)
+                    | tidb_ast::DdlStmt::DropPartitionGroup(_)
+            ) {
+                if let Some(job) = self.probe_partition_group_job(ddl, sql)? {
+                    let is_create = matches!(&**ddl, tidb_ast::DdlStmt::CreatePartitionGroup(_));
+                    let if_not_exists = matches!(
+                        &**ddl,
+                        tidb_ast::DdlStmt::CreatePartitionGroup(c) if c.if_not_exists
+                    );
+                    if let Err(err) = self.run_ddl_job_wrapper(sql, stmt, job) {
+                        if if_not_exists
+                            && err.to_string().contains("already exists")
+                        {
+                            let mysql_err = map_error(err);
+                            self.append_warning(
+                                tidb_context::WarningLevel::Note,
+                                mysql_err.code,
+                                mysql_err.message,
+                            );
+                            return Ok(());
+                        }
+                        return Err(map_error(err));
+                    }
+                    if is_create && tidb_domain_affinity::get_affinity_schedule_limit() == Some(0) {
+                        let warn_err = tidb_dbterror::ERR_INVALID_PARTITION_GROUP.gen_with_stack_by_args(&[
+                            "PD schedule.affinity-schedule-limit is 0, so PD will not merge or place the ranges of this partition group".into(),
+                        ]);
+                        let mysql_err = tidb_terror::MysqlError::from_terror(&warn_err);
+                        self.append_warning(
+                            tidb_context::WarningLevel::Warning,
+                            mysql_err.code,
+                            mysql_err.message,
+                        );
+                    }
                 }
                 return Ok(());
             }

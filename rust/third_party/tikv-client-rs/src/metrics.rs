@@ -297,6 +297,8 @@ pub const CLIENT_GO_METRIC_SPECS: &[MetricSpec] = &[
     metric_spec!("TiKVTxnFileWriteBytes", MetricKind::CounterVec, "txn_file_write_bytes", "Counter of file-based transactions write bytes.", &["scope"], BucketSpec::None, MetricSubsystem::Configured, false),
     metric_spec!("TiKVTxnFileMutationSizeHistogram", MetricKind::HistogramVec, "txn_file_mutation_size", "Histogram of file-based transactions mutation bytes.", &["scope"], BucketSpec::Exponential { start: 1048576.0, factor: 2.0, count: 17 }, MetricSubsystem::Configured, false),
     metric_spec!("TiKVTxnFileDuration", MetricKind::HistogramVec, "txn_file_duration", "Duration of executing file-based transactions.", &["scope"], BucketSpec::Exponential { start: 0.001, factor: 2.0, count: 20 }, MetricSubsystem::Configured, false),
+    metric_spec!("TiKVLocalRequestCounter", MetricKind::CounterVec, "local_request_total", "Counter of requests served by the in-process TiKV, by result (ok, err, fallback).", &["type", "result"], BucketSpec::None, MetricSubsystem::Configured, false),
+    metric_spec!("TiKVLocalRequestDuration", MetricKind::HistogramVec, "local_request_seconds", "Duration of requests served by the in-process TiKV.", &["type"], BucketSpec::Exponential { start: 0.000005, factor: 2.0, count: 24 }, MetricSubsystem::Configured, false),
 ];
 
 /// The numbers behind every sharded metric, kept per thread.
