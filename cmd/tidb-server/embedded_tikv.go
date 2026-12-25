@@ -49,6 +49,8 @@ var (
 	embeddedTiKVConfig          = new(embedded.Config)
 	embeddedTiKVReadyWait       *time.Duration
 	embeddedTiKVStopTimeout     *time.Duration
+	embeddedTiKVShutdownTimeout *time.Duration
+	embeddedTiKVShutdownFlagSet *flag.FlagSet
 	embeddedTiKVLocalCall       *bool
 	embeddedTiKVMaxInFlight     *int64
 	embeddedTiKVSyncWait        *time.Duration
@@ -69,8 +71,11 @@ func registerEmbeddedTiKVFlags(fset *flag.FlagSet) {
 	fset.StringVar(&c.LogFile, "tikv.log-file", "", "embedded TiKV: log file")
 	fset.StringVar(&c.Labels, "tikv.labels", "", "embedded TiKV: store labels, k=v,k=v")
 	fset.StringVar(&c.Capacity, "tikv.capacity", "", "embedded TiKV: store capacity")
+	embeddedTiKVShutdownFlagSet = fset
 	embeddedTiKVReadyWait = fset.Duration("tikv.ready-timeout", 10*time.Minute, "embedded TiKV: startup timeout")
 	embeddedTiKVStopTimeout = fset.Duration("tikv.stop-timeout", time.Minute, "embedded TiKV: shutdown timeout")
+	embeddedTiKVShutdownTimeout = fset.Duration("tikv.shutdown-timeout", defaultEmbeddedShutdownBudget,
+		"embedded TiKV: coordinated total SIGTERM shutdown budget across HTTP, SQL drain, domain/storage close, and KV stop (or env TIDB_ONE_SHUTDOWN_BUDGET)")
 	embeddedTiKVLocalCall = fset.Bool("tikv.local-call", true,
 		"embedded TiKV: serve requests for the local store in process; false sends them over loopback gRPC (for comparison)")
 	embeddedTiKVMaxInFlight = fset.Int64("tikv.local-max-inflight", embedded.DefaultMaxInFlight,
@@ -192,18 +197,55 @@ func startEmbeddedTiKV(guardRes *embeddedGuardResult) {
 		zap.Duration("took", time.Since(start)))
 }
 
+func isEmbeddedTiKVActive() bool {
+	return embeddedTiKVStore != nil
+}
+
+func configuredEmbeddedShutdownBudget() (time.Duration, time.Duration) {
+	flagVal := defaultEmbeddedShutdownBudget
+	if embeddedTiKVShutdownTimeout != nil {
+		flagVal = *embeddedTiKVShutdownTimeout
+	}
+	explicit := false
+	if embeddedTiKVShutdownFlagSet != nil {
+		embeddedTiKVShutdownFlagSet.Visit(func(f *flag.Flag) {
+			if f.Name == "tikv.shutdown-timeout" {
+				explicit = true
+			}
+		})
+	}
+	stopTimeout := time.Minute
+	if embeddedTiKVStopTimeout != nil {
+		stopTimeout = *embeddedTiKVStopTimeout
+	}
+	return resolveEmbeddedShutdownBudget(flagVal, explicit, os.Getenv(embeddedShutdownBudgetEnv)), stopTimeout
+}
+
 // stopEmbeddedTiKV stops the embedded TiKV after TiDB has closed its storage.
 func stopEmbeddedTiKV() error {
+	stopTimeout := time.Minute
+	if embeddedTiKVStopTimeout != nil {
+		stopTimeout = *embeddedTiKVStopTimeout
+	}
+	err := stopEmbeddedTiKVWithBudget(true, stopTimeout)
+	finalizeEmbeddedGuardsAfterStop(err)
+	return err
+}
+
+func stopEmbeddedTiKVWithBudget(graceful bool, timeout time.Duration) error {
+	// The guards are not cleared here: the coordinated shutdown clears them
+	// only after every phase finished cleanly (embeddedLocalCleanup).
 	embeddedTiKVStopOnce.Do(func() {
-		defer storageguard.ClearStorageDirs()
-		defer memory.ClearEmbeddedMemoryBudget()
 		if embeddedTiKVStore == nil {
 			return
 		}
 		tikv.SetDefaultLocalStore(nil)
-		if err := embeddedTiKVStore.Stop(true, *embeddedTiKVStopTimeout); err != nil {
+		if err := embeddedTiKVStore.Stop(graceful, timeout); err != nil {
 			embeddedTiKVStopErr = err
-			logutil.BgLogger().Error("embedded TiKV did not stop cleanly", zap.Error(err))
+			logutil.BgLogger().Error("embedded TiKV did not stop cleanly",
+				zap.Bool("graceful", graceful),
+				zap.Duration("timeout", timeout),
+				zap.Error(err))
 		}
 	})
 	return embeddedTiKVStopErr

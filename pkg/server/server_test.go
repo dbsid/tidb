@@ -18,11 +18,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
+	autoid "github.com/pingcap/tidb/pkg/autoid_service"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
@@ -33,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/server/internal/packetio"
 	"github.com/pingcap/tidb/pkg/server/internal/testutil"
 	"github.com/pingcap/tidb/pkg/server/internal/util"
+	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
@@ -356,4 +362,494 @@ func TestStartShutdownMarksUnhealthyBeforeStarterCallback(t *testing.T) {
 	default:
 		require.Fail(t, "starter shutdown callback was not called")
 	}
+}
+
+func TestStartShutdownWithinCapsGracefulWait(t *testing.T) {
+	cfg := util.NewTestConfig()
+	cfg.GracefulWaitBeforeShutdown = 30
+	svr := NewTestServer(cfg)
+	svr.health = uatomic.NewBool(true)
+	svr.inShutdownMode = uatomic.NewBool(false)
+
+	start := time.Now()
+	svr.startShutdownWithin(20 * time.Millisecond)
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.False(t, svr.health.Load())
+}
+
+func TestCloseWithinRejectsNewConnectionsDuringGracefulWait(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tidbdrv := NewTiDBDriver(store)
+	cfg := util.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	cfg.GracefulWaitBeforeShutdown = 5
+
+	RunInGoTestChan = make(chan struct{})
+	svr, err := NewServer(cfg, tidbdrv)
+	require.NoError(t, err)
+	svr.SetDomain(dom)
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- svr.Run(nil)
+	}()
+	<-RunInGoTestChan
+
+	addr := svr.ListenAddr().String()
+
+	// Before CloseWithin starts, a client connecting to the SQL listener receives the MySQL greeting.
+	preConn, err := net.DialTimeout("tcp", addr, time.Second)
+	require.NoError(t, err)
+	require.NoError(t, preConn.SetReadDeadline(time.Now().Add(time.Second)))
+	greetingHeader := make([]byte, 4)
+	_, err = io.ReadFull(preConn, greetingHeader)
+	require.NoError(t, err)
+	require.NoError(t, preConn.Close())
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		svr.CloseWithin(400 * time.Millisecond)
+	}()
+
+	require.Eventually(t, func() bool {
+		return svr.inShutdownMode.Load() && !svr.health.Load()
+	}, 200*time.Millisecond, 5*time.Millisecond)
+
+	// Confirm CloseWithin is still sleeping inside startShutdownWithin.
+	select {
+	case <-closeDone:
+		t.Fatal("CloseWithin returned before graceful wait elapsed")
+	default:
+	}
+
+	// Any newly dialed TCP connection during the graceful wait must be rejected immediately.
+	conn, dialErr := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+	if dialErr == nil {
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
+		n, readErr := conn.Read(make([]byte, 16))
+		_ = conn.Close()
+		require.Zero(t, n)
+		require.Error(t, readErr)
+	}
+
+	<-closeDone
+	require.NoError(t, <-runDone)
+}
+
+type blockingCloseListener struct {
+	net.Listener
+	closeOnce    sync.Once
+	closeEntered chan struct{}
+	releaseClose chan struct{}
+}
+
+func (l *blockingCloseListener) Close() error {
+	l.closeOnce.Do(func() {
+		close(l.closeEntered)
+		<-l.releaseClose
+	})
+	return l.Listener.Close()
+}
+
+func TestCloseWithinStalledCloseListenerDoesNotDeadlockDrainAndKill(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tidbdrv := NewTiDBDriver(store)
+	cfg := util.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	cfg.GracefulWaitBeforeShutdown = 1
+
+	RunInGoTestChan = make(chan struct{})
+	svr, err := NewServer(cfg, tidbdrv)
+	require.NoError(t, err)
+	svr.SetDomain(dom)
+
+	baseLn := svr.listener
+	if baseLn == nil {
+		baseLn, err = net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+	}
+	bl := &blockingCloseListener{
+		Listener:     baseLn,
+		closeEntered: make(chan struct{}),
+		releaseClose: make(chan struct{}),
+	}
+	svr.listener = bl
+	releaseClose := sync.OnceFunc(func() { close(bl.releaseClose) })
+
+	runDone := make(chan error, 1)
+	go func() {
+		defer close(runDone)
+		runDone <- svr.Run(nil)
+	}()
+	t.Cleanup(func() {
+		releaseClose()
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			svr.CloseWithin(0)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(2 * time.Second):
+			t.Error("server cleanup did not finish")
+		}
+		select {
+		case <-runDone:
+		case <-time.After(2 * time.Second):
+			t.Error("server still running after listener cleanup")
+		}
+	})
+	select {
+	case <-RunInGoTestChan:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not start")
+	}
+
+	// Register two active client connections: cc1 will disconnect directly while
+	// closeListener is stalled; cc2 will be terminated by DrainClientsWithin -> KillAllConnections.
+	newRegisteredConn := func() (*clientConn, net.Conn) {
+		se, seErr := session.CreateSession4Test(store)
+		require.NoError(t, seErr)
+		clientSide, serverSide := net.Pipe()
+		cc := svr.newConn(serverSide)
+		cc.SetCtx(&TiDBContext{Session: se})
+		cc.CompareAndSwapStatus(cc.getStatus(), connStatusDispatching)
+		require.True(t, svr.registerConn(cc))
+		return cc, clientSide
+	}
+
+	cc1, client1 := newRegisteredConn()
+	defer func() { _ = client1.Close() }()
+	cc2, client2 := newRegisteredConn()
+	defer func() { _ = client2.Close() }()
+	require.Equal(t, 2, svr.ConnectionCount())
+
+	// Simulate cc2's connection loop waking up when KillAllConnections closes its socket.
+	cc2Exited := make(chan struct{})
+	go func() {
+		defer close(cc2Exited)
+		defer close(cc2.quit)
+		buf := make([]byte, 1)
+		_, _ = cc2.bufReadConn.Read(buf)
+		_ = cc2.Close()
+	}()
+
+	// Start CloseWithin; it flips health=false + inShutdownMode=true under rwlock,
+	// releases rwlock, sleeps 20ms, and then stalls inside closeListener().
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		svr.CloseWithin(20 * time.Millisecond)
+	}()
+
+	select {
+	case <-bl.closeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseWithin did not reach stalled closeListener in time")
+	}
+	require.False(t, svr.health.Load())
+	require.True(t, svr.inShutdownMode.Load())
+
+	// While CloseWithin is stalled inside closeListener (simulating Phase 1 timeout),
+	// client disconnect (cc1.Close), DrainClientsWithin, and KillAllConnections must
+	// all complete without deadlocking on s.rwlock.
+	cc1Done := make(chan error, 1)
+	go func() {
+		defer close(cc1.quit)
+		cc1Done <- cc1.Close()
+	}()
+	select {
+	case closeErr := <-cc1Done:
+		require.NoError(t, closeErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("client disconnect deadlocked on s.rwlock while closeListener was stalled")
+	}
+	require.Equal(t, 1, svr.ConnectionCount())
+
+	drainDone := make(chan error, 1)
+	go func() {
+		drainDone <- svr.DrainClientsWithin(30*time.Millisecond, 500*time.Millisecond)
+	}()
+	select {
+	case drainErr := <-drainDone:
+		require.NoError(t, drainErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("DrainClientsWithin deadlocked on s.rwlock while closeListener was stalled")
+	}
+	select {
+	case <-cc2Exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second connection did not exit after drain")
+	}
+	require.Zero(t, svr.ConnectionCount())
+
+	// Direct KillAllConnections also must not deadlock while closeListener is stalled.
+	killDone := make(chan struct{})
+	go func() {
+		defer close(killDone)
+		svr.KillAllConnections()
+	}()
+	select {
+	case <-killDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("KillAllConnections deadlocked while closeListener was stalled")
+	}
+
+	// A concurrent CloseWithin serializes on closeMu without holding s.rwlock.
+	secondCloseDone := make(chan struct{})
+	go func() {
+		defer close(secondCloseDone)
+		svr.CloseWithin(0)
+	}()
+
+	// Unblock closeListener and verify clean exit.
+	releaseClose()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseWithin did not finish after releasing closeListener")
+	}
+	select {
+	case <-secondCloseDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second CloseWithin did not finish after releasing closeListener")
+	}
+	select {
+	case runErr := <-runDone:
+		require.NoError(t, runErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not exit after releasing closeListener")
+	}
+}
+
+func TestStartNetworkListenerNilInShutdownModeAndLazyInit(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, ln.Close())
+
+	// Bare Server with nil inShutdownMode must not panic when Accept observes closed listener.
+	s := &Server{cfg: util.NewTestConfig(), clients: make(map[uint64]*clientConn)}
+	errCh := make(chan error, 1)
+	s.startNetworkListener(ln, false, errCh)
+	require.Error(t, <-errCh)
+
+	// CloseWithin lazily initializes inShutdownMode under s.rwlock safely even when nil.
+	s.CloseWithin(0)
+	require.NotNil(t, s.inShutdownMode)
+	require.True(t, s.inShutdownMode.Load())
+}
+
+func TestCloseWithinConcurrentWithStartStatusHTTP(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tidbdrv := NewTiDBDriver(store)
+
+	for i := range 12 {
+		cfg := util.NewTestConfig()
+		cfg.Host = "127.0.0.1"
+		cfg.Port = 0
+		cfg.Status.StatusHost = "127.0.0.1"
+		cfg.Status.StatusPort = 0
+		cfg.Status.ReportStatus = true
+		cfg.GracefulWaitBeforeShutdown = 0
+
+		svr, err := NewServer(cfg, tidbdrv)
+		require.NoError(t, err)
+		svr.SetDomain(dom)
+		// Pre-seed a mock AutoIDService on odd rounds to exercise closeMu
+		// serialization across IsAutoIDOwner / AutoIDServiceClose / closeListener.
+		if i%2 == 1 {
+			svr.closeMu.Lock()
+			svr.autoIDService = &autoid.Service{}
+			svr.closeMu.Unlock()
+		}
+
+		startGate := make(chan struct{})
+		var (
+			wg       sync.WaitGroup
+			startErr error
+		)
+		wg.Add(3)
+		go func(iter int) {
+			defer wg.Done()
+			<-startGate
+			if iter%3 == 1 {
+				time.Sleep(time.Duration(iter%4) * 250 * time.Microsecond)
+			}
+			startErr = svr.startStatusHTTP()
+		}(i)
+		go func(iter int) {
+			defer wg.Done()
+			<-startGate
+			if iter%3 == 0 {
+				time.Sleep(time.Duration(iter%5) * 250 * time.Microsecond)
+			}
+			svr.CloseWithin(0)
+		}(i)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			_ = svr.IsAutoIDOwner()
+			_, _ = svr.GetStatusServerAddr()
+			svr.AutoIDServiceClose()
+		}()
+		close(startGate)
+		wg.Wait()
+		require.NoError(t, startErr)
+
+		// Ensure any spawned startHTTPServer goroutine has observed shutdown and
+		// released its resources rather than leaking grpcServer/statusServer/statusListener.
+		require.Eventually(t, func() bool {
+			svr.closeMu.Lock()
+			gSrv := svr.grpcServer
+			aSvc := svr.autoIDService
+			sLn := svr.statusListener
+			svr.closeMu.Unlock()
+			if gSrv != nil || aSvc != nil || svr.statusServer.Load() != nil {
+				return false
+			}
+			if sLn != nil {
+				if c, dialErr := net.DialTimeout("tcp", sLn.Addr().String(), 50*time.Millisecond); dialErr == nil {
+					_ = c.Close()
+					return false
+				}
+			}
+			return true
+		}, 2*time.Second, 10*time.Millisecond)
+		require.False(t, svr.Health())
+		require.True(t, svr.inShutdownMode.Load())
+	}
+}
+
+func TestCloseWithinBeforeRunPreventsHealthFlipAndHang(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tidbdrv := NewTiDBDriver(store)
+
+	t.Run("closed before Run enters", func(t *testing.T) {
+		cfg := util.NewTestConfig()
+		cfg.Host = "127.0.0.1"
+		cfg.Port = 0
+		cfg.Status.StatusHost = "127.0.0.1"
+		cfg.Status.StatusPort = 0
+		cfg.Status.ReportStatus = true
+
+		RunInGoTestChan = make(chan struct{})
+		svr, err := NewServer(cfg, tidbdrv)
+		require.NoError(t, err)
+		svr.SetDomain(dom)
+
+		svr.CloseWithin(0)
+		require.False(t, svr.Health())
+
+		runDone := make(chan error, 1)
+		go func() {
+			runDone <- svr.Run(dom)
+		}()
+		select {
+		case runErr := <-runDone:
+			require.NoError(t, runErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("svr.Run hung after CloseWithin(0) ran before initTiDBListener")
+		}
+		require.False(t, svr.Health())
+		require.Nil(t, svr.Listener())
+		require.Nil(t, svr.Socket())
+	})
+
+	t.Run("closed while Run waits on ForceInitStats before initTiDBListener", func(t *testing.T) {
+		origForce := config.GetGlobalConfig().Performance.ForceInitStats
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.Performance.ForceInitStats = true
+		})
+		t.Cleanup(func() {
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.Performance.ForceInitStats = origForce
+			})
+		})
+
+		origInitStatsDone := dom.StatsHandle().InitStatsDone
+		blockedStatsDone := make(chan struct{})
+		dom.StatsHandle().InitStatsDone = blockedStatsDone
+		t.Cleanup(func() {
+			dom.StatsHandle().InitStatsDone = origInitStatsDone
+		})
+
+		cfg := util.NewTestConfig()
+		cfg.Host = "127.0.0.1"
+		cfg.Port = 0
+		cfg.Status.ReportStatus = false
+
+		RunInGoTestChan = make(chan struct{})
+		svr, err := NewServer(cfg, tidbdrv)
+		require.NoError(t, err)
+		svr.SetDomain(dom)
+
+		runDone := make(chan error, 1)
+		go func() {
+			defer close(runDone)
+			runDone <- svr.Run(dom)
+		}()
+		releaseStats := sync.OnceFunc(func() { close(blockedStatsDone) })
+		t.Cleanup(func() {
+			releaseStats()
+			select {
+			case <-runDone:
+			case <-time.After(2 * time.Second):
+				t.Error("server still running after releasing InitStatsDone")
+			}
+		})
+		time.Sleep(20 * time.Millisecond)
+
+		// Trigger CloseWithin(0) while Run is parked before initTiDBListener.
+		svr.CloseWithin(0)
+		select {
+		case runErr := <-runDone:
+			require.NoError(t, runErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("svr.Run hung when CloseWithin(0) arrived during ForceInitStats wait")
+		}
+		releaseStats()
+		require.False(t, svr.Health())
+		require.Nil(t, svr.Listener())
+		require.Nil(t, svr.Socket())
+	})
+
+	t.Run("Run enters during CloseWithin graceful wait", func(t *testing.T) {
+		cfg := util.NewTestConfig()
+		cfg.Host = "127.0.0.1"
+		cfg.Port = 0
+		cfg.Status.ReportStatus = false
+		cfg.GracefulWaitBeforeShutdown = 5
+
+		RunInGoTestChan = make(chan struct{})
+		svr, err := NewServer(cfg, tidbdrv)
+		require.NoError(t, err)
+		svr.SetDomain(dom)
+
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			svr.CloseWithin(120 * time.Millisecond)
+		}()
+		require.Eventually(t, func() bool {
+			return svr.inShutdownMode.Load() && !svr.Health()
+		}, 200*time.Millisecond, 2*time.Millisecond)
+
+		runDone := make(chan error, 1)
+		go func() {
+			runDone <- svr.Run(nil)
+		}()
+		select {
+		case runErr := <-runDone:
+			require.NoError(t, runErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("svr.Run hung when invoked during CloseWithin graceful wait")
+		}
+		require.False(t, svr.Health())
+		require.Nil(t, svr.Listener())
+		<-closeDone
+		require.False(t, svr.Health())
+	})
 }

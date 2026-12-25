@@ -18,6 +18,8 @@ package main
 
 import (
 	"flag"
+	"os"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
 )
@@ -29,4 +31,12 @@ func preflightEmbeddedTiKV(*config.Config) *embeddedGuardResult { return nil }
 
 func startEmbeddedTiKV(*embeddedGuardResult) {}
 
+func isEmbeddedTiKVActive() bool { return false }
+
+func configuredEmbeddedShutdownBudget() (time.Duration, time.Duration) {
+	return resolveEmbeddedShutdownBudget(defaultEmbeddedShutdownBudget, false, os.Getenv(embeddedShutdownBudgetEnv)), time.Minute
+}
+
 func stopEmbeddedTiKV() error { return nil }
+
+func stopEmbeddedTiKVWithBudget(bool, time.Duration) error { return nil }
