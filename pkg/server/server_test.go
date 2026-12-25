@@ -477,12 +477,36 @@ func TestCloseWithinStalledCloseListenerDoesNotDeadlockDrainAndKill(t *testing.T
 		releaseClose: make(chan struct{}),
 	}
 	svr.listener = bl
+	releaseClose := sync.OnceFunc(func() { close(bl.releaseClose) })
 
 	runDone := make(chan error, 1)
 	go func() {
+		defer close(runDone)
 		runDone <- svr.Run(nil)
 	}()
-	<-RunInGoTestChan
+	t.Cleanup(func() {
+		releaseClose()
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			svr.CloseWithin(0)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(2 * time.Second):
+			t.Error("server cleanup did not finish")
+		}
+		select {
+		case <-runDone:
+		case <-time.After(2 * time.Second):
+			t.Error("server still running after listener cleanup")
+		}
+	})
+	select {
+	case <-RunInGoTestChan:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not start")
+	}
 
 	// Register two active client connections: cc1 will disconnect directly while
 	// closeListener is stalled; cc2 will be terminated by DrainClientsWithin -> KillAllConnections.
@@ -555,7 +579,11 @@ func TestCloseWithinStalledCloseListenerDoesNotDeadlockDrainAndKill(t *testing.T
 	case <-time.After(2 * time.Second):
 		t.Fatal("DrainClientsWithin deadlocked on s.rwlock while closeListener was stalled")
 	}
-	<-cc2Exited
+	select {
+	case <-cc2Exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second connection did not exit after drain")
+	}
 	require.Zero(t, svr.ConnectionCount())
 
 	// Direct KillAllConnections also must not deadlock while closeListener is stalled.
@@ -578,7 +606,7 @@ func TestCloseWithinStalledCloseListenerDoesNotDeadlockDrainAndKill(t *testing.T
 	}()
 
 	// Unblock closeListener and verify clean exit.
-	close(bl.releaseClose)
+	releaseClose()
 	select {
 	case <-closeDone:
 	case <-time.After(2 * time.Second):
@@ -589,7 +617,12 @@ func TestCloseWithinStalledCloseListenerDoesNotDeadlockDrainAndKill(t *testing.T
 	case <-time.After(2 * time.Second):
 		t.Fatal("second CloseWithin did not finish after releasing closeListener")
 	}
-	require.NoError(t, <-runDone)
+	select {
+	case runErr := <-runDone:
+		require.NoError(t, runErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not exit after releasing closeListener")
+	}
 }
 
 func TestStartNetworkListenerNilInShutdownModeAndLazyInit(t *testing.T) {
@@ -755,8 +788,18 @@ func TestCloseWithinBeforeRunPreventsHealthFlipAndHang(t *testing.T) {
 
 		runDone := make(chan error, 1)
 		go func() {
+			defer close(runDone)
 			runDone <- svr.Run(dom)
 		}()
+		releaseStats := sync.OnceFunc(func() { close(blockedStatsDone) })
+		t.Cleanup(func() {
+			releaseStats()
+			select {
+			case <-runDone:
+			case <-time.After(2 * time.Second):
+				t.Error("server still running after releasing InitStatsDone")
+			}
+		})
 		time.Sleep(20 * time.Millisecond)
 
 		// Trigger CloseWithin(0) while Run is parked before initTiDBListener.
@@ -767,7 +810,7 @@ func TestCloseWithinBeforeRunPreventsHealthFlipAndHang(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("svr.Run hung when CloseWithin(0) arrived during ForceInitStats wait")
 		}
-		close(blockedStatsDone)
+		releaseStats()
 		require.False(t, svr.Health())
 		require.Nil(t, svr.Listener())
 		require.Nil(t, svr.Socket())
