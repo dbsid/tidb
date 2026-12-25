@@ -232,7 +232,7 @@ func TestVerifyEngineIdentityMatchesStaticLib(t *testing.T) {
 	require.Error(t, mismatchErr)
 	require.Contains(t, mismatchErr.Error(), "embedded engine artifact mismatch")
 
-	abiErr, layoutErr, boundedLen := checkRawEngineInfoPointerSafetyForTest()
+	boundedLen, abiErr, layoutErr := checkRawEngineInfoPointerSafetyForTest()
 	require.ErrorContains(t, abiErr, "embedded engine info ABI version mismatch")
 	require.ErrorContains(t, layoutErr, "embedded engine C ABI struct layout mismatch")
 	require.Equal(t, maxEngineInfoStringBytes, boundedLen)

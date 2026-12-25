@@ -405,16 +405,16 @@ func decodeBatchGetPairs(raw []byte, b *fastBatchGetRespBundle) error {
 		if len(raw)-pos < 16 {
 			return errors.Errorf("malformed embedded batch get response at item %d", i)
 		}
-		kLenU32 := binary.LittleEndian.Uint32(raw[pos : pos+4])
+		keyLenU32 := binary.LittleEndian.Uint32(raw[pos : pos+4])
 		vLenU32 := binary.LittleEndian.Uint32(raw[pos+4 : pos+8])
 		commitTs := binary.LittleEndian.Uint64(raw[pos+8 : pos+16])
 		pos += 16
-		if uint64(kLenU32) > uint64(len(raw)-pos) {
+		if uint64(keyLenU32) > uint64(len(raw)-pos) {
 			return errors.Errorf("malformed embedded batch get response key at item %d", i)
 		}
-		kLen := int(kLenU32)
-		pairs[i].Key = raw[pos : pos+kLen : pos+kLen]
-		pos += kLen
+		keyLen := int(keyLenU32)
+		pairs[i].Key = raw[pos : pos+keyLen : pos+keyLen]
+		pos += keyLen
 		if uint64(vLenU32) > uint64(len(raw)-pos) {
 			return errors.Errorf("malformed embedded batch get response value at item %d", i)
 		}
@@ -678,16 +678,16 @@ func decodePrewriteWriteConflictDirect(raw []byte, resp *tikv.LocalDirectPrewrit
 	conflictTS := binary.LittleEndian.Uint64(raw[8:16])
 	conflictCommitTS := binary.LittleEndian.Uint64(raw[16:24])
 	reason := int32(binary.LittleEndian.Uint32(raw[24:28]))
-	kLenU32 := binary.LittleEndian.Uint32(raw[28:32])
+	keyLenU32 := binary.LittleEndian.Uint32(raw[28:32])
 	pLenU32 := binary.LittleEndian.Uint32(raw[32:36])
 	pos := 36
-	if uint64(kLenU32) > uint64(len(raw)-pos) {
+	if uint64(keyLenU32) > uint64(len(raw)-pos) {
 		return errors.Errorf("malformed embedded prewrite conflict key (len=%d)", len(raw))
 	}
-	kLen := int(kLenU32)
-	key := make([]byte, kLen)
-	copy(key, raw[pos:pos+kLen])
-	pos += kLen
+	keyLen := int(keyLenU32)
+	key := make([]byte, keyLen)
+	copy(key, raw[pos:pos+keyLen])
+	pos += keyLen
 	if uint64(pLenU32) > uint64(len(raw)-pos) {
 		return errors.Errorf("malformed embedded prewrite conflict primary (len=%d)", len(raw))
 	}

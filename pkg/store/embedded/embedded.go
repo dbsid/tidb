@@ -204,7 +204,7 @@ func verifyRawEngineInfo(compiledABI uint32, cInfo C.tikv_embed_engine_info_t, e
 	return info, nil
 }
 
-func checkRawEngineInfoPointerSafetyForTest() (abiErr, layoutErr error, boundedLen int) {
+func checkRawEngineInfoPointerSafetyForTest() (boundedLen int, abiErr, layoutErr error) {
 	hostSizes := hostABILayoutSizes()
 	badPtr := C.tidbOneInvalidCStrForTest()
 
@@ -235,7 +235,7 @@ func checkRawEngineInfoPointerSafetyForTest() (abiErr, layoutErr error, boundedL
 	defer C.free(unsafe.Pointer(rawBuf))
 	C.memset(unsafe.Pointer(rawBuf), C.int('x'), C.size_t(rawCap))
 	boundedLen = len(cBoundedStringOrEmpty(rawBuf, maxEngineInfoStringBytes))
-	return abiErr, layoutErr, boundedLen
+	return boundedLen, abiErr, layoutErr
 }
 
 // VerifyEngineIdentity queries the linked libtikv_embed.a static library for its
@@ -351,8 +351,9 @@ func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 	return s, nil
 }
 
-// Deprecated: SetSyncWait is retained as a no-op for CLI flag compatibility.
-// Asynchronous local calls never block Go OS threads on a Condvar.
+// SetSyncWait is retained as a no-op for CLI flag compatibility.
+//
+// Deprecated: Asynchronous local calls never block Go OS threads on a Condvar.
 func (s *Store) SetSyncWait(time.Duration) {}
 
 // SetMaxInFlight caps in-flight local calls; requests above the cap use
@@ -483,14 +484,14 @@ func fillFastContext(ctx context.Context, c *kvrpcpb.Context, out *C.tikv_embed_
 	}
 	var (
 		overridePriority      uint64
-		penaltyTotalCpuTimeMs float64
+		penaltyTotalCPUTimeMs float64
 		penaltyWriteBytes     float64
 	)
 	if rc := c.ResourceControlContext; rc != nil {
 		rgName = rc.ResourceGroupName
 		overridePriority = rc.OverridePriority
 		if p := rc.Penalty; p != nil {
-			penaltyTotalCpuTimeMs = p.TotalCpuTimeMs
+			penaltyTotalCPUTimeMs = p.TotalCpuTimeMs
 			penaltyWriteBytes = p.WriteBytes
 		}
 	}
@@ -520,7 +521,7 @@ func fillFastContext(ctx context.Context, c *kvrpcpb.Context, out *C.tikv_embed_
 		buckets_version:           C.uint64_t(c.BucketsVersion),
 		task_id:                   C.uint64_t(c.TaskId),
 		resolved_locks:            resolvedLocks,
-		penalty_total_cpu_time_ms: C.double(penaltyTotalCpuTimeMs),
+		penalty_total_cpu_time_ms: C.double(penaltyTotalCPUTimeMs),
 		penalty_write_bytes:       C.double(penaltyWriteBytes),
 		priority:                  C.int32_t(c.Priority),
 		isolation_level:           C.int32_t(c.IsolationLevel),
