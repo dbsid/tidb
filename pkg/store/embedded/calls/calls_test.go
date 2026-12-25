@@ -90,7 +90,10 @@ func TestPendingConcurrent(t *testing.T) {
 							w <- Result{}
 						}
 					}(tok)
-					p.Abandon(tok)
+					if !p.Abandon(tok) {
+						<-ch
+						Release(ch)
+					}
 					continue
 				}
 				go func() {
@@ -142,4 +145,151 @@ func TestPendingAddIfBelowAndUnderflowGuard(t *testing.T) {
 	require.EqualValues(t, 1, p.InFlight())
 	require.NotNil(t, p.Take(t3))
 	require.EqualValues(t, 0, p.InFlight())
+}
+
+func TestPendingSeparateCountersAndDrainAfterFence(t *testing.T) {
+	var p Pending
+
+	// 1. Separate Waiters vs AbandonedCount vs AsyncInFlight accounting.
+	t1, ch1 := p.Add()
+	t2, _ := p.Add()
+	t3, _ := p.Add()
+	require.EqualValues(t, 3, p.Waiters())
+	require.EqualValues(t, 0, p.AbandonedCount())
+	require.EqualValues(t, 3, p.AsyncInFlight())
+
+	// Normal callback before wait / during wait.
+	w1 := p.Take(t1)
+	require.NotNil(t, w1)
+	w1 <- Result{Code: 0}
+	<-ch1
+	Release(ch1)
+	require.EqualValues(t, 2, p.Waiters())
+	require.EqualValues(t, 0, p.AbandonedCount())
+	require.EqualValues(t, 2, p.AsyncInFlight())
+
+	// Caller times out / cancels -> Abandon; late callback arrives later -> Take.
+	p.Abandon(t2)
+	require.EqualValues(t, 1, p.Waiters())
+	require.EqualValues(t, 1, p.AbandonedCount())
+	require.EqualValues(t, 2, p.AsyncInFlight())
+	require.Nil(t, p.Take(t2))
+	require.EqualValues(t, 1, p.Waiters())
+	require.EqualValues(t, 0, p.AbandonedCount())
+	require.EqualValues(t, 1, p.AsyncInFlight())
+
+	// Lost callback: t3 is abandoned and MUST stay accounted while Rust is running
+	// (never reclaimed merely on a timer!).
+	p.Abandon(t3)
+	require.EqualValues(t, 0, p.Waiters())
+	require.EqualValues(t, 1, p.AbandonedCount())
+	require.EqualValues(t, 1, p.AsyncInFlight())
+
+	// Also add t4 still in waiters when DrainAfterFence runs, then abandoned right after
+	// (simulating a waiter goroutine waking from stopCh after the shutdown fence).
+	t4, _ := p.Add()
+	require.EqualValues(t, 1, p.Waiters())
+	require.EqualValues(t, 1, p.AbandonedCount())
+	require.EqualValues(t, 2, p.AsyncInFlight())
+
+	// Shutdown fence completes -> DrainAfterFence reclaims t3 immediately.
+	drained := p.DrainAfterFence()
+	require.Equal(t, 1, drained)
+	require.EqualValues(t, 0, p.AbandonedCount())
+	require.EqualValues(t, 1, p.AsyncInFlight())
+
+	// Late waiter wakeup calling Abandon(t4) after fence immediately reclaims t4 too!
+	p.Abandon(t4)
+	require.Zero(t, p.Waiters())
+	require.Zero(t, p.AbandonedCount())
+	require.Zero(t, p.AsyncInFlight())
+
+	// Once fenced by DrainAfterFence, p remains permanently fenced while a fresh
+	// Pending allocated for a restarted Store starts clean and isolated.
+	_, _, ok := p.AddIfBelow(10)
+	require.False(t, ok)
+	var fresh Pending
+	t5, _, ok := fresh.AddIfBelow(10)
+	require.True(t, ok)
+	fresh.NoCallback(t5)
+	require.Zero(t, fresh.AsyncInFlight())
+}
+
+func TestPendingAbandonReturnsFalseWhenAlreadyTaken(t *testing.T) {
+	var p Pending
+
+	// Abandon wins before Take -> returns true, Take returns nil.
+	t1, _ := p.Add()
+	require.True(t, p.Abandon(t1))
+	require.False(t, p.Abandon(t1))
+	require.Nil(t, p.Take(t1))
+	require.Zero(t, p.InFlight())
+
+	// Take wins before Abandon -> Abandon returns false so caller drains & recycles ch.
+	t2, ch2 := p.Add()
+	w2 := p.Take(t2)
+	require.NotNil(t, w2)
+	require.False(t, p.Abandon(t2))
+	w2 <- Result{Code: 0, Data: []byte("done")}
+	res := <-ch2
+	require.Equal(t, []byte("done"), res.Data)
+	Release(ch2)
+	require.Zero(t, p.InFlight())
+	require.Zero(t, p.AbandonedCount())
+}
+
+
+func TestPendingGlobalMonotonicTokensAcrossInstances(t *testing.T) {
+	var p1, p2 Pending
+	t1, _ := p1.Add()
+	require.True(t, p1.Abandon(t1))
+
+	// A fresh Pending allocated for a subsequent Store must never reuse t1.
+	t2, ch2 := p2.Add()
+	require.Greater(t, t2, t1)
+
+	// Late callback for Store 1's abandoned t1 routed to Store 2's Pending is a
+	// clean no-op and never claims t2's waiter or decrements Store 2's InFlight.
+	require.Nil(t, p2.Take(t1))
+	require.EqualValues(t, 1, p2.Waiters())
+	require.EqualValues(t, 1, p2.InFlight())
+
+	w2 := p2.Take(t2)
+	require.NotNil(t, w2)
+	w2 <- Result{Code: 10, Meta: [8]uint64{888888}}
+	res := <-ch2
+	Release(ch2)
+	require.EqualValues(t, 10, res.Code)
+	require.EqualValues(t, 888888, res.Meta[0])
+	require.Zero(t, p2.InFlight())
+
+	// Concurrent allocation across 32 fresh Pending trackers produces strictly
+	// unique tokens with zero collisions.
+	const (
+		instances = 32
+		perInst   = 128
+	)
+	tokens := make([]uint64, instances*perInst)
+	var wg sync.WaitGroup
+	for i := range instances {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			var inst Pending
+			base := idx * perInst
+			for j := range perInst {
+				tok, _ := inst.Add()
+				tokens[base+j] = tok
+				inst.NoCallback(tok)
+			}
+		}(i)
+	}
+	wg.Wait()
+	seen := make(map[uint64]struct{}, len(tokens))
+	for _, tok := range tokens {
+		require.NotZero(t, tok)
+		_, dup := seen[tok]
+		require.False(t, dup, "duplicate token %d across Pending instances", tok)
+		seen[tok] = struct{}{}
+	}
 }

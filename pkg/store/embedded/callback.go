@@ -19,18 +19,27 @@ package embedded
 /*
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+
+extern void tidbOneEmbedDone(uint64_t token, int32_t code, uint8_t *resp, size_t resp_len);
+static inline void tidbOneInvokeEmbedDoneForTest(uint64_t token, int32_t code, const uint8_t *resp, size_t resp_len) {
+	tidbOneEmbedDone(token, code, (uint8_t *)resp, resp_len);
+}
 */
 import "C"
 
 import (
 	"math"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 )
 
-// pending holds the local calls of the process; there is one embedded TiKV.
-var pending = &calls.Pending{}
+// activePending holds the *calls.Pending owned by the currently active Store.
+// Each Store allocates a fresh *calls.Pending so a stopped Store's post-fence
+// tracker stays permanently fenced across restarts.
+var activePending atomic.Pointer[calls.Pending]
 
 // copyCBytes copies n bytes from a C/Rust buffer into Go-owned memory without
 // truncating size_t through C.int (32-bit signed). Returns ok=false if n
@@ -56,15 +65,31 @@ func copyCBytes(ptr *C.uint8_t, n C.size_t) ([]byte, bool) {
 //
 //export tidbOneEmbedDone
 func tidbOneEmbedDone(token C.uint64_t, code C.int32_t, resp *C.uint8_t, respLen C.size_t) {
+	p := activePending.Load()
+	if p == nil {
+		return
+	}
 	var payload []byte
 	if resp != nil && respLen > 0 {
 		if uint64(respLen) > uint64(math.MaxInt) {
-			if ch := pending.Take(uint64(token)); ch != nil {
+			if ch := p.Take(uint64(token)); ch != nil {
 				ch <- calls.Result{Code: codeError, Data: []byte("embedded TiKV response exceeds maximum slice length")}
 			}
 			return
 		}
 		payload = unsafe.Slice((*byte)(unsafe.Pointer(resp)), int(respLen))
 	}
-	dispatchCompletion(pending, uint64(token), int32(code), payload)
+	dispatchCompletion(p, uint64(token), int32(code), payload)
+}
+
+
+func invokeEmbedDoneFromCForTest(token uint64, code int32, payload []byte) {
+	if len(payload) == 0 {
+		C.tidbOneInvokeEmbedDoneForTest(C.uint64_t(token), C.int32_t(code), nil, 0)
+		return
+	}
+	buf := (*C.uint8_t)(C.malloc(C.size_t(len(payload))))
+	defer C.free(unsafe.Pointer(buf))
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(buf)), len(payload)), payload)
+	C.tidbOneInvokeEmbedDoneForTest(C.uint64_t(token), C.int32_t(code), buf, C.size_t(len(payload)))
 }
