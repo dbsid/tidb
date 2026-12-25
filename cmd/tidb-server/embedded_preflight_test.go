@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"os"
 	"os/exec"
@@ -24,6 +25,8 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/store/embedded"
 	"github.com/stretchr/testify/require"
 )
 
@@ -149,4 +152,67 @@ func TestEmbeddedGuardBeforeCleanup(t *testing.T) {
 	output, err = run(sibling, "--config-check")
 	require.NoError(t, err, output)
 	require.Contains(t, output, "config check successful")
+}
+
+const embeddedIdentityMismatchEnv = "TIDB_TEST_EMBEDDED_IDENTITY_MISMATCH"
+
+func TestEmbeddedEngineIdentityMismatchBeforeCleanup(t *testing.T) {
+	if msg, ok := os.LookupEnv(embeddedIdentityMismatchEnv); ok {
+		verifyEmbeddedEngineIdentity = func(expectCSE bool) (embedded.EngineInfo, error) {
+			return embedded.EngineInfo{}, errors.New(msg)
+		}
+		embeddedPreflight = func(cfg *config.Config) *embeddedGuardResult {
+			_ = mustVerifyEmbeddedEngineIdentity(kerneltype.IsCSE())
+			return nil
+		}
+		os.Args = append([]string{os.Args[0]}, flag.Args()...)
+		main()
+		t.Fatal("expected process to exit")
+	}
+
+	root := t.TempDir()
+	tidbConfig := filepath.Join(root, "tidb.toml")
+	temp := filepath.Join(root, "temp")
+	require.NoError(t, os.Mkdir(temp, 0o700))
+	require.NoError(t, os.WriteFile(tidbConfig, []byte("tmp-storage-path = '"+root+"'\ntemp-dir = '"+temp+"'\n"), 0o600))
+
+	cfg := config.NewConfig()
+	cfg.TempStoragePath = root
+	cfg.Port = 27213
+	cfg.UpdateTempStoragePath()
+
+	kv := filepath.Join(cfg.TempStoragePath, "demo-kv")
+	require.NoError(t, os.MkdirAll(kv, 0o700))
+	marker := filepath.Join(kv, "marker")
+	require.NoError(t, os.WriteFile(marker, []byte("keep-me"), 0o600))
+	secondItem := filepath.Join(cfg.TempStoragePath, "second-item")
+	require.NoError(t, os.WriteFile(secondItem, []byte("keep-second"), 0o600))
+
+	ddlJobDir := filepath.Join(temp, "tmp_ddl-27213", "12345")
+	require.NoError(t, os.MkdirAll(ddlJobDir, 0o700))
+	ddlMarker := filepath.Join(ddlJobDir, "ddl-marker")
+	require.NoError(t, os.WriteFile(ddlMarker, []byte("keep-ddl"), 0o600))
+
+	run := func(args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestEmbeddedEngineIdentityMismatchBeforeCleanup$", "--",
+			"--config="+tidbConfig, "--store=tikv", "--path=127.0.0.1:27200", "-P", "27213")
+		cmd.Args = append(cmd.Args, args...)
+		cmd.Env = append(os.Environ(), embeddedIdentityMismatchEnv+"=embedded engine artifact mismatch: wrong staticlib")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, ctx.Err(), string(output))
+		return string(output), err
+	}
+
+	for _, args := range [][]string{{"--config-check"}, {}} {
+		output, err := run(args...)
+		require.Error(t, err, output)
+		require.Contains(t, output, "embedded TiKV startup rejected by engine identity check")
+		require.Contains(t, output, "embedded engine artifact mismatch: wrong staticlib")
+		require.FileExists(t, marker)
+		require.FileExists(t, secondItem)
+		require.FileExists(t, ddlMarker)
+		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
+	}
 }

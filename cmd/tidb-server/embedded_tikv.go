@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/embedded"
@@ -83,6 +84,10 @@ func registerEmbeddedTiKVFlags(fset *flag.FlagSet) {
 // preflightEmbeddedTiKV must run before disk.InitializeTempDir, which can
 // delete existing files. Return nil for ordinary TiDB startup.
 func preflightEmbeddedTiKV(cfg *config.Config) *embeddedGuardResult {
+	// Always verify the linked static library identity, ABI layout, and baseline
+	// capabilities before any spill/DDL/import directory cleanup can run, even on
+	// --config-check or when --tikv.addr is omitted.
+	engineInfo := mustVerifyEmbeddedEngineIdentity(kerneltype.IsCSE())
 	c := embeddedTiKVConfig
 	if c.Addr == "" {
 		return nil
@@ -103,7 +108,9 @@ func preflightEmbeddedTiKV(cfg *config.Config) *embeddedGuardResult {
 	}
 	in := buildEmbeddedGuardInput(cfg, totalMem, c.ConfigFile, c.DataDir)
 	in.AllowOvercommit = *embeddedTiKVAllowOvercommit
-	return mustPassEmbeddedGuard(in)
+	res := mustPassEmbeddedGuard(in)
+	res.EngineInfo = engineInfo
+	return res
 }
 
 // startEmbeddedTiKV starts the embedded TiKV and routes local requests to it.
@@ -174,9 +181,14 @@ func startEmbeddedTiKV(guardRes *embeddedGuardResult) {
 		labels[storeIDLabel] = strconv.FormatUint(s.StoreID(), 10)
 		conf.Labels = labels
 	})
+	info := s.EngineInfo()
 	logutil.BgLogger().Info("embedded TiKV is ready",
 		zap.Uint64("store-id", s.StoreID()),
 		zap.String("addr", s.Addr()),
+		zap.String("engine", info.EngineName),
+		zap.String("engine-git-hash", info.EngineGitHash),
+		zap.Uint32("abi-version", info.ABIVersion),
+		zap.Uint64("capabilities", info.Capabilities),
 		zap.Duration("took", time.Since(start)))
 }
 

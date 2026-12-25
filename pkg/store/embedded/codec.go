@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -30,22 +31,114 @@ import (
 	"github.com/tikv/client-go/v2/tikv"
 )
 
-// Result codes of the C ABI, see tikv_embed.h.
+// Result codes, engine identities, and capability bits of the C ABI, see tikv_embed.h.
 const (
-	expectedABIVersion = 4
+	expectedABIVersion = 5
+	expectedAPIVersion = 1
 
-	codeOK             = 0
-	codeUnavailable    = 1
-	codeBadRequest     = 2
-	codeError          = 3
-	codeTimeout        = 4
-	codeExited         = 5
-	codeAlreadyStarted = 6
-	codePending        = 7
-	codeWouldBlock     = 8
-	codeWriteConflict  = 9
-	codePrewriteOK     = 10
+	EngineKindUnknown     uint32 = 0
+	EngineKindClassicTiKV uint32 = 1
+	EngineKindCSE         uint32 = 2
+
+	EngineNameClassicTiKV = "tikv"
+	EngineNameCSE         = "cse"
+
+	CapFastSyncRead       uint64 = 1 << 0
+	CapFastCopSync        uint64 = 1 << 1
+	CapDirectGet          uint64 = 1 << 2
+	CapDirect1PCPrewrite  uint64 = 1 << 3
+	CapHealthFeedback     uint64 = 1 << 4
+	CapCopMaxKeysRead     uint64 = 1 << 5
+	CapPrewritePhaseCodes uint64 = 1 << 6
+
+	requiredBaselineCapabilities = CapFastSyncRead
+
+	codeOK                          = 0
+	codeUnavailable                 = 1
+	codeBadRequest                  = 2
+	codeError                       = 3
+	codeTimeout                     = 4
+	codeExited                      = 5
+	codeAlreadyStarted              = 6
+	codePending                     = 7
+	codeWouldBlock                  = 8
+	codeWriteConflict               = 9
+	codePrewriteOK                  = 10
+	codePreSubmitError              = 11
+	codeUndetermined                = 12
+	codeUndeterminedCallbackPending = 13
 )
+
+// EngineInfo describes the compile-time identity, ABI struct sizes, and
+// capability bitmask reported by the linked libtikv_embed.a static library.
+type EngineInfo struct {
+	ABIVersion    uint32
+	APIVersion    uint32
+	EngineKind    uint32
+	InfoSize      uint32
+	CtxSize       uint32
+	SyncMetaSize  uint32
+	Capabilities  uint64
+	EngineName    string
+	EngineGitHash string
+}
+
+type abiLayoutSizes struct {
+	InfoSize     uint32
+	CtxSize      uint32
+	SyncMetaSize uint32
+}
+
+func defaultFlavorCapabilities() uint64 {
+	caps := CapFastSyncRead | CapFastCopSync | CapDirectGet | CapDirect1PCPrewrite | CapHealthFeedback
+	if !kerneltype.IsCSE() {
+		caps |= CapCopMaxKeysRead
+	}
+	return caps
+}
+
+func validateEngineInfo(compiledABI uint32, info EngineInfo, expectCSE bool, hostSizes abiLayoutSizes) error {
+	if compiledABI != expectedABIVersion {
+		return errors.Errorf("embedded engine ABI version mismatch: got %d, want %d", compiledABI, expectedABIVersion)
+	}
+	if info.ABIVersion != expectedABIVersion {
+		return errors.Errorf("embedded engine info ABI version mismatch: got %d, want %d", info.ABIVersion, expectedABIVersion)
+	}
+	if info.APIVersion != expectedAPIVersion {
+		return errors.Errorf("embedded engine API version mismatch: got %d, want %d", info.APIVersion, expectedAPIVersion)
+	}
+	if info.InfoSize != hostSizes.InfoSize || info.CtxSize != hostSizes.CtxSize || info.SyncMetaSize != hostSizes.SyncMetaSize {
+		return errors.Errorf(
+			"embedded engine C ABI struct layout mismatch: engine (info=%d, ctx=%d, sync_meta=%d) != Go host (info=%d, ctx=%d, sync_meta=%d)",
+			info.InfoSize, info.CtxSize, info.SyncMetaSize,
+			hostSizes.InfoSize, hostSizes.CtxSize, hostSizes.SyncMetaSize,
+		)
+	}
+	wantKind := EngineKindClassicTiKV
+	wantName := EngineNameClassicTiKV
+	flavorDesc := "Classic TiKV (-tags tidbone without tidbone_cse)"
+	if expectCSE {
+		wantKind = EngineKindCSE
+		wantName = EngineNameCSE
+		flavorDesc = "CSE (-tags tidbone,tidbone_cse)"
+	}
+	if info.EngineKind != wantKind || info.EngineName != wantName {
+		return errors.Errorf(
+			"embedded engine artifact mismatch: Go binary built for %s expects engine %q (kind=%d), but linked static library is %q (kind=%d, git=%q)",
+			flavorDesc, wantName, wantKind, info.EngineName, info.EngineKind, info.EngineGitHash,
+		)
+	}
+	if strings.TrimSpace(info.EngineGitHash) == "" {
+		return errors.New("embedded engine info missing engine_git_hash")
+	}
+	if missing := requiredBaselineCapabilities &^ info.Capabilities; missing != 0 {
+		return errors.Errorf(
+			"embedded engine %q missing required baseline capabilities: missing=0x%x, reported=0x%x",
+			info.EngineName, missing, info.Capabilities,
+		)
+	}
+	return nil
+}
 
 const (
 	pessResEmpty              = 0
@@ -144,17 +237,24 @@ func canUseFastContext(c *kvrpcpb.Context) bool {
 }
 
 func canUseFastCopRequest(reqCtx *kvrpcpb.Context, req *coprocessor.Request) bool {
+	return canUseFastCopRequestWithCaps(reqCtx, req, defaultFlavorCapabilities())
+}
+
+func canUseFastCopRequestWithCaps(reqCtx *kvrpcpb.Context, req *coprocessor.Request, caps uint64) bool {
 	// Note: TiDB populates SchemaVer (from InfoSchema.SchemaMetaVersion()),
 	// ConnectionId, and ConnectionAlias on every SQL Coprocessor request, while
 	// TiKV ignores SchemaVer (only schema-ful TiFlash consumes it). Allow
 	// non-zero SchemaVer here so real SQL TableReader/IndexReader queries take
 	// the synchronous fast path.
-	// CSE tikv_embed_cop_sync returns TIKV_EMBED_WOULD_BLOCK for any
-	// max_keys_read > 0, so under -tags tidbone_cse send such requests straight
-	// to the async path instead of paying for an FFI call that can only fall back.
+	// Engines without CapCopMaxKeysRead (such as CSE, where tikv_embed_cop_sync
+	// returns TIKV_EMBED_WOULD_BLOCK for max_keys_read > 0) send such requests
+	// straight to the async path instead of paying for a wasted FFI round-trip.
+	if caps&CapFastCopSync == 0 {
+		return false
+	}
 	if req == nil || req.Tp != 103 ||
 		len(req.Tasks) != 0 || len(req.VersionedRanges) != 0 || len(req.TableShardInfos) != 0 ||
-		req.IsTraceEnabled || (kerneltype.IsCSE() && req.MaxKeysRead != 0) ||
+		req.IsTraceEnabled || (req.MaxKeysRead != 0 && (caps&CapCopMaxKeysRead == 0 || kerneltype.IsCSE())) ||
 		len(req.Ranges) > 512 || !canUseFastContext(reqCtx) {
 		return false
 	}
@@ -305,16 +405,16 @@ func decodeBatchGetPairs(raw []byte, b *fastBatchGetRespBundle) error {
 		if len(raw)-pos < 16 {
 			return errors.Errorf("malformed embedded batch get response at item %d", i)
 		}
-		kLenU32 := binary.LittleEndian.Uint32(raw[pos : pos+4])
+		keyLenU32 := binary.LittleEndian.Uint32(raw[pos : pos+4])
 		vLenU32 := binary.LittleEndian.Uint32(raw[pos+4 : pos+8])
 		commitTs := binary.LittleEndian.Uint64(raw[pos+8 : pos+16])
 		pos += 16
-		if uint64(kLenU32) > uint64(len(raw)-pos) {
+		if uint64(keyLenU32) > uint64(len(raw)-pos) {
 			return errors.Errorf("malformed embedded batch get response key at item %d", i)
 		}
-		kLen := int(kLenU32)
-		pairs[i].Key = raw[pos : pos+kLen : pos+kLen]
-		pos += kLen
+		keyLen := int(keyLenU32)
+		pairs[i].Key = raw[pos : pos+keyLen : pos+keyLen]
+		pos += keyLen
 		if uint64(vLenU32) > uint64(len(raw)-pos) {
 			return errors.Errorf("malformed embedded batch get response value at item %d", i)
 		}
@@ -578,16 +678,16 @@ func decodePrewriteWriteConflictDirect(raw []byte, resp *tikv.LocalDirectPrewrit
 	conflictTS := binary.LittleEndian.Uint64(raw[8:16])
 	conflictCommitTS := binary.LittleEndian.Uint64(raw[16:24])
 	reason := int32(binary.LittleEndian.Uint32(raw[24:28]))
-	kLenU32 := binary.LittleEndian.Uint32(raw[28:32])
+	keyLenU32 := binary.LittleEndian.Uint32(raw[28:32])
 	pLenU32 := binary.LittleEndian.Uint32(raw[32:36])
 	pos := 36
-	if uint64(kLenU32) > uint64(len(raw)-pos) {
+	if uint64(keyLenU32) > uint64(len(raw)-pos) {
 		return errors.Errorf("malformed embedded prewrite conflict key (len=%d)", len(raw))
 	}
-	kLen := int(kLenU32)
-	key := make([]byte, kLen)
-	copy(key, raw[pos:pos+kLen])
-	pos += kLen
+	keyLen := int(keyLenU32)
+	key := make([]byte, keyLen)
+	copy(key, raw[pos:pos+keyLen])
+	pos += keyLen
 	if uint64(pLenU32) > uint64(len(raw)-pos) {
 		return errors.Errorf("malformed embedded prewrite conflict primary (len=%d)", len(raw))
 	}

@@ -42,7 +42,15 @@ package embedded
 
 /*
 #include <stdlib.h>
+#include <string.h>
 #include "tikv_embed.h"
+
+static inline size_t tidbOneStrnlen(const char *s, size_t max_len) {
+	return s ? strnlen(s, max_len) : 0;
+}
+static inline const char *tidbOneInvalidCStrForTest(void) {
+	return (const char *)(uintptr_t)1;
+}
 
 extern void tidbOneEmbedDone(uint64_t token, int32_t code, uint8_t *resp, size_t resp_len);
 static void tidbOneEmbedDoneBridge(uint64_t token, int32_t code, const uint8_t *resp, size_t resp_len) {
@@ -69,15 +77,18 @@ import (
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/tikvpb"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/store/embedded/calls"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/tikv/client-go/v2/tikv"
 )
 
-// Compile-time check that codec.go's expectedABIVersion matches tikv_embed.h.
+// Compile-time checks that codec.go's constants match tikv_embed.h.
 var (
 	_ [expectedABIVersion - C.TIKV_EMBED_ABI_VERSION]byte
 	_ [C.TIKV_EMBED_ABI_VERSION - expectedABIVersion]byte
+	_ [expectedAPIVersion - C.TIKV_EMBED_API_VERSION]byte
+	_ [C.TIKV_EMBED_API_VERSION - expectedAPIVersion]byte
 )
 
 const (
@@ -146,12 +157,113 @@ const DefaultSyncWait = time.Duration(0)
 
 func compiledABIVersion() uint32 { return uint32(C.tikv_embed_abi_version()) }
 
+func hostABILayoutSizes() abiLayoutSizes {
+	return abiLayoutSizes{
+		InfoSize:     uint32(C.sizeof_tikv_embed_engine_info_t),
+		CtxSize:      uint32(C.sizeof_tikv_embed_ctx_t),
+		SyncMetaSize: uint32(C.sizeof_tikv_embed_sync_meta_t),
+	}
+}
+
+const maxEngineInfoStringBytes = 256
+
+func cBoundedStringOrEmpty(p *C.char, maxBytes int) string {
+	if p == nil || maxBytes <= 0 {
+		return ""
+	}
+	n := C.tidbOneStrnlen(p, C.size_t(maxBytes))
+	if n == 0 {
+		return ""
+	}
+	return C.GoStringN(p, C.int(n))
+}
+
+func verifyRawEngineInfo(compiledABI uint32, cInfo C.tikv_embed_engine_info_t, expectCSE bool, hostSizes abiLayoutSizes) (EngineInfo, error) {
+	info := EngineInfo{
+		ABIVersion:   uint32(cInfo.abi_version),
+		APIVersion:   uint32(cInfo.api_version),
+		EngineKind:   uint32(cInfo.engine_kind),
+		InfoSize:     uint32(cInfo.info_size),
+		CtxSize:      uint32(cInfo.ctx_size),
+		SyncMetaSize: uint32(cInfo.sync_meta_size),
+		Capabilities: uint64(cInfo.capabilities),
+	}
+	// Only dereference trailing string pointers after confirming ABI version and
+	// struct layout sizes match the Go host definition, and bound reads via strnlen.
+	if compiledABI == expectedABIVersion &&
+		info.ABIVersion == expectedABIVersion &&
+		info.InfoSize == hostSizes.InfoSize &&
+		info.CtxSize == hostSizes.CtxSize &&
+		info.SyncMetaSize == hostSizes.SyncMetaSize {
+		info.EngineName = cBoundedStringOrEmpty(cInfo.engine_name, maxEngineInfoStringBytes)
+		info.EngineGitHash = cBoundedStringOrEmpty(cInfo.engine_git_hash, maxEngineInfoStringBytes)
+	}
+	if err := validateEngineInfo(compiledABI, info, expectCSE, hostSizes); err != nil {
+		return info, err
+	}
+	return info, nil
+}
+
+func checkRawEngineInfoPointerSafetyForTest() (boundedLen int, abiErr, layoutErr error) {
+	hostSizes := hostABILayoutSizes()
+	badPtr := C.tidbOneInvalidCStrForTest()
+
+	cABIMismatch := C.tikv_embed_engine_info_t{
+		abi_version:     C.uint32_t(expectedABIVersion - 1),
+		api_version:     C.uint32_t(expectedAPIVersion),
+		info_size:       C.uint32_t(hostSizes.InfoSize),
+		ctx_size:        C.uint32_t(hostSizes.CtxSize),
+		sync_meta_size:  C.uint32_t(hostSizes.SyncMetaSize),
+		engine_name:     badPtr,
+		engine_git_hash: badPtr,
+	}
+	_, abiErr = verifyRawEngineInfo(expectedABIVersion, cABIMismatch, false, hostSizes)
+
+	cTruncated := C.tikv_embed_engine_info_t{
+		abi_version:     C.uint32_t(expectedABIVersion),
+		api_version:     C.uint32_t(expectedAPIVersion),
+		info_size:       C.uint32_t(hostSizes.InfoSize - 8),
+		ctx_size:        C.uint32_t(hostSizes.CtxSize),
+		sync_meta_size:  C.uint32_t(hostSizes.SyncMetaSize),
+		engine_name:     badPtr,
+		engine_git_hash: badPtr,
+	}
+	_, layoutErr = verifyRawEngineInfo(expectedABIVersion, cTruncated, false, hostSizes)
+
+	const rawCap = maxEngineInfoStringBytes + 64
+	rawBuf := (*C.char)(C.malloc(C.size_t(rawCap)))
+	defer C.free(unsafe.Pointer(rawBuf))
+	C.memset(unsafe.Pointer(rawBuf), C.int('x'), C.size_t(rawCap))
+	boundedLen = len(cBoundedStringOrEmpty(rawBuf, maxEngineInfoStringBytes))
+	return boundedLen, abiErr, layoutErr
+}
+
+// VerifyEngineIdentity queries the linked libtikv_embed.a static library for its
+// ABI version, struct layout sizes, engine kind/name, git hash, and capability
+// bitmask, rejecting any mismatch before startup touches local directories.
+func VerifyEngineIdentity(expectCSE bool) (EngineInfo, error) {
+	compiledABI := compiledABIVersion()
+	if compiledABI != expectedABIVersion {
+		return EngineInfo{ABIVersion: compiledABI}, errors.Errorf(
+			"embedded engine ABI version mismatch: got %d, want %d",
+			compiledABI, expectedABIVersion,
+		)
+	}
+	var cInfo C.tikv_embed_engine_info_t
+	if rc := C.tikv_embed_engine_info(&cInfo); rc != codeOK {
+		return EngineInfo{}, errors.Errorf("query embedded engine info failed: code %d", int(rc))
+	}
+	return verifyRawEngineInfo(compiledABI, cInfo, expectCSE, hostABILayoutSizes())
+}
+
 // Store is a handle to the in-process TiKV. It implements tikv.LocalStore,
 // tikv.LocalHealthReporter, tikv.LocalFastSyncStore, tikv.LocalFastCopSyncStore,
 // tikv.LocalDirectGetStore, and tikv.LocalDirectPrewriteStore.
 type Store struct {
 	addr         string
 	storeID      uint64
+	engineInfo   EngineInfo
+	capabilities uint64
 	stopped      atomic.Bool
 	stopOnce     sync.Once
 	stopCh       chan struct{}
@@ -159,6 +271,14 @@ type Store struct {
 	syncInFlight atomic.Int64
 	maxCalls     atomic.Int64
 }
+
+// EngineInfo returns the verified static library metadata for this Store.
+func (s *Store) EngineInfo() EngineInfo { return s.engineInfo }
+
+// Capabilities returns the active capability bitmask of this Store.
+func (s *Store) Capabilities() uint64 { return s.capabilities }
+
+func (s *Store) hasCap(mask uint64) bool { return s.capabilities&mask == mask }
 
 var (
 	_ tikv.LocalStore               = (*Store)(nil)
@@ -172,8 +292,9 @@ var (
 // Start launches TiKV and blocks until it serves requests or readyTimeout
 // passes. Only one Store can run in a process.
 func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
-	if got := uint32(C.tikv_embed_abi_version()); got != expectedABIVersion {
-		return nil, errors.Errorf("embedded TiKV ABI version mismatch: got %d, want %d", got, expectedABIVersion)
+	engineInfo, err := VerifyEngineIdentity(kerneltype.IsCSE())
+	if err != nil {
+		return nil, err
 	}
 	args := cfg.Args()
 	cArgs := make([]*C.char, len(args))
@@ -217,14 +338,22 @@ func Start(cfg *Config, readyTimeout time.Duration) (*Store, error) {
 	// Direct callback avoids the extra poller thread hop (~100-145us on 1PC
 	// prewrites) while keeping callback rate low (~4.5k/s/pod, zero Get storm).
 	C.tidbOneEmbedRegisterDone()
-	s := &Store{addr: addr, storeID: uint64(C.tikv_embed_store_id()), calls: pending, stopCh: make(chan struct{})}
+	s := &Store{
+		addr:         addr,
+		storeID:      uint64(C.tikv_embed_store_id()),
+		engineInfo:   engineInfo,
+		capabilities: engineInfo.Capabilities,
+		calls:        pending,
+		stopCh:       make(chan struct{}),
+	}
 	s.maxCalls.Store(DefaultMaxInFlight)
 	s.SetSyncWait(DefaultSyncWait)
 	return s, nil
 }
 
-// Deprecated: SetSyncWait is retained as a no-op for CLI flag compatibility.
-// Asynchronous local calls never block Go OS threads on a Condvar.
+// SetSyncWait is retained as a no-op for CLI flag compatibility.
+//
+// Deprecated: Asynchronous local calls never block Go OS threads on a Condvar.
 func (s *Store) SetSyncWait(time.Duration) {}
 
 // SetMaxInFlight caps in-flight local calls; requests above the cap use
@@ -355,14 +484,14 @@ func fillFastContext(ctx context.Context, c *kvrpcpb.Context, out *C.tikv_embed_
 	}
 	var (
 		overridePriority      uint64
-		penaltyTotalCpuTimeMs float64
+		penaltyTotalCPUTimeMs float64
 		penaltyWriteBytes     float64
 	)
 	if rc := c.ResourceControlContext; rc != nil {
 		rgName = rc.ResourceGroupName
 		overridePriority = rc.OverridePriority
 		if p := rc.Penalty; p != nil {
-			penaltyTotalCpuTimeMs = p.TotalCpuTimeMs
+			penaltyTotalCPUTimeMs = p.TotalCpuTimeMs
 			penaltyWriteBytes = p.WriteBytes
 		}
 	}
@@ -392,7 +521,7 @@ func fillFastContext(ctx context.Context, c *kvrpcpb.Context, out *C.tikv_embed_
 		buckets_version:           C.uint64_t(c.BucketsVersion),
 		task_id:                   C.uint64_t(c.TaskId),
 		resolved_locks:            resolvedLocks,
-		penalty_total_cpu_time_ms: C.double(penaltyTotalCpuTimeMs),
+		penalty_total_cpu_time_ms: C.double(penaltyTotalCPUTimeMs),
 		penalty_write_bytes:       C.double(penaltyWriteBytes),
 		priority:                  C.int32_t(c.Priority),
 		isolation_level:           C.int32_t(c.IsolationLevel),
@@ -420,7 +549,7 @@ func inspectFastContextForTest(ctx context.Context, c *kvrpcpb.Context) (apiVer 
 // directly on the calling OS thread (zero thread hops, single RocksDB lookup).
 // When handled is false, the caller falls back to the protobuf local path.
 func (s *Store) CallGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.GetRequest) (*kvrpcpb.GetResponse, bool, error) {
-	if req == nil || !canUseFastContext(reqCtx) {
+	if !s.hasCap(CapFastSyncRead) || req == nil || !canUseFastContext(reqCtx) {
 		return nil, false, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -548,7 +677,7 @@ func buildFastGetResponse(
 // CallGetDirectSync executes a point Get synchronously over the zero-protobuf
 // C ABI directly from flat stack structs on the calling OS thread.
 func (s *Store) CallGetDirectSync(ctx context.Context, req *tikv.LocalDirectGetReq, resp *tikv.LocalDirectGetResp) (bool, error) {
-	if req == nil || resp == nil || topsqlstate.TopSQLEnabled() {
+	if !s.hasCap(CapDirectGet) || req == nil || resp == nil || topsqlstate.TopSQLEnabled() {
 		return false, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -682,7 +811,7 @@ func (s *Store) CallGetDirectSync(ctx context.Context, req *tikv.LocalDirectGetR
 // CallBatchGetSync executes a BatchGet synchronously over the zero-protobuf C ABI.
 // When handled is false, the caller falls back to the protobuf local path.
 func (s *Store) CallBatchGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.BatchGetRequest) (*kvrpcpb.BatchGetResponse, bool, error) {
-	if req == nil || !canUseFastContext(reqCtx) {
+	if !s.hasCap(CapFastSyncRead) || req == nil || !canUseFastContext(reqCtx) {
 		return nil, false, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -790,7 +919,7 @@ func (s *Store) CallBatchGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, r
 // PessimisticLock synchronously over the zero-protobuf C ABI. When handled is
 // false, the caller falls back to the protobuf local path.
 func (s *Store) CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.PessimisticLockRequest) (*kvrpcpb.PessimisticLockResponse, bool, error) {
-	if req == nil || len(req.Mutations) == 0 || req.Force || !canUseFastContext(reqCtx) {
+	if !s.hasCap(CapFastSyncRead) || req == nil || len(req.Mutations) == 0 || req.Force || !canUseFastContext(reqCtx) {
 		return nil, false, nil
 	}
 	if len(req.Mutations) > 1 {
@@ -1045,7 +1174,7 @@ func (s *Store) callPessimisticLockBatchSync(ctx context.Context, reqCtx *kvrpcp
 // paged requests) synchronously over the zero-outer-protobuf C ABI. When
 // handled is false, the caller falls back to the protobuf local path.
 func (s *Store) CallCopSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *coprocessor.Request) (*coprocessor.Response, bool, error) {
-	if !canUseFastCopRequest(reqCtx, req) {
+	if !canUseFastCopRequestWithCaps(reqCtx, req, s.capabilities) {
 		return nil, false, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -1177,7 +1306,7 @@ func (s *Store) CallCopSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *c
 // zero-protobuf C ABI directly from flat stack structs, submitting
 // synchronously without blocking the Go OS thread on Raft commit/apply.
 func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirectPrewriteReq, resp *tikv.LocalDirectPrewriteResp) (bool, error) {
-	if req == nil || resp == nil || req.MutationsLen <= 0 || req.MutationsLen > len(req.Mutations) || topsqlstate.TopSQLEnabled() {
+	if !s.hasCap(CapDirect1PCPrewrite) || req == nil || resp == nil || req.MutationsLen <= 0 || req.MutationsLen > len(req.Mutations) || topsqlstate.TopSQLEnabled() {
 		return false, nil
 	}
 	if req.ExpectedPrevCommitTS != 0 && req.MutationsLen != 1 {
@@ -1535,6 +1664,9 @@ func unwrapPrewriteResult(r calls.Result, resp *tikv.LocalDirectPrewriteResp) (b
 // HealthFeedback returns the local store's health feedback and how long to
 // wait before asking again. It implements tikv.LocalHealthReporter.
 func (s *Store) HealthFeedback() (*kvrpcpb.HealthFeedback, time.Duration, error) {
+	if !s.hasCap(CapHealthFeedback) {
+		return nil, 0, tikv.ErrLocalStoreUnavailable
+	}
 	if !s.tryEnterSync() {
 		return nil, 0, tikv.ErrLocalStoreUnavailable
 	}
