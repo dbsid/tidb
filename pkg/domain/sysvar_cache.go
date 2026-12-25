@@ -238,9 +238,9 @@ func LockGlobalVariablesRowForUpdate(
 			if !rows[0].IsNull(1) {
 				val = rows[0].GetString(1)
 			}
-			liveKey, kErr := EncodeSystemTableVarRowKey(sctx, tblInfo, rowName, 0)
-			if kErr != nil {
-				return false, "", nil, kErr
+			liveKey, keyErr := EncodeSystemTableVarRowKey(sctx, tblInfo, rowName, 0)
+			if keyErr != nil {
+				return false, "", nil, keyErr
 			}
 			return true, val, liveKey, nil
 		}
@@ -265,9 +265,9 @@ func LockGlobalVariablesRowForUpdate(
 		if !rows[0].IsNull(0) {
 			val = rows[0].GetString(0)
 		}
-		liveKey, kErr := EncodeSystemTableVarRowKey(sctx, tblInfo, "", rows[0].GetInt64(1))
-		if kErr != nil {
-			return false, "", nil, kErr
+		liveKey, keyErr := EncodeSystemTableVarRowKey(sctx, tblInfo, "", rows[0].GetInt64(1))
+		if keyErr != nil {
+			return false, "", nil, keyErr
 		}
 		return true, val, liveKey, nil
 	}

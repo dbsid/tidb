@@ -4622,10 +4622,6 @@ func setPipelinedDmlResourcePolicy(s *SessionVars, val string) error {
 	return nil
 }
 
-// SysVarCacheValues returns the values that a sysvar cache keeps for new
-// sessions and for the global scope, given the rows of mysql.global_variables.
-// A sysvar initialized from config keeps the value of this instance. On Starter,
-// it also replaces max_allowed_packet in tableContents with the config value.
 // PublishServerMemoryLimit stores the effective tidb_server_memory_limit text
 // and byte budget and updates the GC tuner, Go runtime memory limit tuner, and
 // global memory arbitrator. Callers must hold
@@ -4677,6 +4673,10 @@ func RestoreOrDegradeServerMemoryLimitSnapshot(originText string, limitBytes uin
 	PublishServerMemoryLimit(originText, limitBytes)
 }
 
+// SysVarCacheValues returns the values that a sysvar cache keeps for new
+// sessions and for the global scope, given the rows of mysql.global_variables.
+// A sysvar initialized from config keeps the value of this instance. On Starter,
+// it also replaces max_allowed_packet in tableContents with the config value.
 func SysVarCacheValues(tableContents map[string]string) (session, global map[string]string) {
 	if deploymode.IsStarter() {
 		overrideSysVarWithConfig(tableContents)

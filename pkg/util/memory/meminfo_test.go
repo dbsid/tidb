@@ -346,14 +346,14 @@ func TestEmbeddedMemoryLimitPersistStateEncodingAndCapacity(t *testing.T) {
 	nonClustered6 := make([]PendingEmbeddedMemoryLimitEntry, 6)
 	for i := range nonClustered6 {
 		k := fmt.Sprintf("0123456789abcdef0%02d", i)
-		kHex := hex.EncodeToString([]byte(k))
+		keyHex := hex.EncodeToString([]byte(k))
 		val := "2GiB"
 		if i == 5 {
 			val = "10000000000000"
 		}
 		nonClustered6[i] = PendingEmbeddedMemoryLimitEntry{
-			OrigKeyHex:   kHex,
-			ActiveKeyHex: kHex,
+			OrigKeyHex:   keyHex,
+			ActiveKeyHex: keyHex,
 			Val:          val,
 		}
 	}
