@@ -115,6 +115,7 @@ func startEmbeddedTiKV(guardRes *embeddedGuardResult) {
 	if len(guardRes.ProtectedDirs) > 0 {
 		storageguard.RegisterStorageDirs(guardRes.ProtectedDirs)
 	}
+	memory.RegisterEmbeddedMemoryBudget(guardRes.TiKVBudgetBytes, guardRes.AllowOvercommit)
 	c := embeddedTiKVConfig
 	if guardRes.SyncedTiDBLimitSpec != "" {
 		config.UpdateGlobal(func(conf *config.Config) {
@@ -183,6 +184,7 @@ func startEmbeddedTiKV(guardRes *embeddedGuardResult) {
 func stopEmbeddedTiKV() error {
 	embeddedTiKVStopOnce.Do(func() {
 		defer storageguard.ClearStorageDirs()
+		defer memory.ClearEmbeddedMemoryBudget()
 		if embeddedTiKVStore == nil {
 			return
 		}

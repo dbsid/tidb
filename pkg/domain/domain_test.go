@@ -17,6 +17,7 @@ package domain
 import (
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -42,8 +43,10 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	stmtsummaryv2 "github.com/pingcap/tidb/pkg/util/stmtsummary/v2"
@@ -671,4 +674,195 @@ func TestIsAnalyzeTableSQL(t *testing.T) {
 	for _, tt := range tests {
 		require.True(t, isAnalyzeTableSQL(tt.sql))
 	}
+}
+
+type stubCommitTSSnapshot struct {
+	kv.Snapshot
+	commitTS    uint64
+	keyCommitTS map[string]uint64
+}
+
+func (s *stubCommitTSSnapshot) Get(_ context.Context, k kv.Key, _ ...kv.GetOption) (kv.ValueEntry, error) {
+	if s.keyCommitTS != nil {
+		if ts, ok := s.keyCommitTS[string(k)]; ok {
+			return kv.ValueEntry{Value: []byte("x"), CommitTS: ts}, nil
+		}
+		return kv.ValueEntry{}, kv.ErrNotExist
+	}
+	return kv.ValueEntry{Value: []byte("x"), CommitTS: s.commitTS}, nil
+}
+
+func TestSysVarCacheEmbeddedHelpers(t *testing.T) {
+	// Verify SetEmbeddedSysVarReloadBetweenReadsHookForTest swaps and restores cleanly.
+	called := 0
+	func() {
+		restore := SetEmbeddedSysVarReloadBetweenReadsHookForTest(func() { called++ })
+		defer restore()
+		if h := embeddedSysVarReloadBetweenReadsHook.Load(); h != nil {
+			(*h)()
+		}
+		require.Equal(t, 1, called)
+	}()
+	require.Nil(t, embeddedSysVarReloadBetweenReadsHook.Load())
+
+	healCalled := 0
+	func() {
+		restoreHeal := SetEmbeddedSysVarBeforeHealRejectedHookForTest(func() { healCalled++ })
+		defer restoreHeal()
+		if h := embeddedSysVarBeforeHealRejectedHook.Load(); h != nil {
+			(*h)()
+		}
+		require.Equal(t, 1, healCalled)
+	}()
+	require.Nil(t, embeddedSysVarBeforeHealRejectedHook.Load())
+
+	// Verify SyncLocalEmbeddedServerMemoryLimitCache updates global and session entries.
+	dom := &Domain{}
+	dom.sysVarCache.global = map[string]string{vardef.TiDBServerMemoryLimit: "3GiB"}
+	dom.sysVarCache.session = map[string]string{vardef.TiDBServerMemoryLimit: "3GiB"}
+	dom.SyncLocalEmbeddedServerMemoryLimitCache("2GiB")
+	require.Equal(t, "2GiB", dom.sysVarCache.global[vardef.TiDBServerMemoryLimit])
+	require.Equal(t, "2GiB", dom.sysVarCache.session[vardef.TiDBServerMemoryLimit])
+
+	// Verify HydrateEmbeddedMemoryLimitTipFromStateKey fails closed when COMMENT
+	// was externally modified while ActiveCommitTS is still unbound (H6).
+	const gvTableID int64 = 101
+	const swappedTableID int64 = 202
+	gvKey := tablecodec.EncodeRowKeyWithHandle(gvTableID, kv.IntHandle(1))
+	gvKeyHex := hex.EncodeToString(gvKey)
+	swappedKey := tablecodec.EncodeRowKeyWithHandle(swappedTableID, kv.IntHandle(1))
+	stateKey := kv.Key("state-key")
+
+	snapSameTxn := &stubCommitTSSnapshot{
+		keyCommitTS: map[string]uint64{
+			string(stateKey): 777,
+			string(gvKey):    777,
+		},
+	}
+	state := memory.EmbeddedMemoryLimitPersistState{
+		StateSeq: 5,
+		Pending: []memory.PendingEmbeddedMemoryLimitEntry{
+			{OrigKeyHex: gvKeyHex, OrigCommitTS: 100, ActiveKeyHex: gvKeyHex, ActiveCommitTS: 0, Restored: true, Val: "3GiB"},
+		},
+	}
+	tamperErr := HydrateEmbeddedMemoryLimitTipFromStateKey(context.Background(), snapSameTxn, stateKey, "maintenance annotation", &state, true, gvTableID, gvKey)
+	require.ErrorContains(t, tamperErr, "mysql.tidb state row metadata modified externally")
+	require.Equal(t, uint64(0), state.Pending[0].ActiveCommitTS)
+
+	// I8: Even with the canonical seq-bound COMMENT, if mysql.tidb's CommitTS exceeds
+	// the unbound business write's CommitTS (comment edit+restore or mysql.tidb copy/swap),
+	// hydration MUST fail closed without setting ActiveCommitTS.
+	canonicalComment := memory.FormatEmbeddedMemoryLimitStateComment(state.StateSeq)
+	snapTamperedState := &stubCommitTSSnapshot{
+		keyCommitTS: map[string]uint64{
+			string(stateKey): 888,
+			string(gvKey):    777,
+		},
+	}
+	i8Err := HydrateEmbeddedMemoryLimitTipFromStateKey(context.Background(), snapTamperedState, stateKey, canonicalComment, &state, true, gvTableID, gvKey)
+	require.ErrorContains(t, i8Err, "embedded tidb_server_memory_limit state metadata modified externally: state row commitTS exceeds unbound pending business write")
+	require.Equal(t, uint64(0), state.Pending[0].ActiveCommitTS)
+
+	// I8 + H5: Legitimate mysql.global_variables table swap (different physical table ID)
+	// does NOT trigger false tampering error and leaves tip non-owning.
+	swappedState := state
+	swappedState.Pending = append([]memory.PendingEmbeddedMemoryLimitEntry(nil), state.Pending...)
+	require.NoError(t, HydrateEmbeddedMemoryLimitTipFromStateKey(context.Background(), snapTamperedState, stateKey, canonicalComment, &swappedState, true, swappedTableID, swappedKey))
+	ownsSwapped, _, ownsErr := OwnsPendingEntryLiveRowAtSnapshot(context.Background(), snapTamperedState, swappedState.Pending[0], true, "3GiB", swappedTableID, swappedKey)
+	require.NoError(t, ownsErr)
+	require.False(t, ownsSwapped)
+
+	// I8: Legitimate post-T1 external UPDATE on mysql.global_variables (gvCommitTS > stateCommitTS)
+	// succeeds without error and leaves tip non-owning.
+	snapExtUpdate := &stubCommitTSSnapshot{
+		keyCommitTS: map[string]uint64{
+			string(stateKey): 777,
+			string(gvKey):    900,
+		},
+	}
+	extState := state
+	extState.Pending = append([]memory.PendingEmbeddedMemoryLimitEntry(nil), state.Pending...)
+	require.NoError(t, HydrateEmbeddedMemoryLimitTipFromStateKey(context.Background(), snapExtUpdate, stateKey, canonicalComment, &extState, true, gvTableID, gvKey))
+	ownsExt, _, ownsErr := OwnsPendingEntryLiveRowAtSnapshot(context.Background(), snapExtUpdate, extState.Pending[0], true, "3GiB", gvTableID, gvKey)
+	require.NoError(t, ownsErr)
+	require.False(t, ownsExt)
+
+	// With the canonical seq-bound COMMENT and exact same-transaction commitTS proof,
+	// HydrateEmbeddedMemoryLimitTipFromStateKey stamps exact restore commitTS only once.
+	require.NoError(t, HydrateEmbeddedMemoryLimitTipFromStateKey(context.Background(), snapSameTxn, stateKey, canonicalComment, &state, true, gvTableID, gvKey))
+	require.Equal(t, uint64(777), state.Pending[0].ActiveCommitTS)
+	require.Equal(t, uint64(100), state.Pending[0].OrigCommitTS)
+
+	// Once ActiveCommitTS is bound, subsequent loads at a higher mysql.tidb CommitTS
+	// or edited COMMENT must NOT overwrite ActiveCommitTS or fail.
+	snap2 := &stubCommitTSSnapshot{
+		keyCommitTS: map[string]uint64{
+			string(stateKey): 999,
+			string(gvKey):    777,
+		},
+	}
+	require.NoError(t, HydrateEmbeddedMemoryLimitTipFromStateKey(context.Background(), snap2, stateKey, "maintenance annotation", &state, true, gvTableID, gvKey))
+	require.Equal(t, uint64(777), state.Pending[0].ActiveCommitTS)
+
+	// I8 invariant guard: SaveEmbeddedMemoryLimitStateOnlyInTxn refuses any mysql.tidb-only
+	// save whose pending tip still has ActiveCommitTS == 0.
+	_, unboundSaveErr := SaveEmbeddedMemoryLimitStateOnlyInTxn(context.Background(), nil, 1, memory.EmbeddedMemoryLimitPersistState{
+		Pending: []memory.PendingEmbeddedMemoryLimitEntry{
+			{OrigKeyHex: gvKeyHex, ActiveKeyHex: gvKeyHex, Val: "3GiB"},
+		},
+	})
+	require.ErrorContains(t, unboundSaveErr, "refusing mysql.tidb-only embedded memory limit state save with unbound pending tip")
+
+	// Verify LookupSystemTableInfo propagates missing InfoSchema errors with context.
+	_, lookupErr := LookupSystemTableInfo(context.Background(), nil, nil, mysql.GlobalVariablesTable, "unit-test")
+	require.ErrorContains(t, lookupErr, "missing infoschema")
+	require.ErrorContains(t, lookupErr, "unit-test")
+
+	// Maintenance #2: UNION fallback propagates LookupSystemTableInfo errors fail-closed
+	// instead of silently assuming tipOwnsLive=true when embedded budget is active.
+	func() {
+		defer memory.ClearEmbeddedMemoryBudget()
+		memory.RegisterEmbeddedMemoryBudget(3<<30, false)
+		_, _, _, _, unionErr := dom.fetchTableValuesAndEmbeddedLimitStateUnion(mock.NewContext())
+		require.ErrorContains(t, unionErr, "lookup mysql.GLOBAL_VARIABLES metadata (before union sysvar read)")
+	}()
+
+	// Verify RevertLocalEmbeddedServerMemoryLimitIfUnchanged refuses to overwrite
+	// a newer peer publication and atomically reverts only when seq + text match.
+	origLimit := memory.ServerMemoryLimit.Load()
+	origText := memory.ServerMemoryLimitOriginText.Load()
+	defer func() {
+		memory.ServerMemoryLimit.Store(origLimit)
+		memory.ServerMemoryLimitOriginText.Store(origText)
+	}()
+
+	const gib = uint64(1 << 30)
+	variable.PublishServerMemoryLimit("3GiB", 3*gib)
+	candSeq := memory.CurrentEmbeddedServerMemoryLimitPublishSeq()
+	dom.sysVarCache.global[vardef.TiDBServerMemoryLimit] = "3GiB"
+	dom.sysVarCache.session[vardef.TiDBServerMemoryLimit] = "3GiB"
+
+	// Zero seq is a no-op.
+	require.False(t, dom.RevertLocalEmbeddedServerMemoryLimitIfUnchanged(0, "3GiB", "2GiB", 2*gib))
+	// Mismatched candidate text is a no-op.
+	require.False(t, dom.RevertLocalEmbeddedServerMemoryLimitIfUnchanged(candSeq, "4GiB", "2GiB", 2*gib))
+	// Simulate newer peer publication bumping publishSeq to 4GiB: revert MUST be a no-op.
+	variable.PublishServerMemoryLimit("4GiB", 4*gib)
+	dom.SyncLocalEmbeddedServerMemoryLimitCacheFromRuntime()
+	require.Equal(t, "4GiB", dom.sysVarCache.global[vardef.TiDBServerMemoryLimit])
+	require.False(t, dom.RevertLocalEmbeddedServerMemoryLimitIfUnchanged(candSeq, "3GiB", "2GiB", 2*gib))
+	require.Equal(t, "4GiB", memory.ServerMemoryLimitOriginText.Load())
+	require.Equal(t, 4*gib, memory.ServerMemoryLimit.Load())
+	require.Equal(t, "4GiB", dom.sysVarCache.global[vardef.TiDBServerMemoryLimit])
+
+	// When no newer publisher intervened, revert restores prevOrigin and cache atomically and bumps seq.
+	variable.PublishServerMemoryLimit("3GiB", 3*gib)
+	candSeq2 := memory.CurrentEmbeddedServerMemoryLimitPublishSeq()
+	dom.SyncLocalEmbeddedServerMemoryLimitCacheFromRuntime()
+	require.True(t, dom.RevertLocalEmbeddedServerMemoryLimitIfUnchanged(candSeq2, "3GiB", "2GiB", 2*gib))
+	require.Equal(t, "2GiB", memory.ServerMemoryLimitOriginText.Load())
+	require.Equal(t, 2*gib, memory.ServerMemoryLimit.Load())
+	require.Equal(t, "2GiB", dom.sysVarCache.global[vardef.TiDBServerMemoryLimit])
+	require.Equal(t, "2GiB", dom.sysVarCache.session[vardef.TiDBServerMemoryLimit])
+	require.Greater(t, memory.CurrentEmbeddedServerMemoryLimitPublishSeq(), candSeq2)
 }

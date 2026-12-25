@@ -274,6 +274,15 @@ func tidbOptFloat64(opt string, defaultVal float64) float64 {
 	return val
 }
 
+// refreshEmbeddedMemTotal re-reads the effective memory limit before an
+// embedded node parses tidb_server_memory_limit, so a percentage is normalized
+// against the limit the budget check uses. Standalone TiDB keeps the cache.
+func refreshEmbeddedMemTotal() {
+	if memory.IsEmbeddedMemoryBudgetActive() {
+		_, _ = memory.RefreshMemTotal()
+	}
+}
+
 func parseMemoryLimit(s *SessionVars, normalizedValue string, originalValue string) (byteSize uint64, normalizedStr string, err error) {
 	defer func() {
 		if err == nil && byteSize > 0 && byteSize < (512<<20) {
