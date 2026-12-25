@@ -124,10 +124,28 @@ func TestEmbeddedGuardBeforeCleanup(t *testing.T) {
 		require.FileExists(t, jobMarker)
 		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
 	}
+	// IMPORT INTO cleans task directories under temp-dir/import-{port}.
+	importSlots := filepath.Join(root, "import-slots")
+	importTaskDir := filepath.Join(importSlots, "1")
+	require.NoError(t, os.MkdirAll(importTaskDir, 0o700))
+	importMarker := filepath.Join(importTaskDir, "marker")
+	require.NoError(t, os.WriteFile(importMarker, nil, 0o600))
+	require.NoError(t, os.Symlink(importSlots, filepath.Join(temp, "import-27211")))
+	for _, args := range [][]string{{"--config-check"}, {}} {
+		output, err = run(importTaskDir, args...)
+		require.Error(t, err, output)
+		require.Contains(t, output, "import-27211")
+		require.Contains(t, output, "overlaps embedded TiKV data-dir")
+		require.FileExists(t, importMarker)
+		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
+	}
+	require.NoError(t, os.Remove(filepath.Join(temp, "import-27211")))
+
 	// Other ports may use the shared temp-dir. Do not walk their trees.
 	sibling := filepath.Join(root, "sibling")
 	require.NoError(t, os.Mkdir(sibling, 0o700))
 	require.NoError(t, os.Symlink(sibling, filepath.Join(temp, "tmp_ddl-27212")))
+	require.NoError(t, os.Symlink(sibling, filepath.Join(temp, "import-27212")))
 	output, err = run(sibling, "--config-check")
 	require.NoError(t, err, output)
 	require.Contains(t, output, "config check successful")

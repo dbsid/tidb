@@ -112,6 +112,9 @@ func ProcessChunkWithWriter(
 			tableImporter.diskQuotaLock, dataWriter, indexWriter, groupChecksum, collector,
 		)
 	}
+	if bp, ok := cp.(*baseChunkProcessor); ok {
+		bp.deliver.ownershipErr = tableImporter.OwnershipErr
+	}
 	err = cp.Process(ctx)
 	if err != nil {
 		return err

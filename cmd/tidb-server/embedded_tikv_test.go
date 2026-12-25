@@ -39,7 +39,9 @@ func TestEmbeddedPreflightBeforeCleanup(t *testing.T) {
 	}
 	root := t.TempDir()
 	tidbConfig := filepath.Join(root, "tidb.toml")
-	require.NoError(t, os.WriteFile(tidbConfig, []byte("tmp-storage-path = '"+root+"'\n"), 0o600))
+	temp := filepath.Join(root, "temp")
+	require.NoError(t, os.Mkdir(temp, 0o700))
+	require.NoError(t, os.WriteFile(tidbConfig, []byte("tmp-storage-path = '"+root+"'\ntemp-dir = '"+temp+"'\n"), 0o600))
 	cfg := config.NewConfig()
 	cfg.TempStoragePath = root
 	cfg.Port = 27210
@@ -104,6 +106,21 @@ func TestEmbeddedPreflightBeforeCleanup(t *testing.T) {
 		require.Error(t, err, output)
 		require.Contains(t, output, "overlaps embedded TiKV data-dir/db")
 		require.FileExists(t, marker)
+		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
+	}
+
+	importSlots := filepath.Join(root, "import-slots")
+	importTaskDir := filepath.Join(importSlots, "1")
+	require.NoError(t, os.MkdirAll(importTaskDir, 0o700))
+	importMarker := filepath.Join(importTaskDir, "marker")
+	require.NoError(t, os.WriteFile(importMarker, nil, 0o600))
+	require.NoError(t, os.Symlink(importSlots, filepath.Join(temp, "import-27210")))
+	for _, args := range [][]string{{"--config-check"}, {}} {
+		output, err = run(append(args, "--tikv.data-dir="+importTaskDir)...)
+		require.Error(t, err, output)
+		require.Contains(t, output, "import-27210")
+		require.Contains(t, output, "overlaps embedded TiKV data-dir")
+		require.FileExists(t, importMarker)
 		require.NoFileExists(t, filepath.Join(cfg.TempStoragePath, "_dir.lock"))
 	}
 }

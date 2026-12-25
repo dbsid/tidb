@@ -45,7 +45,9 @@ func checkImportDirEmpty(t *testing.T) {
 	} else {
 		entries, err := os.ReadDir(importDir)
 		require.NoError(t, err)
-		require.Empty(t, entries)
+		for _, entry := range entries {
+			require.Equal(t, importer.ImportOwnerMarkerFileName, entry.Name())
+		}
 	}
 }
 
