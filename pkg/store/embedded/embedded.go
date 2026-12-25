@@ -1368,9 +1368,6 @@ func (s *Store) CallCopSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *c
 	}
 }
 
-// CallPrewriteDirectSync executes an optimistic 1PC Prewrite over the
-// zero-protobuf C ABI directly from flat stack structs, submitting
-// synchronously without blocking the Go OS thread on Raft commit/apply.
 func prepareDirectPrewriteSubmit(
 	ctx context.Context,
 	hookTarget any,
@@ -1403,6 +1400,9 @@ func prepareDirectPrewriteSubmit(
 	return nil
 }
 
+// CallPrewriteDirectSync executes an optimistic 1PC Prewrite over the
+// zero-protobuf C ABI directly from flat stack structs, submitting
+// synchronously without blocking the Go OS thread on Raft commit/apply.
 func (s *Store) CallPrewriteDirectSync(ctx context.Context, req *tikv.LocalDirectPrewriteReq, resp *tikv.LocalDirectPrewriteResp) (bool, error) {
 	return s.callPrewriteDirectSync(ctx, req, req, resp)
 }
