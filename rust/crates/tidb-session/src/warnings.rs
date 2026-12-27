@@ -520,7 +520,9 @@ impl Session {
             return;
         }
         self.in_show_warning = reports_warnings(stmt);
-        if self.in_show_warning {
+        let keep_result = matches!(stmt, Stmt::Session(node)
+            if matches!(&**node, tidb_ast::SessionStmt::Set(set) if crate::variables::keeps_result_state(set)));
+        if self.in_show_warning || keep_result {
             self.warnings = previous;
         }
     }

@@ -1334,14 +1334,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             {
                 // Go executes this local expression before numeric ID/config gates.
                 if let Some(registry) = registry {
-                    let eff = self.session_vars().effective_connection_id();
                     kill_by_sql_stmt(
                         &registry,
                         self.session_vars().connection_id.unwrap_or(0),
                         kill.query,
                         false,
                     );
-                    self.kill_group(&registry, eff, self.server_id(), kill.query);
                 }
                 return Ok(Some(StmtOutput::Affected(0)));
             }

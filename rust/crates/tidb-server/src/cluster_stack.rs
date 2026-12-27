@@ -73,11 +73,11 @@ pub struct ClusterStack {
     pub stats_receipt: tidb_stats_handle_syncload::stats_watch::StatsReceipt,
     /// Go `ddl.sessPool`: the DDL's system sessions.
     pub ddl_session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
-    /// The domain loops, retired in this order after the listeners drain:
+    /// Independent domain loops, retired after the listeners drain:
     /// each reload thread holds its own PD handle, so each is joined before
     /// the authority's shutdown drain, and a watch is dropped before the
     /// reloader it nudges.
-    pub workers: Vec<Box<dyn std::any::Any>>,
+    pub workers: Vec<Box<dyn std::any::Any + Send>>,
     /// The server-id and server-info leases, released after the workers and
     /// the resource-group controller, while nothing still writes under them.
     pub leases: Vec<Box<dyn std::any::Any>>,
@@ -414,10 +414,10 @@ pub fn cluster_session_stack(
             replica_poll,
             global_config_keeper,
             reloader,
-            Box::new(privilege_watcher),
-            Box::new(privilege_reloader),
-            Box::new(sysvar_watcher),
-            Box::new(sysvar_reloader),
+            // Tuple fields drop in declaration order. Retire each watcher
+            // before the reloader it wakes, even during parallel shutdown.
+            Box::new((privilege_watcher, privilege_reloader)),
+            Box::new((sysvar_watcher, sysvar_reloader)),
             Box::new(stats_reloader),
             Box::new(binding_reloader),
             Box::new(async_stats_loader),
@@ -473,11 +473,11 @@ struct ClusterDomain {
     resource_groups_controller: Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
     ddl_session_pool: Arc<tidb_session::ddl_session_pool::NodeDdlSessionPool>,
     sysvar_publication_fence: SysvarPublicationFence,
-    reloader: Box<dyn std::any::Any>,
-    replica_read_checker: Box<dyn std::any::Any>,
-    log_backup_advancer: Box<dyn std::any::Any>,
-    replica_poll: Box<dyn std::any::Any>,
-    global_config_keeper: Box<dyn std::any::Any>,
+    reloader: Box<dyn std::any::Any + Send>,
+    replica_read_checker: Box<dyn std::any::Any + Send>,
+    log_backup_advancer: Box<dyn std::any::Any + Send>,
+    replica_poll: Box<dyn std::any::Any + Send>,
+    global_config_keeper: Box<dyn std::any::Any + Send>,
 }
 
 impl ClusterDomain {

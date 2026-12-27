@@ -262,6 +262,9 @@ impl TxnContext for SessionTxnContext<'_> {
     fn locking_read(&self) -> bool {
         self.locking_read
     }
+    fn mdl_schema_changed(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.session.txn_ctx.as_ref().map(|txn| Arc::clone(&txn.mdl_schema_changed))
+    }
     fn oracle(&self) -> tidb_sessiontxn::Oracle {
         let transactions = Arc::clone(self.transactions);
         let counters = Arc::clone(self.session.tso_counters());
@@ -875,15 +878,20 @@ impl TxnManager {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
             session.tso_counters().tso_request_count_inc();
         }
-        let transaction = self
-            .transactions
-            .begin(
-                pessimistic,
-                fair_locking,
-                resource_group,
-                Self::statement_transaction_options(session),
-            )
-            .map_err(SqlQueryError::unknown)?;
+        let handoff = session.vars.tidb_one_txn_start_ts;
+        let options = Self::statement_transaction_options(session);
+        let transaction = if handoff != 0 {
+            let txn = self.transactions.begin_handoff(handoff, pessimistic, resource_group, options)
+                .map_err(SqlQueryError::unknown)?;
+            if txn.start_ts() != handoff {
+                let _ = txn.rollback();
+                return Err(SqlQueryError::unknown("transaction handoff start timestamp mismatch"));
+            }
+            txn
+        } else {
+            self.transactions.begin(pessimistic, fair_locking, resource_group, options)
+                .map_err(SqlQueryError::unknown)?
+        };
         // Go `txnFuture.wait`.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
         check_start_ts(transaction.start_ts(), &session.last_commit_ts_cell).map_err(SqlQueryError::unknown)?;

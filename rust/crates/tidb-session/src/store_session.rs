@@ -74,7 +74,15 @@ impl<F: CatalogFollowing> TxnManagerOps for StoreTxnOps<'_, F> {
         // The refresh runs before the transaction pins its schema view: Go
         // activates a transaction with the LATEST schema at start, on a
         // connection of any age.
-        self.follower.rebuild(session);
+        let ts = session.vars.tidb_one_txn_start_ts;
+        if ts != 0 {
+            if ts > self.txn.transactions().fresh_timestamp().map_err(DriverError::unsupported)? {
+                return Err(DriverError::unsupported("transaction handoff timestamp is in the future"));
+            }
+            self.follower.handoff(session, ts)?;
+        } else {
+            self.follower.rebuild(session);
+        }
         let resource_group = session.current_resource_group().to_owned();
         let request = tidb_sessiontxn::EnterNewTxnRequest {
             tp: tidb_sessiontxn::EnterNewTxnType::WithBeginStmt,

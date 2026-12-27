@@ -469,6 +469,10 @@ pub fn check_partition_group_member<S: MetaSnapshot>(
         r.name = g.name.clone();
     }
 
+    validate_member(info, &g)
+}
+
+fn validate_member(info: &TableInfo, g: &PartitionGroupInfo) -> Result<(), DdlPlanError> {
     let invalid = |reason: String| -> DdlPlanError {
         DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_PARTITION_GROUP.gen_with_stack_by_args(&[format!(
@@ -548,6 +552,7 @@ pub(super) fn check_partition_group_member_on_owner(
             ));
         }
     };
+    validate_member(info, &g)?;
     if let Some(pi) = info.get_partition_info() {
         for (i, def) in pi.read().definitions.snapshot().iter().enumerate() {
             let idx = i as u64;

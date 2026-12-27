@@ -678,6 +678,12 @@ pub struct SessionVars {
     pub connection_id: Option<u64>,
     /// Whether `tidb-one` locality-router status tracking (`0x4000`/`0x8000`/`0x0004`) is ON.
     pub tidb_one_session_track: bool,
+    /// Negotiate start TS reporting on eligible BEGIN statements.
+    pub tidb_one_txn_handoff: bool,
+    /// One-shot timestamp supplied by the router, never migrated.
+    pub tidb_one_txn_start_ts: u64,
+    /// Timestamp for the current BEGIN OK packet only.
+    pub tidb_one_begin_ts: u64,
     /// `tidb_one_session_group` ID shared by backend connections of one router session (0 = unset).
     pub tidb_one_session_group: u64,
     /// Per-statement sticky flag set when the current statement may change migratable session state.
@@ -692,8 +698,8 @@ pub struct SessionVars {
     /// which only a statement that ALLOCATED an auto value updates.
     /// (Go `SessionVars.LastInsertID`.)
     pub last_insert_id: u64,
-    /// Go `SessionVars.InSetSessionStatesStmt`: the running statement is
-    /// `SET SESSION_STATES`, which keeps the previous `ROW_COUNT()`.
+    /// Keep the previous ROW_COUNT() for SET SESSION_STATES and the
+    /// router's single-variable SET of tidb_one_found_rows.
     pub in_set_session_states_stmt: bool,
     /// The id the last statement allocated, which the OK packet carries and
     /// which is 0 for a statement that allocated nothing.
@@ -1126,6 +1132,9 @@ impl Default for SessionVars {
             login_user: None,
             connection_id: None,
             tidb_one_session_track: false,
+            tidb_one_txn_handoff: false,
+            tidb_one_txn_start_ts: 0,
+            tidb_one_begin_ts: 0,
             tidb_one_session_group: 0,
             tidb_one_state_changed: false,
             client_capability: 0,
@@ -3497,6 +3506,42 @@ impl SessionVars {
     /// `tidb_one_session_group`'s `GetSession`.
     pub(crate) fn get_session_tidb_one_session_group(&self) -> Result<String, VarError> {
         Ok(self.tidb_one_session_group.to_string())
+    }
+
+    pub(crate) fn set_session_tidb_one_found_rows(&mut self, value: &str) -> Result<(), VarError> {
+        self.last_found_rows = crate::varsutil::parse_uint(value).map_err(VarError::unknown)?;
+        Ok(())
+    }
+
+    pub(crate) fn get_session_tidb_one_found_rows(&self) -> Result<String, VarError> {
+        Ok(self.last_found_rows.to_string())
+    }
+
+    pub(crate) fn set_session_tidb_one_txn_handoff(&mut self, value: &str) -> Result<(), VarError> {
+        self.tidb_one_txn_handoff = value.eq_ignore_ascii_case("ON") || value == "1";
+        Ok(())
+    }
+
+    pub(crate) fn get_session_tidb_one_txn_handoff(&self) -> Result<String, VarError> {
+        Ok(if self.tidb_one_txn_handoff { "ON" } else { "OFF" }.into())
+    }
+
+    pub(crate) fn set_session_tidb_one_txn_start_ts(&mut self, value: &str) -> Result<(), VarError> {
+        let ts = crate::varsutil::parse_uint(value).map_err(VarError::unknown)?;
+        if ts != 0 {
+            if !self.tidb_one_session_track || !self.tidb_one_txn_handoff {
+                return Err(VarError::unknown("tidb_one_txn_start_ts requires tracking and handoff".to_owned()));
+            }
+            if self.in_txn() {
+                return Err(VarError::unknown("tidb_one_txn_start_ts cannot be set in a transaction".to_owned()));
+            }
+        }
+        self.tidb_one_txn_start_ts = ts;
+        Ok(())
+    }
+
+    pub(crate) fn get_session_tidb_one_txn_start_ts(&self) -> Result<String, VarError> {
+        Ok(self.tidb_one_txn_start_ts.to_string())
     }
 
     pub(crate) fn set_session_tidb_pessimistic_txn_fair_locking(&mut self, value: &str) -> Result<(), VarError> {

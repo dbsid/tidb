@@ -1,0 +1,1625 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 1e6f4fe5d7..f5c098abc2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -233,6 +233,7 @@ mod common;
+ mod compat;
+ pub mod config;
+ pub mod kv;
++pub mod local;
+ mod locate;
+ pub mod oracle;
+ mod pd;
+diff --git a/src/local.rs b/src/local.rs
+new file mode 100644
+index 0000000000..ba923bf5c9
+--- /dev/null
++++ b/src/local.rs
+@@ -0,0 +1,357 @@
++// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
++
++//! In-process local TiKV store hooks for embedded deployments (`tidb-one`).
++//!
++//! When TiKV or CSE runs in the same process as TiDB, `tidb-one-server`
++//! registers a [`LocalBackend`] via [`register_local_backend`]. Eligible
++//! requests targeting the local store then bypass gRPC / HTTP/2 / loopback
++//! completely:
++//!
++//! - Hot-path point `Get`, `BatchGet`, unary DAG `Coprocessor`, uncontended
++//!   `PessimisticLock`, and optimistic 1PC `Prewrite` execute through
++//!   zero-protobuf fast paths (`try_direct_get_fast`, `try_get_fast`,
++//!   `try_batch_get_fast`, `try_cop_fast`, `try_pessimistic_lock_fast`,
++//!   `try_direct_prewrite_one_pc`).
++//! - Block-cache misses (`kBlockCacheTier`), lock waits, and all other
++//!   batchable commands execute asynchronously via [`LocalBackend::call_batch_cmd_bytes`]
++//!   so caller Tokio worker threads are never blocked on disk/DFS I/O or lock
++//!   waits, and dropping the future cancels cleanly on `KILL QUERY`.
++
++use std::future::Future;
++use std::pin::Pin;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, OnceLock};
++use std::time::{Duration, Instant};
++
++use arc_swap::ArcSwapOption;
++
++use crate::proto::{coprocessor, kvrpcpb};
++use crate::Result;
++
++/// Result of attempting a synchronous zero-protobuf local fast path.
++#[derive(Debug)]
++pub enum LocalCallOutcome<T> {
++    /// Request was handled completely by the local fast path.
++    Handled(T),
++    /// Request was not eligible or would block (e.g. cache miss, lock wait,
++    /// region/key error); caller must fall back to the async path.
++    Fallback,
++}
++
++/// Cached local-leader region metadata extracted lock-free from `RegionCache`.
++#[derive(Clone, Debug)]
++pub struct LocalRegionMeta {
++    pub region_id: u64,
++    pub epoch_conf_ver: u64,
++    pub epoch_version: u64,
++    pub peer_id: u64,
++    pub peer_store_id: u64,
++    pub peer_role: i32,
++}
++
++/// Flat zero-protobuf request for direct local point `Get` bypassing
++/// `RegionRequestSender` and `kvrpcpb::GetRequest`.
++#[derive(Clone, Copy, Debug)]
++pub struct LocalDirectGetReq<'a> {
++    pub region: &'a LocalRegionMeta,
++    pub cluster_id: u64,
++    pub key: &'a [u8],
++    pub version: u64,
++    pub need_commit_ts: bool,
++    pub priority: i32,
++    pub isolation_level: i32,
++    pub api_version: i32,
++    pub keyspace_id: u32,
++    pub has_keyspace_id: bool,
++    pub not_fill_cache: bool,
++    pub task_id: u64,
++    pub max_execution_duration_ms: u64,
++    pub resolved_locks: &'a [u64],
++    pub request_source: &'a str,
++    pub resource_group_name: &'a str,
++}
++
++/// Flat zero-protobuf response from direct local point `Get`.
++#[derive(Debug)]
++pub struct LocalDirectGetResp {
++    pub value: Option<Vec<u8>>,
++    pub commit_ts: u64,
++    pub total_rpc_wall_time_ns: u64,
++    pub process_wall_time_ns: u64,
++    pub wait_wall_time_ns: u64,
++    pub get_snapshot_nanos: u64,
++    pub total_versions: u64,
++    pub processed_versions: u64,
++    pub processed_versions_size: u64,
++}
++
++/// Flat zero-protobuf request for direct local optimistic 1PC `Prewrite`.
++#[derive(Clone, Copy, Debug)]
++pub struct LocalDirectPrewriteReq<'a> {
++    pub region: &'a LocalRegionMeta,
++    pub cluster_id: u64,
++    pub mutations: &'a [kvrpcpb::Mutation],
++    pub primary_lock: &'a [u8],
++    pub start_version: u64,
++    pub lock_ttl: u64,
++    pub txn_size: u64,
++    pub min_commit_ts: u64,
++    pub max_commit_ts: u64,
++    pub expected_prev_commit_ts: u64,
++    pub assertion_level: i32,
++    pub skip_constraint_check: bool,
++    pub priority: i32,
++    pub api_version: i32,
++    pub keyspace_id: u32,
++    pub has_keyspace_id: bool,
++    pub sync_log: bool,
++    pub max_execution_duration_ms: u64,
++    pub request_source: &'a str,
++    pub resource_group_name: &'a str,
++}
++
++/// Outcome of a direct local optimistic 1PC `Prewrite`.
++#[derive(Debug)]
++pub enum LocalDirectPrewriteOutcome {
++    Committed {
++        one_pc_commit_ts: u64,
++    },
++    WriteConflict {
++        start_ts: u64,
++        conflict_ts: u64,
++        conflict_commit_ts: u64,
++        reason: i32,
++        key: Vec<u8>,
++        primary: Vec<u8>,
++    },
++    /// Post-proposal Raft/engine failure. Must be surfaced as an undetermined
++    /// error rather than falling back to retry.
++    WriteError(String),
++    /// Guaranteed-uncommitted pre-proposal rejection (e.g. `NotLeader`,
++    /// `EpochNotMatch`, `ServerIsBusy`, lock encountered). Safe to fall back
++    /// to standard `TwoPhaseCommitter` prewrite.
++    Fallback,
++}
++
++pub type LocalBoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
++
++/// In-process local KV store backend implemented by `tidb-one-localkv`.
++pub trait LocalBackend: Send + Sync + 'static {
++    /// Local store ID, or `0` if not ready.
++    fn store_id(&self) -> u64;
++
++    /// Local store address (e.g. `"127.0.0.1:24160"`).
++    fn store_addr(&self) -> &str;
++
++    /// Whether this embedded local store currently serves requests.
++    fn is_ready(&self) -> bool {
++        self.store_id() != 0
++    }
++
++    /// Only opt in if the backend can determine that attribution is
++    /// disabled and independently checks storage metering on dispatch.
++    fn may_omit_dynamic_resource_tag(&self) -> bool {
++        false
++    }
++
++    /// Whether `addr` / `store_id` targets this embedded local store.
++    fn is_local(&self, addr: &str, store_id: u64) -> bool {
++        let local_id = self.store_id();
++        if local_id == 0 || !self.is_ready() {
++            return false;
++        }
++        if store_id != 0 {
++            return store_id == local_id;
++        }
++        !addr.is_empty() && addr == self.store_addr()
++    }
++
++    /// Zero-protobuf direct synchronous point `Get` (non-blocking block-cache probe).
++    fn try_direct_get_fast(
++        &self,
++        _req: LocalDirectGetReq<'_>,
++    ) -> LocalCallOutcome<Result<LocalDirectGetResp>> {
++        LocalCallOutcome::Fallback
++    }
++
++    /// Zero-protobuf synchronous `Get` from a `kvrpcpb::GetRequest`.
++    fn try_get_fast(
++        &self,
++        _req: &kvrpcpb::GetRequest,
++    ) -> LocalCallOutcome<Result<kvrpcpb::GetResponse>> {
++        LocalCallOutcome::Fallback
++    }
++
++    /// Zero-protobuf synchronous `BatchGet` from a `kvrpcpb::BatchGetRequest`.
++    fn try_batch_get_fast(
++        &self,
++        _req: &kvrpcpb::BatchGetRequest,
++    ) -> LocalCallOutcome<Result<kvrpcpb::BatchGetResponse>> {
++        LocalCallOutcome::Fallback
++    }
++
++    /// Zero-protobuf synchronous unary DAG `Coprocessor` request.
++    fn try_cop_fast(
++        &self,
++        _req: &coprocessor::Request,
++    ) -> LocalCallOutcome<Result<coprocessor::Response>> {
++        LocalCallOutcome::Fallback
++    }
++
++    /// Zero-protobuf synchronous uncontended `PessimisticLock`.
++    fn try_pessimistic_lock_fast(
++        &self,
++        _req: &kvrpcpb::PessimisticLockRequest,
++    ) -> LocalCallOutcome<Result<kvrpcpb::PessimisticLockResponse>> {
++        LocalCallOutcome::Fallback
++    }
++
++    /// Zero-protobuf async optimistic 1PC `Prewrite` (with `expected_prev_commit_ts`).
++    fn try_direct_prewrite_one_pc(
++        &self,
++        _req: LocalDirectPrewriteReq<'_>,
++    ) -> LocalBoxFuture<Result<LocalDirectPrewriteOutcome>> {
++        Box::pin(async { Ok(LocalDirectPrewriteOutcome::Fallback) })
++    }
++
++    /// Generic async local dispatch for an encoded `tikvpb::batch_commands_request::Request`.
++    /// Returns `None` if the embedded store is unavailable (caller falls back to gRPC).
++    fn call_batch_cmd_bytes(
++        &self,
++        req_bytes: Vec<u8>,
++    ) -> Option<LocalBoxFuture<Result<Vec<u8>>>>;
++
++    /// Returns the store's current health feedback and recommended polling interval.
++    fn health_feedback(&self) -> Option<(kvrpcpb::HealthFeedback, Duration)> {
++        None
++    }
++}
++
++/// Retry interval when health feedback is temporarily unavailable or disabled.
++const LOCAL_FEEDBACK_RETRY_MS: u64 = 10_000;
++
++fn monotonic_ms() -> u64 {
++    static START: OnceLock<Instant> = OnceLock::new();
++    let start = START.get_or_init(Instant::now);
++    start.elapsed().as_millis().min(u64::MAX as u128) as u64
++}
++
++/// Process-wide registered local backend with lock-free health-feedback throttling.
++pub struct RegisteredLocalBackend {
++    backend: Arc<dyn LocalBackend>,
++    next_feedback_at_ms: AtomicU64,
++    feedback_inflight: AtomicBool,
++}
++
++impl RegisteredLocalBackend {
++    fn new(backend: Arc<dyn LocalBackend>) -> Self {
++        Self {
++            backend,
++            next_feedback_at_ms: AtomicU64::new(0),
++            feedback_inflight: AtomicBool::new(false),
++        }
++    }
++
++    #[inline]
++    pub fn backend(&self) -> &dyn LocalBackend {
++        self.backend.as_ref()
++    }
++
++    #[inline]
++    pub fn store_id(&self) -> u64 {
++        self.backend.store_id()
++    }
++
++    #[inline]
++    pub fn is_local(&self, addr: &str, store_id: u64) -> bool {
++        self.backend.is_local(addr, store_id)
++    }
++
++    /// Polls `LocalBackend::health_feedback` at most once per returned interval
++    /// (or immediately when `force == true`, e.g. on `GetHealthFeedback`) and
++    /// passes any fresh feedback to `deliver`.
++    pub fn maybe_poll_health_feedback(
++        &self,
++        force: bool,
++        deliver: impl FnOnce(&kvrpcpb::HealthFeedback),
++    ) {
++        let now_ms = monotonic_ms();
++        if !force {
++            let next_ms = self.next_feedback_at_ms.load(Ordering::Relaxed);
++            if now_ms < next_ms {
++                return;
++            }
++        }
++        if self
++            .feedback_inflight
++            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
++            .is_err()
++        {
++            return;
++        }
++        struct Reset<'a>(&'a AtomicBool);
++        impl Drop for Reset<'_> {
++            fn drop(&mut self) {
++                self.0.store(false, Ordering::Release);
++            }
++        }
++        let _guard = Reset(&self.feedback_inflight);
++        // A previous poll may have published a fresh deadline between the
++        // optimistic check and this successful acquire.
++        let now_ms = monotonic_ms();
++        if !force && now_ms < self.next_feedback_at_ms.load(Ordering::Relaxed) {
++            return;
++        }
++        match self.backend.health_feedback() {
++            Some((fb, interval)) => {
++                let step_ms = (interval.as_millis() as u64).clamp(50, 60_000);
++                self.next_feedback_at_ms
++                    .store(now_ms.saturating_add(step_ms), Ordering::Release);
++                deliver(&fb);
++            }
++            None => {
++                self.next_feedback_at_ms
++                    .store(now_ms.saturating_add(LOCAL_FEEDBACK_RETRY_MS), Ordering::Release);
++            }
++        }
++    }
++}
++
++static ACTIVE_LOCAL_BACKEND: OnceLock<ArcSwapOption<RegisteredLocalBackend>> = OnceLock::new();
++
++fn slot() -> &'static ArcSwapOption<RegisteredLocalBackend> {
++    ACTIVE_LOCAL_BACKEND.get_or_init(ArcSwapOption::empty)
++}
++
++/// Registers the process-wide embedded local KV backend.
++pub fn register_local_backend(backend: Arc<dyn LocalBackend>) {
++    slot().store(Some(Arc::new(RegisteredLocalBackend::new(backend))));
++}
++
++/// Unregisters the embedded local KV backend (called before embedded store shutdown).
++pub fn unregister_local_backend() {
++    slot().store(None);
++}
++
++/// Clear only this backend. Dropping an older registration must not
++/// unregister a replacement installed concurrently.
++pub fn unregister_local_backend_if(backend: &Arc<dyn LocalBackend>) {
++    slot().rcu(|current| {
++        current.as_ref().filter(|r| !Arc::ptr_eq(&r.backend, backend)).cloned()
++    });
++}
++
++/// Fast lock-free lookup of the active embedded local KV backend.
++#[inline]
++pub fn active_local_backend() -> Option<Arc<RegisteredLocalBackend>> {
++    slot().load_full()
++}
++
++/// Fast check whether an embedded local backend is registered and ready.
++#[inline]
++pub fn has_local_backend() -> bool {
++    slot()
++        .load()
++        .as_deref()
++        .is_some_and(|reg| reg.backend().is_ready())
++}
+diff --git a/src/metrics.rs b/src/metrics.rs
+index 8a11a9658d..65e5507b06 100644
+--- a/src/metrics.rs
++++ b/src/metrics.rs
+@@ -297,6 +297,8 @@ pub const CLIENT_GO_METRIC_SPECS: &[MetricSpec] = &[
+     metric_spec!("TiKVTxnFileWriteBytes", MetricKind::CounterVec, "txn_file_write_bytes", "Counter of file-based transactions write bytes.", &["scope"], BucketSpec::None, MetricSubsystem::Configured, false),
+     metric_spec!("TiKVTxnFileMutationSizeHistogram", MetricKind::HistogramVec, "txn_file_mutation_size", "Histogram of file-based transactions mutation bytes.", &["scope"], BucketSpec::Exponential { start: 1048576.0, factor: 2.0, count: 17 }, MetricSubsystem::Configured, false),
+     metric_spec!("TiKVTxnFileDuration", MetricKind::HistogramVec, "txn_file_duration", "Duration of executing file-based transactions.", &["scope"], BucketSpec::Exponential { start: 0.001, factor: 2.0, count: 20 }, MetricSubsystem::Configured, false),
++    metric_spec!("TiKVLocalRequestCounter", MetricKind::CounterVec, "local_request_total", "Counter of requests served by the in-process TiKV, by result (ok, err, fallback).", &["type", "result"], BucketSpec::None, MetricSubsystem::Configured, false),
++    metric_spec!("TiKVLocalRequestDuration", MetricKind::HistogramVec, "local_request_seconds", "Duration of requests served by the in-process TiKV.", &["type"], BucketSpec::Exponential { start: 0.000005, factor: 2.0, count: 24 }, MetricSubsystem::Configured, false),
+ ];
+
+ /// The numbers behind every sharded metric, kept per thread.
+diff --git a/src/pd/client.rs b/src/pd/client.rs
+index 5780ac4864..e5d894b526 100644
+--- a/src/pd/client.rs
++++ b/src/pd/client.rs
+@@ -216,6 +216,27 @@ pub trait PdClient: Send + Sync + 'static {
+     ///
+     /// Mock and custom PD implementations that do not model PD membership may
+     /// retain the source-compatible default of zero.
++    /// Fast lock-free lookup for a cached region whose leader is `local_store_id`.
++    fn try_get_cached_local_leader(
++        &self,
++        _key: &Key,
++        _local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        None
++    }
++
++    /// Fast lock-free check that all `keys` belong to one cached region led by `local_store_id`.
++    fn try_get_cached_local_leader_for_keys(
++        &self,
++        _keys: &[&[u8]],
++        _local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        None
++    }
++
++    /// Delivers local store health feedback into the region cache.
++    fn record_local_health_feedback(&self, _feedback: &crate::proto::kvrpcpb::HealthFeedback) {}
++
+     async fn cluster_id(&self) -> u64 {
+         0
+     }
+@@ -2034,6 +2055,28 @@ where
+         Arc::clone(&self.pd).get_timestamp_async()
+     }
+
++    fn try_get_cached_local_leader(
++        &self,
++        key: &Key,
++        local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        self.region_cache
++            .try_get_cached_local_leader(key, local_store_id)
++    }
++
++    fn try_get_cached_local_leader_for_keys(
++        &self,
++        keys: &[&[u8]],
++        local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        self.region_cache
++            .try_get_cached_local_leader_for_keys(keys, local_store_id)
++    }
++
++    fn record_local_health_feedback(&self, feedback: &crate::proto::kvrpcpb::HealthFeedback) {
++        self.region_cache.record_health_feedback(feedback);
++    }
++
+     async fn cluster_id(&self) -> u64 {
+         self.pd.cluster_id().await
+     }
+diff --git a/src/pd/http/types.rs b/src/pd/http/types.rs
+index 35be48e223..cb5d05ec00 100644
+--- a/src/pd/http/types.rs
++++ b/src/pd/http/types.rs
+@@ -1284,6 +1284,8 @@ pub struct AffinityGroup {
+     pub voter_store_ids: Vec<u64>,
+     #[serde(rename = "balance_policy", skip_serializing_if = "String::is_empty")]
+     pub balance_policy: String,
++    #[serde(rename = "leader_source", skip_serializing_if = "String::is_empty")]
++    pub leader_source: String,
+ }
+
+ /// Go `AffinityGroupState`: the runtime state of an affinity group. Go embeds
+diff --git a/src/region_cache.rs b/src/region_cache.rs
+index 00e32e5765..2d17021f86 100644
+--- a/src/region_cache.rs
++++ b/src/region_cache.rs
+@@ -1888,6 +1888,89 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+     }
+
+     // Retrieve cache entry by key. If there's no entry, query PD and update cache.
++    /// Lock-free (ShardedLock read) lookup returning cached local-leader region metadata
++    /// if `key` falls in a valid, non-stale cached region led by `local_store_id`.
++    pub fn try_get_cached_local_leader(
++        &self,
++        key: &Key,
++        local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        if local_store_id == 0 {
++            return None;
++        }
++        let guard = self.read_regions();
++        let ver_id = guard
++            .key_to_ver_id
++            .range::<Key, _>(..=key)
++            .next_back()
++            .map(|(_, y)| y)?;
++        let cached = guard.ver_id_to_region.get(ver_id)?;
++        if !cached.region.contains(key) || !cached.check_ttl(now_epoch_secs()) {
++            return None;
++        }
++        if cached.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY) {
++            return None;
++        }
++        let leader = cached.region.leader.as_ref()?;
++        if leader.store_id != local_store_id {
++            return None;
++        }
++        let epoch = cached.region.region.region_epoch.as_ref();
++        Some(crate::local::LocalRegionMeta {
++            region_id: cached.region.region.id,
++            epoch_conf_ver: epoch.map_or(0, |e| e.conf_ver),
++            epoch_version: epoch.map_or(0, |e| e.version),
++            peer_id: leader.id,
++            peer_store_id: leader.store_id,
++            peer_role: leader.role,
++        })
++    }
++
++    /// Lock-free lookup verifying that EVERY key in `keys` falls within the SAME
++    /// valid cached region currently led by `local_store_id`.
++    pub fn try_get_cached_local_leader_for_keys(
++        &self,
++        keys: &[&[u8]],
++        local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        if local_store_id == 0 || keys.is_empty() {
++            return None;
++        }
++        let first = Key::from(keys[0].to_vec());
++        let guard = self.read_regions();
++        let ver_id = guard
++            .key_to_ver_id
++            .range::<Key, _>(..=&first)
++            .next_back()
++            .map(|(_, y)| y)?;
++        let cached = guard.ver_id_to_region.get(ver_id)?;
++        if !cached.check_ttl(now_epoch_secs())
++            || cached.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY)
++        {
++            return None;
++        }
++        let start = cached.region.region.start_key.as_slice();
++        let end = cached.region.region.end_key.as_slice();
++        for &k in keys {
++            if k < start || (!end.is_empty() && k >= end) {
++                return None;
++            }
++        }
++        let leader = cached.region.leader.as_ref()?;
++        if leader.store_id != local_store_id {
++            return None;
++        }
++        let epoch = cached.region.region.region_epoch.as_ref();
++        Some(crate::local::LocalRegionMeta {
++            region_id: cached.region.region.id,
++            epoch_conf_ver: epoch.map_or(0, |e| e.conf_ver),
++            epoch_version: epoch.map_or(0, |e| e.version),
++            peer_id: leader.id,
++            peer_store_id: leader.store_id,
++            peer_role: leader.role,
++        })
++    }
++
+     pub async fn get_region_by_key(&self, key: &Key) -> Result<RegionWithLeader> {
+         self.get_region_by_key_inner(key, None).await
+     }
+diff --git a/src/retry.rs b/src/retry.rs
+index 1763c93a02..077da56773 100644
+--- a/src/retry.rs
++++ b/src/retry.rs
+@@ -684,7 +684,12 @@ impl RetryBackoffer {
+             log::error!(error:% = reason; "critical error");
+             return Err(RetryError::ClusterIdMismatch { reason });
+         }
+-        if self.cancellation.is_cancelled() {
++        // Once SQL has drained, a lost quorum must not keep each background
++        // worker retrying for an entire region budget. Never interrupt apply.
++        if self.cancellation.is_cancelled()
++            || (matches!(config, BO_REGION_MISS | BO_REGION_SCHEDULING)
++                && crate::region_request::load_shutting_down() != 0)
++        {
+             return Err(RetryError::Cancelled { reason });
+         }
+         if self.noop {
+diff --git a/src/stats.rs b/src/stats.rs
+index 011b46d1b6..8816955bde 100644
+--- a/src/stats.rs
++++ b/src/stats.rs
+@@ -366,6 +366,10 @@ static TIKV_PREFER_LEADER_FLOWS: ClientGaugeVec = ClientGaugeVec("TiKVPreferLead
+ static TIKV_STORE_LIVENESS: ClientGaugeVec = ClientGaugeVec("TiKVStoreLivenessGauge");
+ static TIKV_STORE_SLOW_SCORE: ClientGaugeVec = ClientGaugeVec("TiKVStoreSlowScoreGauge");
+ static TIKV_FEEDBACK_SLOW_SCORE: ClientGaugeVec = ClientGaugeVec("TiKVFeedbackSlowScoreGauge");
++static TIKV_LOCAL_REQUEST_COUNTER: ClientCounterVec =
++    ClientCounterVec("TiKVLocalRequestCounter");
++static TIKV_LOCAL_REQUEST_DURATION: ClientObserverVec =
++    ClientObserverVec("TiKVLocalRequestDuration");
+ static TIKV_HEALTH_FEEDBACK_OPERATIONS: ClientCounterVec =
+     ClientCounterVec("TiKVHealthFeedbackOpsCounter");
+ static TIKV_STALE_READ_REQUESTS: ClientCounterVec = ClientCounterVec("TiKVStaleReadReqCounter");
+@@ -989,6 +993,27 @@ pub(crate) fn set_store_slow_scores(store_id: u64, client_side: i64, tikv_side:
+         .set(tikv_side as f64);
+ }
+
++pub fn record_local_request_ok(cmd_type: &str, elapsed: Duration) {
++    TIKV_LOCAL_REQUEST_COUNTER
++        .with_label_values(&[cmd_type, "ok"])
++        .inc();
++    TIKV_LOCAL_REQUEST_DURATION
++        .with_label_values(&[cmd_type])
++        .observe(elapsed.as_secs_f64());
++}
++
++pub fn record_local_request_err(cmd_type: &str) {
++    TIKV_LOCAL_REQUEST_COUNTER
++        .with_label_values(&[cmd_type, "err"])
++        .inc();
++}
++
++pub fn record_local_request_fallback(cmd_type: &str) {
++    TIKV_LOCAL_REQUEST_COUNTER
++        .with_label_values(&[cmd_type, "fallback"])
++        .inc();
++}
++
+ pub(crate) fn increment_health_feedback_operation(store_id: u64, operation: &str) {
+     let store_id = store_id.to_string();
+     TIKV_HEALTH_FEEDBACK_OPERATIONS
+diff --git a/src/store/client.rs b/src/store/client.rs
+index 331e6171e7..b857581789 100644
+--- a/src/store/client.rs
++++ b/src/store/client.rs
+@@ -2176,6 +2176,9 @@ impl KvRpcClient {
+                 return collapsed.await;
+             }
+         }
++        if forwarded_host.is_empty() && self.is_local_target(request) {
++            return self.dispatch_uncollapsed(request, patch, timeout, forwarded_host).await;
++        }
+         connection_thread::homed_pool(self, request)
+             .as_deref()
+             .unwrap_or(self)
+@@ -2420,6 +2423,14 @@ impl KvRpcClient {
+             ))
+             .await;
+         }
++        if forwarded_host.is_empty() {
++            if let Some(res) = self
++                .try_dispatch_local(request, patch, timeout, &store_metrics, started_at)
++                .await
++            {
++                return res;
++            }
++        }
+         // Submit synchronously before any `.await` so the encoded request is
+         // never captured inside `send_request`'s async Future state machine.
+         let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
+@@ -2473,6 +2484,9 @@ impl KvRpcClient {
+         {
+             return self.send_request_bridged(ctx, request, patch, timeout, forwarded_host);
+         }
++        if forwarded_host.is_empty() && self.is_local_target(request) {
++            return self.send_batch_blocking(ctx, request, patch, timeout, forwarded_host);
++        }
+         connection_thread::homed_pool(self, request)
+             .as_deref()
+             .unwrap_or(self)
+@@ -2496,6 +2510,18 @@ impl KvRpcClient {
+         }
+         let store_metrics = self.store_metrics(request);
+         let started_at = crate::util::monotonic::Instant::now();
++        if forwarded_host.is_empty() {
++            if let Some(res) = self.try_dispatch_local_blocking(
++                ctx,
++                request,
++                patch,
++                timeout,
++                &store_metrics,
++                started_at,
++            ) {
++                return res;
++            }
++        }
+         let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
+             return wait_for(
+                 ctx,
+@@ -2714,6 +2740,345 @@ impl KvRpcClient {
+         self.send_unary_request(request, timeout, forwarded_host, store_metrics, started_at).await
+     }
+
++    fn is_local_target(&self, request: &dyn Request) -> bool {
++        crate::local::active_local_backend()
++            .is_some_and(|reg| self.targets_backend(request, &reg))
++    }
++
++    fn targets_backend(
++        &self,
++        request: &dyn Request,
++        reg: &crate::local::RegisteredLocalBackend,
++    ) -> bool {
++        let store_id = request
++            .tikv_context()
++            .and_then(|ctx| ctx.peer.as_ref())
++            .map_or(0, |peer| peer.store_id);
++        let conn = self.connection.load();
++        let addr = conn.as_deref().map(|c| c.address.as_str()).unwrap_or("");
++        reg.is_local(addr, store_id)
++    }
++
++    fn deliver_local_health_feedback(
++        &self,
++        reg: &crate::local::RegisteredLocalBackend,
++        force: bool,
++    ) {
++        reg.maybe_poll_health_feedback(force, |fb| {
++            if let Ok(guard) = self.event_listener.read() {
++                if let Some(listener) = guard.as_ref() {
++                    listener.on_health_feedback(fb);
++                }
++            }
++        });
++    }
++
++    fn try_dispatch_local_fast_sync(
++        &self,
++        reg: &crate::local::RegisteredLocalBackend,
++        request: &dyn Request,
++        patch: Option<&ResourceControlPatch>,
++        cmd_name: &str,
++        store_metrics: &StoreMetrics,
++        started_at: crate::util::monotonic::Instant,
++    ) -> Option<Result<Box<dyn Any>>> {
++        let fast_outcome: crate::local::LocalCallOutcome<Result<Box<dyn Any>>> =
++            if let Some(get_req) = request.as_any().downcast_ref::<kvrpcpb::GetRequest>() {
++                let patched;
++                let req_ref = if let Some(patch) = patch {
++                    let mut c = get_req.clone();
++                    Request::apply_resource_control_patch(&mut c, patch);
++                    patched = c;
++                    &patched
++                } else {
++                    get_req
++                };
++                match reg.backend().try_get_fast(req_ref) {
++                    crate::local::LocalCallOutcome::Handled(r) => {
++                        crate::local::LocalCallOutcome::Handled(
++                            r.map(|resp| Box::new(resp) as Box<dyn Any>),
++                        )
++                    }
++                    crate::local::LocalCallOutcome::Fallback => {
++                        crate::local::LocalCallOutcome::Fallback
++                    }
++                }
++            } else if let Some(bget_req) =
++                request.as_any().downcast_ref::<kvrpcpb::BatchGetRequest>()
++            {
++                let patched;
++                let req_ref = if let Some(patch) = patch {
++                    let mut c = bget_req.clone();
++                    Request::apply_resource_control_patch(&mut c, patch);
++                    patched = c;
++                    &patched
++                } else {
++                    bget_req
++                };
++                match reg.backend().try_batch_get_fast(req_ref) {
++                    crate::local::LocalCallOutcome::Handled(r) => {
++                        crate::local::LocalCallOutcome::Handled(
++                            r.map(|resp| Box::new(resp) as Box<dyn Any>),
++                        )
++                    }
++                    crate::local::LocalCallOutcome::Fallback => {
++                        crate::local::LocalCallOutcome::Fallback
++                    }
++                }
++            } else if let Some(cop_req) =
++                request.as_any().downcast_ref::<crate::proto::coprocessor::Request>()
++            {
++                let patched;
++                let req_ref = if let Some(patch) = patch {
++                    let mut c = cop_req.clone();
++                    Request::apply_resource_control_patch(&mut c, patch);
++                    patched = c;
++                    &patched
++                } else {
++                    cop_req
++                };
++                match reg.backend().try_cop_fast(req_ref) {
++                    crate::local::LocalCallOutcome::Handled(r) => {
++                        crate::local::LocalCallOutcome::Handled(
++                            r.map(|resp| Box::new(resp) as Box<dyn Any>),
++                        )
++                    }
++                    crate::local::LocalCallOutcome::Fallback => {
++                        crate::local::LocalCallOutcome::Fallback
++                    }
++                }
++            } else if let Some(plock_req) = request
++                .as_any()
++                .downcast_ref::<kvrpcpb::PessimisticLockRequest>()
++            {
++                let patched;
++                let req_ref = if let Some(patch) = patch {
++                    let mut c = plock_req.clone();
++                    Request::apply_resource_control_patch(&mut c, patch);
++                    patched = c;
++                    &patched
++                } else {
++                    plock_req
++                };
++                match reg.backend().try_pessimistic_lock_fast(req_ref) {
++                    crate::local::LocalCallOutcome::Handled(r) => {
++                        crate::local::LocalCallOutcome::Handled(
++                            r.map(|resp| Box::new(resp) as Box<dyn Any>),
++                        )
++                    }
++                    crate::local::LocalCallOutcome::Fallback => {
++                        crate::local::LocalCallOutcome::Fallback
++                    }
++                }
++            } else {
++                crate::local::LocalCallOutcome::Fallback
++            };
++
++        let crate::local::LocalCallOutcome::Handled(result) = fast_outcome else {
++            return None;
++        };
++        let elapsed = started_at.elapsed();
++        Some(match result {
++            Ok(mut response) => {
++                crate::stats::record_local_request_ok(cmd_name, elapsed);
++                self.deliver_local_health_feedback(reg, false);
++                store_metrics
++                    .rpc
++                    .observe(request, Some(response.as_ref()), elapsed);
++                crate::trace::trace_exec_details_response(started_at, response.as_ref());
++                match request.decode_transport_response(response.as_mut()) {
++                    Ok(()) => Ok(response),
++                    Err(err) => Err(err),
++                }
++            }
++            Err(error) => {
++                crate::stats::record_local_request_err(cmd_name);
++                store_metrics.rpc.observe(request, None, elapsed);
++                Err(error)
++            }
++        })
++    }
++
++    fn finish_local_batch_bytes(
++        &self,
++        reg: &crate::local::RegisteredLocalBackend,
++        request: &dyn Request,
++        cmd_type: Option<crate::store::CommandType>,
++        cmd_name: &str,
++        raw_result: Result<Vec<u8>>,
++        store_metrics: &StoreMetrics,
++        started_at: crate::util::monotonic::Instant,
++    ) -> Result<Box<dyn Any>> {
++        use prost::Message as _;
++
++        let decoded = raw_result.and_then(|resp_bytes| {
++            let proto = crate::proto::tikvpb::batch_commands_response::Response::decode(
++                resp_bytes.as_slice(),
++            )
++            .map_err(|e| {
++                crate::Error::StringError(format!(
++                    "failed to decode local BatchCommandsResponse: {e}"
++                ))
++            })?;
++            crate::store::BatchCommandResponse::from_proto(proto)
++                .map(crate::store::BatchCommandResponse::into_any)
++        });
++        let elapsed = started_at.elapsed();
++        match decoded {
++            Ok(mut response) => {
++                crate::stats::record_local_request_ok(cmd_name, elapsed);
++                let force_fb = matches!(
++                    cmd_type,
++                    Some(crate::store::CommandType::GetHealthFeedback)
++                );
++                self.deliver_local_health_feedback(reg, force_fb);
++                store_metrics
++                    .rpc
++                    .observe(request, Some(response.as_ref()), elapsed);
++                crate::trace::trace_exec_details_response(started_at, response.as_ref());
++                match request.decode_transport_response(response.as_mut()) {
++                    Ok(()) => Ok(response),
++                    Err(err) => Err(err),
++                }
++            }
++            Err(error) => {
++                crate::stats::record_local_request_err(cmd_name);
++                store_metrics.rpc.observe(request, None, elapsed);
++                Err(error)
++            }
++        }
++    }
++
++    fn try_dispatch_local_blocking(
++        &self,
++        ctx: &crate::context::Context,
++        request: &dyn Request,
++        patch: Option<&ResourceControlPatch>,
++        timeout: Option<Duration>,
++        store_metrics: &StoreMetrics,
++        started_at: crate::util::monotonic::Instant,
++    ) -> Option<Result<Box<dyn Any>>> {
++        let reg = crate::local::active_local_backend()?;
++        if !self.targets_backend(request, &reg) {
++            return None;
++        }
++        let cmd_type = crate::store::CommandType::from_request_label(request.label());
++        let cmd_name = cmd_type.map_or("Unknown", crate::store::CommandType::name);
++
++        if let Some(res) = self.try_dispatch_local_fast_sync(
++            &reg,
++            request,
++            patch,
++            cmd_name,
++            store_metrics,
++            started_at,
++        ) {
++            return Some(res);
++        }
++
++        let req_bytes = super::command::EncodedBatchCommand::from_store_request(request, patch)?
++            .into_element_bytes();
++        let Some(fut) = reg.backend().call_batch_cmd_bytes(req_bytes) else {
++            crate::stats::record_local_request_fallback(cmd_name);
++            return None;
++        };
++        let timeout = timeout.unwrap_or(self.timeout);
++        let deadline = started_at + timeout;
++        let rpc_deadline = crate::go::rpc_deadline();
++        let waited = crate::go::block_on(async {
++            let scoped_deadline = async {
++                match rpc_deadline {
++                    Some(at) => {
++                        crate::go::transport::sleep_until(tokio::time::Instant::from_std(at)).await
++                    }
++                    None => std::future::pending().await,
++                }
++            };
++            tokio::select! {
++                biased;
++                response = crate::go::timer::timeout_at(deadline, fut) => Some(response),
++                () = ctx.done() => None,
++                () = scoped_deadline => None,
++            }
++        });
++        let raw_result = match waited {
++            None => {
++                let error = ctx.err().unwrap_or(if rpc_deadline.is_some() {
++                    crate::Error::ContextDeadlineExceeded
++                } else {
++                    crate::Error::ContextCanceled
++                });
++                crate::stats::record_local_request_err(cmd_name);
++                store_metrics.rpc.observe(request, None, started_at.elapsed());
++                return Some(Err(error));
++            }
++            Some(None) => Err(crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
++                "local TiKV request deadline exceeded",
++            ))),
++            Some(Some(res)) => res,
++        };
++        Some(self.finish_local_batch_bytes(
++            &reg,
++            request,
++            cmd_type,
++            cmd_name,
++            raw_result,
++            store_metrics,
++            started_at,
++        ))
++    }
++
++    async fn try_dispatch_local(
++        &self,
++        request: &dyn Request,
++        patch: Option<&ResourceControlPatch>,
++        timeout: Option<Duration>,
++        store_metrics: &StoreMetrics,
++        started_at: crate::util::monotonic::Instant,
++    ) -> Option<Result<Box<dyn Any>>> {
++        let reg = crate::local::active_local_backend()?;
++        if !self.targets_backend(request, &reg) {
++            return None;
++        }
++        let cmd_type = crate::store::CommandType::from_request_label(request.label());
++        let cmd_name = cmd_type.map_or("Unknown", crate::store::CommandType::name);
++
++        if let Some(res) = self.try_dispatch_local_fast_sync(
++            &reg,
++            request,
++            patch,
++            cmd_name,
++            store_metrics,
++            started_at,
++        ) {
++            return Some(res);
++        }
++
++        let req_bytes = super::command::EncodedBatchCommand::from_store_request(request, patch)?
++            .into_element_bytes();
++        let Some(fut) = reg.backend().call_batch_cmd_bytes(req_bytes) else {
++            crate::stats::record_local_request_fallback(cmd_name);
++            return None;
++        };
++        let timeout = timeout.unwrap_or(self.timeout);
++        let deadline = started_at + timeout;
++        let raw_result = match crate::go::timer::timeout_at(deadline, fut).await {
++            None => Err(crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
++                "local TiKV request deadline exceeded",
++            ))),
++            Some(res) => res,
++        };
++        Some(self.finish_local_batch_bytes(
++            &reg,
++            request,
++            cmd_type,
++            cmd_name,
++            raw_result,
++            store_metrics,
++            started_at,
++        ))
++    }
++
+     fn set_connection_state(&self, index: usize, state: GrpcConnectionState) {
+         self.connection_states[index].store(state as u8, Ordering::Release);
+         let Some(connection) = self.connection.load_full() else {
+diff --git a/src/store/command.rs b/src/store/command.rs
+index d8c26a92ce..b5c3c8a2b7 100644
+--- a/src/store/command.rs
++++ b/src/store/command.rs
+@@ -2020,6 +2020,23 @@ impl EncodedBatchCommand {
+         &self.framed
+     }
+
++    /// Unwraps the inner `batch_commands_request::Request` bytes in place by
++    /// stripping the outer repeated-field key (`0x0a`) and length varint.
++    pub(crate) fn into_element_bytes(mut self) -> Vec<u8> {
++        if self.framed.first() == Some(&0x0a) {
++            let mut idx = 1;
++            while idx < self.framed.len() {
++                let b = self.framed[idx];
++                idx += 1;
++                if b & 0x80 == 0 {
++                    self.framed.drain(..idx);
++                    return self.framed;
++                }
++            }
++        }
++        self.framed
++    }
++
+     /// client-go `ToBatchCommandsRequest` over `request`, with the
+     /// resource-control interceptor's `patch` and the default request origin
+     /// applied to what is sent (client-go's `tikvrpc.Request` carries them in
+diff --git a/src/tikv.rs b/src/tikv.rs
+index d568ee3efc..af11c18e5d 100644
+--- a/src/tikv.rs
++++ b/src/tikv.rs
+@@ -1248,6 +1248,18 @@ impl<PdC: PdClient> Clone for KvStore<PdC> {
+     }
+ }
+
++impl<PdC: PdClient> KvStore<PdC> {
++    /// Returns true if an in-process embedded local backend is registered.
++    pub fn has_local_backend(&self) -> bool {
++        self.inner.has_local_backend()
++    }
++
++    /// Returns true if `key`'s cached region leader is the registered local store.
++    pub fn is_key_cached_local_leader_for_write(&self, key: impl Into<crate::Key>) -> bool {
++        self.inner.is_key_cached_local_leader_for_write(key)
++    }
++}
++
+ impl KvStore {
+     pub async fn new<S: Into<String>>(pd_endpoints: Vec<S>) -> Result<Self> {
+         Self::new_with_config(pd_endpoints, Config::default()).await
+diff --git a/src/transaction/client.rs b/src/transaction/client.rs
+index 72ec078000..ac96a82f9c 100644
+--- a/src/transaction/client.rs
++++ b/src/transaction/client.rs
+@@ -930,6 +930,23 @@ impl<PdC: PdClient> Client<PdC> {
+         self.lock_resolver_context.clone()
+     }
+
++    /// Returns whether an embedded local KV backend is currently registered and ready.
++    pub fn has_local_backend(&self) -> bool {
++        crate::local::has_local_backend()
++    }
++
++    /// Returns whether `key` (logical key; encoded with this client's keyspace)
++    /// is currently cached with its region leader on the embedded local store.
++    pub fn is_key_cached_local_leader_for_write(&self, key: impl Into<crate::Key>) -> bool {
++        let Some(reg) = crate::local::active_local_backend() else {
++            return false;
++        };
++        let encoded = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
++        self.pd
++            .try_get_cached_local_leader(&encoded, reg.store_id())
++            .is_some()
++    }
++
+     /// Go `KVStore.GetCodec`: the immutable keyspace codec selection.
+     pub fn keyspace(&self) -> Keyspace {
+         self.keyspace
+diff --git a/src/transaction/kv_snapshot.rs b/src/transaction/kv_snapshot.rs
+index 1d73bda8c9..19bbb6af9d 100644
+--- a/src/transaction/kv_snapshot.rs
++++ b/src/transaction/kv_snapshot.rs
+@@ -421,6 +421,133 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
+             }
+             let leader_read = !mu.replica_read_config.read_type.is_follower_read()
+                 && !mu.replica_read_config.stale_read;
++            let is_killed = mu.variables.killed.load(std::sync::atomic::Ordering::Acquire) != 0
++                || mu
++                    .variables
++                    .kill_signal_handler
++                    .as_ref()
++                    .is_some_and(|h| h.handle_signal().is_err());
++            if leader_read
++                && matches!(mu.replica_read_config.read_type, crate::ReplicaReadType::Leader)
++                && !is_killed
++                && crate::trace::current_client_span_context().is_none()
++                && mu
++                    .effective_rpc_interceptor
++                    .as_ref()
++                    .is_none_or(|i| i.is_passthrough())
++                && mu.resource_control.is_none()
++                && mu.resource_group_tag.is_none()
++                && mu.read_lock_context.is_empty()
++            {
++                let snapshot_version = mu.timestamp.version();
++                let ts_cached_ok = match self.read_timestamp_validator(&mu) {
++                    None => true,
++                    Some(validator) => {
++                        let opt = crate::oracle::OracleOption::of_scope(&mu.read_replica_scope);
++                        match validator.validate_read_timestamp_cached(snapshot_version, false, &opt)
++                        {
++                            Some(Ok(())) => true,
++                            Some(Err(err)) => {
++                                drop(mu);
++                                return Err(crate::Error::Oracle(err));
++                            }
++                            None => false,
++                        }
++                    }
++                };
++                if ts_cached_ok {
++                    if let Some(reg) = crate::local::active_local_backend().filter(|reg| {
++                        (mu.resource_group_tagger.is_none()
++                            && mu.transaction_resource_group_tagger.is_none())
++                            || reg.backend().may_omit_dynamic_resource_tag()
++                    }) {
++                        if let Some(region) = self
++                            .store
++                            .rpc
++                            .try_get_cached_local_leader(&key, reg.store_id())
++                        {
++                            let started = std::time::Instant::now();
++                            let (has_keyspace_id, keyspace_id) = match self.store.keyspace {
++                                Keyspace::Enable { keyspace_id } => (true, keyspace_id),
++                                Keyspace::ApiV2NoPrefix => (true, 0),
++                                Keyspace::Disable | Keyspace::V1Ttl => (false, 0),
++                            };
++                            let rg_name = mu
++                                .snapshot_resource_group_name
++                                .as_deref()
++                                .or(mu.resource_group_name.as_deref())
++                                .unwrap_or("");
++                            let max_exec_ms = mu
++                                .read_timeout
++                                .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
++                            let direct_req = crate::local::LocalDirectGetReq {
++                                region: &region,
++                                cluster_id: 0,
++                                key: <&[u8]>::from(&key),
++                                version: snapshot_version,
++                                need_commit_ts: return_commit_ts,
++                                priority: mu.priority.to_pb() as i32,
++                                isolation_level: mu.isolation_level as i32,
++                                api_version: self.store.keyspace.api_version() as i32,
++                                keyspace_id,
++                                has_keyspace_id,
++                                not_fill_cache: mu.not_fill_cache,
++                                task_id: mu.task_id,
++                                max_execution_duration_ms: max_exec_ms,
++                                resolved_locks: &[],
++                                request_source: &mu.request_source.get_request_source(),
++                                resource_group_name: rg_name,
++                            };
++                            match reg.backend().try_direct_get_fast(direct_req) {
++                                crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
++                                    let elapsed = started.elapsed();
++                                    crate::stats::record_local_request_ok("Get", elapsed);
++                                    reg.maybe_poll_health_feedback(false, |fb| {
++                                        self.store.rpc.record_local_health_feedback(fb);
++                                    });
++                                    if let Some(stats) = mu.runtime_stats.as_ref() {
++                                        stats.record_rpc_and_point_response(
++                                            Some((crate::SnapshotRpcCommand::Get, elapsed)),
++                                            None,
++                                        );
++                                    }
++                                    let visibility = mu.visibility_validator.clone();
++                                    let cache_key =
++                                        (snapshot_version != u64::MAX).then(|| key.clone());
++                                    let entry = resp.value.map(|v| {
++                                        ValueEntry::new(
++                                            v,
++                                            if return_commit_ts { resp.commit_ts } else { 0 },
++                                        )
++                                    });
++                                    drop(mu);
++                                    let _timer =
++                                        crate::stats::snapshot_command_timer("get", internal);
++                                    if let Some(validator) = visibility {
++                                        validator.check_visibility(snapshot_version)?;
++                                    }
++                                    if let Some(cache_key) = cache_key {
++                                        self.write_mu().cache.update_point(cache_key, entry.clone());
++                                    }
++                                    crate::transaction::transaction::ensure_snapshot_commit_ts(
++                                        return_commit_ts,
++                                        entry.as_ref(),
++                                    )?;
++                                    return Ok(entry);
++                                }
++                                crate::local::LocalCallOutcome::Handled(Err(err)) => {
++                                    crate::stats::record_local_request_err("Get");
++                                    drop(mu);
++                                    return Err(err);
++                                }
++                                // The next RPC may run on another worker, be cancelled or
++                                // go to a different store. Do not leave thread-local state.
++                                crate::local::LocalCallOutcome::Fallback => {}
++                            }
++                        }
++                    }
++                }
++            }
+             if leader_read && crate::trace::current_client_span_context().is_none() {
+                 let trace = snapshot_read_trace_context_of(
+                     mu.exec_details.as_ref(),
+diff --git a/src/transaction/snapshot_stats.rs b/src/transaction/snapshot_stats.rs
+index 3661b0f67a..2e242ad75d 100644
+--- a/src/transaction/snapshot_stats.rs
++++ b/src/transaction/snapshot_stats.rs
+@@ -534,7 +534,7 @@ impl SnapshotRuntimeStats {
+         Self::merge_exec_detail(&mut inner, detail);
+     }
+
+-    fn record_rpc_and_point_response(
++    pub(crate) fn record_rpc_and_point_response(
+         &self,
+         rpc: Option<(SnapshotRpcCommand, Duration)>,
+         point: Option<(Option<&kvrpcpb::ExecDetailsV2>, u64)>,
+diff --git a/src/transaction/sync_transaction.rs b/src/transaction/sync_transaction.rs
+index d099e95cac..ee91074455 100644
+--- a/src/transaction/sync_transaction.rs
++++ b/src/transaction/sync_transaction.rs
+@@ -83,6 +83,11 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
+         self.inner.set_priority(priority);
+     }
+
++    /// Enforce speculative-read commit_ts validation on local 1PC prewrite.
++    pub fn set_expected_prev_commit_ts(&mut self, key: Vec<u8>, commit_ts: u64) {
++        self.inner.set_expected_prev_commit_ts(key, commit_ts);
++    }
++
+     /// Replace the RPC interceptor used by this transaction.
+     pub fn set_rpc_interceptor(&mut self, interceptor: RpcInterceptorHandle) {
+         self.inner.set_rpc_interceptor(interceptor);
+@@ -254,6 +259,15 @@ impl<PdC: PdClient> SyncKvSnapshot<PdC> {
+         safe_block_on(&self.runtime, self.snapshot.get(key))
+     }
+
++    /// client-go `KVSnapshot.Get` with `GetOption`s (e.g. `ReturnCommitTs`).
++    pub fn get_with_options(
++        &self,
++        key: impl Into<Key>,
++        options: &[crate::GetOption],
++    ) -> Result<Option<crate::ValueEntry>> {
++        safe_block_on(&self.runtime, self.snapshot.get_with_options(key, options))
++    }
++
+     /// client-go `KVSnapshot.BatchGet`.
+     pub fn batch_get(&self, keys: impl IntoIterator<Item = impl Into<Key>>) -> Result<Vec<KvPair>> {
+         safe_block_on(&self.runtime, self.snapshot.batch_get(keys))
+@@ -282,6 +296,15 @@ impl<PdC: PdClient> Clone for SyncUnionStore<PdC> {
+ }
+
+ impl<PdC: PdClient> SyncUnionStore<PdC> {
++    /// client-go `KVUnionStore.Get` with `GetOption`s (e.g. `ReturnCommitTs`).
++    pub fn get_with_options(
++        &self,
++        key: impl Into<Key>,
++        options: &[crate::GetOption],
++    ) -> Result<Option<crate::ValueEntry>> {
++        safe_block_on(&self.runtime, self.store.get_with_options(key, options))
++    }
++
+     /// The store, for its snapshot's settings.
+     pub fn inner(&self) -> &crate::UnionStore<PdC> {
+         &self.store
+diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
+index 9d66f0e7b2..edd91aadc8 100644
+--- a/src/transaction/transaction.rs
++++ b/src/transaction/transaction.rs
+@@ -808,6 +808,8 @@ struct CommitSettingsFields {
+     kv_filter: Option<Arc<dyn KvFilter>>,
+     commit_wait_until_tso: u64,
+     commit_wait_until_tso_timeout: Duration,
++    expected_prev_commit_ts: u64,
++    expected_prev_commit_ts_key: Vec<u8>,
+ }
+
+ impl Default for CommitSettingsFields {
+@@ -836,6 +838,8 @@ impl Default for CommitSettingsFields {
+             kv_filter: None,
+             commit_wait_until_tso: 0,
+             commit_wait_until_tso_timeout: Duration::from_secs(1),
++            expected_prev_commit_ts: 0,
++            expected_prev_commit_ts_key: Vec::new(),
+         }
+     }
+ }
+@@ -3040,7 +3044,11 @@ impl<PdC: PdClient> Transaction<PdC> {
+                         .flatten(),
+                 };
+                 let flush_started = Instant::now();
+-                let result = if ttl_manager_closed {
++                let result = if settings.expected_prev_commit_ts != 0 {
++                    Err(PipelinedError::message(
++                        "pipelined writes do not support expected_prev_commit_ts",
++                    ))
++                } else if ttl_manager_closed {
+                     Err(PipelinedError::message("ttl manager is closed"))
+                 } else if mutations.iter().any(|mutation| {
+                     matches!(
+@@ -3277,6 +3285,11 @@ impl<PdC: PdClient> Transaction<PdC> {
+         if !self.is_pipelined() {
+             return Ok(false);
+         }
++        if self.commit_settings.expected_prev_commit_ts != 0 {
++            return Err(Error::StringError(
++                "pipelined writes do not support expected_prev_commit_ts".into(),
++            ));
++        }
+         self.configure_pipelined_memdb();
+         let flushed = self.buffer.mem_buffer().flush(force).map_err(Error::from)?;
+         self.sync_pipelined_state_from_memdb();
+@@ -5176,6 +5189,13 @@ impl<PdC: PdClient> Transaction<PdC> {
+             self.commit_settings.session_id = self.context_session_id;
+         }
+         if self.get_status() == TransactionStatus::Active {
++            // Commit forces a final MemDB flush before constructing Committer.
++            // Leave the transaction active so callers can roll back earlier generations.
++            if self.is_pipelined() && self.commit_settings.expected_prev_commit_ts != 0 {
++                return Err(Error::StringError(
++                    "pipelined writes do not support expected_prev_commit_ts".into(),
++                ));
++            }
+             if let Some(error) = self.shared_lock_abort_error() {
+                 return Err(error);
+             }
+@@ -5800,6 +5820,24 @@ impl<PdC: PdClient> Transaction<PdC> {
+         self.options.try_one_pc = enabled;
+     }
+
++    /// Sets the expected previous commit timestamp for speculative 1PC `UPDATE`.
++    /// When non-zero, 1PC commit only succeeds via the local fast path if the
++    /// primary key's latest committed version matches `ts`; any mismatch or
++    /// fast-path fallback produces a hard `WriteConflict` so the caller retries
++    /// via standard pessimistic locking.
++    pub fn set_expected_prev_commit_ts(&mut self, key: Vec<u8>, ts: u64) {
++        self.commit_settings.expected_prev_commit_ts_key = key;
++        self.commit_settings.expected_prev_commit_ts = ts;
++        // Direct MemDB flushes use a callback with a snapshot of the settings.
++        if self.is_pipelined() {
++            self.configure_pipelined_memdb();
++        }
++    }
++
++    pub fn expected_prev_commit_ts(&self) -> u64 {
++        self.commit_settings.expected_prev_commit_ts
++    }
++
+     pub fn set_pessimistic(&mut self, pessimistic: bool) {
+         if self.is_pipelined() {
+             panic!("can not set a txn with pipelined memdb to pessimistic mode");
+@@ -9107,7 +9145,14 @@ impl<PdC: PdClient> Committer<PdC> {
+             handler.handle_signal()?;
+         }
+
++        // Only direct 1PC carries expected_prev_commit_ts. Never commit
++        // previously flushed pipeline generations without that condition.
+         if self.settings.pipelined.enable {
++            if self.settings.expected_prev_commit_ts != 0 {
++                return Err(Error::StringError(
++                    "pipelined writes do not support expected_prev_commit_ts".into(),
++                ));
++            }
+             self.options.async_commit = false;
+             self.options.try_one_pc = false;
+             return self.execute_pipelined_commit_blocking();
+@@ -10017,6 +10062,9 @@ impl<PdC: PdClient> Committer<PdC> {
+     }
+
+     fn should_use_txn_file(&self) -> bool {
++        if self.settings.expected_prev_commit_ts != 0 {
++            return false;
++        }
+         if self.settings.txn_file_disabled
+             || self.settings.variables.disable_txn_file
+             || self.settings.binlog.is_some()
+@@ -11245,6 +11293,151 @@ impl<PdC: PdClient> Committer<PdC> {
+         if self.settings.session_id > 0 && crate::util::eval_failpoint_blocking("twoPCShortLockTTL", crate::util::FailpointValue).ok().flatten().is_some() {
+             lock_ttl = 1;
+         }
++        // Direct zero-protobuf local 1PC Prewrite fast path (also enforces
++        // `expected_prev_commit_ts` for speculative 1PC UPDATE).
++        let expected_prev = self.settings.expected_prev_commit_ts;
++        let expected_prev_key_matches = expected_prev == 0
++            || (self.mutations.len() == 1
++                && (self.settings.expected_prev_commit_ts_key.is_empty()
++                    || self.mutations[0].key == self.settings.expected_prev_commit_ts_key));
++        let direct_local_eligible = self.options.try_one_pc
++            && matches!(self.options.kind, TransactionKind::Optimistic)
++            && !self.mutations.is_empty()
++            && self.mutations.len() <= 8
++            && expected_prev_key_matches
++            && self
++                .rpc_interceptor
++                .as_ref()
++                .is_none_or(|i| i.is_passthrough())
++            && self.resource_control.is_none()
++            && self.settings.binlog.is_none()
++            && self.settings.resource_group_tag.is_none()
++            && self.settings.commit_timestamp_upper_bound.is_none()
++            && self.settings.disk_full_option == kvrpcpb::DiskFullOpt::NotAllowedOnFull
++            && self.settings.transaction_source == 0;
++        if direct_local_eligible {
++            if let Some(reg) = crate::local::active_local_backend().filter(|reg| {
++                self.settings.resource_group_tagger.is_none()
++                    || reg.backend().may_omit_dynamic_resource_tag()
++            }) {
++                let key_slices: Vec<&[u8]> =
++                    self.mutations.iter().map(|m| m.key.as_slice()).collect();
++                if let Some(region) = self
++                    .rpc
++                    .try_get_cached_local_leader_for_keys(&key_slices, reg.store_id())
++                {
++                    let started = Instant::now();
++                    let (has_keyspace_id, keyspace_id) = match self.keyspace {
++                        Keyspace::Enable { keyspace_id } => (true, keyspace_id),
++                        Keyspace::ApiV2NoPrefix => (true, 0),
++                        Keyspace::Disable | Keyspace::V1Ttl => (false, 0),
++                    };
++                    let min_commit_ts = prewrite_min_commit_ts(
++                        self.start_version.version(),
++                        0,
++                        self.min_commit_ts.get(),
++                    );
++                    let req_source = self.settings.request_source.context_value();
++                    let rg_name = self.resource_group_name.as_deref().unwrap_or("");
++                    let direct_req = crate::local::LocalDirectPrewriteReq {
++                        region: &region,
++                        cluster_id: 0,
++                        mutations: &self.mutations,
++                        primary_lock: <&[u8]>::from(&primary_lock),
++                        start_version: self.start_version.version(),
++                        lock_ttl,
++                        txn_size: self.mutations.len() as u64,
++                        min_commit_ts,
++                        max_commit_ts: self.max_commit_ts,
++                        expected_prev_commit_ts: expected_prev,
++                        assertion_level: self.settings.assertion_level as i32,
++                        skip_constraint_check: false,
++                        priority: self.options.priority.to_pb() as i32,
++                        api_version: self.keyspace.api_version() as i32,
++                        keyspace_id,
++                        has_keyspace_id,
++                        sync_log: self.settings.force_sync_log,
++                        max_execution_duration_ms: 0,
++                        request_source: &req_source,
++                        resource_group_name: rg_name,
++                    };
++                    match crate::go::block_on(reg.backend().try_direct_prewrite_one_pc(direct_req))
++                    {
++                        Ok(crate::local::LocalDirectPrewriteOutcome::Committed {
++                            one_pc_commit_ts,
++                        }) => {
++                            let elapsed = started.elapsed();
++                            crate::stats::record_local_request_ok("Prewrite", elapsed);
++                            reg.maybe_poll_health_feedback(false, |fb| {
++                                self.rpc.record_local_health_feedback(fb);
++                            });
++                            self.tried_one_pc = true;
++                            return Ok(Some(Timestamp::from_version(one_pc_commit_ts)));
++                        }
++                        Ok(crate::local::LocalDirectPrewriteOutcome::WriteConflict {
++                            start_ts,
++                            conflict_ts,
++                            conflict_commit_ts,
++                            reason,
++                            key,
++                            primary,
++                        }) => {
++                            let elapsed = started.elapsed();
++                            crate::stats::record_local_request_ok("Prewrite", elapsed);
++                            return Err(Error::WriteConflict(crate::error::WriteConflictError {
++                                conflict: kvrpcpb::WriteConflict {
++                                    start_ts,
++                                    conflict_ts,
++                                    key,
++                                    primary,
++                                    conflict_commit_ts,
++                                    reason,
++                                },
++                            }));
++                        }
++                        Ok(crate::local::LocalDirectPrewriteOutcome::WriteError(msg)) => {
++                            crate::stats::record_local_request_err("Prewrite");
++                            self.undetermined = true;
++                            return Err(Error::UndeterminedError(Box::new(Error::StringError(msg))));
++                        }
++                        Ok(crate::local::LocalDirectPrewriteOutcome::Fallback) => {
++                            crate::stats::record_local_request_fallback("Prewrite");
++                            if expected_prev > 0 {
++                                return Err(Error::WriteConflict(
++                                    crate::error::WriteConflictError {
++                                        conflict: kvrpcpb::WriteConflict {
++                                            start_ts: self.start_version.version(),
++                                            conflict_ts: expected_prev,
++                                            key: <&[u8]>::from(&primary_lock).to_vec(),
++                                            primary: <&[u8]>::from(&primary_lock).to_vec(),
++                                            conflict_commit_ts: 0,
++                                            reason: kvrpcpb::write_conflict::Reason::Optimistic
++                                                as i32,
++                                        },
++                                    },
++                                ));
++                            }
++                        }
++                        Err(err) => {
++                            crate::stats::record_local_request_err("Prewrite");
++                            return Err(err);
++                        }
++                    }
++                }
++            }
++        }
++        if expected_prev > 0 {
++            return Err(Error::WriteConflict(crate::error::WriteConflictError {
++                conflict: kvrpcpb::WriteConflict {
++                    start_ts: self.start_version.version(),
++                    conflict_ts: expected_prev,
++                    key: <&[u8]>::from(&primary_lock).to_vec(),
++                    primary: <&[u8]>::from(&primary_lock).to_vec(),
++                    conflict_commit_ts: 0,
++                    reason: kvrpcpb::write_conflict::Reason::Optimistic as i32,
++                },
++            }));
++        }
+         let pessimistic_for_update_ts = match &self.options.kind {
+             TransactionKind::Pessimistic(for_update_ts)
+                 if for_update_ts.version() == 0 && self.has_any_constraint_check_keys() =>
+@@ -23514,6 +23707,46 @@ mod tests {
+         restore();
+     }
+
++    #[test]
++    #[serial_test::serial]
++    fn expected_prev_commit_ts_excludes_txn_file() {
++        let restore = crate::config::update_global(|config| {
++            config.tikv_client.txn_chunk_writer_addr = "127.0.0.1".to_owned();
++            config.tikv_client.txn_file_min_mutation_size = 0;
++        });
++        let mut committer = source_txn_file_admission_committer();
++        assert!(committer.should_use_txn_file());
++        committer.settings.expected_prev_commit_ts = 7;
++        assert!(!committer.should_use_txn_file());
++        restore();
++    }
++
++    #[tokio::test]
++    async fn expected_prev_commit_ts_rejects_pipeline_before_flush_and_commit() {
++        let mut txn = Transaction::new(
++            Timestamp::from_version(10),
++            Arc::new(MockPdClient::default()),
++            TransactionOptions::new_optimistic()
++                .pipelined(super::PipelinedTxnOptions {
++                    enable: true,
++                    flush_concurrency: 1,
++                    resolve_lock_concurrency: 1,
++                    write_throttle_ratio: 0.0,
++                })
++                .drop_check(CheckLevel::None),
++            Keyspace::Disable,
++        );
++        txn.put("k".to_owned(), "v".to_owned()).await.unwrap();
++        txn.set_expected_prev_commit_ts(b"k".to_vec(), 7);
++        let flush = txn.maybe_flush_pipelined(true).await.unwrap_err();
++        assert!(flush.to_string().contains("expected_prev_commit_ts"));
++        let commit = txn.commit().await.unwrap_err();
++        assert!(commit.to_string().contains("expected_prev_commit_ts"), "{commit}");
++        let memdb = txn.get_mem_buffer();
++        let err = memdb.flush(true).and_then(|_| memdb.flush_wait()).unwrap_err();
++        assert!(err.to_string().contains("expected_prev_commit_ts"), "{err}");
++    }
++
+     fn source_txn_file_admission_committer() -> Committer<MockPdClient> {
+         source_test_committer(
+             Arc::new(MockPdClient::default()),
+diff --git a/src/txnkv/txnlock/lock_resolver.rs b/src/txnkv/txnlock/lock_resolver.rs
+index 23a580a02c..cae979c675 100644
+--- a/src/txnkv/txnlock/lock_resolver.rs
++++ b/src/txnkv/txnlock/lock_resolver.rs
+@@ -1991,6 +1991,11 @@ impl ReadLockContext {
+         self.state.write().unwrap().committed.insert(txn_id);
+     }
+
++    pub(crate) fn is_empty(&self) -> bool {
++        let state = self.state.read().unwrap();
++        state.resolved.is_empty() && state.committed.is_empty()
++    }
++
+     pub(crate) fn snapshot(&self) -> (Vec<u64>, Vec<u64>) {
+         let state = self.state.read().unwrap();
+         (

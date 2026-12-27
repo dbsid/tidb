@@ -341,6 +341,17 @@ pub trait ClusterTransactions: Send + Sync {
         options: SessionTransactionOptions,
     ) -> Result<(), SqlQueryError>;
 
+    /// Resume an empty BEGIN on another node without changing its read view.
+    fn begin_handoff(
+        &self,
+        _ts: u64,
+        _pessimistic: bool,
+        _resource_group: &str,
+        _options: SessionTransactionOptions,
+    ) -> Result<Box<dyn OpenClusterTransaction>, String> {
+        Err("transaction handoff requires a cluster store".to_owned())
+    }
+
     /// Opens the one transaction an explicit `BEGIN` holds until `COMMIT` or
     /// `ROLLBACK`. `pessimistic` is the session's `tidb_txn_mode` verdict at
     /// `BEGIN` -- Go's default is pessimistic (`DefTiDBTxnMode`), and the
@@ -1247,6 +1258,24 @@ where
         committed.map(|_| ()).map_err(|error| {
             sql_error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error))
         })
+    }
+
+    fn begin_handoff(
+        &self,
+        ts: u64,
+        pessimistic: bool,
+        resource_group: &str,
+        options: SessionTransactionOptions,
+    ) -> Result<Box<dyn OpenClusterTransaction>, String> {
+        Box::new(PendingSessionTransaction {
+            opener: self.opener_for_resource_group(resource_group),
+            start_ts: StartTsFuture::Constant(ts),
+            pessimistic,
+            fair_locking: false,
+            read_only: false,
+            pipelined: None,
+            options,
+        }).wait()
     }
 
     fn begin(

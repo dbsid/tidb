@@ -522,6 +522,9 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (schema_id, stored) = locate_table(&catalog, schema, table)?;
     let stored = stored.read();
+    if index.global {
+        super::partition_group::reject_partition_group_member(&stored, "ADD GLOBAL INDEX")?;
+    }
     // Go master `CheckIndexOperationMaterializedViewConstraints` in
     // `CreatePrimaryKey`, `createColumnarIndex` and `createIndex`.
     let (op, unique) = if index.primary {
@@ -1424,6 +1427,10 @@ pub(super) fn plan_persisted_add_index_job_step(
             Ok(index) => indexes.push(index),
             Err(error) => return Err(cancel_ddl_job(active, error)),
         }
+    }
+    if indexes.iter().any(|index| index.read().global) {
+        super::partition_group::reject_partition_group_member(&stored, "ADD GLOBAL INDEX")
+            .map_err(|error| cancel_ddl_job(active, error))?;
     }
     let original_state = indexes[0].read().state;
     match original_state {

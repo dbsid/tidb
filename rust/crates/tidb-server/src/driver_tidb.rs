@@ -160,6 +160,9 @@ impl QuerySession for Session {
     }
 
     fn last_insert_id(&self) -> u64 {
+        if self.vars().tidb_one_begin_ts != 0 && self.server_status_in_trans() {
+            return self.vars().tidb_one_begin_ts;
+        }
         self.statement_last_insert_id()
     }
 

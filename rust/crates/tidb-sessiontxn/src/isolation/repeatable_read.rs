@@ -112,6 +112,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         self.retry_snapshot(locking).unwrap_or_else(|| {
             let source = super::for_update_ts_source(
                 Arc::clone(&self.optimize_for_not_fetching_latest_ts),
+                cx.mdl_schema_changed(),
                 cx.oracle(),
             );
             self.txn
@@ -372,6 +373,20 @@ mod tests {
         provider.on_stmt_retry(&mut cx).unwrap();
         assert_eq!(provider.retry_ts, Some(42));
         assert_eq!(*calls.lock().unwrap(), ["SetForUpdateTS(42)", "RetryFairLocking"]);
+    }
+
+    #[test]
+    fn new_index_overrides_an_already_advised_point_get() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let changed = Arc::new(AtomicBool::new(false));
+        let source = super::super::for_update_ts_source(
+            Arc::new(AtomicBool::new(true)),
+            Some(Arc::clone(&changed)),
+            Arc::new(|| Box::new(|| Ok(42))),
+        );
+        assert_eq!(source().unwrap(), None);
+        changed.store(true, Ordering::Release);
+        assert_eq!(source().unwrap(), Some(42));
     }
 
     /// Go `getForUpdateTs`: a fresh timestamp unless the plan advisor set

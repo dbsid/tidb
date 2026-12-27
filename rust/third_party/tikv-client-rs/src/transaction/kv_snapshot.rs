@@ -456,7 +456,11 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                     }
                 };
                 if ts_cached_ok {
-                    if let Some(reg) = crate::local::active_local_backend() {
+                    if let Some(reg) = crate::local::active_local_backend().filter(|reg| {
+                        (mu.resource_group_tagger.is_none()
+                            && mu.transaction_resource_group_tagger.is_none())
+                            || reg.backend().may_omit_dynamic_resource_tag()
+                    }) {
                         if let Some(region) = self
                             .store
                             .rpc
@@ -536,9 +540,9 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                                     drop(mu);
                                     return Err(err);
                                 }
-                                crate::local::LocalCallOutcome::Fallback => {
-                                    crate::local::arm_skip_once_local_fast_get();
-                                }
+                                // The next RPC may run on another worker, be cancelled or
+                                // go to a different store. Do not leave thread-local state.
+                                crate::local::LocalCallOutcome::Fallback => {}
                             }
                         }
                     }

@@ -65,6 +65,52 @@ use tidb_datatype::Datum;
 use crate::DriverError;
 
 
+/// Go's parser assigns a type to each ordinary string literal as it is
+/// parsed. The Rust rewriter normally resolves it later, when the connection
+/// may have changed. Retain the literal's type without changing parameters,
+/// variables, explicit charset introducers or the execution-time session.
+pub(super) fn pin_string_literals(stmt: &mut Stmt, charset: &str, collation: &str) {
+    use tidb_ast::{Visitable, Visitor};
+    use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
+
+    struct Pin<'a> {
+        charset: &'a str,
+        collation: &'a str,
+    }
+
+    impl Visitor for Pin<'_> {
+        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+            let Some(expr) = node.downcast_mut::<Expr>() else { return false };
+            let Expr::String(text) = expr else { return false };
+            let bytes = tidb_hack::raw_bytes::str_to_bytes(text).into_owned();
+            let mut field_type = FieldType::new(FieldTypeCode::VarString);
+            field_type.set_flen(bytes.len() as i64);
+            field_type.set_charset_name(self.charset);
+            field_type.set_collation_name(self.collation);
+            field_type.add_flags(FieldTypeFlags::NOT_NULL);
+            field_type.set_decimal(-1);
+            let datum = Datum::new_collation_string_datum(bytes, field_type.collation());
+            let value = tidb_expr::ValueExprDatum { datum, field_type };
+            *expr = Expr::Value(tidb_ast::ValueExpr {
+                value: tidb_ast::ParamValue::new(value),
+                restored: expr.restore(),
+            });
+            true
+        }
+
+        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+            true
+        }
+    }
+
+    let mut pin = Pin { charset, collation };
+    match stmt {
+        Stmt::Query(query) => { query.accept(&mut pin); }
+        Stmt::Dml(dml) => { dml.accept(&mut pin); }
+        _ => {}
+    }
+}
+
 /// One prepared statement of a session: Go's retained `PlanCacheStmt` input
 /// plus the cache-owned physical SELECT descriptor.
 #[derive(Debug, Clone)]
@@ -80,6 +126,8 @@ pub struct PreparedStatement {
     pub sql_digest: tidb_parser::Digest,
     /// The current database at `PREPARE`.
     pub database: String,
+    /// Connection collation at parse time, including its owning charset.
+    pub collation_connection: String,
     /// The statement text to run, with every unaliased marker-bearing select
     /// field already carrying its Go column name (see [`alias_marker_fields`]).
     pub sql: String,
@@ -482,6 +530,9 @@ pub trait PrepareExec: super::CompilerSession {
         // Go `Preprocess` at PREPARE (`handleTableName`): the retained
         // statement names its tables by the database current NOW, so its
         // requests below and every EXECUTE after a `USE` agree.
+        let charset = self.session_vars().get_system("character_set_connection").map_err(DriverError::from)?;
+        let collation_connection = self.session_vars().get_system("collation_connection").map_err(DriverError::from)?;
+        super::prepared::pin_string_literals(&mut statement, &charset, &collation_connection);
         let preprocessed =
             tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
                 .map_err(crate::driver::planner_error_to_driver)?;
@@ -596,6 +647,7 @@ pub trait PrepareExec: super::CompilerSession {
                 normalized_sql,
                 sql_digest,
                 database,
+                collation_connection,
                 sql,
                 statement,
                 privilege_requests,

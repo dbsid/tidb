@@ -52,6 +52,9 @@ pub struct PreparedStmtInfo {
         skip_serializing_if = "String::is_empty"
     )]
     pub stmt_db: String,
+    /// Restore literals under the original collation. Older payloads omit it.
+    #[serde(rename = "collation-connection", default, deserialize_with = "null_default", skip_serializing_if = "String::is_empty")]
+    pub collation_connection: String,
     /// The remembered binary parameter types, Go `[]byte` (base64 in JSON).
     #[serde(
         rename = "types",
@@ -375,6 +378,7 @@ mod tests {
                 name: String::new(),
                 stmt_text: "select ?".to_owned(),
                 stmt_db: String::new(),
+                collation_connection: String::new(),
                 param_types: vec![8, 0],
             }
         );

@@ -2247,7 +2247,11 @@ impl<'s> ClusterServerSession<'s> {
             // work.  Routed schema/account/ANALYZE statements still use their
             // dedicated SQL route at EXECUTE and must not be run through the
             // ordinary statement driver.
-            if !matches!(prepared_ast.statement(), tidb_ast::Stmt::Dml(_)) {
+            // Parameterized SET has to bind its values before preprocessing.
+            // The ordinary text-only dispatch would execute a bare '?'.
+            let bind_set = parameter_count > 0 && matches!(prepared_ast.statement(),
+                Stmt::Session(node) if matches!(&**node, tidb_ast::SessionStmt::Set(_)));
+            if !bind_set && !matches!(prepared_ast.statement(), tidb_ast::Stmt::Dml(_)) {
                 return Ok(PreparedGeneral::new(
                     sql.to_owned(),
                     parameter_count,
@@ -2348,7 +2352,7 @@ impl<'s> ClusterServerSession<'s> {
                 self.session.count_executed_statement();
                 return Ok(GeneralExecuteOutcome::Write(WriteOutcome {
                     affected_rows: 0,
-                    last_insert_id: 0,
+                    last_insert_id: self.session.vars().tidb_one_begin_ts,
                 }));
             }
             self.session.set_binary_prepared_execution(true);

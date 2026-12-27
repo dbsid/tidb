@@ -79,6 +79,14 @@ impl GlobalIdAllocator {
 
     /// Go `GenGlobalIDs(count)`.
     pub fn allocate(&mut self, count: i64) -> Result<Vec<i64>, JobSubmitError> {
+        Ok(self.reserve(count)?.collect())
+    }
+
+    /// Advance the counter without materializing every partition slot.
+    fn reserve(&mut self, count: i64) -> Result<std::ops::RangeInclusive<i64>, JobSubmitError> {
+        if count < 0 {
+            return Err(JobSubmitError::Encode("negative global ID count".into()));
+        }
         let first = self
             .current
             .checked_add(1)
@@ -91,7 +99,7 @@ impl GlobalIdAllocator {
             return Err(JobSubmitError::GlobalIdExhausted { wanted: new_max });
         }
         self.current = new_max;
-        Ok((first..=new_max).collect())
+        Ok(first..=new_max)
     }
 
     /// The write that persists the counter, when IDs were allocated.
@@ -991,6 +999,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn partition_range_is_constant_space_and_checked() {
+        let mut ids = GlobalIdAllocator { original: 9, current: 9 };
+        let range = ids.reserve(8192 * 65536).unwrap();
+        assert_eq!(range, 10..=536870921);
+        assert_eq!(ids.allocate(1).unwrap(), vec![536870922]);
+        assert!(ids.reserve(i64::MAX).is_err());
+        assert!(ids.reserve(-1).is_err());
+        assert_eq!(ids.current, 536870922);
+    }
+
     fn create_table_spec(partitions: usize, id_allocated: bool) -> JobSpec {
         let table = GoShared::new(TableInfo {
             id: id_allocated.then_some(501).unwrap_or_default(),
@@ -1582,10 +1601,10 @@ fn assign_partition_group_ids<S: MetaSnapshot>(
                     i64::try_from(g.partition_num.saturating_mul(g.slot_size))
                         .map_err(|_| JobSubmitError::GlobalIdExhausted { wanted: i64::MAX })?
                 };
-                let reserved = allocator.allocate(total)?;
-                if let Some(&first_id) = reserved.first() {
-                    g_shared.write().base_id = first_id;
-                }
+                let first = allocator.reserve(total)?.next().ok_or_else(|| {
+                    JobSubmitError::Encode("empty partition group range".into())
+                })?;
+                g_shared.write().base_id = first;
             }
             ActionType::ACTION_CREATE_TABLE => {
                 let table = create_table_args(spec)

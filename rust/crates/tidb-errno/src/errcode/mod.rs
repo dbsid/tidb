@@ -14,6 +14,12 @@ mod source_tests {
     use super::*;
 
     #[test]
+    fn partition_group_has_its_own_wire_code() {
+        assert_eq!(ALL_CODES.iter().filter(|(_, code)| *code == ErrPartitionGroup).count(), 1);
+        assert_ne!(ErrPartitionGroup, ErrMaintenanceMode);
+    }
+
+    #[test]
     fn test_error_code() {
         // Direct port of pkg/table/table_test.go::TestErrorCode.  The Go
         // table package constructs terror errors from these errno bindings;
