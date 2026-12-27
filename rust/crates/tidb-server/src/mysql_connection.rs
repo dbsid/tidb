@@ -237,6 +237,12 @@ const ER_WRONG_ARGUMENTS: u16 = 1210;
 pub(crate) const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
 pub(crate) const RESULT_BATCH_SIZE: usize = 128;
 
+fn handoff_begin(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Session(session) if matches!(session.as_ref(),
+        tidb_ast::SessionStmt::Begin(begin)
+            if !begin.read_only && begin.as_of.is_none() && !begin.causal_consistency_only))
+}
+
 /// Go `clientConn.dispatch`'s default arm (`pkg/server/conn.go:1592-1593`)
 /// for a command byte with no owner. This is deliberately distinct from
 /// `ER_UNKNOWN_COM_ERROR` (1047), which is Go's errno for a *known* command
@@ -247,6 +253,7 @@ fn unknown_command_error(code: u8) -> SqlQueryError {
 
 struct ConnectionPreparedStatement {
     database: String,
+    collation: String,
     /// The parsed statement is immutable after PREPARE.  Keep it behind an
     /// `Arc` so COM_STMT_EXECUTE only clones a pointer; cloning the retained
     /// AST for every execute made YCSB's point reads pay a full tree copy.
@@ -371,6 +378,7 @@ impl PreparedStatementRegistry {
                         name: String::new(),
                         stmt_text: sql.to_string(),
                         stmt_db: prepared.database.clone(),
+                        collation_connection: prepared.collation.clone(),
                         param_types: types,
                     },
                 );
@@ -401,13 +409,19 @@ impl PreparedStatementRegistry {
                 ));
             }
             let database = info.stmt_db;
-            let old_db = engine
-                .migration_session()
-                .map(|session| session.replace_migration_database(database.clone()));
+            let old_db = if let Some(session) = engine.migration_session() {
+                let collation = session.replace_prepare_collation(&info.collation_connection)
+                    .map_err(|err| SqlQueryError::from(err.to_mysql_error()))?;
+                Some((session.replace_migration_database(database.clone()), collation))
+            } else {
+                None
+            };
             let result = engine.prepare_general(&info.stmt_text);
-            if let Some(old_db) = old_db {
+            if let Some((old_db, old_collation)) = old_db {
                 if let Some(session) = engine.migration_session() {
                     session.replace_migration_database(old_db);
+                    session.replace_prepare_collation(&old_collation)
+                        .map_err(|err| SqlQueryError::from(err.to_mysql_error()))?;
                 }
             }
             let statement = result?;
@@ -430,6 +444,7 @@ impl PreparedStatementRegistry {
                 .get_mut(&id)
                 .expect("inserted migration handle");
             statement.database = database;
+            statement.collation = info.collation_connection;
             statement.parameter_types = (!types.is_empty()).then(|| {
                 types
                     .chunks_exact(2)
@@ -454,6 +469,7 @@ impl PreparedStatementRegistry {
             statement_id,
             ConnectionPreparedStatement {
                 database: String::new(),
+                collation: String::new(),
                 bound_params: vec![None; statement.parameter_count()],
                 bound_long_data_bytes: 0,
                 bound_params_mem_quota_exceeded: false,
@@ -2634,10 +2650,19 @@ fn run_connection_commands<S: QuerySession>(
             Option<(PreparedGeneral, Vec<tidb_param::PreparedValue>)>,
         )> = None;
         WARNINGS_RECORDED.with(|recorded| recorded.set(false));
+        let armed = engine.migration_session().is_some_and(|session| {
+            session.clear_tidb_one_state_changed();
+            session.vars().tidb_one_txn_start_ts != 0
+        });
         let dispatch_result = (|| -> Result<Option<ConnectionReport>, MysqlConnectionError> {
             let command = match decode_command(&payload) {
                 Ok(command) => command,
                 Err(error) => {
+                    if armed {
+                        if let Some(session) = engine.migration_session() {
+                            session.disarm_handoff();
+                        }
+                    }
                     write_error(
                         output,
                         1,
@@ -2649,6 +2674,37 @@ fn run_connection_commands<S: QuerySession>(
                     return Ok(None);
                 }
             };
+            if armed {
+                // Reject malformed packets and batches before prefetch or
+                // execution. No-reply protocol commands must stay silent.
+                let valid = match &command {
+                    Command::Query(bytes) => {
+                        let charset = engine.input_charset();
+                        let sql = decode_client_sql(bytes, charset.as_ref());
+                        engine.split_statements(sql.as_str(), false).is_ok_and(|parts| {
+                            parts.len() == 1 && engine.parse_statement(&parts[0]).is_ok_and(|stmt| handoff_begin(&stmt))
+                        })
+                    }
+                    Command::StmtExecute(bytes) if bytes.len() >= 9 && bytes[4] == 0 => {
+                        prepared_statement_id(bytes).ok().and_then(|id| prepared.get(id))
+                            .is_some_and(|handle| tidb_parser::parse(handle.statement.sql()).is_ok_and(|stmt| handoff_begin(&stmt)))
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    if let Some(session) = engine.migration_session() {
+                        session.disarm_handoff();
+                    }
+                    match &command {
+                        Command::Quit | Command::ChangeUser(_) | Command::ResetConnection | Command::StmtClose(_) => {}
+                        Command::StmtSendLongData(_) => return Ok(None),
+                        _ => {
+                            write_query_error(output, &SqlQueryError::unknown("transaction handoff requires a single BEGIN"), protocol_41)?;
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
             let _query_cancellation = engine
                 .query_cancellation()
                 .map(|active| cancellation.install(active));
@@ -2901,6 +2957,10 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         };
                         if events.extensions.has_stmt_event_listeners() {
                             *pending_extension = Some((sql.to_owned(), Some(stmt.clone()), None));
+                        }
+                        if statement_index > 0 && engine.migration_session().is_some_and(|session| session.disarm_handoff() != 0) {
+                            write_query_error(output, &SqlQueryError::unknown("transaction handoff requires a separate BEGIN"), protocol_41)?;
+                            return Ok(None);
                         }
                         if let Err(error) = prepared.session_states_handler(engine, &stmt) {
                             engine.record_parse_failure(&error);
@@ -3739,11 +3799,11 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                             return Ok(None);
                         }
                     };
-                    let database = engine
+                    let (database, collation) = engine
                         .migration_session()
                         .map(|session| {
                             prepared.next_id = Some(session.allocate_prepared_statement_id());
-                            session.current_database().to_owned()
+                            (session.current_database().to_owned(), session.prepare_collation())
                         })
                         .unwrap_or_default();
                     let result_columns = crate::column_convert::convert_column_infos(statement.result_fields());
@@ -3762,11 +3822,9 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                             return Ok(None);
                         }
                     };
-                    prepared
-                        .statements
-                        .get_mut(&statement_id)
-                        .expect("just inserted")
-                        .database = database;
+                    let handle = prepared.statements.get_mut(&statement_id).expect("just inserted");
+                    handle.database = database;
+                    handle.collation = collation;
                     let parameter_columns = vec![prepared_parameter_column(); parameter_count];
                     // Go `conn_stmt.go:111`/`:129` frames the prepare metadata
                     // with `cc.writeEOF(ctx, cc.ctx.Status())` -- the live word,

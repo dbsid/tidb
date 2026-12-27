@@ -3044,7 +3044,11 @@ impl<PdC: PdClient> Transaction<PdC> {
                         .flatten(),
                 };
                 let flush_started = Instant::now();
-                let result = if ttl_manager_closed {
+                let result = if settings.expected_prev_commit_ts != 0 {
+                    Err(PipelinedError::message(
+                        "pipelined writes do not support expected_prev_commit_ts",
+                    ))
+                } else if ttl_manager_closed {
                     Err(PipelinedError::message("ttl manager is closed"))
                 } else if mutations.iter().any(|mutation| {
                     matches!(
@@ -3280,6 +3284,11 @@ impl<PdC: PdClient> Transaction<PdC> {
     async fn maybe_flush_pipelined(&mut self, force: bool) -> Result<bool> {
         if !self.is_pipelined() {
             return Ok(false);
+        }
+        if self.commit_settings.expected_prev_commit_ts != 0 {
+            return Err(Error::StringError(
+                "pipelined writes do not support expected_prev_commit_ts".into(),
+            ));
         }
         self.configure_pipelined_memdb();
         let flushed = self.buffer.mem_buffer().flush(force).map_err(Error::from)?;
@@ -5180,6 +5189,13 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.commit_settings.session_id = self.context_session_id;
         }
         if self.get_status() == TransactionStatus::Active {
+            // Commit forces a final MemDB flush before constructing Committer.
+            // Leave the transaction active so callers can roll back earlier generations.
+            if self.is_pipelined() && self.commit_settings.expected_prev_commit_ts != 0 {
+                return Err(Error::StringError(
+                    "pipelined writes do not support expected_prev_commit_ts".into(),
+                ));
+            }
             if let Some(error) = self.shared_lock_abort_error() {
                 return Err(error);
             }
@@ -5812,6 +5828,10 @@ impl<PdC: PdClient> Transaction<PdC> {
     pub fn set_expected_prev_commit_ts(&mut self, key: Vec<u8>, ts: u64) {
         self.commit_settings.expected_prev_commit_ts_key = key;
         self.commit_settings.expected_prev_commit_ts = ts;
+        // Direct MemDB flushes use a callback with a snapshot of the settings.
+        if self.is_pipelined() {
+            self.configure_pipelined_memdb();
+        }
     }
 
     pub fn expected_prev_commit_ts(&self) -> u64 {
@@ -9125,7 +9145,14 @@ impl<PdC: PdClient> Committer<PdC> {
             handler.handle_signal()?;
         }
 
+        // Only direct 1PC carries expected_prev_commit_ts. Never commit
+        // previously flushed pipeline generations without that condition.
         if self.settings.pipelined.enable {
+            if self.settings.expected_prev_commit_ts != 0 {
+                return Err(Error::StringError(
+                    "pipelined writes do not support expected_prev_commit_ts".into(),
+                ));
+            }
             self.options.async_commit = false;
             self.options.try_one_pc = false;
             return self.execute_pipelined_commit_blocking();
@@ -10035,6 +10062,9 @@ impl<PdC: PdClient> Committer<PdC> {
     }
 
     fn should_use_txn_file(&self) -> bool {
+        if self.settings.expected_prev_commit_ts != 0 {
+            return false;
+        }
         if self.settings.txn_file_disabled
             || self.settings.variables.disable_txn_file
             || self.settings.binlog.is_some()
@@ -11286,7 +11316,10 @@ impl<PdC: PdClient> Committer<PdC> {
             && self.settings.disk_full_option == kvrpcpb::DiskFullOpt::NotAllowedOnFull
             && self.settings.transaction_source == 0;
         if direct_local_eligible {
-            if let Some(reg) = crate::local::active_local_backend() {
+            if let Some(reg) = crate::local::active_local_backend().filter(|reg| {
+                self.settings.resource_group_tagger.is_none()
+                    || reg.backend().may_omit_dynamic_resource_tag()
+            }) {
                 let key_slices: Vec<&[u8]> =
                     self.mutations.iter().map(|m| m.key.as_slice()).collect();
                 if let Some(region) = self
@@ -11365,7 +11398,7 @@ impl<PdC: PdClient> Committer<PdC> {
                         Ok(crate::local::LocalDirectPrewriteOutcome::WriteError(msg)) => {
                             crate::stats::record_local_request_err("Prewrite");
                             self.undetermined = true;
-                            return Err(Error::StringError(msg));
+                            return Err(Error::UndeterminedError(Box::new(Error::StringError(msg))));
                         }
                         Ok(crate::local::LocalDirectPrewriteOutcome::Fallback) => {
                             crate::stats::record_local_request_fallback("Prewrite");
@@ -23672,6 +23705,46 @@ mod tests {
         assert!(!committer.send_pipelined_heartbeat().await.unwrap());
         assert_eq!(heartbeats.load(Ordering::SeqCst), 1);
         restore();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn expected_prev_commit_ts_excludes_txn_file() {
+        let restore = crate::config::update_global(|config| {
+            config.tikv_client.txn_chunk_writer_addr = "127.0.0.1".to_owned();
+            config.tikv_client.txn_file_min_mutation_size = 0;
+        });
+        let mut committer = source_txn_file_admission_committer();
+        assert!(committer.should_use_txn_file());
+        committer.settings.expected_prev_commit_ts = 7;
+        assert!(!committer.should_use_txn_file());
+        restore();
+    }
+
+    #[tokio::test]
+    async fn expected_prev_commit_ts_rejects_pipeline_before_flush_and_commit() {
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            Arc::new(MockPdClient::default()),
+            TransactionOptions::new_optimistic()
+                .pipelined(super::PipelinedTxnOptions {
+                    enable: true,
+                    flush_concurrency: 1,
+                    resolve_lock_concurrency: 1,
+                    write_throttle_ratio: 0.0,
+                })
+                .drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        txn.put("k".to_owned(), "v".to_owned()).await.unwrap();
+        txn.set_expected_prev_commit_ts(b"k".to_vec(), 7);
+        let flush = txn.maybe_flush_pipelined(true).await.unwrap_err();
+        assert!(flush.to_string().contains("expected_prev_commit_ts"));
+        let commit = txn.commit().await.unwrap_err();
+        assert!(commit.to_string().contains("expected_prev_commit_ts"), "{commit}");
+        let memdb = txn.get_mem_buffer();
+        let err = memdb.flush(true).and_then(|_| memdb.flush_wait()).unwrap_err();
+        assert!(err.to_string().contains("expected_prev_commit_ts"), "{err}");
     }
 
     fn source_txn_file_admission_committer() -> Committer<MockPdClient> {

@@ -71,6 +71,9 @@ pub type SnapshotSchemaProvider =
 /// transaction writes are staged in the store session's `MutationBuffer`, and
 /// its reads go through the statement's snapshot.
 pub(crate) struct TxnCtx {
+    // The deferred RR timestamp source is created before MDL resolves a
+    // table. It must see an overlay installed later during planning.
+    pub(crate) mdl_schema_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Go `TransactionContext.LockExpire`, shared with the client TTL manager.
     pub(crate) lock_expire: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// The mode the transaction opened in, resolved from the `BEGIN` keyword
@@ -513,6 +516,7 @@ impl Session {
         self.staged_writes = std::sync::Arc::default();
         self.vars.set_in_txn(true);
         self.txn_ctx = Some(TxnCtx {
+            mdl_schema_changed: Default::default(),
             lock_expire: Default::default(),
             mode,
             isolation,
@@ -923,6 +927,7 @@ impl Session {
         self.staged_writes = std::sync::Arc::default();
         self.vars.set_in_txn(true);
         self.txn_ctx = Some(TxnCtx {
+            mdl_schema_changed: Default::default(),
             lock_expire: Default::default(),
             mode: SessionTxnMode::Optimistic,
             isolation: std::borrow::Cow::Borrowed(""),
@@ -1410,6 +1415,11 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
                 read_ts => Some(read_ts),
             },
         };
+        let eligible = !begin.read_only && begin.as_of.is_none() && !begin.causal_consistency_only
+            && stale_ts.is_none() && self.vars.tidb_one_session_track && self.vars.tidb_one_txn_handoff;
+        if self.vars.tidb_one_txn_start_ts != 0 && !eligible {
+            return Err(DriverError::unsupported("expected a non-stale BEGIN for transaction handoff"));
+        }
         match stale_ts {
             Some(ts) => self.open_stale_transaction(ts, true)?,
             None => {
@@ -1420,10 +1430,16 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         // Go sets `InTxn` only once `ActivateTxn` succeeded
         // (`isolation/base.go:108-114`): a failed activation leaves no
         // transaction open.
+        // A failed BEGIN must leave the TS armed. The router may already
+        // have sent a write that must never run in autocommit mode.
         if let Err(error) = txn.enter_new_txn_with_begin(self) {
             drop(self.take_txn_ctx());
             self.current_tso().clear();
             return Err(error);
+        }
+        self.vars.tidb_one_txn_start_ts = 0;
+        if eligible {
+            self.vars.tidb_one_begin_ts = self.txn_ctx_start_ts();
         }
         Ok(())
     }

@@ -94,9 +94,11 @@ pub const TIDB_ONE_STATUS_UNMIGRATABLE: u16 = 0x0004;
 pub const TIDB_ONE_STATUS_STATE_CHANGED: u16 = 0x4000;
 /// `tidb-one` wire status bit: statement set `LAST_INSERT_ID()`.
 pub const TIDB_ONE_STATUS_LAST_INSERT_ID: u16 = 0x8000;
-/// Bitmask of all three `tidb-one` locality-router tracking status bits.
+/// A negotiated BEGIN OK packet carries its start timestamp in the insert ID.
+pub const TIDB_ONE_STATUS_TXN_START_TS: u16 = 0x0020;
+/// Flags private to TiDB One.
 pub const TIDB_ONE_STATUS_MASK: u16 =
-    TIDB_ONE_STATUS_UNMIGRATABLE | TIDB_ONE_STATUS_STATE_CHANGED | TIDB_ONE_STATUS_LAST_INSERT_ID;
+    TIDB_ONE_STATUS_UNMIGRATABLE | TIDB_ONE_STATUS_STATE_CHANGED | TIDB_ONE_STATUS_LAST_INSERT_ID | TIDB_ONE_STATUS_TXN_START_TS;
 
 /// One server status word, on its way to one OK or EOF packet.
 ///

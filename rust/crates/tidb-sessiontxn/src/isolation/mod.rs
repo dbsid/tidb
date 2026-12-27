@@ -44,10 +44,14 @@ pub trait ProviderSessionVars {
 /// becomes it.
 pub(crate) fn for_update_ts_source(
     keep: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mdl_changed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     oracle: crate::Oracle,
 ) -> tidb_domain_core::cluster_transactions::ForUpdateTsSource {
     std::sync::Arc::new(move || {
-        if keep.load(std::sync::atomic::Ordering::Acquire) {
+        // A new index may have been backfilled after start_ts. Keep the
+        // original read snapshot but lock/write at a fresh timestamp.
+        let changed = mdl_changed.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+        if !changed && keep.load(std::sync::atomic::Ordering::Acquire) {
             Ok(None)
         } else {
             (oracle())().map(Some)

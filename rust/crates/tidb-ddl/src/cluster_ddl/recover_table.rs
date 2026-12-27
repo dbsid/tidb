@@ -940,6 +940,12 @@ fn recover_table(
     label_rules: &mut LabelRuleSteps,
     start_ts: u64,
 ) -> Result<(), DdlPlanError> {
+    // Both FLASHBACK TABLE and FLASHBACK DATABASE reach this owner step.
+    // Resolve the original ID in this transaction, before publishing metadata.
+    if let Some(table) = recover_info.read().table_info.as_ref() {
+        super::partition_group::check_partition_group_member_on_owner(txn, &table.read())
+            .map_err(|error| cancel_ddl_job(active, error))?;
+    }
     // Go master `restoreMaskingPoliciesForRecoveredTable` (ff28966df44):
     // read on a separate session at the snapshot, leaving the step's
     // transaction for the policy writes.

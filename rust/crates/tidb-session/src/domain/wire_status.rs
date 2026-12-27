@@ -34,7 +34,9 @@ pub fn session_status(session: &Session) -> WireStatus {
         if session.vars().tidb_one_state_changed {
             status = status.with(TIDB_ONE_STATUS_STATE_CHANGED);
         }
-        if session.statement_last_insert_id() > 0 || session.statement_insert_id() > 0 {
+        if session.vars().tidb_one_begin_ts != 0 && session.server_status_in_trans() {
+            status = status.with(tidb_variable::wire_status::TIDB_ONE_STATUS_TXN_START_TS);
+        } else if session.statement_last_insert_id() > 0 || session.statement_insert_id() > 0 {
             status = status.with(TIDB_ONE_STATUS_LAST_INSERT_ID);
         }
         if session.tidb_one_migration_blocked() {

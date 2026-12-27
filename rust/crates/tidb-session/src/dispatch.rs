@@ -351,6 +351,11 @@ impl MdlTableLocks<'_> {
             }
             _ => (table_id, self.version, false),
         };
+        if changed {
+            if let Some(txn) = &self.session.txn_ctx {
+                txn.mdl_schema_changed.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
         // The first use wins.
         if bound.is_none() {
             self.sink.record_table(table_id, version);

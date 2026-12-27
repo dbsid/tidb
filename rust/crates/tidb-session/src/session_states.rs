@@ -78,6 +78,22 @@ impl Session {
         self.protocol_session_states = states;
     }
 
+    /// The parser reads both collation and its paired connection charset.
+    pub fn prepare_collation(&self) -> String {
+        self.vars.get_system("collation_connection").unwrap_or_default()
+    }
+
+    /// Apply the prepare-time collation without changing other session state.
+    /// SET's validated hook also selects the owning character set.
+    pub fn replace_prepare_collation(&mut self, collation: &str) -> Result<String, DriverError> {
+        let old = self.prepare_collation();
+        if !collation.is_empty() && collation != old {
+            self.vars.set_system("collation_connection", collation.to_owned())
+                .map_err(crate::variables::var_error)?;
+        }
+        Ok(old)
+    }
+
     /// Temporarily selects the prepare-time database without running a USE statement.
     pub fn replace_migration_database(&mut self, database: String) -> String {
         std::mem::replace(&mut self.vars.current_db, database)
@@ -226,6 +242,7 @@ impl Session {
                     name: name.clone(),
                     stmt_text: statement.original_sql.clone(),
                     stmt_db: statement.database.clone(),
+                    collation_connection: statement.collation_connection.clone(),
                     param_types: Vec::new(),
                 },
             );
@@ -288,10 +305,13 @@ impl Session {
                 }
                 self.vars.prepared_statement_id = id.wrapping_sub(1);
                 self.vars.current_db = statement.stmt_db.clone();
-                self.prepare_statement(
+                let old_collation = self.replace_prepare_collation(&statement.collation_connection)?;
+                let result = self.prepare_statement(
                     &statement.name,
                     &tidb_ast::PrepareSource::Sql(statement.stmt_text.clone()),
-                )?;
+                );
+                self.replace_prepare_collation(&old_collation)?;
+                result?;
             }
             Ok::<_, DriverError>(())
         })();

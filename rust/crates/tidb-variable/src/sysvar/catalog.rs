@@ -340,6 +340,9 @@ mod registry_tests {
         // name explicitly so a missing or unexpected control also fails.
         let mut expected = go;
         assert!(expected.insert("tidb_enable_partition_group".to_owned()));
+        assert!(expected.insert("tidb_one_found_rows".to_owned()));
+        assert!(expected.insert("tidb_one_txn_start_ts".to_owned()));
+        assert!(expected.insert("tidb_one_txn_handoff".to_owned()));
         assert!(expected.insert("tidb_one_session_group".to_owned()));
         assert!(expected.insert("tidb_one_session_track".to_owned()));
         let rust_only: Vec<_> = rust.difference(&expected).collect();

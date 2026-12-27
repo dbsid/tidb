@@ -294,12 +294,32 @@ pub(crate) fn run_cluster_session_node_with_spill(
                 service.close();
             }
         }
+        // The embedded server owns its process. After draining user work
+        // stop region retries, but keep PD, DDL and the leases alive until
+        // every worker has finished. Tests can open a new node afterwards.
+        struct RestoreShutdown(u32);
+        impl Drop for RestoreShutdown {
+            fn drop(&mut self) {
+                tikv_client::store_shutting_down(self.0);
+            }
+        }
+        let embedded = tikv_client::local::has_local_backend();
+        let _restore = embedded.then(|| {
+            let previous = tikv_client::load_shutting_down();
+            tikv_client::store_shutting_down(1);
+            RestoreShutdown(previous)
+        });
         workload_repository.stop();
-        // The reload threads hold their own transaction openers; joining
-        // them here releases those PD handles before the authority's
-        // shutdown drain.
-        for worker in stack.workers.drain(..) {
-            drop(worker);
+        if embedded {
+            // Each guard's Drop signals and joins its own loop. Start all
+            // independent drains before waiting for any one of them.
+            std::thread::scope(|scope| {
+                for worker in stack.workers.drain(..) {
+                    scope.spawn(move || drop(worker));
+                }
+            });
+        } else {
+            stack.workers.clear();
         }
         // Go `closeDomainAndStorage`'s `dom.Close()`: the DDL stops and its
         // owner lease is revoked now, whoever still holds the domain.

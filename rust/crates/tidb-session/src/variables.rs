@@ -31,6 +31,13 @@ use tidb_hack::{GoCaseCompare, GoToLower};
 
 use crate::{sysvar, Session, VarError};
 
+/// An internal router SET must be transparent to the statement that
+/// consumes ROW_COUNT(), the warning list or the previous plan flags.
+pub(crate) fn keeps_result_state(set: &tidb_ast::SetStmt) -> bool {
+    matches!(set.variables.as_slice(), [v] if v.is_system && !v.is_global && !v.is_instance
+        && v.name.eq_ignore_ascii_case("tidb_one_found_rows"))
+}
+
 /// Go `kv.ReplicaReadFollower`, passed as a byte to avoid coupling the hint
 /// package to the storage package.
 const REPLICA_READ_FOLLOWER: u8 = 1;
@@ -217,6 +224,11 @@ impl Session {
         match &**session_stmt {
             SessionStmt::Set(set) => {
                 self.run_set_stmt(set)?;
+                if keeps_result_state(set) {
+                    self.vars.in_set_session_states_stmt = true;
+                    self.vars.found_in_plan_cache = self.vars.prev_found_in_plan_cache;
+                    self.vars.found_in_binding = self.vars.prev_found_in_binding;
+                }
                 Ok(Some(()))
             }
             _ => Ok(None),

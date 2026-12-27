@@ -320,21 +320,30 @@ pub trait PreparedAstCompile: super::CompilerSession {
         // (`handleTableName` pins every unqualified name to the current
         // database), then collects the `VisitInfos` from it -- so the retained
         // statement, its requests and every EXECUTE name the same tables.
+        let charset = self.session_vars().get_system("character_set_connection").map_err(DriverError::from)?;
+        let collation_connection = self.session_vars().get_system("collation_connection").map_err(DriverError::from)?;
+        super::prepared::pin_string_literals(&mut statement, &charset, &collation_connection);
         let preprocessed =
             tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
                 .map_err(crate::driver::planner_error_to_driver)?;
         let (snapshot_ts_evaluator, stale_info_schema) =
             self.prepare_stale_read(&statement, &preprocessed)?;
         let parameter_count = crate::parsed_parameter_count(&statement);
-        let privilege_requests = self.collect_table_privileges(&statement, true)?;
+        use super::prepared::PrepareExec as _;
+        let validated_query = self.prepare_validated_query(&statement)?;
+        // Like text PREPARE, DML's visit-info build needs system variables
+        // resolved. Retain the original AST so EXECUTE reads them afresh.
+        let built = match &validated_query {
+            Some(bound @ Stmt::Dml(_)) => bound,
+            _ => &statement,
+        };
+        let privilege_requests = self.collect_table_privileges(built, true)?;
         let planner_context = self.statement_context_for_stmt(&statement, false);
         // Go `GeneratePlanCacheStmtWithAST`'s build: a PREPARE of what does
         // not plan is refused now, against the schema it resolves in. The
         // entry keys on the tables the build resolved
         // (`StmtCtx.RelatedTableIDs`), a view's base tables included.
         let related_tables: Vec<tidb_infoschema::CatalogTableKey> = {
-            use super::prepared::PrepareExec as _;
-            let validated_query = self.prepare_validated_query(&statement)?;
             let catalog = match &stale_info_schema {
                 Some(catalog) => catalog.clone(),
                 None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,

@@ -31,6 +31,68 @@ fn binary(tk: &mut Session, sql: &str, values: &[PreparedValue]) -> Result<Vec<V
     }
 }
 
+#[test]
+fn router_found_rows_preserves_only_the_single_set_result() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 821);
+    exec_all(&mut tk, &[
+        "create table fr(id int primary key)",
+        "insert into fr values(1),(2)",
+        "set session tidb_one_found_rows=7",
+    ]);
+    assert_eq!(q(&mut tk, "select row_count(),found_rows()"), [["2", "7"]]);
+    rows(&mut tk, "set session tidb_one_found_rows=8");
+    assert_eq!(q(&mut tk, "select row_count(),found_rows()"), [["-1", "8"]]);
+    rows(&mut tk, "insert ignore into fr values(1)");
+    rows(&mut tk, "set session tidb_one_found_rows=9");
+    assert_eq!(q(&mut tk, "select @@warning_count,row_count(),found_rows()"), [["1", "0", "9"]]);
+    rows(&mut tk, "insert into fr values(3)");
+    rows(&mut tk, "set session tidb_one_found_rows=6,@x=1");
+    assert_eq!(q(&mut tk, "select row_count(),found_rows()"), [["0", "6"]]);
+}
+
+#[test]
+fn prepared_literal_preserves_the_original_collation() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 822);
+    exec_all(&mut tk, &[
+        "set session collation_connection='utf8mb4_general_ci'",
+        "prepare s from \"select collation('a'),@@collation_connection\"",
+        "set session collation_connection='utf8mb4_bin'",
+    ]);
+    assert_eq!(q(&mut tk, "execute s"), [["utf8mb4_general_ci", "utf8mb4_bin"]]);
+}
+
+#[test]
+fn binary_update_reads_system_variables_at_execution() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 823);
+    exec_all(&mut tk, &[
+        "create table sys_read(id int primary key,v bigint)",
+        "insert into sys_read values(1,0)",
+    ]);
+    let stmt = tk.node_conn().prepare_general(
+        "update sys_read set v=@@session.group_concat_max_len where id=?",
+    ).expect("prepare a variable assignment");
+    for value in [256, 512] {
+        rows(&mut tk, &format!("set session group_concat_max_len={value}"));
+        tk.node_conn().execute_prepared_output(&stmt, &[PreparedValue::SignedLongLong(1)])
+            .expect("execute a variable assignment");
+        assert_eq!(q(&mut tk, "select v from sys_read"), vec![vec![value.to_string()]]);
+    }
+}
+
+#[test]
+fn binary_set_binds_the_session_collation_parameter() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 820);
+    for collation in ["utf8mb4_general_ci", "utf8mb4_bin"] {
+        binary(&mut tk, "SET SESSION collation_connection=?",
+            &[PreparedValue::String(collation.as_bytes().to_vec())]).unwrap();
+        assert_eq!(q(&mut tk, "select @@collation_connection"), vec![vec![collation.to_owned()]]);
+    }
+}
+
 /// `SHOW WARNINGS` without the reason the plan was not cached.
 fn value_warnings(tk: &mut Session) -> Vec<Vec<String>> {
     let mut warnings = q(tk, "show warnings");

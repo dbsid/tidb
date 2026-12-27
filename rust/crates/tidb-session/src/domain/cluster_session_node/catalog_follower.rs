@@ -102,4 +102,19 @@ impl crate::statement_lifecycle::CatalogFollowing for CatalogFollower {
     fn rebuild(&mut self, session: &mut Session) {
         Self::rebuild(self, session);
     }
+
+    fn handoff(&mut self, session: &mut Session, ts: u64) -> Result<(), tidb_driver_error::DriverError> {
+        let load = session.snapshot_schema_provider.as_ref().ok_or_else(|| {
+            tidb_driver_error::DriverError::unsupported("transaction handoff requires a snapshot catalog")
+        })?;
+        // Load metadata at the original start TS. The row store remains the
+        // writable transaction. Subsequent MDL overlays belong to this session.
+        let catalog = load(ts, session.current_resource_group(), true)?;
+        self.schema_version = catalog.schema_meta_version();
+        self.skipped = catalog.skipped_tables().to_vec();
+        *session.lock_catalog()? = catalog.clone();
+        session.set_plan_cache_schema_version(self.schema_version as u64);
+        session.set_info_schema(Arc::new(catalog));
+        Ok(())
+    }
 }

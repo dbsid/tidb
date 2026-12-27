@@ -160,6 +160,10 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     /// and read committed's `prepareStmtTS` make the statement's
     /// timestamp from.
     fn oracle(&self) -> Oracle;
+    /// Becomes true when MDL has replaced a table in this transaction.
+    fn mdl_schema_changed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
     /// Go `sctx.GetStore().CurrentVersion(txnScope)`: a fresh TSO, which
     /// `updateForUpdateTS` makes the statement's for-update timestamp.
     ///

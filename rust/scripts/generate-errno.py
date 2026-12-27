@@ -142,6 +142,16 @@ def main() -> None:
     rev = subprocess.check_output(["git", "-C", str(go), "rev-parse", "--short=11", "HEAD"], text=True).strip()
     codes = parse_codes((go / "pkg/errno/errcode.go").read_text())
     messages = parse_messages((go / "pkg/errno/errname.go").read_text())
+    # The TiDB One fork used 8277 before upstream assigned it to maintenance
+    # mode. Keep the local extension reproducible when syncing the Go catalog.
+    if not any(name == "ErrPartitionGroup" for name, _ in codes):
+        pos = next(i for i, (name, _) in enumerate(codes) if name == "ErrResourceGroupExists")
+        codes.insert(pos, ("ErrPartitionGroup", 8279))
+        pos = next(i for i, (name, _, _) in enumerate(messages) if name == "ErrUserPrefixMismatch")
+        messages.insert(pos, ("ErrPartitionGroup", "Partition group error: %s", []))
+    pg_code = dict(codes)["ErrPartitionGroup"]
+    if sum(value == pg_code for _, value in codes) != 1:
+        raise SystemExit(f"ErrPartitionGroup conflicts with another error at {pg_code}")
     names = {name for name, _ in codes}
     missing = [name for name, _, _ in messages if name not in names]
     if missing:

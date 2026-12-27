@@ -17,7 +17,6 @@
 //!   so caller Tokio worker threads are never blocked on disk/DFS I/O or lock
 //!   waits, and dropping the future cancels cleanly on `KILL QUERY`.
 
-use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -147,6 +146,12 @@ pub trait LocalBackend: Send + Sync + 'static {
     /// Whether this embedded local store currently serves requests.
     fn is_ready(&self) -> bool {
         self.store_id() != 0
+    }
+
+    /// Only opt in if the backend can determine that attribution is
+    /// disabled and independently checks storage metering on dispatch.
+    fn may_omit_dynamic_resource_tag(&self) -> bool {
+        false
     }
 
     /// Whether `addr` / `store_id` targets this embedded local store.
@@ -291,6 +296,12 @@ impl RegisteredLocalBackend {
             }
         }
         let _guard = Reset(&self.feedback_inflight);
+        // A previous poll may have published a fresh deadline between the
+        // optimistic check and this successful acquire.
+        let now_ms = monotonic_ms();
+        if !force && now_ms < self.next_feedback_at_ms.load(Ordering::Relaxed) {
+            return;
+        }
         match self.backend.health_feedback() {
             Some((fb, interval)) => {
                 let step_ms = (interval.as_millis() as u64).clamp(50, 60_000);
@@ -322,6 +333,14 @@ pub fn unregister_local_backend() {
     slot().store(None);
 }
 
+/// Clear only this backend. Dropping an older registration must not
+/// unregister a replacement installed concurrently.
+pub fn unregister_local_backend_if(backend: &Arc<dyn LocalBackend>) {
+    slot().rcu(|current| {
+        current.as_ref().filter(|r| !Arc::ptr_eq(&r.backend, backend)).cloned()
+    });
+}
+
 /// Fast lock-free lookup of the active embedded local KV backend.
 #[inline]
 pub fn active_local_backend() -> Option<Arc<RegisteredLocalBackend>> {
@@ -335,23 +354,4 @@ pub fn has_local_backend() -> bool {
         .load()
         .as_deref()
         .is_some_and(|reg| reg.backend().is_ready())
-}
-
-thread_local! {
-    static SKIP_ONCE_LOCAL_FAST_GET: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Marks the next `KvRpcClient` local `Get` on this thread to skip the redundant
-/// synchronous fast probe once and go directly to the async `call_batch_cmd_bytes`
-/// path (after `KvSnapshot::get` direct probe already received `Fallback`).
-pub(crate) fn arm_skip_once_local_fast_get() {
-    SKIP_ONCE_LOCAL_FAST_GET.with(|flag| flag.set(true));
-}
-
-pub(crate) fn clear_skip_once_local_fast_get() {
-    SKIP_ONCE_LOCAL_FAST_GET.with(|flag| flag.set(false));
-}
-
-pub(crate) fn take_skip_once_local_fast_get() -> bool {
-    SKIP_ONCE_LOCAL_FAST_GET.with(|flag| flag.replace(false))
 }

@@ -1502,6 +1502,7 @@ impl Session {
     /// Records before `stmt` executes whether it may mutate migratable session state,
     /// and clears `LastPointGetSpec` on every non-UPDATE statement (Go `ResetContextOfStmt`).
     pub fn tidb_one_begin_stmt(&mut self, stmt: Option<&tidb_ast::Stmt>) {
+        self.vars.tidb_one_begin_ts = 0;
         let is_update = matches!(
             stmt,
             Some(tidb_ast::Stmt::Dml(dml)) if matches!(dml.as_ref(), tidb_ast::DmlStmt::Update(_))
@@ -1520,6 +1521,11 @@ impl Session {
         };
     }
 
+    /// Consume a router setting on any non-BEGIN command or dispatch error.
+    pub fn disarm_handoff(&mut self) -> u64 {
+        std::mem::take(&mut self.vars.tidb_one_txn_start_ts)
+    }
+
     /// Invalidates any cached `LastPointGetSpec` entry on this session.
     pub fn clear_last_point_get_spec(&self) {
         if let Ok(mut spec) = self.last_point_get_spec.lock() {
@@ -1529,6 +1535,7 @@ impl Session {
 
     /// Clears the per-statement `0x4000` bit (e.g., on `COM_PING`).
     pub fn clear_tidb_one_state_changed(&mut self) {
+        self.vars.tidb_one_begin_ts = 0;
         self.vars.tidb_one_state_changed = false;
     }
 

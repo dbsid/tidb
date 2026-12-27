@@ -2741,9 +2741,15 @@ impl KvRpcClient {
     }
 
     fn is_local_target(&self, request: &dyn Request) -> bool {
-        let Some(reg) = crate::local::active_local_backend() else {
-            return false;
-        };
+        crate::local::active_local_backend()
+            .is_some_and(|reg| self.targets_backend(request, &reg))
+    }
+
+    fn targets_backend(
+        &self,
+        request: &dyn Request,
+        reg: &crate::local::RegisteredLocalBackend,
+    ) -> bool {
         let store_id = request
             .tikv_context()
             .and_then(|ctx| ctx.peer.as_ref())
@@ -2778,27 +2784,23 @@ impl KvRpcClient {
     ) -> Option<Result<Box<dyn Any>>> {
         let fast_outcome: crate::local::LocalCallOutcome<Result<Box<dyn Any>>> =
             if let Some(get_req) = request.as_any().downcast_ref::<kvrpcpb::GetRequest>() {
-                if crate::local::take_skip_once_local_fast_get() {
-                    crate::local::LocalCallOutcome::Fallback
+                let patched;
+                let req_ref = if let Some(patch) = patch {
+                    let mut c = get_req.clone();
+                    Request::apply_resource_control_patch(&mut c, patch);
+                    patched = c;
+                    &patched
                 } else {
-                    let patched;
-                    let req_ref = if let Some(patch) = patch {
-                        let mut c = get_req.clone();
-                        Request::apply_resource_control_patch(&mut c, patch);
-                        patched = c;
-                        &patched
-                    } else {
-                        get_req
-                    };
-                    match reg.backend().try_get_fast(req_ref) {
-                        crate::local::LocalCallOutcome::Handled(r) => {
-                            crate::local::LocalCallOutcome::Handled(
-                                r.map(|resp| Box::new(resp) as Box<dyn Any>),
-                            )
-                        }
-                        crate::local::LocalCallOutcome::Fallback => {
-                            crate::local::LocalCallOutcome::Fallback
-                        }
+                    get_req
+                };
+                match reg.backend().try_get_fast(req_ref) {
+                    crate::local::LocalCallOutcome::Handled(r) => {
+                        crate::local::LocalCallOutcome::Handled(
+                            r.map(|resp| Box::new(resp) as Box<dyn Any>),
+                        )
+                    }
+                    crate::local::LocalCallOutcome::Fallback => {
+                        crate::local::LocalCallOutcome::Fallback
                     }
                 }
             } else if let Some(bget_req) =
@@ -2957,7 +2959,7 @@ impl KvRpcClient {
         started_at: crate::util::monotonic::Instant,
     ) -> Option<Result<Box<dyn Any>>> {
         let reg = crate::local::active_local_backend()?;
-        if !self.is_local_target(request) {
+        if !self.targets_backend(request, &reg) {
             return None;
         }
         let cmd_type = crate::store::CommandType::from_request_label(request.label());
@@ -3035,7 +3037,7 @@ impl KvRpcClient {
         started_at: crate::util::monotonic::Instant,
     ) -> Option<Result<Box<dyn Any>>> {
         let reg = crate::local::active_local_backend()?;
-        if !self.is_local_target(request) {
+        if !self.targets_backend(request, &reg) {
             return None;
         }
         let cmd_type = crate::store::CommandType::from_request_label(request.label());

@@ -684,7 +684,12 @@ impl RetryBackoffer {
             log::error!(error:% = reason; "critical error");
             return Err(RetryError::ClusterIdMismatch { reason });
         }
-        if self.cancellation.is_cancelled() {
+        // Once SQL has drained, a lost quorum must not keep each background
+        // worker retrying for an entire region budget. Never interrupt apply.
+        if self.cancellation.is_cancelled()
+            || (matches!(config, BO_REGION_MISS | BO_REGION_SCHEDULING)
+                && crate::region_request::load_shutting_down() != 0)
+        {
             return Err(RetryError::Cancelled { reason });
         }
         if self.noop {

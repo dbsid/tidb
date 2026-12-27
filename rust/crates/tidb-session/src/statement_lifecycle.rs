@@ -59,6 +59,10 @@ pub trait CatalogFollowing {
     /// `domain.GetSnapshotInfoSchema(startTS)`), so a table committed before
     /// `BEGIN` is visible to every statement of the new transaction.
     fn rebuild(&mut self, session: &mut Session);
+    /// Bind the schema used by the originator of a handed-off transaction.
+    fn handoff(&mut self, _session: &mut Session, _ts: u64) -> Result<(), tidb_driver_error::DriverError> {
+        Err(tidb_driver_error::DriverError::unsupported("transaction handoff requires a cluster catalog"))
+    }
 }
 
 /// One statement's transaction context: see
