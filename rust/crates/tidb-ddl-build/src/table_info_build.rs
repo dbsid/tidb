@@ -378,6 +378,7 @@ fn build_table_info_with_column_types(
     let mut auto_id_cache = 0i64;
     let mut compression = String::new();
     let mut affinity = None;
+    let mut partition_group = None;
     let mut shard_row_id_bits = None;
     let mut pre_split_regions = None;
     for option in &create.table_options {
@@ -448,6 +449,12 @@ fn build_table_info_with_column_types(
             }
             // Go `handleTableOptions`: `NewTableAffinityInfoWithLevel`, the
             // last one winning.
+            TableOption::PartitionGroup(name) => {
+                partition_group = Some(GoShared::new(tidb_model::PartitionGroupRefInfo {
+                    id: 0,
+                    name: tidb_ast::CiString::new(name),
+                }));
+            }
             TableOption::Affinity(level) => {
                 affinity =
                     crate::table_affinity(level).map_err(default_admission_error)?;
@@ -801,6 +808,7 @@ fn build_table_info_with_column_types(
     )
     .map_err(default_admission_error)?;
     table.affinity = affinity.map(GoShared::new);
+    table.partition_group = partition_group;
     // Go `handleTableOptions` records the TTL definition;
     // `checkTableInfoValidWithStmt` validates it.
     table.ttl_info = crate::create_table_ttl_info(&create.table_options)

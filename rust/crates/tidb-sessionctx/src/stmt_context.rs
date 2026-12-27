@@ -426,6 +426,32 @@ impl PlannerWarningAppender {
 /// `optimizeForNotFetchingLatestTS`, read committed's constant statement
 /// timestamp); the answer is read committed's `checkTSInWriteStmt`, which
 /// the statement's snapshot reads under as `RCCheckTS`.
+/// Go `variable.LastPointGetSpec`: caches the raw row value and commit_ts of
+/// the single most recent autocommit record PointGet on this session.
+/// Only consulted as a speculative read candidate by a single-table autocommit
+/// UPDATE that verifies ExpectedPrevCommitTS atomically under TiKV/CSE's key
+/// latch during local 1PC Prewrite.
+#[derive(Clone, Debug, Default)]
+pub struct LastPointGetSpec {
+    pub valid: bool,
+    pub tbl_id: i64,
+    pub tbl_update_ts: u64,
+    pub tbl_revision: u64,
+    pub commit_ts: u64,
+    pub key_buf: Vec<u8>,
+    pub val_buf: Vec<u8>,
+}
+
+/// Session-level eligibility flags for speculative 1PC UPDATE and standalone
+/// PointGet speculative read caching.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpeculativeUpdateFlags {
+    /// True when the session state allows speculative 1PC UPDATE.
+    pub eligible_session: bool,
+    /// True when a standalone autocommit MaxTS PointGet may cache into `LastPointGetSpec`.
+    pub allow_spec_read_cache: bool,
+}
+
 pub trait TxnPlanAdvisor: Send + Sync + std::fmt::Debug {
     /// The advice for `plan` (a `PhysicalPlan`).
     fn advise_optimize_with_plan(
@@ -2827,6 +2853,8 @@ pub struct StmtContextData {
     /// The Go pessimistic transaction-context provider that takes this
     /// statement's `AdviseOptimizeWithPlan`, if any.
     txn_plan_advisor: Option<Arc<dyn TxnPlanAdvisor>>,
+    last_point_get_spec: Option<Arc<std::sync::Mutex<LastPointGetSpec>>>,
+    spec_update_flags: SpeculativeUpdateFlags,
     /// The session inputs of Go's `handleFineGrainedShuffle`.
     tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession,
     /// The TiFlash servers Go's `handleFineGrainedShuffle` sizes streams
@@ -3853,6 +3881,23 @@ context_configuration! {
     #[must_use]
     pub fn with_txn_plan_advisor(mut self, advisor: Option<Arc<dyn TxnPlanAdvisor>>) -> Self {
         self.txn_plan_advisor = advisor;
+        self
+    }
+
+    /// Installs the session's shared `LastPointGetSpec` cache cell.
+    #[must_use]
+    pub fn with_last_point_get_spec(
+        mut self,
+        cell: Option<Arc<std::sync::Mutex<LastPointGetSpec>>>,
+    ) -> Self {
+        self.last_point_get_spec = cell;
+        self
+    }
+
+    /// Installs the session-level speculative 1PC UPDATE flags.
+    #[must_use]
+    pub fn with_spec_update_flags(mut self, flags: SpeculativeUpdateFlags) -> Self {
+        self.spec_update_flags = flags;
         self
     }
 
@@ -4967,6 +5012,8 @@ statement_context_fields! {
             enable_mview: false,
             rc_check_ts: false,
             txn_plan_advisor: None,
+            last_point_get_spec: None,
+            spec_update_flags: SpeculativeUpdateFlags::default(),
             tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
             weak_consistency: false,
             row_encoding_config: tidb_tblctx::RowEncodingConfig::default(),
@@ -7354,9 +7401,54 @@ impl StmtContext {
         self.1.as_ref()?.session_txn_future.as_ref()
     }
 
-    /// The pessimistic provider that takes this statement's
-    /// `AdviseOptimizeWithPlan`.
+    /// Returns the session-level speculative 1PC UPDATE flags.
     #[must_use]
+    pub fn spec_update_flags(&self) -> SpeculativeUpdateFlags {
+        self.spec_update_flags
+    }
+
+    /// Returns the session's shared `LastPointGetSpec` cell, if any.
+    #[must_use]
+    pub fn last_point_get_spec_cell(&self) -> Option<Arc<std::sync::Mutex<LastPointGetSpec>>> {
+        self.last_point_get_spec.clone()
+    }
+
+    /// Invalidates any cached `LastPointGetSpec` entry on this session.
+    pub fn clear_last_point_get_spec(&self) {
+        if let Some(cell) = &self.last_point_get_spec {
+            if let Ok(mut spec) = cell.lock() {
+                spec.valid = false;
+            }
+        }
+    }
+
+    /// Consumes and returns `(val, commit_ts)` if `LastPointGetSpec` matches the
+    /// exact table identity, schema revision/update_ts, and record key.
+    pub fn take_matching_last_point_get_spec(
+        &self,
+        tbl_id: i64,
+        tbl_update_ts: u64,
+        tbl_revision: u64,
+        key: &[u8],
+    ) -> Option<(Vec<u8>, u64)> {
+        let cell = self.last_point_get_spec.as_ref()?;
+        let mut spec = cell.lock().ok()?;
+        if !spec.valid {
+            return None;
+        }
+        spec.valid = false;
+        if spec.commit_ts > 0
+            && spec.tbl_id == tbl_id
+            && spec.tbl_update_ts == tbl_update_ts
+            && spec.tbl_revision == tbl_revision
+            && spec.key_buf.as_slice() == key
+        {
+            Some((spec.val_buf.clone(), spec.commit_ts))
+        } else {
+            None
+        }
+    }
+
     pub fn txn_plan_advisor(&self) -> Option<&Arc<dyn TxnPlanAdvisor>> {
         self.txn_plan_advisor.as_ref()
     }

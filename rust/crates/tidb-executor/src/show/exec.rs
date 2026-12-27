@@ -58,6 +58,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     fn schema_visibility(&self) -> crate::infoschema_reader::SchemaVisibility;
     /// Go `buildShow`'s 1044 gate on the schema.
     fn require_visible_database(&self, database: &str) -> Result<(), DriverError>;
+    /// Lists all partition groups from latest metadata (for `SHOW PARTITION GROUPS`).
+    fn list_partition_groups(&self) -> Result<Vec<tidb_model::PartitionGroupInfo>, DriverError> {
+        Ok(Vec::new())
+    }
     /// Go `ErrNoDB` for an unqualified name with no current database.
     fn require_current_database(&self) -> Result<&str, DriverError>;
     /// Go `buildShow`'s SHOW CREATE privilege check.
@@ -190,6 +194,194 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// group. The rows follow `ListTablesWithSpecialAttribute` over infoschema
     /// v2: schema name, then table id, both descending, each table the
     /// extractor admits by its lowercased name.
+    fn show_partition_groups_rows(
+        &mut self,
+        extractor: crate::show::Extractor<'_>,
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let mut groups = self.list_partition_groups()?;
+        groups.sort_by(|a, b| a.name.lowercase().cmp(b.name.lowercase()));
+
+        let mut members: std::collections::HashMap<i64, Vec<String>> =
+            std::collections::HashMap::new();
+        let member_dbs = self.with_catalog_mut(|catalog| {
+            let matches = |table: &tidb_model::TableInfo| table.partition_group.is_some();
+            if catalog.is_v2() {
+                return Ok(catalog.list_tables_with_special_attribute(matches));
+            }
+            let mut databases = Vec::new();
+            for database in catalog.database_names() {
+                let mut tables = Vec::new();
+                for name in catalog.table_names(&database).unwrap_or_default() {
+                    let Some(crate::TableEntry::Kv(table)) =
+                        catalog.shared_table_in(&database, &name)
+                    else {
+                        continue;
+                    };
+                    if matches(&table.read_meta()) {
+                        tables.push(table.meta());
+                    }
+                }
+                if !tables.is_empty() {
+                    databases.push((tidb_ast::CiString::new(database), tables));
+                }
+            }
+            Ok(databases)
+        })?;
+        for (db_name, tables) in member_dbs {
+            for tbl in tables {
+                let tbl = tbl.read();
+                let Some(pg) = tbl.partition_group.as_ref() else {
+                    continue;
+                };
+                if !self.has_any_scoped_privilege(
+                    db_name.original(),
+                    tbl.name.original(),
+                    tidb_mysql::AllPrivMask.0,
+                ) {
+                    continue;
+                }
+                members
+                    .entry(pg.read().id)
+                    .or_default()
+                    .push(format!("{}.{}", db_name.original(), tbl.name.original()));
+            }
+        }
+        for names in members.values_mut() {
+            names.sort();
+        }
+
+        let mut rows = Vec::new();
+        for g in groups {
+            let name_l = g.name.lowercase();
+            if !crate::show::extractor_admits(extractor, name_l, name_l) {
+                continue;
+            }
+            let names = members.remove(&g.id).unwrap_or_default();
+            rows.push(vec![
+                Datum::Bytes(g.name.original().as_bytes().to_vec()),
+                Datum::Int(g.id),
+                Datum::Bytes(g.state.to_string().into_bytes()),
+                Datum::Int(g.partition_num as i64),
+                Datum::Int(g.slot_size as i64),
+                Datum::Int(g.remaining_slots() as i64),
+                Datum::Int(names.len() as i64),
+                Datum::Bytes(names.join(",").into_bytes()),
+            ]);
+        }
+        Ok(rows)
+    }
+
+    fn show_partition_group_status_rows(
+        &mut self,
+        group_name: &str,
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let lower = group_name.to_ascii_lowercase();
+        let groups = self.list_partition_groups()?;
+        let Some(g) = groups.into_iter().find(|c| c.name.lowercase() == lower) else {
+            return Err(DriverError::from(
+                tidb_dbterror::ERR_PARTITION_GROUP_NOT_EXISTS
+                    .gen_with_stack_by_args(&[group_name.into()]),
+            ));
+        };
+        let states_res = tidb_domain_affinity::get_groups(&g.affinity_group_ids);
+        let (states, state_err) = match states_res {
+            Ok(map) => (map, None),
+            Err(err) => (Default::default(), Some(err.to_string())),
+        };
+        let codec = self.region_store().keyspace();
+        let mut rows = Vec::new();
+        for (i, group_id) in g.affinity_group_ids.iter().enumerate() {
+            let idx = i as u64;
+            let mut errs = Vec::new();
+            if let Some(err) = &state_err {
+                errs.push(format!("affinity group: {err}"));
+            }
+            let (phase, leader, voters, leader_source, region_count, aff_region_count) =
+                if let Some(st) = states.get(group_id) {
+                    let voters = st
+                        .group
+                        .voter_store_ids
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let src = if st.group.leader_source.is_empty() {
+                        "pending".to_owned()
+                    } else {
+                        st.group.leader_source.clone()
+                    };
+                    (
+                        st.phase.clone(),
+                        st.group.leader_store_id,
+                        voters,
+                        src,
+                        st.region_count,
+                        st.affinity_region_count,
+                    )
+                } else {
+                    if state_err.is_none() {
+                        errs.push("affinity group not found in PD".to_owned());
+                    }
+                    (String::new(), 0, String::new(), "pending".to_owned(), 0, 0)
+                };
+
+            let key_range = tidb_ddl::cluster_ddl::partition_group::partition_group_key_range(
+                &codec, &g, idx,
+            );
+            let mut region_ids = Vec::new();
+            let mut region_leaders = Vec::new();
+            let mut single_region = "NO";
+            match tidb_domain_affinity::get_regions_in_range(
+                &key_range.start_key,
+                &key_range.end_key,
+            ) {
+                Ok(regions) => {
+                    for r in &regions {
+                        region_ids.push(format!("{}(v{})", r.id, r.epoch_version));
+                        region_leaders.push(r.leader_store_id.to_string());
+                    }
+                    if regions.len() == 1 {
+                        let start_hex = key_range
+                            .start_key
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>();
+                        let end_hex = key_range
+                            .end_key
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>();
+                        if regions[0].start_key.eq_ignore_ascii_case(&start_hex)
+                            && regions[0].end_key.eq_ignore_ascii_case(&end_hex)
+                        {
+                            single_region = "YES";
+                        }
+                    }
+                }
+                Err(err) => errs.push(format!("regions: {err}")),
+            }
+            let observed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            rows.push(vec![
+                Datum::Int(idx as i64),
+                Datum::Int(g.range_start(idx)),
+                Datum::Int(g.range_end(idx)),
+                Datum::Bytes(group_id.as_bytes().to_vec()),
+                Datum::Bytes(phase.into_bytes()),
+                Datum::Int(leader as i64),
+                Datum::Bytes(voters.into_bytes()),
+                Datum::Bytes(leader_source.into_bytes()),
+                Datum::Int(region_count),
+                Datum::Int(aff_region_count),
+                Datum::Bytes(region_ids.join(",").into_bytes()),
+                Datum::Bytes(region_leaders.join(",").into_bytes()),
+                Datum::Bytes(single_region.as_bytes().to_vec()),
+                Datum::Bytes(observed_at.into_bytes()),
+                Datum::Bytes(errs.join("; ").into_bytes()),
+            ]);
+        }
+        Ok(rows)
+    }
+
     fn show_affinity_rows(
         &mut self,
         extractor: crate::show::Extractor<'_>,
@@ -716,6 +908,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             // LIKE is the plan's selection on `Type`.
             T::Config => self.cluster_config_table_rows(&[Default::default()])?,
             T::Affinity => self.show_affinity_rows(extractor)?,
+            T::PartitionGroups => self.show_partition_groups_rows(extractor)?,
+            T::PartitionGroupStatus => self.show_partition_group_status_rows(&contents.partition_group_name)?,
             // Go `fetchShowPlacement` and its FOR DATABASE / TABLE /
             // PARTITION and LABELS forms (`executor/show_placement.go`); Go
             // gives them no extractor, so LIKE is the plan's selection.

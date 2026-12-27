@@ -250,6 +250,10 @@ impl QuerySession for Session {
     /// The live status word Go reads with `cc.ctx.Status()` before every
     /// OK/EOF packet. The driver session owns the transaction state this tier
     /// acts on, so the wire word and the tier's behaviour cannot disagree.
+    fn on_ping(&mut self) {
+        self.clear_tidb_one_state_changed();
+    }
+
     fn wire_status(&self) -> WireStatus {
         tidb_session::domain::wire_status::session_status(self)
     }
@@ -303,6 +307,7 @@ impl QuerySession for Session {
         sql: &str,
         stmt: &Stmt,
     ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+        self.tidb_one_begin_stmt(Some(stmt));
         self.node_conn().execute_stmt(sql, stmt)
     }
     fn finish_local_infile(

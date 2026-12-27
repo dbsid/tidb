@@ -52,6 +52,7 @@ pub mod transaction;
 pub mod value;
 
 pub use error::{MetaError, Result};
+pub use transaction::{decode_partition_group_value, encode_partition_group_value};
 
 /// Go `meta.Mutator`'s BDR role key, read and written in a new transaction.
 pub trait BdrRoleStore: Send + Sync {

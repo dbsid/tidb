@@ -120,7 +120,7 @@ pub fn global_system_variable_initial_value(
         // (`upgradeToVer319`).
         ANALYZE_SAMPLED_NDV_THRESHOLD => value = "100000000".to_owned(),
         PESSIMISTIC_TRANSACTION_FAIR_LOCKING => {
-            value = if environment.next_gen {
+            value = if environment.next_gen || tidb_config_kerneltype::is_cse() {
                 OFF.to_owned()
             } else {
                 ON.to_owned()

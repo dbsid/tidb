@@ -26,6 +26,7 @@ pub mod domain_slots;
 mod error;
 pub mod cloud_storage;
 pub mod mem_quota;
+pub mod session_track_hook;
 pub mod wire_status;
 pub mod savepoints;
 pub mod user_vars;

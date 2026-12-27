@@ -1584,7 +1584,28 @@ impl Parking {
     }
 }
 
+static WORKER_INIT_HOOK: OnceLock<fn()> = OnceLock::new();
+static SPREAD_CONNECTIONS: AtomicBool = AtomicBool::new(false);
+static NEXT_CONN_WORKER: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers a hook executed once on each `goroutine-worker` and [`Dedicated`]
+/// OS thread before it begins polling tasks (used by `tidb-one` to bind SQL
+/// worker threads to SQL-exclusive jemalloc arenas).
+pub fn set_worker_init_hook(hook: fn()) {
+    let _ = WORKER_INIT_HOOK.set(hook);
+}
+
+/// Enables spreading client connections across all `gomaxprocs()` workers with
+/// round-robin tie-breaking (optimal for in-process `tidb-one` LocalKV where
+/// HTTP/2 batch packing is unnecessary).
+pub fn set_spread_connections(enable: bool) {
+    SPREAD_CONNECTIONS.store(enable, Ordering::Relaxed);
+}
+
 fn run_worker(shared: Arc<Shared>) {
+    if let Some(hook) = WORKER_INIT_HOOK.get() {
+        hook();
+    }
     let parking = Parking {
         state: AtomicU8::new(RUNNING_WORKER),
         pending: AtomicBool::new(false),
@@ -2921,6 +2942,9 @@ impl Dedicated {
     pub fn start(name: &str) -> std::io::Result<Self> {
         let (jobs, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DedicatedJob>();
         std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+            if let Some(hook) = WORKER_INIT_HOOK.get() {
+                hook();
+            }
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("dedicated runtime");
             tokio::task::LocalSet::new().block_on(&runtime, async move {
                 while let Some(job) = receiver.recv().await {
@@ -3421,11 +3445,20 @@ where
             shared.busy_permille.load(Ordering::Relaxed)
         }
     };
-    let shared = workers
-        .shared
-        .iter()
-        .min_by_key(|shared| (shared.connections.load(Ordering::Relaxed), load(shared)))
-        .expect("at least one worker");
+    let shared = if SPREAD_CONNECTIONS.load(Ordering::Relaxed) && !workers.shared.is_empty() {
+        let len = workers.shared.len();
+        let start = NEXT_CONN_WORKER.fetch_add(1, Ordering::Relaxed) % len;
+        (0..len)
+            .map(|offset| &workers.shared[(start + offset) % len])
+            .min_by_key(|shared| (shared.connections.load(Ordering::Relaxed), load(shared)))
+            .expect("at least one worker")
+    } else {
+        workers
+            .shared
+            .iter()
+            .min_by_key(|shared| (shared.connections.load(Ordering::Relaxed), load(shared)))
+            .expect("at least one worker")
+    };
     shared.connections.fetch_add(1, Ordering::Relaxed);
     // Other placed goroutines prefer the workers without connections.
     shared.netpoll.store(true, Ordering::Relaxed);

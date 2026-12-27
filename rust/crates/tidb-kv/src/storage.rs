@@ -234,6 +234,38 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// See `ClusterSnapshot::set_check_ts_in_write_stmt`.
     fn set_check_ts_in_write_stmt(&self, _check_ts: bool) {}
 
+    /// See `ClusterSnapshot::get_with_commit_ts`.
+    fn get_with_commit_ts(&self, key: &Key) -> Result<Option<(Vec<u8>, u64)>, StorageError> {
+        match self.get(key) {
+            Ok(v) => Ok(Some((v, 0))),
+            Err(StorageError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// See `ClusterSnapshot::has_local_backend`.
+    fn has_local_backend(&self) -> bool {
+        false
+    }
+
+    /// See `ClusterSnapshot::is_key_cached_local_leader_for_write`.
+    fn is_key_cached_local_leader_for_write(&self, _key: &[u8]) -> bool {
+        false
+    }
+
+    /// See `ClusterSnapshot::try_speculative_max_ts_get_with_commit_ts`.
+    fn try_speculative_max_ts_get_with_commit_ts(
+        &self,
+        _key: &Key,
+    ) -> Option<Result<Option<(Vec<u8>, u64)>, StorageError>> {
+        None
+    }
+
+    /// See `ClusterSnapshot::set_expected_prev_commit_ts`.
+    fn set_expected_prev_commit_ts(&self, _key: Vec<u8>, _commit_ts: u64) -> bool {
+        false
+    }
+
     /// See `ClusterSnapshot::stmt_for_update_ts`.
     ///
     /// # Errors

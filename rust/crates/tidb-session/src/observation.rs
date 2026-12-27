@@ -713,6 +713,9 @@ impl Session {
         prepared: bool,
         retained: Option<&Arc<Stmt>>,
     ) {
+        if self.routed_statement_observation_depth == 0 {
+            self.tidb_one_begin_stmt(Some(stmt));
+        }
         self.set_request_source(stmt);
         if self.routed_statement_observation_depth != 0
             && self

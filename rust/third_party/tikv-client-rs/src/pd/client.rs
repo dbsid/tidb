@@ -216,6 +216,27 @@ pub trait PdClient: Send + Sync + 'static {
     ///
     /// Mock and custom PD implementations that do not model PD membership may
     /// retain the source-compatible default of zero.
+    /// Fast lock-free lookup for a cached region whose leader is `local_store_id`.
+    fn try_get_cached_local_leader(
+        &self,
+        _key: &Key,
+        _local_store_id: u64,
+    ) -> Option<crate::local::LocalRegionMeta> {
+        None
+    }
+
+    /// Fast lock-free check that all `keys` belong to one cached region led by `local_store_id`.
+    fn try_get_cached_local_leader_for_keys(
+        &self,
+        _keys: &[&[u8]],
+        _local_store_id: u64,
+    ) -> Option<crate::local::LocalRegionMeta> {
+        None
+    }
+
+    /// Delivers local store health feedback into the region cache.
+    fn record_local_health_feedback(&self, _feedback: &crate::proto::kvrpcpb::HealthFeedback) {}
+
     async fn cluster_id(&self) -> u64 {
         0
     }
@@ -2032,6 +2053,28 @@ where
         Self: 'async_trait,
     {
         Arc::clone(&self.pd).get_timestamp_async()
+    }
+
+    fn try_get_cached_local_leader(
+        &self,
+        key: &Key,
+        local_store_id: u64,
+    ) -> Option<crate::local::LocalRegionMeta> {
+        self.region_cache
+            .try_get_cached_local_leader(key, local_store_id)
+    }
+
+    fn try_get_cached_local_leader_for_keys(
+        &self,
+        keys: &[&[u8]],
+        local_store_id: u64,
+    ) -> Option<crate::local::LocalRegionMeta> {
+        self.region_cache
+            .try_get_cached_local_leader_for_keys(keys, local_store_id)
+    }
+
+    fn record_local_health_feedback(&self, feedback: &crate::proto::kvrpcpb::HealthFeedback) {
+        self.region_cache.record_health_feedback(feedback);
     }
 
     async fn cluster_id(&self) -> u64 {

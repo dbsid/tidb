@@ -936,6 +936,8 @@ pub struct Session {
     /// The session transaction provider's `AdviseOptimizeWithPlan` advisor,
     /// published at statement start (`OnStmtStart`).
     stmt_txn_plan_advisor: Option<std::sync::Arc<dyn tidb_sessionctx::TxnPlanAdvisor>>,
+    /// Speculative last-read record buffer (Go `SessionVars.LastPointGetSpec`).
+    last_point_get_spec: std::sync::Arc<std::sync::Mutex<tidb_sessionctx::LastPointGetSpec>>,
     /// The statement's provider has had its `OnStmtStart` (Go calls it once,
     /// in `ExecuteStmt`, before `Compile`).
     stmt_provider_started: bool,
@@ -1343,6 +1345,9 @@ impl Session {
             retrying_statement: false,
             stmt_rc_check_ts: false,
             stmt_txn_plan_advisor: None,
+            last_point_get_spec: std::sync::Arc::new(std::sync::Mutex::new(
+                tidb_sessionctx::LastPointGetSpec::default(),
+            )),
             stmt_provider_started: false,
             lent_txn: None,
             last_commit_ts_cell: std::sync::Arc::default(),
@@ -1485,8 +1490,66 @@ impl tidb_context::ValueStoreContext for Session {
     }
 }
 
+static MAY_CHANGE_SESSION_STATE_HOOK: std::sync::OnceLock<fn(&tidb_ast::Stmt) -> bool> =
+    std::sync::OnceLock::new();
+
+/// Registers the `tidb-one` syntactic AST check for `SERVER_SESSION_STATE_CHANGED` (`0x4000`).
+pub fn register_may_change_session_state_hook(hook: fn(&tidb_ast::Stmt) -> bool) {
+    let _ = MAY_CHANGE_SESSION_STATE_HOOK.set(hook);
+}
+
+impl Session {
+    /// Records before `stmt` executes whether it may mutate migratable session state,
+    /// and clears `LastPointGetSpec` on every non-UPDATE statement (Go `ResetContextOfStmt`).
+    pub fn tidb_one_begin_stmt(&mut self, stmt: Option<&tidb_ast::Stmt>) {
+        let is_update = matches!(
+            stmt,
+            Some(tidb_ast::Stmt::Dml(dml)) if matches!(dml.as_ref(), tidb_ast::DmlStmt::Update(_))
+        );
+        if !is_update {
+            self.clear_last_point_get_spec();
+        }
+        if !self.vars.tidb_one_session_track {
+            self.vars.tidb_one_state_changed = false;
+            return;
+        }
+        self.vars.tidb_one_state_changed = match (stmt, MAY_CHANGE_SESSION_STATE_HOOK.get()) {
+            (Some(s), Some(check)) => check(s),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+    }
+
+    /// Invalidates any cached `LastPointGetSpec` entry on this session.
+    pub fn clear_last_point_get_spec(&self) {
+        if let Ok(mut spec) = self.last_point_get_spec.lock() {
+            spec.valid = false;
+        }
+    }
+
+    /// Clears the per-statement `0x4000` bit (e.g., on `COM_PING`).
+    pub fn clear_tidb_one_state_changed(&mut self) {
+        self.vars.tidb_one_state_changed = false;
+    }
+
+    /// Reports whether the session holds state that cannot migrate safely
+    /// between servers (Go `session.TiDBOneMigrationBlocked`).
+    #[must_use]
+    pub fn tidb_one_migration_blocked(&self) -> bool {
+        !self.local_temporary_tables.is_empty()
+            || self.advisory_locks.has_locks()
+            || self.has_locked_tables()
+            || self.in_sandbox_mode()
+            || self.vars.txn_read_ts() > 0
+            || self.vars.has_pending_txn_isolation_one_shot()
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(conn_id) = self.vars.connection_id {
+            tidb_variable::session_track_hook::forget_conn(conn_id);
+        }
         // A session over a booted domain closes inside its node connection,
         // which owns the transaction, pins and the table locks Go's
         // `session.Close` releases through the DDL (`UnlockTables`); a

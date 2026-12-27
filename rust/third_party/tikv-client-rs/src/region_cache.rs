@@ -1888,6 +1888,89 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     }
 
     // Retrieve cache entry by key. If there's no entry, query PD and update cache.
+    /// Lock-free (ShardedLock read) lookup returning cached local-leader region metadata
+    /// if `key` falls in a valid, non-stale cached region led by `local_store_id`.
+    pub fn try_get_cached_local_leader(
+        &self,
+        key: &Key,
+        local_store_id: u64,
+    ) -> Option<crate::local::LocalRegionMeta> {
+        if local_store_id == 0 {
+            return None;
+        }
+        let guard = self.read_regions();
+        let ver_id = guard
+            .key_to_ver_id
+            .range::<Key, _>(..=key)
+            .next_back()
+            .map(|(_, y)| y)?;
+        let cached = guard.ver_id_to_region.get(ver_id)?;
+        if !cached.region.contains(key) || !cached.check_ttl(now_epoch_secs()) {
+            return None;
+        }
+        if cached.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY) {
+            return None;
+        }
+        let leader = cached.region.leader.as_ref()?;
+        if leader.store_id != local_store_id {
+            return None;
+        }
+        let epoch = cached.region.region.region_epoch.as_ref();
+        Some(crate::local::LocalRegionMeta {
+            region_id: cached.region.region.id,
+            epoch_conf_ver: epoch.map_or(0, |e| e.conf_ver),
+            epoch_version: epoch.map_or(0, |e| e.version),
+            peer_id: leader.id,
+            peer_store_id: leader.store_id,
+            peer_role: leader.role,
+        })
+    }
+
+    /// Lock-free lookup verifying that EVERY key in `keys` falls within the SAME
+    /// valid cached region currently led by `local_store_id`.
+    pub fn try_get_cached_local_leader_for_keys(
+        &self,
+        keys: &[&[u8]],
+        local_store_id: u64,
+    ) -> Option<crate::local::LocalRegionMeta> {
+        if local_store_id == 0 || keys.is_empty() {
+            return None;
+        }
+        let first = Key::from(keys[0].to_vec());
+        let guard = self.read_regions();
+        let ver_id = guard
+            .key_to_ver_id
+            .range::<Key, _>(..=&first)
+            .next_back()
+            .map(|(_, y)| y)?;
+        let cached = guard.ver_id_to_region.get(ver_id)?;
+        if !cached.check_ttl(now_epoch_secs())
+            || cached.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY)
+        {
+            return None;
+        }
+        let start = cached.region.region.start_key.as_slice();
+        let end = cached.region.region.end_key.as_slice();
+        for &k in keys {
+            if k < start || (!end.is_empty() && k >= end) {
+                return None;
+            }
+        }
+        let leader = cached.region.leader.as_ref()?;
+        if leader.store_id != local_store_id {
+            return None;
+        }
+        let epoch = cached.region.region.region_epoch.as_ref();
+        Some(crate::local::LocalRegionMeta {
+            region_id: cached.region.region.id,
+            epoch_conf_ver: epoch.map_or(0, |e| e.conf_ver),
+            epoch_version: epoch.map_or(0, |e| e.version),
+            peer_id: leader.id,
+            peer_store_id: leader.store_id,
+            peer_role: leader.role,
+        })
+    }
+
     pub async fn get_region_by_key(&self, key: &Key) -> Result<RegionWithLeader> {
         self.get_region_by_key_inner(key, None).await
     }

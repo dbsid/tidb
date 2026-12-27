@@ -290,6 +290,12 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                     tiflash_stores,
                 );
             }
+            if let tidb_ast::TableOption::PartitionGroup(_) = option {
+                return Err(DdlPlanError::from(
+                    tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+                        .gen_with_stack_by_args(&["ALTER TABLE ... PARTITION_GROUP".into()]),
+                ));
+            }
             if let tidb_ast::TableOption::Affinity(level) = option {
                 let (schema, table) = split_name(&alter.name, default_schema, "table")?;
                 return alter_table::alter_table_affinity(

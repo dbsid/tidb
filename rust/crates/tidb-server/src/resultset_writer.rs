@@ -555,7 +555,8 @@ pub(crate) fn apply_statement_status(
 ) {
     const SESSION_BITS: u16 = tidb_variable::wire_status::SERVER_STATUS_IN_TRANS
         | tidb_variable::wire_status::SERVER_STATUS_AUTOCOMMIT
-        | tidb_variable::wire_status::SERVER_STATUS_NO_BACKSLASH_ESCAPED;
+        | tidb_variable::wire_status::SERVER_STATUS_NO_BACKSLASH_ESCAPED
+        | tidb_variable::wire_status::TIDB_ONE_STATUS_MASK;
     options.status_flags = (options.status_flags & !SESSION_BITS) | status.status.bits();
     options.warnings = status.warnings;
     options.affected_rows = status.affected_rows;

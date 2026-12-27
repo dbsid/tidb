@@ -16,7 +16,7 @@ foldhash.workspace = true
 tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
 tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-go-http = { path = "../tidb-go-http" }
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", optional = true }
 tidb-intest = { path = "../tidb-intest" }
 tidb-go-url = { path = "../tidb-go-url" }
 tidb-go-net = { path = "../tidb-go-net" }
@@ -140,8 +140,8 @@ chrono.workspace = true
 backtrace = "0.3"
 tidb-failpoint = { path = "../tidb-failpoint" }
 prometheus = { version = "0.14", default-features = false }
-tikv-jemallocator = { version = "0.7", optional = true }
-tikv-jemalloc-sys = { version = "0.7", optional = true }
+tikv-jemallocator = { version = "0.6", optional = true }
+tikv-jemalloc-sys = { version = "0.6", optional = true }
 signal-hook.workspace = true
 openssl = "0.10.81"
 rcgen.workspace = true
@@ -149,7 +149,7 @@ rustix = { workspace = true, features = ["event", "net"] }
 nix = { workspace = true, features = ["socket", "user"] }
 rustls.workspace = true
 rustls-pemfile.workspace = true
-x509-parser = { version = "=0.18.1", default-features = false }
+x509-parser = { version = "0.18.1", default-features = false }
 sha1.workspace = true
 sha2.workspace = true
 tidb-hack = { path = "../tidb-hack" }
@@ -266,7 +266,7 @@ tidb-redact = { path = "../tidb-redact", features = ["intest"] }
 tidb-selection = { path = "../tidb-selection", features = ["testexport"] }
 tidb-sem = { path = "../tidb-sem", features = ["intest"] }
 tidb-sem-compat = { path = "../tidb-sem-compat", features = ["intest"] }
-tidb-server = { path = ".", features = ["jemalloc"] }
+tidb-server = { path = ".", features = ["jemalloc", "standalone-allocator"] }
 tidb-servermemorylimit = { path = "../tidb-servermemorylimit", features = ["failpoints", "intest", "jemalloc", "testexport"] }
 tidb-session = { path = "../tidb-session", features = ["failpoints", "testkit"] }
 tidb-sessionctx = { path = "../tidb-sessionctx", features = ["test-util"] }
@@ -298,7 +298,8 @@ nextgen = ["tidb-config/nextgen"]
 # allocation-heavy: the default build therefore runs on tikv-jemallocator
 # (the global_allocator in src/bin/tidb-server.rs). The opt-out exists
 # for builds that must stay on the platform allocator.
-default = ["jemalloc"]
+default = ["jemalloc", "standalone-allocator"]
+standalone-allocator = ["dep:tidb-jemalloc"]
 failpoints = [
     "tikv-client/failpoints",
     "tidb-failpoint/failpoints",

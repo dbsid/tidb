@@ -16,6 +16,7 @@
 
 // Go's runtime owns its own allocator; the node's statement path is
 // allocation-heavy, so the binary runs on jemalloc like production TiKV.
+#[cfg(feature = "standalone-allocator")]
 use tidb_jemalloc as _;
 
 use std::process::ExitCode;

@@ -1397,6 +1397,8 @@ pub const TIDB_AUTO_ANALYZE_CONCURRENCY: &str = "tidb_auto_analyze_concurrency";
 /// TiDBEnableDistTask indicates whether to enable the distributed execute background tasks(For example DDL, Import etc).
 /// Go `TiDBEnableDistTask`.
 pub const TIDB_ENABLE_DIST_TASK: &str = "tidb_enable_dist_task";
+/// `tidb_enable_partition_group`.
+pub const TIDB_ENABLE_PARTITION_GROUP: &str = "tidb_enable_partition_group";
 /// TiDBMaxDistTaskNodes indicates the max node count that could be used by distributed execution framework.
 /// Go `TiDBMaxDistTaskNodes`.
 pub const TIDB_MAX_DIST_TASK_NODES: &str = "tidb_max_dist_task_nodes";

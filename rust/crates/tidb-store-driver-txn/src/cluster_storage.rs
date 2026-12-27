@@ -1346,6 +1346,33 @@ impl ClusterSnapshot for SwappableSnapshot {
         self.snapshot()?.get(key)
     }
 
+    fn get_with_commit_ts(&self, key: &Key) -> Result<Option<(Vec<u8>, u64)>, StorageError> {
+        self.snapshot()?.get_with_commit_ts(key)
+    }
+
+    fn has_local_backend(&self) -> bool {
+        self.snapshot().is_ok_and(|s| s.has_local_backend())
+    }
+
+    fn is_key_cached_local_leader_for_write(&self, key: &[u8]) -> bool {
+        self.snapshot()
+            .is_ok_and(|s| s.is_key_cached_local_leader_for_write(key))
+    }
+
+    fn try_speculative_max_ts_get_with_commit_ts(
+        &self,
+        key: &Key,
+    ) -> Option<Result<Option<(Vec<u8>, u64)>, StorageError>> {
+        self.snapshot()
+            .ok()?
+            .try_speculative_max_ts_get_with_commit_ts(key)
+    }
+
+    fn set_expected_prev_commit_ts(&self, key: Vec<u8>, commit_ts: u64) -> bool {
+        self.snapshot()
+            .is_ok_and(|s| s.set_expected_prev_commit_ts(key, commit_ts))
+    }
+
     fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.snapshot()?.batch_get(keys)
     }
@@ -1756,6 +1783,35 @@ impl TableStorage for ClusterTableStorage {
         self.shared.snapshot
 
             .set_check_ts_in_write_stmt(check_ts);
+    }
+
+    fn get_with_commit_ts(&self, key: &Key) -> Result<Option<(Vec<u8>, u64)>, StorageError> {
+        if let Some(staged) = self.shared.buffer.get(key) {
+            return Ok(staged.map(|v| (v, 0)));
+        }
+        self.shared.snapshot.get_with_commit_ts(key)
+    }
+
+    fn has_local_backend(&self) -> bool {
+        self.shared.snapshot.has_local_backend()
+    }
+
+    fn is_key_cached_local_leader_for_write(&self, key: &[u8]) -> bool {
+        self.shared.snapshot.is_key_cached_local_leader_for_write(key)
+    }
+
+    fn try_speculative_max_ts_get_with_commit_ts(
+        &self,
+        key: &Key,
+    ) -> Option<Result<Option<(Vec<u8>, u64)>, StorageError>> {
+        if self.shared.buffer.get(key).is_some() {
+            return None;
+        }
+        self.shared.snapshot.try_speculative_max_ts_get_with_commit_ts(key)
+    }
+
+    fn set_expected_prev_commit_ts(&self, key: Vec<u8>, commit_ts: u64) -> bool {
+        self.shared.snapshot.set_expected_prev_commit_ts(key, commit_ts)
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {

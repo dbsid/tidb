@@ -720,6 +720,12 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
     if let Some(affinity) = table.affinity() {
         out.push_str(&format!(" /*T![affinity] AFFINITY='{}' */", affinity.level));
     }
+    if let Some(pg) = table.read_meta().partition_group.as_ref() {
+        out.push_str(&format!(
+            " /*T![partition_group] PARTITION_GROUP='{}' */",
+            pg.read().name.original().replace("'", "''")
+        ));
+    }
     out.push_str(&partition_clause_text(table, ansi_quotes));
     // Go `appendRegionSplitPolicies`: "Region split policies follow the
     // partition clause in the CREATE TABLE grammar".

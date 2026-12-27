@@ -230,6 +230,48 @@ impl<S: PdClient> TikvTxn<S> {
         Ok((value.map(|entry| entry.value), rpc_count))
     }
 
+    pub(crate) fn max_ts_point_get_with_commit_ts(
+        store: &TikvStore<S>,
+        options: &tidb_kv::SnapshotReadOptions,
+        resource_group_name: Option<&str>,
+        key: &[u8],
+        call: &tidb_gocontext::Context,
+    ) -> Result<(Option<(Vec<u8>, u64)>, u64), tidb_kv::Error> {
+        let mut snapshot = store.store().kv_snapshot(Timestamp::from_version(u64::MAX));
+        let calls = CallSlot::default();
+        let mut chain = tikv_client::RpcInterceptorChain::new();
+        chain.link(calls.interceptor());
+        snapshot.set_rpc_interceptor_chain(Some(chain));
+        Self::apply_snapshot_read_options(&mut snapshot, options);
+        let stats = options
+            .runtime_stats
+            .as_ref()
+            .map(|stats| Arc::clone(&stats.0))
+            .unwrap_or_else(|| Arc::new(tikv_client::SnapshotRuntimeStats::default()));
+        snapshot.set_snapshot_runtime_stats(Some(Arc::clone(&stats)));
+        let interceptor = match resource_group_name {
+            Some(name) => {
+                snapshot.set_resource_group_name(name);
+                tidb_kv::RpcInterceptorOption::default()
+            }
+            None => options.rpc_interceptor.clone(),
+        };
+        calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
+        super::snapshot::apply_statement_kv_context(&snapshot, options.kv_context.as_ref());
+        let before = stats.rpc_count(tikv_client::SnapshotRpcCommand::Get);
+        let span = tidb_tracing::current_span();
+        let opts = [tikv_client::GetOption::ReturnCommitTs];
+        let value = tikv_client::transaction::in_runtime_unless_goroutine(store.runtime(), || {
+            tidb_kv::rpc::trace::with_span_ctx_blocking(span, || {
+                snapshot.get_blocking(key.to_vec(), &opts)
+            })
+        })
+        .map_err(Self::client_read_error)?;
+        let rpc_count = stats.rpc_count(tikv_client::SnapshotRpcCommand::Get).saturating_sub(before);
+        tidb_goruntime::deferred_drop::defer_drop(snapshot);
+        Ok((value.map(|entry| (entry.value, entry.commit_ts)), rpc_count))
+    }
+
     /// Go `store.GetSnapshot(kv.MaxVersion)` for an autocommit read at MaxTS:
     /// a snapshot carrying the reads' settings, not a transaction (whose
     /// MemDB, commit state and interceptor chain a read never uses).
@@ -858,6 +900,11 @@ impl<S: PdClient> TikvTxn<S> {
     }
 
     /// Go `txn.SetOption(kv.CommitTSUpperBoundCheck, check)`.
+    /// Go `txn.SetOption(kv.ExpectedPrevCommitTS, ...)`.
+    pub fn set_expected_prev_commit_ts(&mut self, key: Vec<u8>, commit_ts: u64) {
+        self.kv_txn.set_expected_prev_commit_ts(key, commit_ts);
+    }
+
     pub fn set_commit_ts_upper_bound_check(
         &mut self,
         check: crate::session_commit_protocol::CommitTsUpperBoundCheck,

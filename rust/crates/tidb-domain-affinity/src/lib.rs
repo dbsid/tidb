@@ -68,6 +68,9 @@ pub struct AffinityGroup {
     /// Go `BalancePolicy` (`omitempty`, PD client b76d9768bf02).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub balance_policy: String,
+    /// PD `leader_source`: `"explicit"`, `"fallback"`, or `""`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub leader_source: String,
 }
 
 /// Go `pdhttp.AffinityGroupState`: the group and its runtime state.
@@ -140,6 +143,21 @@ mod base64_bytes {
 pub type AffinityGroups = BTreeMap<String, Vec<AffinityGroupKeyRange>>;
 /// Group states keyed by id, Go's `map[string]*AffinityGroupState`.
 pub type AffinityGroupStates = HashMap<String, AffinityGroupState>;
+
+/// Summary of one PD region returned for `SHOW PARTITION GROUP STATUS`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AffinityRegionInfo {
+    /// Region ID.
+    pub id: i64,
+    /// Hex-encoded start key.
+    pub start_key: String,
+    /// Hex-encoded end key.
+    pub end_key: String,
+    /// Region epoch version.
+    pub epoch_version: i64,
+    /// Leader store ID.
+    pub leader_store_id: u64,
+}
 
 /// An error from the PD HTTP client, as Go's error values carry it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -231,6 +249,31 @@ pub trait PdAffinityClient: Send + Sync {
     fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<AffinityGroupStates, PdHttpError>;
     /// Go `BatchDeleteAffinityGroups(ctx, ids, force)`.
     fn batch_delete_affinity_groups(&self, ids: &[String], force: bool) -> Result<(), PdHttpError>;
+    /// Go `UpdateAffinityGroupPeers(ctx, id, leaderStoreID, voterStoreIDs)`.
+    fn update_affinity_group_peers(
+        &self,
+        _id: &str,
+        _leader_store_id: u64,
+        _voter_store_ids: &[u64],
+    ) -> Result<AffinityGroupState, PdHttpError> {
+        Ok(AffinityGroupState::default())
+    }
+    /// Returns ascending IDs of all Up non-TiFlash stores.
+    fn list_up_store_ids(&self) -> Result<Vec<u64>, PdHttpError> {
+        Ok(Vec::new())
+    }
+    /// Returns PD `schedule.affinity-schedule-limit` if readable.
+    fn get_affinity_schedule_limit(&self) -> Option<u64> {
+        None
+    }
+    /// Returns PD regions overlapping `[start_key, end_key)`.
+    fn get_regions_in_range(
+        &self,
+        _start_key: &[u8],
+        _end_key: &[u8],
+    ) -> Result<Vec<AffinityRegionInfo>, PdHttpError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Go `Manager`: affinity groups held by PD.
@@ -265,6 +308,13 @@ pub trait Manager: Send + Sync {
     /// Go `UpdateAffinityGroupPolicies`: `GroupNotFound` if a group does not
     /// exist, `PolicyNotSupported` if PD has no API to set balance policies.
     fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<(), PdHttpError>;
+    /// Go `UpdateAffinityGroupPeers`: sets explicit leader and voters.
+    fn update_affinity_group_peers(
+        &self,
+        id: &str,
+        leader_store_id: u64,
+        voter_store_ids: &[u64],
+    ) -> Result<(), PdHttpError>;
 }
 
 /// Go `pdGroupNotFoundCode`: in the body of PD's 404 for a missing group; a
@@ -424,6 +474,17 @@ impl Manager for PdManager {
             Err(error) => Err(error),
         }
     }
+
+    fn update_affinity_group_peers(
+        &self,
+        id: &str,
+        leader_store_id: u64,
+        voter_store_ids: &[u64],
+    ) -> Result<(), PdHttpError> {
+        self.client
+            .update_affinity_group_peers(id, leader_store_id, voter_store_ids)?;
+        Ok(())
+    }
 }
 
 /// Go `isPDGroupNotFound`.
@@ -564,6 +625,22 @@ impl Manager for MockManager {
                 state.group.balance_policy = policy.to_owned();
             }
         }
+        Ok(())
+    }
+
+    fn update_affinity_group_peers(
+        &self,
+        id: &str,
+        leader_store_id: u64,
+        voter_store_ids: &[u64],
+    ) -> Result<(), PdHttpError> {
+        let mut held = self.groups.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(state) = held.get_mut(id) else {
+            return Err(PdHttpError::Message(format!("affinity group {id} not found")));
+        };
+        state.group.leader_store_id = leader_store_id;
+        state.group.voter_store_ids = voter_store_ids.to_vec();
+        state.group.leader_source = "explicit".to_owned();
         Ok(())
     }
 
@@ -810,6 +887,52 @@ pub fn get_existing_groups_by_prefix(prefix: &str) -> Result<AffinityGroupStates
         is_retryable_read_error,
     )?;
     Ok(groups)
+}
+
+/// Go `UpdateGroupPeers`: sets leader and voters for a PD affinity group.
+pub fn update_group_peers(
+    id: &str,
+    leader_store_id: u64,
+    voter_store_ids: &[u64],
+) -> Result<(), PdHttpError> {
+    manager().update_affinity_group_peers(id, leader_store_id, voter_store_ids)
+}
+
+/// Go `ListUpStoreIDs`: sorted IDs of Up non-TiFlash stores (empty when no PD client).
+pub fn list_up_store_ids() -> Result<Vec<u64>, PdHttpError> {
+    let client = {
+        let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        state.as_ref().and_then(|s| s.pd_client.clone())
+    };
+    let Some(client) = client else {
+        return Ok(Vec::new());
+    };
+    client.list_up_store_ids()
+}
+
+/// Go `GetAffinityScheduleLimit`: PD `schedule.affinity-schedule-limit`.
+#[must_use]
+pub fn get_affinity_schedule_limit() -> Option<u64> {
+    let client = {
+        let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        state.as_ref().and_then(|s| s.pd_client.clone())
+    };
+    client.and_then(|c| c.get_affinity_schedule_limit())
+}
+
+/// Go `GetRegionsInRange`: PD regions overlapping `[start_key, end_key)`.
+pub fn get_regions_in_range(
+    start_key: &[u8],
+    end_key: &[u8],
+) -> Result<Vec<AffinityRegionInfo>, PdHttpError> {
+    let client = {
+        let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        state.as_ref().and_then(|s| s.pd_client.clone())
+    };
+    let Some(client) = client else {
+        return Ok(Vec::new());
+    };
+    client.get_regions_in_range(start_key, end_key)
 }
 
 /// Go `GetGroupStates`: the requested groups' states from PD for SHOW

@@ -537,6 +537,82 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::txn_plan_advisor(self)
     }
 
+    fn last_point_get_spec(&self) -> Option<std::sync::Arc<std::sync::Mutex<tidb_sessionctx::LastPointGetSpec>>> {
+        Some(std::sync::Arc::clone(&self.last_point_get_spec))
+    }
+
+    fn spec_update_flags(&self) -> tidb_sessionctx::SpeculativeUpdateFlags {
+        // Only the embedded store can validate the previous commit timestamp.
+        // Avoid probing the lazy transaction for ordinary remote updates.
+        if !tikv_client::local::has_local_backend() {
+            return tidb_sessionctx::SpeculativeUpdateFlags::default();
+        }
+        let autocommit = Session::is_autocommit(self);
+        let in_txn = Session::in_transaction(self);
+        let not_stale = !self.txn_is_stale_read() && self.historical_read_ts().is_none();
+        let allow_spec_read_cache = autocommit && !in_txn && not_stale && !self.vars.restricted_sql;
+        if !allow_spec_read_cache {
+            return tidb_sessionctx::SpeculativeUpdateFlags::default();
+        }
+        static IDX_ENABLE_1PC: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE1_PC);
+        static IDX_CDC_WRITE_SOURCE: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_CDC_WRITE_SOURCE,
+            );
+        static IDX_TXN_SCOPE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        static IDX_DISK_FULL_OPT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+        // H-1 (cdd7837cb6): reject retry_limit <= 0 (including -1) so fast-path
+        // fallbacks cannot surface spurious unretried ERROR 9007 (Write conflict).
+        // Avoid calling `system_value(name)` for optional/unregistered names:
+        // unknown sysvars construct `ERR_UNKNOWN_SYSTEM_VAR` with a full DWARF
+        // `Backtrace::force_capture()` (`dl_iterate_phdr` global mutex).
+        if self.vars.retry_limit() <= 0
+            || self.retrying
+            || tidb_topsql_state::top_profiling_enabled()
+            || self.stmt_weak_consistency
+            || tidb_config_kerneltype::is_next_gen()
+            || self.vars.batch_insert()
+            || self.vars.bulk_dml_enabled()
+            || Session::statement_is_pessimistic(self)
+        {
+            return tidb_sessionctx::SpeculativeUpdateFlags {
+                eligible_session: false,
+                allow_spec_read_cache,
+            };
+        }
+        let enable_1pc = self
+            .vars
+            .system_value_at(IDX_ENABLE_1PC.get())
+            .is_ok_and(|v| tidb_vardef::option_values::tidb_opt_on(&v));
+        if !enable_1pc {
+            return tidb_sessionctx::SpeculativeUpdateFlags {
+                eligible_session: false,
+                allow_spec_read_cache,
+            };
+        }
+        let cdc_write_source_zero = self
+            .vars
+            .system_value_at(IDX_CDC_WRITE_SOURCE.get())
+            .map_or(true, |v| v == "0" || v.is_empty() || v.parse::<u64>().ok() == Some(0));
+        let global_txn_scope = IDX_TXN_SCOPE
+            .get_or_init(|| tidb_variable::sysvar::sys_var_index_lookup("txn_scope"))
+            .and_then(|idx| self.vars.system_value_at(idx).ok())
+            .map_or(true, |v| v.is_empty() || v.eq_ignore_ascii_case("global"));
+        let disk_full_ok = IDX_DISK_FULL_OPT
+            .get_or_init(|| tidb_variable::sysvar::sys_var_index_lookup("tidb_disk_full_opt"))
+            .and_then(|idx| self.vars.system_value_at(idx).ok())
+            .map_or(true, |v| {
+                v.is_empty() || v.eq_ignore_ascii_case("not_allowed_on_full")
+            });
+        let eligible_session = cdc_write_source_zero && global_txn_scope && disk_full_ok;
+        tidb_sessionctx::SpeculativeUpdateFlags {
+            eligible_session,
+            allow_spec_read_cache,
+        }
+    }
+
     fn tiflash_cluster_info(&self) -> Option<&std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>> {
         self.statement_handles
             .tiflash_cluster

@@ -278,6 +278,16 @@ pub trait ClusterTransactions: Send + Sync {
     /// Reached only through [`MaxTsReadTransaction`], the transaction an
     /// autocommit point get's plan advice made (Go `AdviseOptimizeWithPlan`
     /// -> `IsPointGetWithPKOrUniqueKeyByAutoCommit`).
+    /// True if an in-process embedded local backend is registered.
+    fn has_local_backend(&self) -> bool {
+        false
+    }
+
+    /// True if `key`'s cached region leader is the local embedded store.
+    fn is_key_cached_local_leader_for_write(&self, _key: &[u8]) -> bool {
+        false
+    }
+
     fn open_max_ts_snapshot(
         &self,
         resource_group: &str,
@@ -448,6 +458,9 @@ pub trait OpenClusterTransaction: Send {
     /// commit whether the schema this transaction was planned against is
     /// still in force. A tier with no validator commits unchecked, as Go
     /// does without the option.
+    /// Go `txn.SetOption(kv.ExpectedPrevCommitTS, ...)`.
+    fn set_expected_prev_commit_ts(&self, _key: Vec<u8>, _commit_ts: u64) {}
+
     fn set_schema_lease_checker(&mut self, _checker: Arc<dyn SchemaLeaseChecker>) {}
 
     /// Go `kv.TxnSource`: who writes the transaction, for TiCDC. A tier
@@ -1153,6 +1166,14 @@ where
             .map_err(|error| error.to_string())
     }
 
+    fn has_local_backend(&self) -> bool {
+        self.opener.has_local_backend()
+    }
+
+    fn is_key_cached_local_leader_for_write(&self, key: &[u8]) -> bool {
+        self.opener.is_key_cached_local_leader_for_write(key)
+    }
+
     fn open_max_ts_snapshot(
         &self,
         resource_group: &str,
@@ -1299,6 +1320,10 @@ where
     ) -> Result<(), String> {
         SessionTransaction::set_statement_assertion_level(self, level)
             .map_err(|error| error.to_string())
+    }
+
+    fn set_expected_prev_commit_ts(&self, key: Vec<u8>, commit_ts: u64) {
+        SessionTransaction::set_expected_prev_commit_ts(self, key, commit_ts);
     }
 
     fn set_schema_lease_checker(&mut self, checker: Arc<dyn SchemaLeaseChecker>) {

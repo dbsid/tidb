@@ -145,6 +145,8 @@ impl_go_json_merge_object!(InvolvingSchemaInfo, destination, map, key, {
         map.next_value_seed(NullNoopSeed(&mut destination.policy))?;
     } else if go_json_field_matches(&key, "resource_group") {
         map.next_value_seed(NullNoopSeed(&mut destination.resource_group))?;
+    } else if go_json_field_matches(&key, "partition_group") {
+        map.next_value_seed(NullNoopSeed(&mut destination.partition_group))?;
     } else if go_json_field_matches(&key, "mode") {
         map.next_value_seed(NullNoopSeed(&mut destination.mode))?;
     } else {
@@ -313,6 +315,8 @@ impl_go_json_merge_object!(TableInfo, destination, map, key, {
         map.next_value_seed(OptionSharedMergeSeed(&mut destination.softdelete_info))?;
     } else if go_json_field_matches(&key, "affinity") {
         map.next_value_seed(OptionSharedMergeSeed(&mut destination.affinity))?;
+    } else if go_json_field_matches(&key, "partition_group") {
+        map.next_value_seed(OptionSharedMergeSeed(&mut destination.partition_group))?;
     } else if go_json_field_matches(&key, "table_split_policy") {
         map.next_value_seed(OptionSharedMergeSeed(&mut destination.table_split_policy))?;
     } else if go_json_field_matches(&key, "revision") {

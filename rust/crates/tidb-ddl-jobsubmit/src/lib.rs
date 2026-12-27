@@ -257,7 +257,9 @@ pub fn get_required_gid_count(specs: &[JobSpec]) -> usize {
                     count += table_id_count(&table.read());
                 }
             }
-            ActionType::ACTION_CREATE_SCHEMA | ActionType::ACTION_CREATE_RESOURCE_GROUP => {
+            ActionType::ACTION_CREATE_SCHEMA
+            | ActionType::ACTION_CREATE_RESOURCE_GROUP
+            | ActionType::ACTION_CREATE_PARTITION_GROUP => {
                 count += 1;
             }
             ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
@@ -403,6 +405,17 @@ pub fn assign_g_ids_for_jobs(specs: &mut [JobSpec], ids: &[i64]) {
                         .write()
                         .id = allocator.next();
                 }
+            }
+            ActionType::ACTION_CREATE_PARTITION_GROUP => {
+                let group = partition_group_args(spec)
+                    .read()
+                    .pg_info
+                    .get()
+                    .expect("nil PartitionGroupArgs.PGInfo");
+                if !spec.id_allocated {
+                    group.write().id = allocator.next();
+                }
+                spec.job.schema_id = group.read().id;
             }
             ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
                 if !spec.id_allocated {
@@ -801,6 +814,7 @@ pub fn plan_assign_global_ids<S: MetaSnapshot>(
     assign_g_ids_for_jobs(specs, &ids);
 
     let mut mutations = Vec::new();
+    assign_partition_group_ids(snapshot, &mut allocator, specs, &mut mutations)?;
     if let Some(global_id) = allocator.mutation()? {
         mutations.push(global_id);
     }
@@ -1467,4 +1481,180 @@ mod tests {
         truncate_table_args(&truncate).read().new_table_id.set(9);
         assert_eq!(job_2_table_ids(&truncate), "7,9");
     }
+}
+
+fn partition_group_args(spec: &JobSpec) -> GoShared<tidb_model::PartitionGroupArgs> {
+    match &spec.args {
+        JobArgsValue::PartitionGroup(Some(args)) => args.clone(),
+        _ => panic!("expected PartitionGroupArgs for {:?}", spec.job.type_),
+    }
+}
+
+/// Go `assignPartitionGroupIDs`: reserves contiguous physical ID ranges for
+/// `CREATE PARTITION GROUP`, and allocates member slots for member `CREATE TABLE`,
+/// `CREATE TABLES`, `TRUNCATE TABLE`, and `TRUNCATE TABLE PARTITION`.
+fn assign_partition_group_ids<S: MetaSnapshot>(
+    snapshot: &mut S,
+    allocator: &mut GlobalIdAllocator,
+    specs: &mut [JobSpec],
+    mutations: &mut Vec<BufferMutation>,
+) -> Result<(), JobSubmitError> {
+    use std::collections::BTreeMap;
+    let mut groups: BTreeMap<i64, tidb_model::PartitionGroupInfo> = BTreeMap::new();
+
+    let load_group = |snapshot: &mut S,
+                      groups: &mut BTreeMap<i64, tidb_model::PartitionGroupInfo>,
+                      pg_ref: &tidb_model::PartitionGroupRefInfo|
+     -> Result<(), JobSubmitError> {
+        if groups.contains_key(&pg_ref.id) {
+            return Ok(());
+        }
+        let stored = snapshot.get(&key::partition_group_kv_key(pg_ref.id))?;
+        let Some(raw) = stored else {
+            return Err(JobSubmitError::Sql(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_PARTITION_GROUP_NOT_EXISTS
+                    .gen_with_stack_by_args(&[pg_ref.name.original().into()]),
+            )));
+        };
+        let g = tidb_meta::decode_partition_group_value(&raw)
+            .map_err(|e| JobSubmitError::Encode(format!("decode PartitionGroup: {e}")))?;
+        if g.state != tidb_model::SchemaState::PUBLIC {
+            return Err(JobSubmitError::Sql(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_PARTITION_GROUP_NOT_EXISTS
+                    .gen_with_stack_by_args(&[pg_ref.name.original().into()]),
+            )));
+        }
+        groups.insert(pg_ref.id, g);
+        Ok(())
+    };
+
+    let take_slot = |g: &mut tidb_model::PartitionGroupInfo| -> Result<u64, JobSubmitError> {
+        if g.remaining_slots() == 0 {
+            return Err(JobSubmitError::Sql(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_INVALID_PARTITION_GROUP.gen_with_stack_by_args(&[format!(
+                    "partition group {} has no member slots left (MAX_MEMBERS = {}; every member table, TRUNCATE TABLE and TRUNCATE PARTITION takes one)",
+                    g.name.original(),
+                    g.slot_size
+                )
+                .into()]),
+            )));
+        }
+        let slot = g.next_slot;
+        g.next_slot += 1;
+        Ok(slot)
+    };
+
+    let assign_member = |snapshot: &mut S,
+                         groups: &mut BTreeMap<i64, tidb_model::PartitionGroupInfo>,
+                         table: &GoShared<tidb_model::TableInfo>|
+     -> Result<(), JobSubmitError> {
+        let pg_ref = match &table.read().partition_group {
+            Some(r) => r.read().clone(),
+            None => return Ok(()),
+        };
+        load_group(snapshot, groups, &pg_ref)?;
+        let g = groups.get_mut(&pg_ref.id).expect("group loaded");
+        let slot = take_slot(g)?;
+        if let Some(pi) = table.read().get_partition_info() {
+            let mut pi_guard = pi.write();
+            pi_guard.definitions.with_visible_mut(|defs| {
+                for (i, def) in defs.iter_mut().enumerate() {
+                    def.id = g.physical_id(i as u64, slot);
+                }
+            });
+        }
+        Ok(())
+    };
+
+    for spec in specs.iter_mut() {
+        if spec.id_allocated {
+            continue;
+        }
+        match spec.job.type_ {
+            ActionType::ACTION_CREATE_PARTITION_GROUP => {
+                let g_shared = partition_group_args(spec)
+                    .read()
+                    .pg_info
+                    .get()
+                    .expect("nil PartitionGroupArgs.PGInfo");
+                let total = {
+                    let g = g_shared.read();
+                    i64::try_from(g.partition_num.saturating_mul(g.slot_size))
+                        .map_err(|_| JobSubmitError::GlobalIdExhausted { wanted: i64::MAX })?
+                };
+                let reserved = allocator.allocate(total)?;
+                if let Some(&first_id) = reserved.first() {
+                    g_shared.write().base_id = first_id;
+                }
+            }
+            ActionType::ACTION_CREATE_TABLE => {
+                let table = create_table_args(spec)
+                    .read()
+                    .table_info
+                    .get()
+                    .expect("nil CreateTableArgs.TableInfo");
+                assign_member(snapshot, &mut groups, &table)?;
+            }
+            ActionType::ACTION_CREATE_TABLES => {
+                let tables: Vec<_> = batch_create_table_args(spec)
+                    .read()
+                    .tables
+                    .get()
+                    .iter_deref()
+                    .map(|t| {
+                        t.read()
+                            .table_info
+                            .get()
+                            .expect("nil CreateTableArgs.TableInfo")
+                    })
+                    .collect();
+                for table in &tables {
+                    assign_member(snapshot, &mut groups, table)?;
+                }
+            }
+            ActionType::ACTION_TRUNCATE_TABLE | ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
+                let tbl = tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |meta| {
+                    meta.table(spec.job.schema_id, spec.job.table_id)
+                })
+                .map_err(|e| JobSubmitError::Encode(e.to_string()))?;
+                let Some(tbl) = tbl else { continue };
+                let Some(pg_ref) = tbl.partition_group.as_ref().map(|r| r.read().clone()) else {
+                    continue;
+                };
+                load_group(snapshot, &mut groups, &pg_ref)?;
+                let g = groups.get_mut(&pg_ref.id).expect("group loaded");
+                let slot = take_slot(g)?;
+                let args = truncate_table_args(spec);
+                let old_ids = args.read().old_partition_ids.get().snapshot();
+                let mut new_ids = args.read().new_partition_ids.get().snapshot();
+                for (i, &old_id) in old_ids.iter().enumerate() {
+                    let offset = old_id - g.base_id;
+                    if offset < 0 || (offset as u64) >= g.partition_num * g.slot_size {
+                        return Err(JobSubmitError::Encode(format!(
+                            "partition {old_id} of table {} is outside of partition group {}",
+                            tbl.name.original(),
+                            g.name.original()
+                        )));
+                    }
+                    if i < new_ids.len() {
+                        new_ids[i] = g.physical_id((offset as u64) / g.slot_size, slot);
+                    }
+                }
+                args.read()
+                    .new_partition_ids
+                    .set(GoSharedSlice::from_vec(new_ids));
+            }
+            _ => {}
+        }
+    }
+
+    for g in groups.values() {
+        let encoded = tidb_meta::encode_partition_group_value(g)
+            .map_err(|e| JobSubmitError::Encode(format!("encode PartitionGroup: {e}")))?;
+        mutations.push(BufferMutation::set(
+            key::partition_group_kv_key(g.id),
+            encoded,
+        )?);
+    }
+    Ok(())
 }

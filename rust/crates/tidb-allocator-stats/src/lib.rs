@@ -15,7 +15,9 @@
 //! Native allocator statistics used by the Rust transcreation of Go
 //! `pkg/util/memory`.
 
-// Every test binary runs on jemalloc, as the server binary does.
+// Let each executable link its global allocator. The standalone server and
+// tests link tidb-jemalloc with its Linux profiling options. TiDB One links
+// the storage engine's allocator, so this library must not force a second one.
 #[cfg(test)]
 use tidb_jemalloc as _;
 
@@ -44,7 +46,147 @@ fn stat(name: &[u8]) -> Option<i64> {
     ok.then(|| i64::try_from(value).unwrap_or(i64::MAX))
 }
 
+#[cfg(feature = "jemalloc")]
+mod sql_arenas {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    static ARENAS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    static NEXT_ARENA: AtomicUsize = AtomicUsize::new(0);
+    static REGISTER_HOOK: OnceLock<fn(u32)> = OnceLock::new();
+
+    const MAX_SQL_ARENAS: usize = 64;
+
+    pub fn set_register_hook(hook: fn(u32)) {
+        let _ = REGISTER_HOOK.set(hook);
+        // Backfill any already-created arenas.
+        let existing = indices();
+        for idx in existing {
+            hook(idx);
+        }
+    }
+
+    pub fn indices() -> Vec<u32> {
+        ARENAS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn bind_current_thread() -> Option<u32> {
+        let target_max = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .clamp(4, MAX_SQL_ARENAS);
+        let arena_idx = {
+            let mut list = ARENAS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if list.len() < target_max {
+                let mut idx: u32 = 0;
+                let mut sz = std::mem::size_of::<u32>();
+                // SAFETY: `arenas.create` writes a `u32` arena index into `idx`.
+                let rc = unsafe {
+                    tikv_jemalloc_sys::mallctl(
+                        c"arenas.create".as_ptr(),
+                        (&mut idx as *mut u32).cast::<c_void>(),
+                        &mut sz,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if rc != 0 {
+                    return None;
+                }
+                list.push(idx);
+                if let Some(hook) = REGISTER_HOOK.get() {
+                    hook(idx);
+                }
+                idx
+            } else {
+                let slot = NEXT_ARENA.fetch_add(1, Ordering::Relaxed) % list.len();
+                list[slot]
+            }
+        };
+        let mut idx_val = arena_idx;
+        // SAFETY: `thread.arena` reads a `u32` arena index from `idx_val`.
+        let rc = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                c"thread.arena".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                (&mut idx_val as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>(),
+            )
+        };
+        (rc == 0).then_some(arena_idx)
+    }
+
+    pub fn read_usize(name: &str) -> usize {
+        let Ok(cname) = std::ffi::CString::new(name) else {
+            return 0;
+        };
+        let mut value: usize = 0;
+        let mut size = std::mem::size_of::<usize>();
+        // SAFETY: valid NUL-terminated CString and `usize` out-parameter.
+        let rc = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                cname.as_ptr(),
+                (&mut value as *mut usize).cast::<c_void>(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 { value } else { 0 }
+    }
+}
+
+/// Registers a callback notified whenever a SQL-exclusive jemalloc arena is
+/// created (used by single-process `tidb-one` to exclude SQL arenas from the
+/// embedded storage engine's jemalloc accounting).
+#[cfg(feature = "jemalloc")]
+pub fn set_sql_arena_register_hook(hook: fn(u32)) {
+    sql_arenas::set_register_hook(hook);
+}
+
+/// No-op when compiled without jemalloc.
+#[cfg(not(feature = "jemalloc"))]
+pub fn set_sql_arena_register_hook(_hook: fn(u32)) {}
+
+/// Binds the calling OS thread to a SQL-exclusive jemalloc arena and returns
+/// the arena index.
+#[cfg(feature = "jemalloc")]
+pub fn bind_current_thread_to_sql_arena() -> Option<u32> {
+    sql_arenas::bind_current_thread()
+}
+
+/// No-op when compiled without jemalloc.
+#[cfg(not(feature = "jemalloc"))]
+pub fn bind_current_thread_to_sql_arena() -> Option<u32> {
+    None
+}
+
+/// Returns the list of currently registered SQL-exclusive jemalloc arena
+/// indices.
+#[cfg(feature = "jemalloc")]
+#[must_use]
+pub fn sql_arena_indices() -> Vec<u32> {
+    sql_arenas::indices()
+}
+
+/// Returns an empty list when compiled without jemalloc.
+#[cfg(not(feature = "jemalloc"))]
+#[must_use]
+pub fn sql_arena_indices() -> Vec<u32> {
+    Vec::new()
+}
+
 /// Reads `(allocated, active, resident)` from the running jemalloc.
+///
+/// When SQL-exclusive arenas are registered (single-process `tidb-one` mode),
+/// sums only those SQL arenas so embedded storage caches do not inflate TiDB's
+/// `tidb_server_memory_limit` accounting.
 #[cfg(feature = "jemalloc")]
 #[must_use]
 pub fn sample() -> Option<(i64, i64, i64)> {
@@ -63,6 +205,26 @@ pub fn sample() -> Option<(i64, i64, i64)> {
     } == 0;
     if !refreshed {
         return None;
+    }
+    let arenas = sql_arenas::indices();
+    if !arenas.is_empty() {
+        let page = sql_arenas::read_usize("arenas.page").max(4096);
+        let mut allocated = 0usize;
+        let mut active = 0usize;
+        let mut resident = 0usize;
+        for idx in arenas {
+            let small = sql_arenas::read_usize(&format!("stats.arenas.{idx}.small.allocated"));
+            let large = sql_arenas::read_usize(&format!("stats.arenas.{idx}.large.allocated"));
+            allocated = allocated.saturating_add(small.saturating_add(large));
+            let pactive = sql_arenas::read_usize(&format!("stats.arenas.{idx}.pactive"));
+            active = active.saturating_add(pactive.saturating_mul(page));
+            resident = resident.saturating_add(sql_arenas::read_usize(&format!("stats.arenas.{idx}.resident")));
+        }
+        return Some((
+            i64::try_from(allocated).unwrap_or(i64::MAX),
+            i64::try_from(active).unwrap_or(i64::MAX),
+            i64::try_from(resident).unwrap_or(i64::MAX),
+        ));
     }
     Some((
         stat(b"stats.allocated\0")?,
@@ -118,9 +280,6 @@ pub fn dump(path: &Path) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(result))
     }
 }
-
-#[cfg(all(feature = "jemalloc", target_os = "linux", not(test)))]
-use tidb_jemalloc as _;
 
 #[cfg(all(feature = "jemalloc", not(target_os = "linux")))]
 mod profile_config {

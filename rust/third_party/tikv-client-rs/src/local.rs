@@ -1,0 +1,357 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! In-process local TiKV store hooks for embedded deployments (`tidb-one`).
+//!
+//! When TiKV or CSE runs in the same process as TiDB, `tidb-one-server`
+//! registers a [`LocalBackend`] via [`register_local_backend`]. Eligible
+//! requests targeting the local store then bypass gRPC / HTTP/2 / loopback
+//! completely:
+//!
+//! - Hot-path point `Get`, `BatchGet`, unary DAG `Coprocessor`, uncontended
+//!   `PessimisticLock`, and optimistic 1PC `Prewrite` execute through
+//!   zero-protobuf fast paths (`try_direct_get_fast`, `try_get_fast`,
+//!   `try_batch_get_fast`, `try_cop_fast`, `try_pessimistic_lock_fast`,
+//!   `try_direct_prewrite_one_pc`).
+//! - Block-cache misses (`kBlockCacheTier`), lock waits, and all other
+//!   batchable commands execute asynchronously via [`LocalBackend::call_batch_cmd_bytes`]
+//!   so caller Tokio worker threads are never blocked on disk/DFS I/O or lock
+//!   waits, and dropping the future cancels cleanly on `KILL QUERY`.
+
+use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwapOption;
+
+use crate::proto::{coprocessor, kvrpcpb};
+use crate::Result;
+
+/// Result of attempting a synchronous zero-protobuf local fast path.
+#[derive(Debug)]
+pub enum LocalCallOutcome<T> {
+    /// Request was handled completely by the local fast path.
+    Handled(T),
+    /// Request was not eligible or would block (e.g. cache miss, lock wait,
+    /// region/key error); caller must fall back to the async path.
+    Fallback,
+}
+
+/// Cached local-leader region metadata extracted lock-free from `RegionCache`.
+#[derive(Clone, Debug)]
+pub struct LocalRegionMeta {
+    pub region_id: u64,
+    pub epoch_conf_ver: u64,
+    pub epoch_version: u64,
+    pub peer_id: u64,
+    pub peer_store_id: u64,
+    pub peer_role: i32,
+}
+
+/// Flat zero-protobuf request for direct local point `Get` bypassing
+/// `RegionRequestSender` and `kvrpcpb::GetRequest`.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalDirectGetReq<'a> {
+    pub region: &'a LocalRegionMeta,
+    pub cluster_id: u64,
+    pub key: &'a [u8],
+    pub version: u64,
+    pub need_commit_ts: bool,
+    pub priority: i32,
+    pub isolation_level: i32,
+    pub api_version: i32,
+    pub keyspace_id: u32,
+    pub has_keyspace_id: bool,
+    pub not_fill_cache: bool,
+    pub task_id: u64,
+    pub max_execution_duration_ms: u64,
+    pub resolved_locks: &'a [u64],
+    pub request_source: &'a str,
+    pub resource_group_name: &'a str,
+}
+
+/// Flat zero-protobuf response from direct local point `Get`.
+#[derive(Debug)]
+pub struct LocalDirectGetResp {
+    pub value: Option<Vec<u8>>,
+    pub commit_ts: u64,
+    pub total_rpc_wall_time_ns: u64,
+    pub process_wall_time_ns: u64,
+    pub wait_wall_time_ns: u64,
+    pub get_snapshot_nanos: u64,
+    pub total_versions: u64,
+    pub processed_versions: u64,
+    pub processed_versions_size: u64,
+}
+
+/// Flat zero-protobuf request for direct local optimistic 1PC `Prewrite`.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalDirectPrewriteReq<'a> {
+    pub region: &'a LocalRegionMeta,
+    pub cluster_id: u64,
+    pub mutations: &'a [kvrpcpb::Mutation],
+    pub primary_lock: &'a [u8],
+    pub start_version: u64,
+    pub lock_ttl: u64,
+    pub txn_size: u64,
+    pub min_commit_ts: u64,
+    pub max_commit_ts: u64,
+    pub expected_prev_commit_ts: u64,
+    pub assertion_level: i32,
+    pub skip_constraint_check: bool,
+    pub priority: i32,
+    pub api_version: i32,
+    pub keyspace_id: u32,
+    pub has_keyspace_id: bool,
+    pub sync_log: bool,
+    pub max_execution_duration_ms: u64,
+    pub request_source: &'a str,
+    pub resource_group_name: &'a str,
+}
+
+/// Outcome of a direct local optimistic 1PC `Prewrite`.
+#[derive(Debug)]
+pub enum LocalDirectPrewriteOutcome {
+    Committed {
+        one_pc_commit_ts: u64,
+    },
+    WriteConflict {
+        start_ts: u64,
+        conflict_ts: u64,
+        conflict_commit_ts: u64,
+        reason: i32,
+        key: Vec<u8>,
+        primary: Vec<u8>,
+    },
+    /// Post-proposal Raft/engine failure. Must be surfaced as an undetermined
+    /// error rather than falling back to retry.
+    WriteError(String),
+    /// Guaranteed-uncommitted pre-proposal rejection (e.g. `NotLeader`,
+    /// `EpochNotMatch`, `ServerIsBusy`, lock encountered). Safe to fall back
+    /// to standard `TwoPhaseCommitter` prewrite.
+    Fallback,
+}
+
+pub type LocalBoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+/// In-process local KV store backend implemented by `tidb-one-localkv`.
+pub trait LocalBackend: Send + Sync + 'static {
+    /// Local store ID, or `0` if not ready.
+    fn store_id(&self) -> u64;
+
+    /// Local store address (e.g. `"127.0.0.1:24160"`).
+    fn store_addr(&self) -> &str;
+
+    /// Whether this embedded local store currently serves requests.
+    fn is_ready(&self) -> bool {
+        self.store_id() != 0
+    }
+
+    /// Whether `addr` / `store_id` targets this embedded local store.
+    fn is_local(&self, addr: &str, store_id: u64) -> bool {
+        let local_id = self.store_id();
+        if local_id == 0 || !self.is_ready() {
+            return false;
+        }
+        if store_id != 0 {
+            return store_id == local_id;
+        }
+        !addr.is_empty() && addr == self.store_addr()
+    }
+
+    /// Zero-protobuf direct synchronous point `Get` (non-blocking block-cache probe).
+    fn try_direct_get_fast(
+        &self,
+        _req: LocalDirectGetReq<'_>,
+    ) -> LocalCallOutcome<Result<LocalDirectGetResp>> {
+        LocalCallOutcome::Fallback
+    }
+
+    /// Zero-protobuf synchronous `Get` from a `kvrpcpb::GetRequest`.
+    fn try_get_fast(
+        &self,
+        _req: &kvrpcpb::GetRequest,
+    ) -> LocalCallOutcome<Result<kvrpcpb::GetResponse>> {
+        LocalCallOutcome::Fallback
+    }
+
+    /// Zero-protobuf synchronous `BatchGet` from a `kvrpcpb::BatchGetRequest`.
+    fn try_batch_get_fast(
+        &self,
+        _req: &kvrpcpb::BatchGetRequest,
+    ) -> LocalCallOutcome<Result<kvrpcpb::BatchGetResponse>> {
+        LocalCallOutcome::Fallback
+    }
+
+    /// Zero-protobuf synchronous unary DAG `Coprocessor` request.
+    fn try_cop_fast(
+        &self,
+        _req: &coprocessor::Request,
+    ) -> LocalCallOutcome<Result<coprocessor::Response>> {
+        LocalCallOutcome::Fallback
+    }
+
+    /// Zero-protobuf synchronous uncontended `PessimisticLock`.
+    fn try_pessimistic_lock_fast(
+        &self,
+        _req: &kvrpcpb::PessimisticLockRequest,
+    ) -> LocalCallOutcome<Result<kvrpcpb::PessimisticLockResponse>> {
+        LocalCallOutcome::Fallback
+    }
+
+    /// Zero-protobuf async optimistic 1PC `Prewrite` (with `expected_prev_commit_ts`).
+    fn try_direct_prewrite_one_pc(
+        &self,
+        _req: LocalDirectPrewriteReq<'_>,
+    ) -> LocalBoxFuture<Result<LocalDirectPrewriteOutcome>> {
+        Box::pin(async { Ok(LocalDirectPrewriteOutcome::Fallback) })
+    }
+
+    /// Generic async local dispatch for an encoded `tikvpb::batch_commands_request::Request`.
+    /// Returns `None` if the embedded store is unavailable (caller falls back to gRPC).
+    fn call_batch_cmd_bytes(
+        &self,
+        req_bytes: Vec<u8>,
+    ) -> Option<LocalBoxFuture<Result<Vec<u8>>>>;
+
+    /// Returns the store's current health feedback and recommended polling interval.
+    fn health_feedback(&self) -> Option<(kvrpcpb::HealthFeedback, Duration)> {
+        None
+    }
+}
+
+/// Retry interval when health feedback is temporarily unavailable or disabled.
+const LOCAL_FEEDBACK_RETRY_MS: u64 = 10_000;
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    start.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+/// Process-wide registered local backend with lock-free health-feedback throttling.
+pub struct RegisteredLocalBackend {
+    backend: Arc<dyn LocalBackend>,
+    next_feedback_at_ms: AtomicU64,
+    feedback_inflight: AtomicBool,
+}
+
+impl RegisteredLocalBackend {
+    fn new(backend: Arc<dyn LocalBackend>) -> Self {
+        Self {
+            backend,
+            next_feedback_at_ms: AtomicU64::new(0),
+            feedback_inflight: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub fn backend(&self) -> &dyn LocalBackend {
+        self.backend.as_ref()
+    }
+
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.backend.store_id()
+    }
+
+    #[inline]
+    pub fn is_local(&self, addr: &str, store_id: u64) -> bool {
+        self.backend.is_local(addr, store_id)
+    }
+
+    /// Polls `LocalBackend::health_feedback` at most once per returned interval
+    /// (or immediately when `force == true`, e.g. on `GetHealthFeedback`) and
+    /// passes any fresh feedback to `deliver`.
+    pub fn maybe_poll_health_feedback(
+        &self,
+        force: bool,
+        deliver: impl FnOnce(&kvrpcpb::HealthFeedback),
+    ) {
+        let now_ms = monotonic_ms();
+        if !force {
+            let next_ms = self.next_feedback_at_ms.load(Ordering::Relaxed);
+            if now_ms < next_ms {
+                return;
+            }
+        }
+        if self
+            .feedback_inflight
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        struct Reset<'a>(&'a AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = Reset(&self.feedback_inflight);
+        match self.backend.health_feedback() {
+            Some((fb, interval)) => {
+                let step_ms = (interval.as_millis() as u64).clamp(50, 60_000);
+                self.next_feedback_at_ms
+                    .store(now_ms.saturating_add(step_ms), Ordering::Release);
+                deliver(&fb);
+            }
+            None => {
+                self.next_feedback_at_ms
+                    .store(now_ms.saturating_add(LOCAL_FEEDBACK_RETRY_MS), Ordering::Release);
+            }
+        }
+    }
+}
+
+static ACTIVE_LOCAL_BACKEND: OnceLock<ArcSwapOption<RegisteredLocalBackend>> = OnceLock::new();
+
+fn slot() -> &'static ArcSwapOption<RegisteredLocalBackend> {
+    ACTIVE_LOCAL_BACKEND.get_or_init(ArcSwapOption::empty)
+}
+
+/// Registers the process-wide embedded local KV backend.
+pub fn register_local_backend(backend: Arc<dyn LocalBackend>) {
+    slot().store(Some(Arc::new(RegisteredLocalBackend::new(backend))));
+}
+
+/// Unregisters the embedded local KV backend (called before embedded store shutdown).
+pub fn unregister_local_backend() {
+    slot().store(None);
+}
+
+/// Fast lock-free lookup of the active embedded local KV backend.
+#[inline]
+pub fn active_local_backend() -> Option<Arc<RegisteredLocalBackend>> {
+    slot().load_full()
+}
+
+/// Fast check whether an embedded local backend is registered and ready.
+#[inline]
+pub fn has_local_backend() -> bool {
+    slot()
+        .load()
+        .as_deref()
+        .is_some_and(|reg| reg.backend().is_ready())
+}
+
+thread_local! {
+    static SKIP_ONCE_LOCAL_FAST_GET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the next `KvRpcClient` local `Get` on this thread to skip the redundant
+/// synchronous fast probe once and go directly to the async `call_batch_cmd_bytes`
+/// path (after `KvSnapshot::get` direct probe already received `Fallback`).
+pub(crate) fn arm_skip_once_local_fast_get() {
+    SKIP_ONCE_LOCAL_FAST_GET.with(|flag| flag.set(true));
+}
+
+pub(crate) fn clear_skip_once_local_fast_get() {
+    SKIP_ONCE_LOCAL_FAST_GET.with(|flag| flag.set(false));
+}
+
+pub(crate) fn take_skip_once_local_fast_get() -> bool {
+    SKIP_ONCE_LOCAL_FAST_GET.with(|flag| flag.replace(false))
+}

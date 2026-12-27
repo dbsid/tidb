@@ -335,6 +335,10 @@ impl<'sql> Parser<'sql> {
             Ok(Stmt::Ddl(tidb_ast::NodeBox::new(
                 self.parse_resource_group_source_statement()?,
             )))
+        } else if self.is_partition_group_statement() {
+            Ok(Stmt::Ddl(tidb_ast::NodeBox::new(
+                self.parse_partition_group_statement()?,
+            )))
         } else if self.is_materialized_view_ddl_statement() {
             Ok(Stmt::Ddl(tidb_ast::NodeBox::new(
                 self.parse_materialized_view_ddl_statement()?,

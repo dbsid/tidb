@@ -14,8 +14,8 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 url = "2"
 roxmltree = "0.20"
 uuid = { version = "1", features = ["v4"] }
-azure_identity = { version = "=1.0.0", features = ["tokio", "client_certificate"] }
-azure_core = "=1.0.0"
+azure_identity = { version = "1.0.0", features = ["tokio", "client_certificate"] }
+azure_core = "1.0.0"
 async-trait.workspace = true
 chrono.workspace = true
 openssl = "0.10.79"

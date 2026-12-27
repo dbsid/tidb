@@ -2951,10 +2951,6 @@ fn run_prepared_update(
     ctx: &crate::StmtContext,
     plan: &tidb_planner_core_operator_physicalop::PhysicalPlan,
 ) -> Result<(UpdateWritten, super::DmlExecutionRegions), DriverError> {
-    crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
-    // Go `runStmt` -> `handleNoDelayExecutor` -> the DML executor's `Next`.
-    let execution = super::begin_dml_execution("*executor.UpdateExec.Next");
-    let dml = super::physical_builder::DmlExec::new_update(plan, ctx);
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = plan else {
         return Err(DriverError::unsupported(
             "UPDATE execution received a non-DML physical root",
@@ -2966,6 +2962,23 @@ fn run_prepared_update(
             root.go_operator
         )));
     }
+    let dml = super::physical_builder::DmlExec::new_update(plan, ctx);
+    if let Some(written) = try_speculative_point_update(
+        update,
+        root,
+        catalog,
+        current_db,
+        ctx,
+        &dml,
+    )? {
+        let execution = super::begin_dml_execution("*executor.UpdateExec.Next");
+        ctx.clear_last_point_get_spec();
+        return Ok((written, execution));
+    }
+    ctx.clear_last_point_get_spec();
+    crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
+    // Go `runStmt` -> `handleNoDelayExecutor` -> the DML executor's `Next`.
+    let execution = super::begin_dml_execution("*executor.UpdateExec.Next");
     let written = run_update_with_physical(
         update,
         catalog,
@@ -3344,6 +3357,381 @@ fn run_update_with_physical(
 /// is entered in `updatedRowKeys`, whose growth -- and a new handle's own
 /// `ExtraMemSize` -- the executor's tracker is charged. A row `updateRecord`
 /// ignored, or whose duplicate key `IGNORE` downgraded, is not entered.
+/// Reports whether `expr` is pure and deterministic with no session side-effects,
+/// so it can safely be evaluated against a speculative MaxTS row before activating
+/// the transaction (overlaps PD TSO RPC with local PointGet + row evaluation).
+fn is_pure_spec_expr(expr: &Expression) -> bool {
+    match expr {
+        Expression::Constant(c) => c
+            .deferred_expr
+            .as_deref()
+            .is_none_or(is_pure_spec_expr),
+        Expression::Column(_) => true,
+        Expression::ScalarFunction(f) => {
+            let name = f.func_name.lowercase();
+            let allowed = matches!(name, "cast" | "plus" | "minus");
+            allowed && !f.args.is_empty() && f.args.iter().all(is_pure_spec_expr)
+        }
+        _ => false,
+    }
+}
+
+/// Go `canDeferUpdateTxnActivation` + speculative PointGet + `ExpectedPrevCommitTS`
+/// 1PC Prewrite (`080e699493` + `cdd7837cb6`): overlaps local MaxTS PointGet (or
+/// `LastPointGetSpec` cache hit) and row evaluation with the already-in-flight PD
+/// TSO RPC, then validates `spec_commit_ts < start_ts` and installs
+/// `ExpectedPrevCommitTS` for atomic latch-protected validation in local 1PC Prewrite.
+fn try_speculative_point_update(
+    update: &tidb_ast::UpdateStmt,
+    root: &tidb_planner_core_operator_physicalop::PhysicalDmlRoot,
+    catalog: &mut SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+    dml: &super::physical_builder::DmlExec,
+) -> Result<Option<UpdateWritten>, DriverError> {
+    let flags = ctx.spec_update_flags();
+    if !flags.eligible_session
+        || ctx.pessimistic_transaction()
+        || ctx.in_explain_analyze_stmt()
+        || ctx.weak_consistency()
+        || ctx.replica_read().is_follower_read()
+        || update.ignore
+        || !root.fk_triggers.is_empty()
+    {
+        return Ok(None);
+    }
+    let Some(store_ref) = ctx.txn_store_ref() else {
+        return Ok(None);
+    };
+    if !store_ref.has_local_backend() {
+        return Ok(None);
+    }
+    let tidb_ast::UpdateKind::Single(table_ref) = &update.kind else {
+        return Ok(None);
+    };
+    if !table_ref.partitions.is_empty() {
+        return Ok(None);
+    }
+    let Some(select_plan) = root.select_plan.as_deref() else {
+        return Ok(None);
+    };
+    let tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(pt) = select_plan else {
+        return Ok(None);
+    };
+    if pt.lock || pt.select_lock.is_some() || pt.masking_exprs.is_some() {
+        return Ok(None);
+    }
+
+    let (database, name) = single_table_name(table_ref, current_db)?;
+    let Some(TableEntry::Kv(kv_logical)) = catalog.get_in(&database, &name) else {
+        return Ok(None);
+    };
+    let kv_logical = std::sync::Arc::clone(kv_logical);
+    if let Some(index_id) = pt.index_id {
+        if !crate::point_get::is_common_handle_read(&kv_logical, index_id) {
+            return Ok(None);
+        }
+    }
+    let (tbl_id, tbl_update_ts, tbl_revision) = {
+        let meta_handle = kv_logical.meta();
+        let meta = meta_handle.read();
+        if !meta.has_clustered_index()
+            || meta.materialized_view_base.is_some()
+            || meta.materialized_view.is_some()
+            || meta.materialized_view_log.is_some()
+            || meta.temp_table_type != tidb_model::TempTableType::NONE
+            || meta.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
+            || meta.lock.is_some()
+            || !meta.constraints.is_empty()
+            || meta.exchange_partition_info.is_some()
+        {
+            return Ok(None);
+        }
+        for col in kv_logical.columns() {
+            let col = col.read();
+            if col.state != tidb_model::SchemaState::PUBLIC
+                || col.is_generated()
+                || tidb_mysql::types::has_on_update_now_flag(col.field_type.flags() as usize)
+            {
+                return Ok(None);
+            }
+        }
+        (meta.id, meta.update_ts, meta.revision)
+    };
+
+    let table_meta = UpdateTableMeta::of(
+        catalog.get_in(&database, &name).expect("checked above"),
+        Some(&root.exec_memo),
+    );
+    let UpdateTableMeta {
+        stored_meta,
+        visible_offsets,
+        field_types,
+        stored_handle_slot,
+        handle_type,
+        ..
+    } = table_meta.as_ref();
+    let stored_handle_slot = *stored_handle_slot;
+    let assignments: Vec<(usize, usize)> = root
+        .update_assigns
+        .iter()
+        .map(|assign| (assign.expr, assign.column))
+        .collect();
+    if assignments.is_empty() {
+        return Ok(None);
+    }
+    let mut set_exprs = Vec::with_capacity(assignments.len());
+    for (assignment_index, offset) in &assignments {
+        let Some(planned) = root
+            .update_expressions
+            .get(*assignment_index)
+            .and_then(Option::as_ref)
+        else {
+            return Ok(None);
+        };
+        if Some(*offset) == stored_handle_slot || !is_pure_spec_expr(planned) {
+            return Ok(None);
+        }
+        set_exprs.push((*offset, std::borrow::Cow::Borrowed(planned)));
+    }
+    if !root.fast_update_list && try_update_point_plan(update) {
+        for (offset, expression) in &mut set_exprs {
+            let Some(col_meta) = stored_meta.get(*offset) else {
+                return Ok(None);
+            };
+            *expression = tidb_planner::plan_builder::ordered_list::cast_point_update_assignment(
+                expression.as_ref().clone(),
+                &col_meta.field_type,
+                ctx,
+            )
+            .map(std::borrow::Cow::Owned)
+            .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
+        }
+    }
+    let part_deps: &[String] = kv_logical
+        .partition()
+        .map_or(&[], |p| p.dependencies.as_slice());
+    {
+        let meta_handle = kv_logical.meta();
+        let meta = meta_handle.read();
+        let cols_slice = kv_logical.columns();
+        for (offset, _) in &set_exprs {
+            let Some(col_shared) = cols_slice.get(*offset) else {
+                return Ok(None);
+            };
+            let col = col_shared.read();
+            if col.is_generated()
+                || tidb_mysql::types::has_pri_key_flag(col.field_type.flags() as usize)
+                || tidb_mysql::types::has_auto_increment_flag(col.field_type.flags() as usize)
+            {
+                return Ok(None);
+            }
+            for i in 0..meta.indices.len() {
+                let Some(idx_shared) = meta.indices.get(i) else { continue; };
+                let idx = idx_shared.read();
+                for j in 0..idx.columns.len() {
+                    if let Some(ic) = idx.columns.get(j) {
+                        if ic.read().offset == col.offset {
+                            return Ok(None);
+                        }
+                    }
+                }
+                // C-1 (cdd7837cb6): reject assigned column referenced by a partial index
+                // AffectColumn (or defensive fallback when ConditionExprString is set with empty AffectColumn).
+                for j in 0..idx.affect_column.len() {
+                    if let Some(ac) = idx.affect_column.get(j) {
+                        if ac.read().offset == col.offset {
+                            return Ok(None);
+                        }
+                    }
+                }
+                if !idx.condition_expr_string.is_empty() && idx.affect_column.is_empty() {
+                    return Ok(None);
+                }
+            }
+            for dep in part_deps {
+                if dep.eq_ignore_ascii_case(col.name.lowercase()) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    let mlogs = MLogTables::wrap(
+        catalog,
+        [(database, name)],
+        tidb_table::tables::mview_log::MLogSourceStmt::Update,
+    )?;
+    if mlogs.get(&database, &name).is_some() {
+        return Ok(None);
+    }
+
+    let Some(physical_id) = super::physical_builder::point_partition_id(&pt, catalog, ctx)? else {
+        return Ok(None);
+    };
+    let Some(phys_table) = catalog.physical_kv_table_ref_by_id(physical_id) else {
+        return Ok(None);
+    };
+    let phys_table = super::physical_builder::table_with_plan_index(phys_table, pt.index_id, ctx)?;
+    if !crate::point_get::ids_in_ddl_to_ignore(&phys_table).is_empty() {
+        return Ok(None);
+    }
+    let handles = super::physical_builder::point_handles(&phys_table, &pt.ranges, ctx)?;
+    if handles.len() != 1 {
+        return Ok(None);
+    }
+    let handle = handles.into_iter().next().expect("checked len 1");
+    let Some(mut keys) = phys_table.record_lock_keys(std::slice::from_ref(&handle), Some(&[physical_id])) else {
+        return Ok(None);
+    };
+    if keys.len() != 1 {
+        return Ok(None);
+    }
+    let record_key = keys.pop().expect("checked len 1");
+
+    // M-2 (cdd7837cb6): only speculate when key's cached leader is this local store.
+    if !store_ref.is_key_cached_local_leader_for_write(record_key.as_bytes()) {
+        ctx.clear_last_point_get_spec();
+        return Ok(None);
+    }
+
+    // Speculative read: LastPointGetSpec cache hit OR non-activating MaxTS Get overlapping PD TSO.
+    let (raw_val, spec_commit_ts) = if let Some(hit) = ctx.take_matching_last_point_get_spec(
+        tbl_id,
+        tbl_update_ts,
+        tbl_revision,
+        record_key.as_bytes(),
+    ) {
+        hit
+    } else {
+        let Some(spec_res) = store_ref.try_speculative_max_ts_get_with_commit_ts(&record_key) else {
+            return Ok(None);
+        };
+        match spec_res {
+            Ok(Some((val, commit_ts))) if !val.is_empty() && commit_ts > 0 => (val, commit_ts),
+            Ok(_) | Err(tidb_kv::storage::StorageError::NotFound) => return Ok(None),
+            // M-6 (cdd7837cb6): propagate all non-NotFound errors immediately.
+            Err(err) => return Err(DriverError::from(err)),
+        }
+    };
+
+    let warn_count_before = ctx.warning_count();
+    let decode_ctx = tidb_table::tables::RowDecodeContext::for_query(ctx);
+    let Ok(old_row) = phys_table.decode_row_entry(&handle, &raw_val, &decode_ctx) else {
+        ctx.truncate_warnings(warn_count_before);
+        return Ok(None);
+    };
+
+    let Some(pt_schema) = select_plan.schema() else {
+        ctx.truncate_warnings(warn_count_before);
+        return Ok(None);
+    };
+    let pt_field_types: Vec<FieldType> = pt_schema
+        .columns
+        .iter()
+        .filter_map(|c| c.ret_type.as_deref().cloned())
+        .collect();
+    if pt_field_types.len() != pt_schema.columns.len() {
+        ctx.truncate_warnings(warn_count_before);
+        return Ok(None);
+    }
+    let Ok(pt_output) = super::physical_builder::point_output(&pt.exec_memo, pt_schema, &phys_table) else {
+        ctx.truncate_warnings(warn_count_before);
+        return Ok(None);
+    };
+    let mut pt_chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&pt_field_types, 1);
+    if crate::point_get::append_point_row(
+        &phys_table,
+        &pt_output.columns,
+        None,
+        &decode_ctx,
+        &mut pt_chunk,
+        &handle,
+        &old_row,
+        &raw_val,
+    )
+    .is_err()
+    {
+        ctx.truncate_warnings(warn_count_before);
+        return Ok(None);
+    }
+    let on_update_now =
+        PreparedOnUpdateNow::new(stored_meta, set_exprs.iter().map(|(offset, _)| *offset))?;
+    let mut matched = 0u64;
+    let new_row_res = UpdateRowEvaluator {
+        field_types,
+        stored_meta,
+        visible_offsets,
+        set_exprs: &set_exprs,
+        ctx,
+        on_update_now: &on_update_now,
+        stored_handle_slot,
+    }
+    .compute(
+        &old_row,
+        extra_handle_value(&handle),
+        pt_chunk.get_row(0),
+        &mut matched,
+    );
+    let Ok(mut new_row) = new_row_res else {
+        ctx.truncate_warnings(warn_count_before);
+        return Ok(None);
+    };
+
+    // Now wait on the already-in-flight PD TSO RPC and validate!
+    crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
+    let start_ts = store_ref.stmt_for_update_ts()?;
+    if spec_commit_ts == 0 || spec_commit_ts >= start_ts {
+        ctx.truncate_warnings(warn_count_before);
+        return Ok(None);
+    }
+    for (val, col) in new_row.iter().zip(kv_logical.columns()) {
+        if tidb_mysql::types::has_not_null_flag(col.read().field_type.flags() as usize) && val.is_null() {
+            ctx.truncate_warnings(warn_count_before);
+            return Ok(None);
+        }
+    }
+    if old_row == new_row {
+        ctx.truncate_warnings(warn_count_before);
+        return Ok(None);
+    }
+
+    if !store_ref.set_expected_prev_commit_ts(record_key.as_bytes().to_vec(), spec_commit_ts) {
+        ctx.truncate_warnings(warn_count_before);
+        return Ok(None);
+    }
+    let collect_stats = CollectUpdateStats::install(ctx, dml.update_stats());
+    let fk = std::cell::RefCell::new(crate::foreign_key::WithForeignKeyTrigger::build(
+        root.fk_triggers.as_slice(),
+        catalog,
+    )?);
+    let mut records = UpdateRecords::new(&fk).with_mlogs(&mlogs);
+    let assigned_offsets: Vec<usize> = set_exprs.iter().map(|(offset, _)| *offset).collect();
+    let mut updated_row_keys = tidb_kv::MemAwareHandleMap::<bool>::new();
+    collect_stats.before_write();
+    let outcome = records.write(
+        catalog,
+        &database,
+        &name,
+        &handle,
+        &old_row,
+        &mut new_row,
+        None,
+        update.ignore,
+        GeneratedWrite::Update { row_index: 0 },
+        &assigned_offsets,
+        ctx,
+    )?;
+    record_updated_row_key(&mut updated_row_keys, &handle, outcome, dml)?;
+    drop(records);
+    record_write_cpu_work_in(dml, catalog, &database, &name, matched);
+    let _ = handle_type;
+    Ok(Some(UpdateWritten {
+        matched,
+        fk: fk.into_inner(),
+    }))
+}
+
 fn record_updated_row_key(
     updated_row_keys: &mut tidb_kv::MemAwareHandleMap<bool>,
     id: &TableHandle,

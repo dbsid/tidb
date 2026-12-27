@@ -366,6 +366,10 @@ static TIKV_PREFER_LEADER_FLOWS: ClientGaugeVec = ClientGaugeVec("TiKVPreferLead
 static TIKV_STORE_LIVENESS: ClientGaugeVec = ClientGaugeVec("TiKVStoreLivenessGauge");
 static TIKV_STORE_SLOW_SCORE: ClientGaugeVec = ClientGaugeVec("TiKVStoreSlowScoreGauge");
 static TIKV_FEEDBACK_SLOW_SCORE: ClientGaugeVec = ClientGaugeVec("TiKVFeedbackSlowScoreGauge");
+static TIKV_LOCAL_REQUEST_COUNTER: ClientCounterVec =
+    ClientCounterVec("TiKVLocalRequestCounter");
+static TIKV_LOCAL_REQUEST_DURATION: ClientObserverVec =
+    ClientObserverVec("TiKVLocalRequestDuration");
 static TIKV_HEALTH_FEEDBACK_OPERATIONS: ClientCounterVec =
     ClientCounterVec("TiKVHealthFeedbackOpsCounter");
 static TIKV_STALE_READ_REQUESTS: ClientCounterVec = ClientCounterVec("TiKVStaleReadReqCounter");
@@ -987,6 +991,27 @@ pub(crate) fn set_store_slow_scores(store_id: u64, client_side: i64, tikv_side: 
     TIKV_FEEDBACK_SLOW_SCORE
         .with_label_values(&[&store_id])
         .set(tikv_side as f64);
+}
+
+pub fn record_local_request_ok(cmd_type: &str, elapsed: Duration) {
+    TIKV_LOCAL_REQUEST_COUNTER
+        .with_label_values(&[cmd_type, "ok"])
+        .inc();
+    TIKV_LOCAL_REQUEST_DURATION
+        .with_label_values(&[cmd_type])
+        .observe(elapsed.as_secs_f64());
+}
+
+pub fn record_local_request_err(cmd_type: &str) {
+    TIKV_LOCAL_REQUEST_COUNTER
+        .with_label_values(&[cmd_type, "err"])
+        .inc();
+}
+
+pub fn record_local_request_fallback(cmd_type: &str) {
+    TIKV_LOCAL_REQUEST_COUNTER
+        .with_label_values(&[cmd_type, "fallback"])
+        .inc();
 }
 
 pub(crate) fn increment_health_feedback_operation(store_id: u64, operation: &str) {

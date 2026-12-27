@@ -312,10 +312,17 @@ pub(super) fn tidb_pessimistic_txn_fair_locking(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    if tidb_config_kerneltype::is_next_gen() && validated.value == "ON" {
+    if (tidb_config_kerneltype::is_next_gen() || tidb_config_kerneltype::is_cse())
+        && validated.value == "ON"
+    {
+        let msg = if tidb_config_kerneltype::is_cse() {
+            "%s is not supported in Cloud Storage Engine"
+        } else {
+            "%s is not supported in the next generation of TiDB"
+        };
         return Err(ValidationError::SqlError(SqlError::new_f(
             tidb_mysql::errors::errcode::ErrNotSupportedYet,
-            "%s is not supported in the next generation of TiDB",
+            msg,
             &[],
             &[FormatArg::from(def.name)],
         )));
@@ -332,10 +339,17 @@ pub(super) fn tidb_dml_type(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    if tidb_config_kerneltype::is_next_gen() && validated.value.eq_ignore_ascii_case("bulk") {
+    if (tidb_config_kerneltype::is_next_gen() || tidb_config_kerneltype::is_cse())
+        && validated.value.eq_ignore_ascii_case("bulk")
+    {
+        let msg = if tidb_config_kerneltype::is_cse() {
+            "%s='bulk' is not supported in Cloud Storage Engine"
+        } else {
+            "%s is not supported in the next generation of TiDB"
+        };
         return Err(ValidationError::SqlError(SqlError::new_f(
             tidb_mysql::errors::errcode::ErrNotSupportedYet,
-            "%s is not supported in the next generation of TiDB",
+            msg,
             &[],
             &[FormatArg::from(def.name)],
         )));

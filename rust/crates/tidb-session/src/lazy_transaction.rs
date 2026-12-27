@@ -114,6 +114,7 @@ struct Pending {
     /// Go `enterFairLockingOnValid`: the statement's fair locking, set while
     /// the transaction was pending, for the activation to start.
     fair_locking_on_valid: Option<bool>,
+    expected_prev_commit_ts: Option<(Vec<u8>, u64)>,
     /// The activation's own failure, reported by every later call that needs
     /// the transaction.
     failed: Option<String>,
@@ -133,6 +134,7 @@ impl Pending {
             buffer,
             checker: None,
             fair_locking_on_valid: None,
+            expected_prev_commit_ts: None,
             failed: None,
             open: None,
         }
@@ -143,6 +145,7 @@ struct Shared {
     pessimistic: bool,
     created_at: Instant,
     statements: std::sync::atomic::AtomicU64,
+    speculative_source: Option<(Arc<dyn tidb_domain_core::cluster_transactions::ClusterTransactions>, String)>,
     state: Mutex<Pending>,
 }
 
@@ -212,6 +215,9 @@ impl Shared {
         }
         if let Some(level) = state.assertion_level {
             transaction.set_statement_assertion_level(level)?;
+        }
+        if let Some((ref key, commit_ts)) = state.expected_prev_commit_ts {
+            transaction.set_expected_prev_commit_ts(key.clone(), commit_ts);
         }
         Ok(())
     }
@@ -305,6 +311,7 @@ impl LazyClusterTransaction {
                 pessimistic,
                 created_at: Instant::now(),
                 statements: std::sync::atomic::AtomicU64::new(0),
+                speculative_source: None,
                 state: Mutex::new(state),
             }),
         }
@@ -329,11 +336,16 @@ impl LazyClusterTransaction {
         buffer: MutationBuffer,
         oracle: OracleFuture,
         constant: Option<ConstantFuture>,
+        speculative_source: Option<(Arc<dyn tidb_domain_core::cluster_transactions::ClusterTransactions>, String)>,
     ) -> Self {
-        Self::entered(
+        let mut this = Self::entered(
             pessimistic,
             Pending { oracle_future: Some(oracle), constant_future: constant, ..Pending::new(options, Some(buffer)) },
-        )
+        );
+        if let Some(shared) = Arc::get_mut(&mut this.shared) {
+            shared.speculative_source = speculative_source;
+        }
+        this
     }
 
     /// Go `EnterNewTxn(EnterNewTxnBeforeStmt)` for an `autocommit = 0`
@@ -346,7 +358,7 @@ impl LazyClusterTransaction {
         buffer: MutationBuffer,
         oracle: OracleFuture,
     ) -> Self {
-        Self::new_unprepared_implicit(pessimistic, options, buffer, oracle, None)
+        Self::new_unprepared_implicit(pessimistic, options, buffer, oracle, None, None)
     }
 
     /// A snapshot that opens the transaction at its first read and is then
@@ -486,6 +498,15 @@ impl OpenClusterTransaction for LazyClusterTransaction {
                 state.assertion_level = Some(level);
                 Ok(())
             }
+        }
+    }
+
+    fn set_expected_prev_commit_ts(&self, key: Vec<u8>, commit_ts: u64) {
+        let mut state = self.shared.state();
+        if let Some(transaction) = state.open.as_ref() {
+            transaction.set_expected_prev_commit_ts(key, commit_ts);
+        } else {
+            state.expected_prev_commit_ts = Some((key, commit_ts));
         }
     }
 
@@ -787,6 +808,82 @@ impl ClusterSnapshot for LazySnapshot {
 
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.open()?.get(key)
+    }
+
+    fn get_with_commit_ts(&self, key: &Key) -> Result<Option<(Vec<u8>, u64)>, StorageError> {
+        self.open()?.get_with_commit_ts(key)
+    }
+
+    fn has_local_backend(&self) -> bool {
+        if let Some(opened) = self.opened.get() {
+            return opened.has_local_backend();
+        }
+        self.pending()
+            .shared
+            .speculative_source
+            .as_ref()
+            .is_some_and(|(txns, _)| txns.has_local_backend())
+    }
+
+    fn is_key_cached_local_leader_for_write(&self, key: &[u8]) -> bool {
+        if let Some(opened) = self.opened.get() {
+            return opened.is_key_cached_local_leader_for_write(key);
+        }
+        self.pending()
+            .shared
+            .speculative_source
+            .as_ref()
+            .is_some_and(|(txns, _)| txns.is_key_cached_local_leader_for_write(key))
+    }
+
+    fn try_speculative_max_ts_get_with_commit_ts(
+        &self,
+        key: &Key,
+    ) -> Option<Result<Option<(Vec<u8>, u64)>, StorageError>> {
+        if self.opened.get().is_some() {
+            return None;
+        }
+        let (txns, resource_group, read_options, kv_context) = {
+            let state = self.pending();
+            if self.opened.get().is_some() || state.shared.pessimistic {
+                return None;
+            }
+            if state.shared.state().open.is_some() {
+                return None;
+            }
+            let (txns, rg) = state.shared.speculative_source.as_ref()?;
+            if !txns.has_local_backend() || !txns.is_key_cached_local_leader_for_write(key.as_bytes()) {
+                return None;
+            }
+            (
+                Arc::clone(txns),
+                rg.clone(),
+                state.read_options.clone(),
+                state.kv_context.clone(),
+            )
+        };
+        let snapshot = match txns.open_max_ts_snapshot(&resource_group) {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+        if let Some(opts) = read_options {
+            snapshot.set_snapshot_read_options(opts);
+        }
+        if let Some(ctx) = kv_context {
+            snapshot.set_statement_kv_context(&ctx);
+        }
+        Some(snapshot.get_with_commit_ts(key))
+    }
+
+    fn set_expected_prev_commit_ts(&self, key: Vec<u8>, commit_ts: u64) -> bool {
+        let shared = Arc::clone(&self.pending().shared);
+        let mut st = shared.state();
+        if let Some(txn) = st.open.as_ref() {
+            txn.set_expected_prev_commit_ts(key, commit_ts);
+        } else {
+            st.expected_prev_commit_ts = Some((key, commit_ts));
+        }
+        true
     }
 
     fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {

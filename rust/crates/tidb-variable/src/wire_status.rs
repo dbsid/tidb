@@ -86,6 +86,17 @@ pub const SERVER_STATUS_LAST_ROW_SEND: u16 = tidb_mysql::ServerStatusLastRowSend
 /// (`pkg/sessionctx/variable/sysvar.go:1948`), so clients escape quotes with
 /// `''` instead of `\'`.
 pub const SERVER_STATUS_NO_BACKSLASH_ESCAPED: u16 = tidb_mysql::ServerStatusNoBackslashEscaped;
+/// `tidb-one` wire status bit: session holds unmigratable state (local temp tables,
+/// advisory locks, locked tables, sandbox mode, pending `tx_read_ts` or `tx_isolation_one_shot`).
+pub const TIDB_ONE_STATUS_UNMIGRATABLE: u16 = 0x0004;
+/// `tidb-one` wire status bit (`SERVER_SESSION_STATE_CHANGED`): statement may have
+/// changed migratable session state carried by `SHOW SESSION_STATES`.
+pub const TIDB_ONE_STATUS_STATE_CHANGED: u16 = 0x4000;
+/// `tidb-one` wire status bit: statement set `LAST_INSERT_ID()`.
+pub const TIDB_ONE_STATUS_LAST_INSERT_ID: u16 = 0x8000;
+/// Bitmask of all three `tidb-one` locality-router tracking status bits.
+pub const TIDB_ONE_STATUS_MASK: u16 =
+    TIDB_ONE_STATUS_UNMIGRATABLE | TIDB_ONE_STATUS_STATE_CHANGED | TIDB_ONE_STATUS_LAST_INSERT_ID;
 
 /// One server status word, on its way to one OK or EOF packet.
 ///

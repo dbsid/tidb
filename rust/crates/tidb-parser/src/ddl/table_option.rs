@@ -376,6 +376,16 @@ impl<'sql> Parser<'sql> {
             // normalize or validate its level here; Go performs that later in
             // DDL while AST restore preserves the supplied literal spelling.
             "AFFINITY" => string_option!(TableOption::Affinity),
+            "PARTITION_GROUP" => {
+                self.advance();
+                self.accept_optional_equals();
+                let value = if self.peek().kind == TokenKind::Str {
+                    self.parse_table_option_string("PARTITION_GROUP")?
+                } else {
+                    self.parse_ident_name()?.to_string()
+                };
+                Some(TableOption::PartitionGroup(value))
+            }
             _ => None,
         };
         // Go `parseTableOption` warns at the next token for the options it

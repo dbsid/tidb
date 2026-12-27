@@ -255,6 +255,10 @@ pub enum DdlStmt {
     CreateResourceGroup(Box<crate::CreateResourceGroupStmt>),
     /// An `ALTER RESOURCE GROUP [IF EXISTS] name option [, option ...]` statement.
     AlterResourceGroup(Box<crate::AlterResourceGroupStmt>),
+    /// A `CREATE PARTITION GROUP` statement.
+    CreatePartitionGroup(Box<crate::CreatePartitionGroupStmt>),
+    /// A `DROP PARTITION GROUP` statement.
+    DropPartitionGroup(Box<crate::DropPartitionGroupStmt>),
     /// A `CREATE [OR REPLACE] MASKING POLICY` statement.
     CreateMaskingPolicy(Box<crate::CreateMaskingPolicyStmt>),
     /// A Go master `CREATE MATERIALIZED VIEW` statement.
@@ -451,6 +455,8 @@ impl DdlStmt {
             Self::DropResourceGroup(statement) => statement.restore_into(out),
             Self::CreateResourceGroup(statement) => statement.restore_into(out),
             Self::AlterResourceGroup(statement) => statement.restore_into(out),
+            Self::CreatePartitionGroup(statement) => statement.restore_into(out),
+            Self::DropPartitionGroup(statement) => statement.restore_into(out),
             Self::CreateMaskingPolicy(statement) => statement.restore_into(out),
             Self::CreateMaterializedView(statement) => statement.restore_into(out),
             Self::CreateMaterializedViewLog(statement) => statement.restore_into(out),
@@ -986,6 +992,18 @@ impl crate::Visitable for DdlStmt {
                 }
                 let _ = field_0;
             }
+            Self::CreatePartitionGroup(field_0) => {
+                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::DropPartitionGroup(field_0) => {
+                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
             Self::CreateMaskingPolicy(field_0) => {
                 if !crate::Visitable::accept(field_0.as_mut(), visitor) {
                     return false;
@@ -1095,6 +1113,18 @@ impl crate::Visitable for DdlStmt {
         }
         match self {
             Self::CreateTable(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::CreatePartitionGroup(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::DropPartitionGroup(field_0) => {
                 if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
                     return false;
                 }

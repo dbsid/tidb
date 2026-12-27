@@ -77,6 +77,9 @@ pub fn pre_split_and_scatter(
     scatter_scope: &str,
     session_zone: &tidb_datatype::SessionTimeZone,
 ) {
+    if table.partition_group.is_some() {
+        return;
+    }
     let partitions: Vec<i64> = table
         .get_partition_info()
         .map(|info| {

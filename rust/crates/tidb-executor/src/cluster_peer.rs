@@ -165,6 +165,42 @@ impl ClusterPeerClient {
         })
     }
 
+    /// Sends a `TypeKill` DAG for `conn_id` (a session group ID) to a specific
+    /// peer server `target_server_id` (which need not own `conn_id`).
+    pub fn kill_on_server(
+        &self,
+        servers: &[ServerInfo],
+        target_server_id: u64,
+        conn_id: u64,
+        query: bool,
+        ctx: &StmtContext,
+        zone: &SessionTimeZone,
+    ) -> Result<(), String> {
+        if target_server_id == 0 {
+            return Ok(());
+        }
+        let mut dag = dag_context(ctx, zone);
+        dag.executors.push(tipb::Executor {
+            tp: Some(tipb::ExecType::TypeKill as i32),
+            kill: Some(tipb::Kill {
+                conn_id: Some(conn_id),
+                query: Some(query),
+            }),
+            ..Default::default()
+        });
+        self.with_cancellation(ctx, |cancel| {
+            let addresses = peer_addresses(servers, Some(target_server_id));
+            if addresses.is_empty() {
+                return Ok(());
+            }
+            let data = Bytes::from(dag.encode_to_vec());
+            for address in addresses {
+                let _ = self.send(&address, &data, &[], cancel)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Read a complete memory table from discovered peers. Query projection and
     /// predicates remain with the ordinary local table executor after decoding.
     #[allow(clippy::too_many_arguments)]

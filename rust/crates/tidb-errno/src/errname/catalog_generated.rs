@@ -5853,6 +5853,11 @@ pub const ErrInvalidAffinityOption: ErrMessage = ErrMessage {
     raw: "Invalid AFFINITY %s",
     redact_arg_pos: &[],
 };
+/// Message metadata for `ErrPartitionGroup`.
+pub const ErrPartitionGroup: ErrMessage = ErrMessage {
+    raw: "Partition group error: %s",
+    redact_arg_pos: &[],
+};
 /// Message metadata for `ErrUserPrefixMismatch`.
 pub const ErrUserPrefixMismatch: ErrMessage = ErrMessage {
     raw: "User name prefix does not match the assigned keyspace.",
@@ -7040,6 +7045,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry { name: "ErrWarnGlobalIndexNeedManuallyAnalyze", code: crate::errcode::ErrWarnGlobalIndexNeedManuallyAnalyze, message: ErrWarnGlobalIndexNeedManuallyAnalyze },
     CatalogEntry { name: "ErrTimeStampInDSTTransition", code: crate::errcode::ErrTimeStampInDSTTransition, message: ErrTimeStampInDSTTransition },
     CatalogEntry { name: "ErrInvalidAffinityOption", code: crate::errcode::ErrInvalidAffinityOption, message: ErrInvalidAffinityOption },
+    CatalogEntry { name: "ErrPartitionGroup", code: crate::errcode::ErrPartitionGroup, message: ErrPartitionGroup },
     CatalogEntry { name: "ErrUserPrefixMismatch", code: crate::errcode::ErrUserPrefixMismatch, message: ErrUserPrefixMismatch },
     CatalogEntry { name: "ErrMVAdvisoryLockConflict", code: crate::errcode::ErrMVAdvisoryLockConflict, message: ErrMVAdvisoryLockConflict },
     CatalogEntry { name: "ErrMVRefreshLogBaselineChanged", code: crate::errcode::ErrMVRefreshLogBaselineChanged, message: ErrMVRefreshLogBaselineChanged },

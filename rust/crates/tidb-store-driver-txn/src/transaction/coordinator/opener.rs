@@ -282,6 +282,34 @@ where
         TikvTxn::max_ts_point_get(&self.store, options, self.resource_group_name.as_deref(), key, call)
     }
 
+    /// Reads one point key + commit_ts at `u64::MAX` without activating a transaction.
+    pub fn snapshot_get_at_max_ts_with_commit_ts(
+        &self,
+        key: &[u8],
+        call: &tidb_gocontext::Context,
+        options: &tidb_kv::SnapshotReadOptions,
+    ) -> Result<(Option<(Vec<u8>, u64)>, u64), tidb_kv::Error> {
+        TikvTxn::max_ts_point_get_with_commit_ts(
+            &self.store,
+            options,
+            self.resource_group_name.as_deref(),
+            key,
+            call,
+        )
+    }
+
+    /// Returns true if an in-process embedded local backend is registered.
+    #[must_use]
+    pub fn has_local_backend(&self) -> bool {
+        self.store.has_local_backend()
+    }
+
+    /// Returns true if `key`'s cached region leader is the registered local store.
+    #[must_use]
+    pub fn is_key_cached_local_leader_for_write(&self, key: &[u8]) -> bool {
+        self.store.is_key_cached_local_leader_for_write(key)
+    }
+
     /// Reads a bounded range at `u64::MAX` without activating a transaction.
     ///
     /// This is the range-shaped companion to [`Self::snapshot_get_at_max_ts`]

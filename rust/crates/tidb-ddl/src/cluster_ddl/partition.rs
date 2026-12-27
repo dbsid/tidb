@@ -107,6 +107,7 @@ pub(crate) fn add_table_partitions_job<S: MetaSnapshot>(
             )));
         };
         let partitioning = partitioning.read().clone_like_go();
+        super::partition_group::reject_partition_group_member(&stored, "ADD PARTITION")?;
         // Go `AddTablePartitions` refuses a table with AFFINITY before
         // it hands a HASH/KEY table to `hashPartitionManagement`, which
         // takes only ADD PARTITION.

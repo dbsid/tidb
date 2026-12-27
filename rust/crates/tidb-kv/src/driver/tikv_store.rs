@@ -627,6 +627,18 @@ impl<PdC: PdClient> TikvStore<PdC> {
     }
 
     /// client-go `KVStore.CheckVisibility`.
+    /// Returns true if an in-process embedded local backend is registered.
+    #[must_use]
+    pub fn has_local_backend(&self) -> bool {
+        self.store.has_local_backend()
+    }
+
+    /// Returns true if `key`'s cached region leader is the registered local store.
+    #[must_use]
+    pub fn is_key_cached_local_leader_for_write(&self, key: &[u8]) -> bool {
+        self.store.is_key_cached_local_leader_for_write(key.to_vec())
+    }
+
     pub fn check_visibility(&self, start_ts: u64) -> Result<(), tikv_client::Error> {
         self.store.check_visibility(start_ts)
     }

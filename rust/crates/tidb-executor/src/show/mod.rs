@@ -497,6 +497,8 @@ pub fn is_planned_show(tp: tidb_ast::ShowStmtType) -> bool {
             | T::SessionStates
             | T::Config
             | T::Affinity
+            | T::PartitionGroups
+            | T::PartitionGroupStatus
             | T::ReplicaStatus
             | T::MaskingPolicies
             | T::Placement

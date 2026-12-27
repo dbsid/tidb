@@ -1740,6 +1740,37 @@ impl TableCommon {
         read_stored_record(store, self.record_physical_ids(), handle)
     }
 
+    /// Like [`Self::stored_record`], also returning the MVCC `commit_ts` when available.
+    pub fn stored_record_with_commit_ts(
+        &self,
+        store: &dyn TableStorage,
+        handle: &TableHandle,
+    ) -> Result<Option<(Key, Vec<u8>, u64)>, KvTableError> {
+        if self.read_partitions.is_none() && self.partition.is_none() {
+            let key = Key::from_bytes(encode_row_key_with_handle(
+                self.table_id,
+                &handle.record_handle(),
+            ));
+            return match store.get_with_commit_ts(&key) {
+                Ok(Some((value, commit_ts))) => Ok(Some((key, value, commit_ts))),
+                Ok(None) | Err(StorageError::NotFound) => Ok(None),
+                Err(error) => Err(KvTableError::Storage(error)),
+            };
+        }
+        for physical_id in self.record_physical_ids() {
+            let key = Key::from_bytes(encode_row_key_with_handle(
+                physical_id,
+                &handle.record_handle(),
+            ));
+            match store.get_with_commit_ts(&key) {
+                Ok(Some((value, commit_ts))) => return Ok(Some((key, value, commit_ts))),
+                Ok(None) | Err(StorageError::NotFound) => continue,
+                Err(error) => return Err(KvTableError::Storage(error)),
+            }
+        }
+        Ok(None)
+    }
+
 
     /// Read the one physical record named by a global unique index entry.
     pub fn stored_record_in_partition(

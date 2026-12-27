@@ -2176,6 +2176,9 @@ impl KvRpcClient {
                 return collapsed.await;
             }
         }
+        if forwarded_host.is_empty() && self.is_local_target(request) {
+            return self.dispatch_uncollapsed(request, patch, timeout, forwarded_host).await;
+        }
         connection_thread::homed_pool(self, request)
             .as_deref()
             .unwrap_or(self)
@@ -2420,6 +2423,14 @@ impl KvRpcClient {
             ))
             .await;
         }
+        if forwarded_host.is_empty() {
+            if let Some(res) = self
+                .try_dispatch_local(request, patch, timeout, &store_metrics, started_at)
+                .await
+            {
+                return res;
+            }
+        }
         // Submit synchronously before any `.await` so the encoded request is
         // never captured inside `send_request`'s async Future state machine.
         let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
@@ -2473,6 +2484,9 @@ impl KvRpcClient {
         {
             return self.send_request_bridged(ctx, request, patch, timeout, forwarded_host);
         }
+        if forwarded_host.is_empty() && self.is_local_target(request) {
+            return self.send_batch_blocking(ctx, request, patch, timeout, forwarded_host);
+        }
         connection_thread::homed_pool(self, request)
             .as_deref()
             .unwrap_or(self)
@@ -2496,6 +2510,18 @@ impl KvRpcClient {
         }
         let store_metrics = self.store_metrics(request);
         let started_at = crate::util::monotonic::Instant::now();
+        if forwarded_host.is_empty() {
+            if let Some(res) = self.try_dispatch_local_blocking(
+                ctx,
+                request,
+                patch,
+                timeout,
+                &store_metrics,
+                started_at,
+            ) {
+                return res;
+            }
+        }
         let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
             return wait_for(
                 ctx,
@@ -2712,6 +2738,343 @@ impl KvRpcClient {
         });
         let request = patched.as_deref().unwrap_or(request);
         self.send_unary_request(request, timeout, forwarded_host, store_metrics, started_at).await
+    }
+
+    fn is_local_target(&self, request: &dyn Request) -> bool {
+        let Some(reg) = crate::local::active_local_backend() else {
+            return false;
+        };
+        let store_id = request
+            .tikv_context()
+            .and_then(|ctx| ctx.peer.as_ref())
+            .map_or(0, |peer| peer.store_id);
+        let conn = self.connection.load();
+        let addr = conn.as_deref().map(|c| c.address.as_str()).unwrap_or("");
+        reg.is_local(addr, store_id)
+    }
+
+    fn deliver_local_health_feedback(
+        &self,
+        reg: &crate::local::RegisteredLocalBackend,
+        force: bool,
+    ) {
+        reg.maybe_poll_health_feedback(force, |fb| {
+            if let Ok(guard) = self.event_listener.read() {
+                if let Some(listener) = guard.as_ref() {
+                    listener.on_health_feedback(fb);
+                }
+            }
+        });
+    }
+
+    fn try_dispatch_local_fast_sync(
+        &self,
+        reg: &crate::local::RegisteredLocalBackend,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        cmd_name: &str,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+    ) -> Option<Result<Box<dyn Any>>> {
+        let fast_outcome: crate::local::LocalCallOutcome<Result<Box<dyn Any>>> =
+            if let Some(get_req) = request.as_any().downcast_ref::<kvrpcpb::GetRequest>() {
+                if crate::local::take_skip_once_local_fast_get() {
+                    crate::local::LocalCallOutcome::Fallback
+                } else {
+                    let patched;
+                    let req_ref = if let Some(patch) = patch {
+                        let mut c = get_req.clone();
+                        Request::apply_resource_control_patch(&mut c, patch);
+                        patched = c;
+                        &patched
+                    } else {
+                        get_req
+                    };
+                    match reg.backend().try_get_fast(req_ref) {
+                        crate::local::LocalCallOutcome::Handled(r) => {
+                            crate::local::LocalCallOutcome::Handled(
+                                r.map(|resp| Box::new(resp) as Box<dyn Any>),
+                            )
+                        }
+                        crate::local::LocalCallOutcome::Fallback => {
+                            crate::local::LocalCallOutcome::Fallback
+                        }
+                    }
+                }
+            } else if let Some(bget_req) =
+                request.as_any().downcast_ref::<kvrpcpb::BatchGetRequest>()
+            {
+                let patched;
+                let req_ref = if let Some(patch) = patch {
+                    let mut c = bget_req.clone();
+                    Request::apply_resource_control_patch(&mut c, patch);
+                    patched = c;
+                    &patched
+                } else {
+                    bget_req
+                };
+                match reg.backend().try_batch_get_fast(req_ref) {
+                    crate::local::LocalCallOutcome::Handled(r) => {
+                        crate::local::LocalCallOutcome::Handled(
+                            r.map(|resp| Box::new(resp) as Box<dyn Any>),
+                        )
+                    }
+                    crate::local::LocalCallOutcome::Fallback => {
+                        crate::local::LocalCallOutcome::Fallback
+                    }
+                }
+            } else if let Some(cop_req) =
+                request.as_any().downcast_ref::<crate::proto::coprocessor::Request>()
+            {
+                let patched;
+                let req_ref = if let Some(patch) = patch {
+                    let mut c = cop_req.clone();
+                    Request::apply_resource_control_patch(&mut c, patch);
+                    patched = c;
+                    &patched
+                } else {
+                    cop_req
+                };
+                match reg.backend().try_cop_fast(req_ref) {
+                    crate::local::LocalCallOutcome::Handled(r) => {
+                        crate::local::LocalCallOutcome::Handled(
+                            r.map(|resp| Box::new(resp) as Box<dyn Any>),
+                        )
+                    }
+                    crate::local::LocalCallOutcome::Fallback => {
+                        crate::local::LocalCallOutcome::Fallback
+                    }
+                }
+            } else if let Some(plock_req) = request
+                .as_any()
+                .downcast_ref::<kvrpcpb::PessimisticLockRequest>()
+            {
+                let patched;
+                let req_ref = if let Some(patch) = patch {
+                    let mut c = plock_req.clone();
+                    Request::apply_resource_control_patch(&mut c, patch);
+                    patched = c;
+                    &patched
+                } else {
+                    plock_req
+                };
+                match reg.backend().try_pessimistic_lock_fast(req_ref) {
+                    crate::local::LocalCallOutcome::Handled(r) => {
+                        crate::local::LocalCallOutcome::Handled(
+                            r.map(|resp| Box::new(resp) as Box<dyn Any>),
+                        )
+                    }
+                    crate::local::LocalCallOutcome::Fallback => {
+                        crate::local::LocalCallOutcome::Fallback
+                    }
+                }
+            } else {
+                crate::local::LocalCallOutcome::Fallback
+            };
+
+        let crate::local::LocalCallOutcome::Handled(result) = fast_outcome else {
+            return None;
+        };
+        let elapsed = started_at.elapsed();
+        Some(match result {
+            Ok(mut response) => {
+                crate::stats::record_local_request_ok(cmd_name, elapsed);
+                self.deliver_local_health_feedback(reg, false);
+                store_metrics
+                    .rpc
+                    .observe(request, Some(response.as_ref()), elapsed);
+                crate::trace::trace_exec_details_response(started_at, response.as_ref());
+                match request.decode_transport_response(response.as_mut()) {
+                    Ok(()) => Ok(response),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(error) => {
+                crate::stats::record_local_request_err(cmd_name);
+                store_metrics.rpc.observe(request, None, elapsed);
+                Err(error)
+            }
+        })
+    }
+
+    fn finish_local_batch_bytes(
+        &self,
+        reg: &crate::local::RegisteredLocalBackend,
+        request: &dyn Request,
+        cmd_type: Option<crate::store::CommandType>,
+        cmd_name: &str,
+        raw_result: Result<Vec<u8>>,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+    ) -> Result<Box<dyn Any>> {
+        use prost::Message as _;
+
+        let decoded = raw_result.and_then(|resp_bytes| {
+            let proto = crate::proto::tikvpb::batch_commands_response::Response::decode(
+                resp_bytes.as_slice(),
+            )
+            .map_err(|e| {
+                crate::Error::StringError(format!(
+                    "failed to decode local BatchCommandsResponse: {e}"
+                ))
+            })?;
+            crate::store::BatchCommandResponse::from_proto(proto)
+                .map(crate::store::BatchCommandResponse::into_any)
+        });
+        let elapsed = started_at.elapsed();
+        match decoded {
+            Ok(mut response) => {
+                crate::stats::record_local_request_ok(cmd_name, elapsed);
+                let force_fb = matches!(
+                    cmd_type,
+                    Some(crate::store::CommandType::GetHealthFeedback)
+                );
+                self.deliver_local_health_feedback(reg, force_fb);
+                store_metrics
+                    .rpc
+                    .observe(request, Some(response.as_ref()), elapsed);
+                crate::trace::trace_exec_details_response(started_at, response.as_ref());
+                match request.decode_transport_response(response.as_mut()) {
+                    Ok(()) => Ok(response),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(error) => {
+                crate::stats::record_local_request_err(cmd_name);
+                store_metrics.rpc.observe(request, None, elapsed);
+                Err(error)
+            }
+        }
+    }
+
+    fn try_dispatch_local_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+    ) -> Option<Result<Box<dyn Any>>> {
+        let reg = crate::local::active_local_backend()?;
+        if !self.is_local_target(request) {
+            return None;
+        }
+        let cmd_type = crate::store::CommandType::from_request_label(request.label());
+        let cmd_name = cmd_type.map_or("Unknown", crate::store::CommandType::name);
+
+        if let Some(res) = self.try_dispatch_local_fast_sync(
+            &reg,
+            request,
+            patch,
+            cmd_name,
+            store_metrics,
+            started_at,
+        ) {
+            return Some(res);
+        }
+
+        let req_bytes = super::command::EncodedBatchCommand::from_store_request(request, patch)?
+            .into_element_bytes();
+        let Some(fut) = reg.backend().call_batch_cmd_bytes(req_bytes) else {
+            crate::stats::record_local_request_fallback(cmd_name);
+            return None;
+        };
+        let timeout = timeout.unwrap_or(self.timeout);
+        let deadline = started_at + timeout;
+        let rpc_deadline = crate::go::rpc_deadline();
+        let waited = crate::go::block_on(async {
+            let scoped_deadline = async {
+                match rpc_deadline {
+                    Some(at) => {
+                        crate::go::transport::sleep_until(tokio::time::Instant::from_std(at)).await
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                response = crate::go::timer::timeout_at(deadline, fut) => Some(response),
+                () = ctx.done() => None,
+                () = scoped_deadline => None,
+            }
+        });
+        let raw_result = match waited {
+            None => {
+                let error = ctx.err().unwrap_or(if rpc_deadline.is_some() {
+                    crate::Error::ContextDeadlineExceeded
+                } else {
+                    crate::Error::ContextCanceled
+                });
+                crate::stats::record_local_request_err(cmd_name);
+                store_metrics.rpc.observe(request, None, started_at.elapsed());
+                return Some(Err(error));
+            }
+            Some(None) => Err(crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
+                "local TiKV request deadline exceeded",
+            ))),
+            Some(Some(res)) => res,
+        };
+        Some(self.finish_local_batch_bytes(
+            &reg,
+            request,
+            cmd_type,
+            cmd_name,
+            raw_result,
+            store_metrics,
+            started_at,
+        ))
+    }
+
+    async fn try_dispatch_local(
+        &self,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+    ) -> Option<Result<Box<dyn Any>>> {
+        let reg = crate::local::active_local_backend()?;
+        if !self.is_local_target(request) {
+            return None;
+        }
+        let cmd_type = crate::store::CommandType::from_request_label(request.label());
+        let cmd_name = cmd_type.map_or("Unknown", crate::store::CommandType::name);
+
+        if let Some(res) = self.try_dispatch_local_fast_sync(
+            &reg,
+            request,
+            patch,
+            cmd_name,
+            store_metrics,
+            started_at,
+        ) {
+            return Some(res);
+        }
+
+        let req_bytes = super::command::EncodedBatchCommand::from_store_request(request, patch)?
+            .into_element_bytes();
+        let Some(fut) = reg.backend().call_batch_cmd_bytes(req_bytes) else {
+            crate::stats::record_local_request_fallback(cmd_name);
+            return None;
+        };
+        let timeout = timeout.unwrap_or(self.timeout);
+        let deadline = started_at + timeout;
+        let raw_result = match crate::go::timer::timeout_at(deadline, fut).await {
+            None => Err(crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
+                "local TiKV request deadline exceeded",
+            ))),
+            Some(res) => res,
+        };
+        Some(self.finish_local_batch_bytes(
+            &reg,
+            request,
+            cmd_type,
+            cmd_name,
+            raw_result,
+            store_metrics,
+            started_at,
+        ))
     }
 
     fn set_connection_state(&self, index: usize, state: GrpcConnectionState) {

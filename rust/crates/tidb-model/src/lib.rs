@@ -44,6 +44,7 @@ pub mod masking_policy;
 pub mod partition;
 pub mod placement;
 pub mod reorg;
+pub mod partition_group;
 pub mod resource_group;
 pub mod schema_diff;
 pub mod schema_state;
@@ -102,7 +103,7 @@ pub use job_args::{
     get_modify_table_auto_id_cache_args, get_modify_table_charset_and_collate_args,
     get_modify_table_comment_args, get_modify_table_engine_attribute_args,
     get_masking_policy_args, get_placement_policy_args, get_rebase_auto_id_args, get_refresh_meta_args,
-    get_rename_table_args, get_rename_tables_args, get_resource_group_args,
+    get_partition_group_args, get_rename_table_args, get_rename_tables_args, get_resource_group_args,
     get_set_default_value_args, get_set_tiflash_replica_args, get_shard_row_id_args,
     get_table_column_args, get_table_partition_args, get_truncate_table_args,
     get_update_tiflash_replica_status_args, index_arg_columnar_index_type,
@@ -117,7 +118,7 @@ pub use job_args::{
     ModifyTableCharsetAndCollateArgs, ModifyTableCommentArgs, ModifyTableEngineAttributeArgs,
     MaskingPolicyArgs, PlacementPolicyArgs, RebaseAutoIDArgs, RecoverArgs, RecoverSchemaInfo, RecoverTableInfo,
     AutoIdGroup, get_recover_args, get_flashback_cluster_args, FlashbackClusterArgs, KeyRange, RefreshMetaArgs, RenameTableArgs, RenameTablesArgs,
-    ResourceGroupArgs, SetDefaultValueArgs, SetTiFlashReplicaArgs, ShardRowIDArgs, TableColumnArgs,
+    PartitionGroupArgs, ResourceGroupArgs, SetDefaultValueArgs, SetTiFlashReplicaArgs, ShardRowIDArgs, TableColumnArgs,
     TableIDIndexID, TablePartitionArgs, TruncateTableArgs, UpdateTiFlashReplicaStatusArgs,
     get_alter_materialized_view_attributes_args, get_alter_materialized_view_log_purge_args,
     get_alter_materialized_view_refresh_args, get_create_materialized_view_args,
@@ -138,6 +139,10 @@ pub use placement::{PlacementSettings, PolicyInfo, PolicyRefInfo};
 pub use reorg::{
     BackfillMeta, BackfillState, DDLReorgMeta, DDLReorgProcessDefaults, DDLWarningCountMap,
     DDLWarningMap, ReorgStage, ReorgType,
+};
+pub use partition_group::{
+    PartitionGroupInfo, PartitionGroupRefInfo, DEFAULT_PARTITION_GROUP_MAX_MEMBERS,
+    MAX_PARTITION_GROUP_MAX_MEMBERS,
 };
 pub use resource_group::{
     ResourceGroupBackgroundSettings, ResourceGroupInfo, ResourceGroupRunawayAction,

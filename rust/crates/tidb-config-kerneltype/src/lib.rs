@@ -39,6 +39,11 @@ pub const fn is_next_gen() -> bool {
     cfg!(feature = "nextgen")
 }
 
+/// Whether this binary embeds Cloud Storage Engine (`tidb-one-cse`).
+pub const fn is_cse() -> bool {
+    cfg!(feature = "cse")
+}
+
 /// Whether the current kernel type is Classic (Go `IsClassic`).
 pub const fn is_classic() -> bool {
     !is_next_gen()

@@ -35,6 +35,22 @@ impl Session {
 }
 
 impl tidb_executor::show::exec::ShowExec for Session {
+    fn list_partition_groups(
+        &self,
+    ) -> Result<Vec<tidb_model::PartitionGroupInfo>, tidb_driver_error::DriverError> {
+        let Some(domain) = self.domain_handle() else {
+            return Ok(Vec::new());
+        };
+        let ts = domain
+            .transactions
+            .fresh_timestamp()
+            .map_err(tidb_driver_error::DriverError::unsupported)?;
+        let mut snapshot = domain
+            .get_snapshot_meta(ts)
+            .map_err(tidb_driver_error::DriverError::unsupported)?;
+        tidb_ddl::cluster_ddl::partition_group::list_partition_groups_from_snapshot(&mut snapshot)
+            .map_err(|e| tidb_driver_error::DriverError::unsupported(e.to_string()))
+    }
     fn fetch_show_import_jobs(&mut self, job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
         tidb_executor::import_into::ImportIntoExec::show_import_jobs_rows(self, job_id)
     }
