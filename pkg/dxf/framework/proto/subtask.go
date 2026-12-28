@@ -181,9 +181,12 @@ func (s *StepResource) MemoryPerCore() int64 {
 // memory limit. Concurrent jobs share the same node-wide pool, even when
 // DXF itself is limited to fewer cores. Zero disables the server limit.
 func (s *StepResource) MemoryPerCoreWithLimit(serverLimit uint64) int64 {
-	perCore := s.MemoryPerCore()
-	if serverLimit == 0 || s.nodeCPU <= 0 || perCore <= 0 {
+	return limitMemoryPerCore(s.MemoryPerCore(), s.nodeCPU, serverLimit)
+}
+
+func limitMemoryPerCore(perCore int64, nodeCPU int, serverLimit uint64) int64 {
+	if serverLimit == 0 || nodeCPU <= 0 || perCore <= 0 {
 		return perCore
 	}
-	return int64(min(uint64(perCore), serverLimit/uint64(s.nodeCPU)))
+	return int64(min(uint64(perCore), serverLimit/uint64(nodeCPU)))
 }

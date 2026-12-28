@@ -165,6 +165,32 @@ func TestWriterMemoryUnderServerLimit(t *testing.T) {
 	}
 }
 
+func TestGlobalSortIngestMemoryUnderServerLimit(t *testing.T) {
+	oldLimit := memory.ServerMemoryLimit.Load()
+	t.Cleanup(func() { memory.ServerMemoryLimit.Store(oldLimit) })
+	node := proto.NewNodeResource(8, 64*units.GiB, 0)
+	for _, tc := range []struct {
+		limit   uint64
+		perCore int64
+	}{
+		{0, 8 * units.GiB},
+		{80 * units.GiB, 8 * units.GiB},
+		{32 * units.GiB, 4 * units.GiB},
+	} {
+		memory.ServerMemoryLimit.Store(tc.limit)
+		for _, pct := range []int{100, 50} {
+			limited := node.LimitDXFResource(pct)
+			require.Equal(t, tc.perCore, limited.MemoryPerCoreWithLimit(tc.limit))
+			for _, slots := range []int{1, 4, limited.TotalCPU} {
+				task := &proto.TaskBase{Type: proto.ImportInto, Step: proto.ImportStepWriteAndIngest, RequiredSlots: slots}
+				res := limited.GetStepResource(task)
+				require.Equal(t, tc.perCore*int64(slots), getIngestMemoryLimit(res))
+				require.EqualValues(t, slots, res.CPU.Capacity())
+			}
+		}
+	}
+}
+
 func TestGetWriterMemorySizeLimit(t *testing.T) {
 	cases := []struct {
 		createSQL               string

@@ -60,6 +60,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -609,7 +610,7 @@ func (m *mergeSortStepExecutor) RunSubtask(ctx context.Context, subtask *proto.S
 	op := globalsort.NewMergeOperator(
 		wctx,
 		objStore,
-		res.MemoryPerCore(),
+		res.MemoryPerCoreWithLimit(memory.ServerMemoryLimit.Load()),
 		prefix,
 		simplesst.DefaultOneWriterBlockSize,
 		onWriterClose,
@@ -765,7 +766,6 @@ func (e *writeAndIngestStepExecutor) Init(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tableImporter.Backend().SetWorkerConcurrency(int(e.GetResource().CPU.Capacity()))
 	e.tableImporter = tableImporter
 	return nil
 }
@@ -806,6 +806,10 @@ func (e *writeAndIngestStepExecutor) RunSubtask(ctx context.Context, subtask *pr
 	}()
 
 	localBackend := e.tableImporter.Backend()
+	// A slot change between subtasks must apply to both the engine and workers.
+	resource := e.GetResource()
+	slots := int(resource.CPU.Capacity())
+	localBackend.SetWorkerConcurrency(slots)
 	// compatible with old version task meta
 	jobKeys := sm.RangeJobKeys
 	if jobKeys == nil {
@@ -847,10 +851,10 @@ func (e *writeAndIngestStepExecutor) RunSubtask(ctx context.Context, subtask *pr
 		TotalFileSize: int64(sm.TotalKVSize),
 		TotalKVCount:  0,
 		CheckHotspot:  false,
-		MemCapacity:   e.GetResource().Mem.Capacity(),
+		MemCapacity:   getIngestMemoryLimit(resource),
 		OnDup:         onDup,
 		FilePrefix:    subtaskPrefix(e.taskID, subtask.ID),
-	}, int(e.GetResource().CPU.Capacity()), ts)
+	}, slots, ts)
 	defer func() {
 		if err := eng.Close(); err != nil {
 			e.logger.Warn("failed to close engine", zap.Error(err))
@@ -861,6 +865,15 @@ func (e *writeAndIngestStepExecutor) RunSubtask(ctx context.Context, subtask *pr
 		return errors.Trace(err)
 	}
 	return e.onFinished(ctx, subtask, objStore, eng.ConflictInfo())
+}
+
+func getIngestMemoryLimit(resource *proto.StepResource) int64 {
+	perCore := resource.MemoryPerCoreWithLimit(memory.ServerMemoryLimit.Load())
+	if perCore == resource.MemoryPerCore() {
+		return resource.Mem.Capacity()
+	}
+	// Each concurrent import may only use the share for its assigned slots.
+	return perCore * resource.CPU.Capacity()
 }
 
 func (e *writeAndIngestStepExecutor) RealtimeSummary() *execute.SubtaskSummary {

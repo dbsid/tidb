@@ -49,6 +49,15 @@ func NewNodeResource(totalCPU int, totalMem int64, totalDisk uint64) *NodeResour
 	}
 }
 
+// MemoryPerCoreWithLimit gives range planning the same per-slot memory
+// budget as executors, even when DXF is restricted to a subset of the CPUs.
+func (nr *NodeResource) MemoryPerCoreWithLimit(serverLimit uint64) int64 {
+	if nr.TotalCPU <= 0 {
+		return nr.TotalMem
+	}
+	return limitMemoryPerCore(nr.TotalMem/int64(nr.TotalCPU), max(nr.nodeCPU, nr.TotalCPU), serverLimit)
+}
+
 // LimitDXFResource returns the resource available to DXF under the given percentage limit.
 func (nr *NodeResource) LimitDXFResource(limit int) *NodeResource {
 	usableCPU := getLimitedDXFCPU(nr.TotalCPU, limit)
