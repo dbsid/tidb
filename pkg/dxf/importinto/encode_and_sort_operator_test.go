@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	utilmock "github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -134,6 +135,34 @@ func TestEncodeAndSortOperator(t *testing.T) {
 	require.NoError(t, op.Close())
 	require.ErrorIs(t, wctx.OperatorErr(), mockErr2)
 	require.Equal(t, err2.Error(), "mock error from executor2")
+}
+
+func TestWriterMemoryUnderServerLimit(t *testing.T) {
+	oldLimit := memory.ServerMemoryLimit.Load()
+	t.Cleanup(func() { memory.ServerMemoryLimit.Store(oldLimit) })
+	// Two four-slot jobs share one 8-core, 64 GiB node. Their combined
+	// writer budget should never exceed half the current SQL memory limit.
+	node := proto.NewNodeResource(8, 64*units.GiB, 0)
+	task := &proto.TaskBase{Type: proto.ImportInto, Step: proto.ImportStepEncodeAndSort, RequiredSlots: 4}
+	// The HA workload has a clustered primary key and one secondary index.
+	info := &model.TableInfo{PKIsHandle: true, Indices: []*model.IndexInfo{{ID: 1, State: model.StatePublic}}}
+	plan := &importer.Plan{DesiredTableInfo: info, ThreadCnt: 16}
+	for _, tc := range []struct {
+		limit, wantPerSlot uint64
+	}{
+		{0, 4 * units.GiB},
+		{80 * units.GiB, 4 * units.GiB},
+		{32 * units.GiB, 2 * units.GiB},
+		{16 * units.GiB, units.GiB},
+	} {
+		memory.ServerMemoryLimit.Store(tc.limit)
+		for _, pct := range []int{100, 50} {
+			res := node.LimitDXFResource(pct).GetStepResource(task)
+			data, index := getWriterMemorySizeLimit(res, plan)
+			require.Equal(t, tc.wantPerSlot, data+index, "limit=%d DXF=%d%%", tc.limit, pct)
+			require.Equal(t, 3*index, data)
+		}
+	}
 }
 
 func TestGetWriterMemorySizeLimit(t *testing.T) {

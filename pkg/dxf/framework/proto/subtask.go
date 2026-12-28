@@ -157,8 +157,9 @@ func (a *Allocatable) Free(n int64) {
 // it's also the max resource that a subtask can use, as we run subtasks of task
 // step in sequence.
 type StepResource struct {
-	CPU *Allocatable
-	Mem *Allocatable
+	CPU     *Allocatable
+	Mem     *Allocatable
+	nodeCPU int
 }
 
 // String implements Stringer interface.
@@ -174,4 +175,15 @@ func (s *StepResource) MemoryPerCore() int64 {
 		return s.Mem.Capacity()
 	}
 	return s.Mem.Capacity() / s.CPU.Capacity()
+}
+
+// MemoryPerCoreWithLimit caps each slot at its share of the current server
+// memory limit. Concurrent jobs share the same node-wide pool, even when
+// DXF itself is limited to fewer cores. Zero disables the server limit.
+func (s *StepResource) MemoryPerCoreWithLimit(serverLimit uint64) int64 {
+	perCore := s.MemoryPerCore()
+	if serverLimit == 0 || s.nodeCPU <= 0 || perCore <= 0 {
+		return perCore
+	}
+	return int64(min(uint64(perCore), serverLimit/uint64(s.nodeCPU)))
 }
