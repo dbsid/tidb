@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	isolation_metrics "github.com/pingcap/tidb/pkg/sessiontxn/isolation/metrics"
+	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/tidbone/sessiontrack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/redact"
@@ -238,7 +239,7 @@ func (p *PessimisticRCTxnContextProvider) handleAfterPessimisticLockError(ctx co
 	} else if terror.ErrorEqual(kv.ErrWriteConflict, lockErr) {
 		waitTime := time.Since(sessVars.StmtCtx.GetLockWaitStartTime())
 		if waitTime.Milliseconds() >= sessVars.LockWaitTimeout {
-			return sessiontxn.ErrorAction(tikverr.ErrLockWaitTimeout)
+			return sessiontxn.ErrorAction(storeerr.ErrLockWaitTimeout)
 		}
 		logutil.Logger(p.ctx).Debug("pessimistic write conflict, retry statement",
 			zap.Uint64("txn", txnCtx.StartTS),

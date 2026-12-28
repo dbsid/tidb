@@ -29,6 +29,8 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/isolation"
@@ -136,6 +138,27 @@ func TestPessimisticRRErrorHandle(t *testing.T) {
 	nextAction, err = provider.OnStmtErrorForNextAction(context.Background(), sessiontxn.StmtErrAfterQuery, lockErr)
 	require.Equal(t, sessiontxn.StmtActionNoIdea, nextAction)
 	require.Nil(t, err)
+}
+
+func TestWriteConflictLockWaitTimeoutCode(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	for _, level := range []string{ast.RepeatableRead, ast.ReadCommitted} {
+		t.Run(level, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec(fmt.Sprintf("set @@tx_isolation = '%s'", level))
+			tk.MustExec("begin pessimistic")
+			defer tk.MustExec("rollback")
+			provider := sessiontxn.GetTxnManager(tk.Session()).GetContextProvider()
+			require.NoError(t, provider.OnStmtStart(t.Context(), nil))
+			// Force the write conflict to exhaust the lock wait budget immediately.
+			tk.Session().GetSessionVars().LockWaitTimeout = 0
+			action, err := provider.OnStmtErrorForNextAction(t.Context(), sessiontxn.StmtErrAfterPessimisticLock, kv.ErrWriteConflict)
+			require.Equal(t, sessiontxn.StmtActionError, action)
+			var typed *terror.Error
+			require.ErrorAs(t, err, &typed)
+			require.Equal(t, uint16(mysql.ErrLockWaitTimeout), terror.ToSQLError(typed).Code)
+		})
+	}
 }
 
 func TestPessimisticDeadlockLogRedaction(t *testing.T) {
