@@ -155,6 +155,11 @@ func parseBackend(u *url.URL, rawURL string, options *BackendOptions) (*backuppb
 		var s3Options s3like.S3BackendOptions = s3like.S3BackendOptions{ForcePathStyle: true}
 		if options != nil {
 			s3Options = options.S3
+			// An empty options struct must not turn an S3 endpoint supplied
+			// in the URI into a virtual host. Explicit URL options win below.
+			if u.Scheme == "s3" && s3Options == (s3like.S3BackendOptions{}) && u.Query().Get("endpoint") != "" {
+				s3Options.ForcePathStyle = true
+			}
 		}
 		if err := ExtractQueryParameters(u, &s3Options); err != nil {
 			return nil, errors.Trace(err)

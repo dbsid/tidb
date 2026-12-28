@@ -696,6 +696,10 @@ func TestS3DefaultForceStylePath(t *testing.T) {
 		want bool
 	}{
 		{"s3://bucket?provider=volcengine", false},
+		{"s3://bucket?provider=AWS", false},
+		{"s3://bucket?role-arn=role", false},
+		{"s3://bucket?endpoint=http://minio.svc:9000&role-arn=role", true},
+		{"s3://bucket?endpoint=http://minio.svc:9000&role-arn=role&force-path-style=false", false},
 		{"s3://bucket/prefix?provider=volcengine&endpoint=https://tos-s3-cn-beijing.volces.com&force-path-style=true", true},
 		{"s3://bucket/prefix?provider=volcengine&endpoint=https://tos-s3-cn-beijing.volces.com&force_path_style=true", true},
 		{"tos://bucket?provider=aws&force-path-style=true&sse-kms-context=%7B%7D", false},
@@ -704,7 +708,13 @@ func TestS3DefaultForceStylePath(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tc.want, backend.GetS3().ForcePathStyle, tc.uri)
 	}
-	s, err := ParseBackend(`s3://bucket3/prefix/path?endpoint=http://xxx.amazonaws.com`, nil)
+	s, err := ParseBackend("s3://bucket?endpoint=http://minio.svc:9000", &BackendOptions{})
+	require.NoError(t, err)
+	require.True(t, s.GetS3().ForcePathStyle)
+	s, err = ParseBackend("s3://bucket?endpoint=http://minio.svc:9000&force-path-style=false", &BackendOptions{})
+	require.NoError(t, err)
+	require.False(t, s.GetS3().ForcePathStyle)
+	s, err = ParseBackend(`s3://bucket3/prefix/path?endpoint=http://xxx.amazonaws.com`, nil)
 	require.NoError(t, err)
 	require.False(t, s.GetS3().ForcePathStyle)
 	s, err = ParseBackend(`s3://bucket3/prefix/path?force-path-style=false`, nil)
