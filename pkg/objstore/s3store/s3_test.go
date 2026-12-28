@@ -2213,3 +2213,44 @@ func TestOpenRangeMismatchErrorMsg(t *testing.T) {
 	require.ErrorContains(t, err, "ContentRange is empty")
 	require.Nil(t, reader)
 }
+
+func TestDeleteFilesCustomEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		provider string
+		wantMD5  bool
+	}{
+		{"", true},
+		{"minio", true},
+		{"aws", false},
+	} {
+		t.Run("provider="+tc.provider, func(t *testing.T) {
+			var deletes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					w.Header().Set(bucketRegionHeader, "us-east-1")
+					return
+				}
+				if r.Method != http.MethodPost || !r.URL.Query().Has("delete") {
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				deletes.Add(1)
+				if (r.Header.Get("Content-MD5") != "") != tc.wantMD5 {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, "<Error><Code>MissingContentMD5</Code></Error>")
+					return
+				}
+				_, _ = io.WriteString(w, "<DeleteResult/>")
+			}))
+			defer server.Close()
+			storage, err := NewS3Storage(t.Context(), &backuppb.S3{
+				Bucket: "bucket", Prefix: "redo", Provider: tc.provider,
+				Endpoint: server.URL, Region: "us-east-1", ForcePathStyle: true,
+				AccessKey: "access", SecretAccessKey: "secret",
+			}, &storeapi.Options{HTTPClient: server.Client()})
+			require.NoError(t, err)
+			require.NoError(t, storage.DeleteFiles(t.Context(), []string{"old.meta", "old.log"}))
+			require.Equal(t, int32(1), deletes.Load())
+		})
+	}
+}

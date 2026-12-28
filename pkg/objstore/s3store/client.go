@@ -266,8 +266,9 @@ func (c *s3Client) DeleteObjects(ctx context.Context, names []string) error {
 		},
 	}
 	var optFns []func(*s3.Options)
-	// when using AWS SDK to access S3 compatible storage, such as KS3.
-	if c.s3Compatible {
+	// A custom endpoint without a provider still uses AWS region discovery,
+	// but may require Content-MD5 for batch deletes (e.g. MinIO redo cleanup).
+	if c.s3Compatible || (c.options.GetEndpoint() != "" && c.options.GetProvider() == "") {
 		optFns = []func(*s3.Options){withContentMD5}
 	}
 	_, err := c.svc.DeleteObjects(ctx, input, optFns...)
