@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
@@ -794,9 +795,24 @@ func TestInnodbLockWaitTimeout(t *testing.T) {
 			require.NoError(t, res.Close())
 		}
 		require.Error(t, err)
-		msg := fmt.Sprintf("cost: %v", time.Since(start))
-		require.Equal(t, "lock wait timeout", err.Error(), msg)
+		var typed *terror.Error
+		require.ErrorAs(t, err, &typed)
+		require.EqualValues(t, errno.ErrLockWaitTimeout, terror.ToSQLError(typed).Code)
 		require.Less(t, time.Since(start), time.Second*2)
 		tk.MustExec("commit")
 	}
+}
+
+func TestOptimisticUpdateRetryLockWaitTimeout(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id bigint primary key clustered, v bigint not null)")
+	tk.MustExec("insert into t values (1, 0)")
+	tk.MustExec("set tidb_txn_mode='optimistic', tidb_enable_1pc=off, tidb_enable_async_commit=off, innodb_lock_wait_timeout=1")
+	// Retry the autocommit UPDATE pessimistically and keep conflicting until it times out.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/store/mockstore/unistore/tikv/pessimisticLockReturnWriteConflict", "return(true)")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/session/mockCommitError8942", "1*return(true)")
+	tk.MustGetErrCode("update t set v=v+1 where id=1", errno.ErrLockWaitTimeout)
+	tk.MustQuery("select v from t where id=1").Check(testkit.Rows("0"))
 }

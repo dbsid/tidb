@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
+	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/redact"
 	tikverr "github.com/tikv/client-go/v2/error"
@@ -262,7 +263,7 @@ func (p *PessimisticRRTxnContextProvider) handleAfterPessimisticLockError(ctx co
 	} else if terror.ErrorEqual(kv.ErrWriteConflict, lockErr) {
 		waitTime := time.Since(sessVars.StmtCtx.GetLockWaitStartTime())
 		if waitTime.Milliseconds() >= sessVars.LockWaitTimeout {
-			return sessiontxn.ErrorAction(tikverr.ErrLockWaitTimeout)
+			return sessiontxn.ErrorAction(storeerr.ErrLockWaitTimeout)
 		}
 
 		// Always update forUpdateTS by getting a new timestamp from PD.
