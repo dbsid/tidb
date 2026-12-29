@@ -995,6 +995,50 @@ impl GroupCostController {
         Ok(delta)
     }
 
+    /// Charges a request the in-process store served without admission: the
+    /// admission's consumption and the settlement's.
+    ///
+    /// A store is told, as a penalty, what a group consumed that the store
+    /// did not schedule itself. For an RPC that is the work of the other
+    /// stores. A read served in process ran outside this store's read pool
+    /// too, so its next request carries it. A write does not: raftstore
+    /// counts its bytes.
+    pub(crate) fn charge_served(
+        &self,
+        req: &dyn RequestInfo,
+        resp: &dyn ResponseInfo,
+    ) -> crate::Result<Consumption> {
+        let mut before = Consumption::default();
+        let mut after = Consumption::default();
+        for calc in &self.calculators {
+            calc.before_kv_request(&mut before, req);
+            calc.after_kv_request(&mut after, req, resp);
+        }
+        let reported_before = reported_request_consumption(&self.calculators, req, &before);
+        let reported_after = reported_response_consumption(&self.calculators, req, &after);
+        let mut consumption = before.clone();
+        add(Some(&mut consumption), Some(&after));
+        // The group may have got a limit since the request was let through.
+        if !self.burstable.load(Ordering::Acquire) {
+            let v = get_ru_value_from_consumption(Some(&consumption));
+            self.request_unit_tokens
+                .limiter
+                .remove_tokens(Instant::now(), v);
+        }
+        let mut mu = self.mu.mine();
+        let mu = &mut *mu;
+        add(Some(&mut mu.consumption), Some(reported_before.as_ref()));
+        add(Some(&mut mu.consumption), Some(reported_after.as_ref()));
+        add(Some(&mut mu.global_counter), Some(&consumption));
+        if req.is_write() {
+            add(
+                mu.store_counter.get_mut(&req.store_id()),
+                Some(&consumption),
+            );
+        }
+        Ok(consumption)
+    }
+
     /// Go `onResponseWaitImpl`.
     pub(crate) async fn on_response_wait_impl(
         &self,

@@ -234,6 +234,15 @@ pub trait PdClient: Send + Sync + 'static {
         None
     }
 
+    /// The replica number of a cached local region and where its leader's
+    /// store is from this client, which a write's request units depend on.
+    fn local_replica_route(
+        &self,
+        _region: &crate::local::LocalRegionMeta,
+    ) -> (i64, crate::kv::AccessLocationType) {
+        (1, crate::kv::AccessLocationType::Unknown)
+    }
+
     /// Delivers local store health feedback into the region cache.
     fn record_local_health_feedback(&self, _feedback: &crate::proto::kvrpcpb::HealthFeedback) {}
 
@@ -2071,6 +2080,14 @@ where
     ) -> Option<crate::local::LocalRegionMeta> {
         self.region_cache
             .try_get_cached_local_leader_for_keys(keys, local_store_id)
+    }
+
+    fn local_replica_route(
+        &self,
+        region: &crate::local::LocalRegionMeta,
+    ) -> (i64, crate::kv::AccessLocationType) {
+        self.region_cache
+            .local_replica_route(region, &self.zone_label)
     }
 
     fn record_local_health_feedback(&self, feedback: &crate::proto::kvrpcpb::HealthFeedback) {

@@ -393,7 +393,8 @@ pub use crate::request::RetryOptions;
 #[doc(inline)]
 pub use crate::resource_control::{
     disable_resource_control, enable_resource_control, set_resource_control_interceptor,
-    unset_resource_control_interceptor, RequestInfo as ResourceControlRequestInfo,
+    resource_group_grants_without_wait, unset_resource_control_interceptor,
+    RequestInfo as ResourceControlRequestInfo,
     RequestWaitResult, ResourceGroupController, ResourceGroupControllerHandle,
     ResponseInfo as ResourceControlResponseInfo, ResponseWaitResult,
 };
