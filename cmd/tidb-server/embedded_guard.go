@@ -967,6 +967,31 @@ func describeEmbeddedDir(raw, resolved string) string {
 	return fmt.Sprintf("%q resolved to %q", raw, resolved)
 }
 
+// cseMemoryTotal includes finite ancestor limits. The v2 memory hook reads
+// only the leaf, which can be unlimited even in a constrained systemd slice.
+// On v1 the hook already reads hierarchical_memory_limit.
+func cseMemoryTotal(total uint64, root, membership string) uint64 {
+	root = filepath.Clean(root)
+	for _, entry := range strings.Split(membership, "\n") {
+		path, ok := strings.CutPrefix(entry, "0::/")
+		if !ok || path != "" && !filepath.IsLocal(path) {
+			continue
+		}
+		for dir := filepath.Join(root, path); ; dir = filepath.Dir(dir) {
+			raw, err := os.ReadFile(filepath.Join(dir, "memory.max"))
+			if err == nil {
+				if n, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64); err == nil {
+					total = min(total, n)
+				}
+			}
+			if dir == root {
+				break
+			}
+		}
+	}
+	return total
+}
+
 // memoryFraction rounds down without overflowing the intermediate product.
 func memoryFraction(total, numerator, denominator uint64) uint64 {
 	return total/denominator*numerator + total%denominator*numerator/denominator

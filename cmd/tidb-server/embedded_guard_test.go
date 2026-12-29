@@ -373,6 +373,16 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 		return p
 	}
 
+	t.Run("CSE inherited quota", func(t *testing.T) {
+		dir := filepath.Join(root, "parent", "child")
+		require.NoError(t, os.MkdirAll(dir, 0700))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "memory.max"), []byte("max"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "parent", "memory.max"), []byte("4096\n"), 0600))
+		require.Equal(t, uint64(4096), cseMemoryTotal(8192, root, "0::/parent/child\n"))
+		require.Equal(t, uint64(2048), cseMemoryTotal(2048, root, "0::/parent/child"))
+		require.Equal(t, uint64(8192), cseMemoryTotal(8192, root, "0::/../../parent"))
+	})
+
 	t.Run("CSE direct startup", func(t *testing.T) {
 		in := embeddedGuardInput{IsCSE: true, TotalMemBytes: 100 * gib}
 		res, err := validateEmbeddedResourceGuard(in)
