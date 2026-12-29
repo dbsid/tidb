@@ -444,12 +444,27 @@ fn sample_mem_stats(force: bool) -> MemStats {
     let rss = cached_process_memory_usage(force)
         .and_then(|value| i64::try_from(value).ok())
         .unwrap_or(0);
-    let stats = if let Some((allocated, active, resident)) = allocator_live_heap_sample() {
+    // TiDB One enables jemalloc in tidb-allocator-stats even when the
+    // standalone tidb-memory feature is off. Charge only SQL arena pages to
+    // the SQL heap. Subtract the entire allocator footprint from RSS so
+    // embedded storage is not added back as SQL off-heap memory.
+    let heap = tidb_allocator_stats::memory_sample(cfg!(feature = "jemalloc"));
+    let stats = memory_from_sample(rss, heap);
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.stats = stats;
+    guard.updated_at = Some(Instant::now());
+    stats
+}
+
+fn memory_from_sample(rss: i64, sample: Option<tidb_allocator_stats::MemorySample>) -> MemStats {
+    if let Some(heap) = sample {
         MemStats {
-            heap_alloc: allocated,
-            heap_inuse: active,
-            total_free: (resident - active).max(0),
-            mem_off_heap: (rss - resident).max(0),
+            heap_alloc: heap.allocated,
+            heap_inuse: heap.active,
+            total_free: (heap.resident - heap.active).max(0),
+            mem_off_heap: (rss - heap.allocator_resident).max(0),
             last_gc: 0,
         }
     } else {
@@ -458,13 +473,7 @@ fn sample_mem_stats(force: bool) -> MemStats {
             heap_inuse: rss,
             ..MemStats::default()
         }
-    };
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.stats = stats;
-    guard.updated_at = Some(Instant::now());
-    stats
+    }
 }
 
 /// A non-zero value answers [`mem_total`] in place of the host reading.
@@ -536,6 +545,29 @@ mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
     use std::process::Command;
+
+    #[test]
+    fn embedded_storage_is_not_sql_off_heap() {
+        // The process contains 100 bytes of engine memory and 5 outside jemalloc.
+        let sample = || {
+            Some(tidb_allocator_stats::MemorySample {
+                allocated: 8,
+                active: 10,
+                resident: 12,
+                allocator_resident: 112,
+            })
+        };
+        let stats = memory_from_sample(117, sample());
+        assert_eq!(stats.heap_alloc, 8);
+        assert_eq!(stats.heap_inuse, 10);
+        assert_eq!(stats.total_free, 2);
+        assert_eq!(stats.mem_off_heap, 5);
+        // The resident estimate can exceed RSS.
+        assert_eq!(memory_from_sample(99, sample()).mem_off_heap, 0);
+        let fallback = memory_from_sample(117, None);
+        assert_eq!(fallback.heap_inuse, 117);
+        assert_eq!(fallback.mem_off_heap, 0);
+    }
 
     /// Go `ReadMemStats`'s failpoint: the heap in use plus the injected size,
     /// every other field zero.
