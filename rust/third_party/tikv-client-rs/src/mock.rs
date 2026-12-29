@@ -115,6 +115,9 @@ pub struct MockPdClient {
     scattered_region_ids: Arc<Mutex<Vec<Vec<u64>>>>,
     #[new(default)]
     operator_region_ids: Arc<Mutex<Vec<u64>>>,
+    #[new(default)]
+    /// The embedded store the region cache has as every key's leader; 0 for none.
+    cached_local_leader: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[async_trait]
@@ -172,7 +175,14 @@ impl MockPdClient {
             split_region_ids: Arc::default(),
             scattered_region_ids: Arc::default(),
             operator_region_ids: Arc::default(),
+            cached_local_leader: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cached_local_leader(&self, store_id: u64) {
+        self.cached_local_leader
+            .store(store_id, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -314,6 +324,32 @@ impl MockPdClient {
 #[async_trait]
 impl PdClient for MockPdClient {
     type KvClient = MockKvClient;
+
+    fn try_get_cached_local_leader(
+        &self,
+        _key: &Key,
+        local_store_id: u64,
+    ) -> Option<crate::local::LocalRegionMeta> {
+        let leader = self
+            .cached_local_leader
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (leader != 0 && leader == local_store_id).then(|| crate::local::LocalRegionMeta {
+            region_id: 1,
+            epoch_conf_ver: 0,
+            epoch_version: 0,
+            peer_id: leader,
+            peer_store_id: leader,
+            peer_role: 0,
+        })
+    }
+
+    fn try_get_cached_local_leader_for_keys(
+        &self,
+        _keys: &[&[u8]],
+        local_store_id: u64,
+    ) -> Option<crate::local::LocalRegionMeta> {
+        self.try_get_cached_local_leader(&Key::EMPTY, local_store_id)
+    }
 
     async fn map_region_to_store(&self, region: RegionWithLeader) -> Result<RegionStore> {
         Ok(RegionStore::new(region, Arc::new(self.client.clone())))

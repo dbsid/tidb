@@ -386,6 +386,70 @@ index 8a11a9658d..65e5507b06 100644
  ];
 
  /// The numbers behind every sharded metric, kept per thread.
+diff --git a/src/mock.rs b/src/mock.rs
+index a020b737b6..d146c8ee98 100644
+--- a/src/mock.rs
++++ b/src/mock.rs
+@@ -115,6 +115,9 @@ pub struct MockPdClient {
+     scattered_region_ids: Arc<Mutex<Vec<Vec<u64>>>>,
+     #[new(default)]
+     operator_region_ids: Arc<Mutex<Vec<u64>>>,
++    #[new(default)]
++    /// The embedded store the region cache has as every key's leader; 0 for none.
++    cached_local_leader: Arc<std::sync::atomic::AtomicU64>,
+ }
+
+ #[async_trait]
+@@ -172,9 +175,16 @@ impl MockPdClient {
+             split_region_ids: Arc::default(),
+             scattered_region_ids: Arc::default(),
+             operator_region_ids: Arc::default(),
++            cached_local_leader: Arc::default(),
+         }
+     }
+
++    #[cfg(test)]
++    pub(crate) fn set_cached_local_leader(&self, store_id: u64) {
++        self.cached_local_leader
++            .store(store_id, std::sync::atomic::Ordering::Relaxed);
++    }
++
+     #[cfg(test)]
+     pub(crate) fn with_regions(regions: Vec<RegionWithLeader>) -> MockPdClient {
+         let client = Self::default();
+@@ -315,6 +325,32 @@ impl MockPdClient {
+ impl PdClient for MockPdClient {
+     type KvClient = MockKvClient;
+
++    fn try_get_cached_local_leader(
++        &self,
++        _key: &Key,
++        local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        let leader = self
++            .cached_local_leader
++            .load(std::sync::atomic::Ordering::Relaxed);
++        (leader != 0 && leader == local_store_id).then(|| crate::local::LocalRegionMeta {
++            region_id: 1,
++            epoch_conf_ver: 0,
++            epoch_version: 0,
++            peer_id: leader,
++            peer_store_id: leader,
++            peer_role: 0,
++        })
++    }
++
++    fn try_get_cached_local_leader_for_keys(
++        &self,
++        _keys: &[&[u8]],
++        local_store_id: u64,
++    ) -> Option<crate::local::LocalRegionMeta> {
++        self.try_get_cached_local_leader(&Key::EMPTY, local_store_id)
++    }
++
+     async fn map_region_to_store(&self, region: RegionWithLeader) -> Result<RegionStore> {
+         Ok(RegionStore::new(region, Arc::new(self.client.clone())))
+     }
 diff --git a/src/pd/client.rs b/src/pd/client.rs
 index 5780ac4864..e5d894b526 100644
 --- a/src/pd/client.rs
@@ -1298,10 +1362,27 @@ index d099e95cac..ee91074455 100644
      pub fn inner(&self) -> &crate::UnionStore<PdC> {
          &self.store
 diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
-index 9d66f0e7b2..edd91aadc8 100644
+index 9d66f0e7b2..5531140890 100644
 --- a/src/transaction/transaction.rs
 +++ b/src/transaction/transaction.rs
-@@ -808,6 +808,8 @@ struct CommitSettingsFields {
+@@ -22,6 +22,7 @@ use crate::kv::{
+     FlagsOp, GetOption, KeyFlags, LockContext, ReplicaReadAdjuster, ReplicaReadConfig,
+     ReturnedValue, ValueEntry, Variables, LOCK_ALWAYS_WAIT, LOCK_NO_WAIT,
+ };
++use crate::local::LocalDirectPrewriteOutcome;
+ use crate::oracle::ReadTimestampValidator;
+ use crate::pd::PdClient;
+ use crate::pd::PdRpcClient;
+@@ -55,7 +56,7 @@ use crate::retry::{
+     RetryBackoffer, BO_COMMIT_TS_LAG, BO_PD_RPC, BO_REGION_MISS, BO_TIKV_RPC, BO_TXN_LOCK,
+ };
+ use crate::store::Request as StoreRequest;
+-use crate::tikv::MAX_WRITE_EXECUTION_TIME;
++use crate::tikv::{MAX_WRITE_EXECUTION_TIME, READ_TIMEOUT_SHORT};
+ use crate::timestamp::TimestampExt;
+ use crate::transaction::buffer::{
+     memdb_key_bounds, proto_mutations_from_memdb, Buffer, COMMIT_MUTATION_FLAG_CONSTRAINT_CHECK,
+@@ -808,6 +809,8 @@ struct CommitSettingsFields {
      kv_filter: Option<Arc<dyn KvFilter>>,
      commit_wait_until_tso: u64,
      commit_wait_until_tso_timeout: Duration,
@@ -1310,7 +1391,7 @@ index 9d66f0e7b2..edd91aadc8 100644
  }
 
  impl Default for CommitSettingsFields {
-@@ -836,6 +838,8 @@ impl Default for CommitSettingsFields {
+@@ -836,6 +839,8 @@ impl Default for CommitSettingsFields {
              kv_filter: None,
              commit_wait_until_tso: 0,
              commit_wait_until_tso_timeout: Duration::from_secs(1),
@@ -1319,7 +1400,17 @@ index 9d66f0e7b2..edd91aadc8 100644
          }
      }
  }
-@@ -3040,7 +3044,11 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -1415,6 +1420,9 @@ impl crate::interceptor::RpcInterceptor for PrimaryCommitAmbiguity {
+     }
+ }
+
++/// How often a commit waiting for the local store checks whether to give up.
++const DIRECT_PREWRITE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
++
+ /// client-go `Backoffer.CheckKilled`, as `KVSnapshot.get`'s first pass
+ /// reads it before its send: the query's kill flag, or its
+ /// `KillSignalHandler` reporting a kill. A handler that reports none (every
+@@ -3040,7 +3048,11 @@ impl<PdC: PdClient> Transaction<PdC> {
                          .flatten(),
                  };
                  let flush_started = Instant::now();
@@ -1332,7 +1423,7 @@ index 9d66f0e7b2..edd91aadc8 100644
                      Err(PipelinedError::message("ttl manager is closed"))
                  } else if mutations.iter().any(|mutation| {
                      matches!(
-@@ -3277,6 +3285,11 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -3277,6 +3289,11 @@ impl<PdC: PdClient> Transaction<PdC> {
          if !self.is_pipelined() {
              return Ok(false);
          }
@@ -1344,7 +1435,7 @@ index 9d66f0e7b2..edd91aadc8 100644
          self.configure_pipelined_memdb();
          let flushed = self.buffer.mem_buffer().flush(force).map_err(Error::from)?;
          self.sync_pipelined_state_from_memdb();
-@@ -5176,6 +5189,13 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5176,6 +5193,13 @@ impl<PdC: PdClient> Transaction<PdC> {
              self.commit_settings.session_id = self.context_session_id;
          }
          if self.get_status() == TransactionStatus::Active {
@@ -1358,7 +1449,7 @@ index 9d66f0e7b2..edd91aadc8 100644
              if let Some(error) = self.shared_lock_abort_error() {
                  return Err(error);
              }
-@@ -5800,6 +5820,24 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5800,6 +5824,24 @@ impl<PdC: PdClient> Transaction<PdC> {
          self.options.try_one_pc = enabled;
      }
 
@@ -1383,7 +1474,7 @@ index 9d66f0e7b2..edd91aadc8 100644
      pub fn set_pessimistic(&mut self, pessimistic: bool) {
          if self.is_pipelined() {
              panic!("can not set a txn with pipelined memdb to pessimistic mode");
-@@ -9107,7 +9145,14 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9107,7 +9149,14 @@ impl<PdC: PdClient> Committer<PdC> {
              handler.handle_signal()?;
          }
 
@@ -1398,7 +1489,7 @@ index 9d66f0e7b2..edd91aadc8 100644
              self.options.async_commit = false;
              self.options.try_one_pc = false;
              return self.execute_pipelined_commit_blocking();
-@@ -10017,6 +10062,9 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10017,6 +10066,9 @@ impl<PdC: PdClient> Committer<PdC> {
      }
 
      fn should_use_txn_file(&self) -> bool {
@@ -1408,7 +1499,54 @@ index 9d66f0e7b2..edd91aadc8 100644
          if self.settings.txn_file_disabled
              || self.settings.variables.disable_txn_file
              || self.settings.binlog.is_some()
-@@ -11245,6 +11293,151 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11222,6 +11274,46 @@ impl<PdC: PdClient> Committer<PdC> {
+         result
+     }
+
++    /// Waits for the answer of a prewrite the local store has already been
++    /// handed. As for the prewrite RPC, its timeout, the goroutine's RPC
++    /// deadline and a cancelled context end the wait. A kill ends it too:
++    /// without a quorum the local apply may never answer, so there is no
++    /// attempt after which the kill would be seen.
++    ///
++    /// Giving up abandons the answer, not the proposal, which may still
++    /// commit. It is therefore a [`LocalDirectPrewriteOutcome::WriteError`],
++    /// an undetermined result, and never a reason to send the write again.
++    async fn wait_direct_prewrite(
++        &self,
++        mut answer: crate::local::LocalBoxFuture<Result<LocalDirectPrewriteOutcome>>,
++        timeout: Duration,
++    ) -> Result<LocalDirectPrewriteOutcome> {
++        let started = crate::util::monotonic::Instant::now();
++        let ctx = crate::context::Context::from_scopes();
++        let rpc_deadline = crate::go::rpc_deadline();
++        loop {
++            let next_check =
++                crate::util::monotonic::Instant::now() + DIRECT_PREWRITE_CHECK_INTERVAL;
++            if let Some(answer) = crate::go::timer::timeout_at(next_check, &mut answer).await {
++                return answer;
++            }
++            let reason = if started.elapsed() >= timeout {
++                "timed out"
++            } else if rpc_deadline.is_some_and(|at| std::time::Instant::now() >= at) {
++                "exceeded the caller's deadline"
++            } else if ctx.err().is_some() {
++                "was cancelled"
++            } else if killed_before_send(&self.settings.variables) {
++                "was killed"
++            } else {
++                continue;
++            };
++            return Ok(LocalDirectPrewriteOutcome::WriteError(format!(
++                "the wait for the local 1PC prewrite {reason} after it was submitted"
++            )));
++        }
++    }
++
+     /// [`Self::prewrite_with_retry_owner`] on the caller's goroutine (Part F): the same steps,
+     /// with the commit chain's own calls synchronous and every other wait
+     /// parking the goroutine.
+@@ -11245,6 +11337,152 @@ impl<PdC: PdClient> Committer<PdC> {
          if self.settings.session_id > 0 && crate::util::eval_failpoint_blocking("twoPCShortLockTTL", crate::util::FailpointValue).ok().flatten().is_some() {
              lock_ttl = 1;
          }
@@ -1476,11 +1614,12 @@ index 9d66f0e7b2..edd91aadc8 100644
 +                        keyspace_id,
 +                        has_keyspace_id,
 +                        sync_log: self.settings.force_sync_log,
-+                        max_execution_duration_ms: 0,
++                        max_execution_duration_ms: MAX_WRITE_EXECUTION_TIME.as_millis() as u64,
 +                        request_source: &req_source,
 +                        resource_group_name: rg_name,
 +                    };
-+                    match crate::go::block_on(reg.backend().try_direct_prewrite_one_pc(direct_req))
++                    let answer = reg.backend().try_direct_prewrite_one_pc(direct_req);
++                    match crate::go::block_on(self.wait_direct_prewrite(answer, READ_TIMEOUT_SHORT))
 +                    {
 +                        Ok(crate::local::LocalDirectPrewriteOutcome::Committed {
 +                            one_pc_commit_ts,
@@ -1560,7 +1699,162 @@ index 9d66f0e7b2..edd91aadc8 100644
          let pessimistic_for_update_ts = match &self.options.kind {
              TransactionKind::Pessimistic(for_update_ts)
                  if for_update_ts.version() == 0 && self.has_any_constraint_check_keys() =>
-@@ -23514,6 +23707,46 @@ mod tests {
+@@ -12366,7 +12604,10 @@ mod tests {
+     use super::TxnFileAction;
+     use super::WriteAccessLevel;
+     use super::DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE;
++    use super::DIRECT_PREWRITE_CHECK_INTERVAL;
+     use super::MAX_TTL;
++    use crate::local::LocalDirectPrewriteOutcome;
++    use crate::tikv::READ_TIMEOUT_SHORT;
+     use crate::transaction::txn_file::{ChunkBatch, TxnChunkRange, TxnChunkSlice};
+     use crate::transaction::unionstore::PipelinedError;
+     use crate::transaction::ResolveLocksContext;
+@@ -14291,6 +14532,143 @@ mod tests {
+         assert!(matches!(error, Error::UndeterminedError(_)));
+     }
+
++    /// A local store that takes every 1PC prewrite and, like one without a
++    /// quorum, never answers.
++    struct SilentLocalBackend(Arc<AtomicUsize>);
++
++    impl crate::local::LocalBackend for SilentLocalBackend {
++        fn store_id(&self) -> u64 {
++            41
++        }
++
++        fn store_addr(&self) -> &str {
++            ""
++        }
++
++        fn try_direct_prewrite_one_pc(
++            &self,
++            request: crate::local::LocalDirectPrewriteReq<'_>,
++        ) -> crate::local::LocalBoxFuture<crate::Result<LocalDirectPrewriteOutcome>> {
++            assert_eq!(
++                request.max_execution_duration_ms, 20_000,
++                "the RPC's own limit"
++            );
++            self.0.fetch_add(1, Ordering::SeqCst);
++            Box::pin(std::future::pending())
++        }
++
++        fn call_batch_cmd_bytes(
++            &self,
++            _: Vec<u8>,
++        ) -> Option<crate::local::LocalBoxFuture<crate::Result<Vec<u8>>>> {
++            None
++        }
++    }
++
++    /// The default variables share one kill flag among all tests.
++    fn own_kill_flag() -> CommitSettings {
++        let mut settings = CommitSettings::default();
++        settings.variables = Arc::new(crate::kv::Variables::new(Arc::default()));
++        settings
++    }
++
++    fn local_one_pc_committer(settings: CommitSettings) -> Committer<MockPdClient> {
++        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|_| {
++            panic!("a prewrite the local store took is never sent again")
++        })));
++        rpc.set_cached_local_leader(41);
++        source_test_committer(
++            rpc,
++            Some(Key::from(b"k".to_vec())),
++            vec![source_test_mutation("k", kvrpcpb::Op::Put)],
++            TransactionOptions::new_optimistic().try_one_pc(),
++            settings,
++        )
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    #[serial_test::serial]
++    async fn a_silent_local_one_pc_is_undetermined_once_killed_or_past_the_deadline() {
++        let submitted = Arc::new(AtomicUsize::new(0));
++        let backend: Arc<dyn crate::local::LocalBackend> =
++            Arc::new(SilentLocalBackend(Arc::clone(&submitted)));
++        crate::local::register_local_backend(Arc::clone(&backend));
++
++        // KILL while the commit waits.
++        let settings = own_kill_flag();
++        let killed = Arc::clone(&settings.variables.killed);
++        let mut committer = local_one_pc_committer(settings);
++        let started = Instant::now();
++        let kill = std::thread::spawn(move || {
++            std::thread::sleep(Duration::from_millis(150));
++            killed.store(1, Ordering::SeqCst);
++        });
++        let error = committer.prewrite().await.unwrap_err();
++        kill.join().unwrap();
++        assert!(matches!(error, Error::UndeterminedError(_)), "{error:?}");
++        assert!(committer.undetermined);
++        assert!(started.elapsed() < Duration::from_secs(5));
++        assert_eq!(submitted.load(Ordering::SeqCst), 1);
++
++        // The caller's RPC deadline.
++        let mut committer = local_one_pc_committer(own_kill_flag());
++        let deadline = Instant::now() + Duration::from_millis(150);
++        let error = crate::go::run_sync(|| {
++            crate::go::with_rpc_deadline_blocking(deadline, || {
++                committer.prewrite_with_bo_blocking(&crate::trace::BoSpanSlot::from_current(), None)
++            })
++        })
++        .unwrap_err();
++        assert!(matches!(error, Error::UndeterminedError(_)), "{error:?}");
++        assert!(committer.undetermined);
++        assert_eq!(submitted.load(Ordering::SeqCst), 2);
++
++        crate::local::unregister_local_backend_if(&backend);
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn the_wait_for_a_local_prewrite_ends_at_its_timeout() {
++        let committer = local_one_pc_committer(own_kill_flag());
++        let outcome = committer
++            .wait_direct_prewrite(Box::pin(std::future::pending()), Duration::from_millis(150))
++            .await
++            .unwrap();
++        assert!(
++            matches!(&outcome, LocalDirectPrewriteOutcome::WriteError(message) if message.contains("timed out")),
++            "{outcome:?}"
++        );
++
++        // An answer past the first check, and one that is there at once even
++        // for a statement already killed.
++        let late = Box::pin(async {
++            tokio::time::sleep(DIRECT_PREWRITE_CHECK_INTERVAL * 3 / 2).await;
++            Ok(LocalDirectPrewriteOutcome::Committed {
++                one_pc_commit_ts: 7,
++            })
++        });
++        let outcome = committer
++            .wait_direct_prewrite(late, READ_TIMEOUT_SHORT)
++            .await
++            .unwrap();
++        assert!(matches!(
++            outcome,
++            LocalDirectPrewriteOutcome::Committed {
++                one_pc_commit_ts: 7
++            }
++        ));
++        committer
++            .settings
++            .variables
++            .killed
++            .store(1, Ordering::SeqCst);
++        let ready = Box::pin(async { Ok(LocalDirectPrewriteOutcome::Fallback) });
++        let outcome = committer
++            .wait_direct_prewrite(ready, Duration::ZERO)
++            .await
++            .unwrap();
++        assert!(matches!(outcome, LocalDirectPrewriteOutcome::Fallback));
++    }
++
+     /// client-go `prewriteCancelled`: a batch that failed for good cancels
+     /// the others, whose lost answers, before or after, leave nothing
+     /// unknown. Its own lost answer does.
+@@ -23514,6 +23892,46 @@ mod tests {
          restore();
      }
 
