@@ -1362,7 +1362,7 @@ index d099e95cac..ee91074455 100644
      pub fn inner(&self) -> &crate::UnionStore<PdC> {
          &self.store
 diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
-index 9d66f0e7b2..5531140890 100644
+index 9d66f0e7b2..9bbf885bc6 100644
 --- a/src/transaction/transaction.rs
 +++ b/src/transaction/transaction.rs
 @@ -22,6 +22,7 @@ use crate::kv::{
@@ -1499,7 +1499,7 @@ index 9d66f0e7b2..5531140890 100644
          if self.settings.txn_file_disabled
              || self.settings.variables.disable_txn_file
              || self.settings.binlog.is_some()
-@@ -11222,6 +11274,46 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11222,6 +11274,55 @@ impl<PdC: PdClient> Committer<PdC> {
          result
      }
 
@@ -1523,7 +1523,16 @@ index 9d66f0e7b2..5531140890 100644
 +        loop {
 +            let next_check =
 +                crate::util::monotonic::Instant::now() + DIRECT_PREWRITE_CHECK_INTERVAL;
-+            if let Some(answer) = crate::go::timer::timeout_at(next_check, &mut answer).await {
++            let answered = async {
++                tokio::select! {
++                    biased;
++                    answer = &mut answer => Some(answer),
++                    () = ctx.done() => None,
++                }
++            };
++            if let Some(Some(answer)) =
++                crate::go::timer::timeout_at(next_check, answered).await
++            {
 +                return answer;
 +            }
 +            let reason = if started.elapsed() >= timeout {
@@ -1546,7 +1555,7 @@ index 9d66f0e7b2..5531140890 100644
      /// [`Self::prewrite_with_retry_owner`] on the caller's goroutine (Part F): the same steps,
      /// with the commit chain's own calls synchronous and every other wait
      /// parking the goroutine.
-@@ -11245,6 +11337,152 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11245,6 +11346,155 @@ impl<PdC: PdClient> Committer<PdC> {
          if self.settings.session_id > 0 && crate::util::eval_failpoint_blocking("twoPCShortLockTTL", crate::util::FailpointValue).ok().flatten().is_some() {
              lock_ttl = 1;
          }
@@ -1571,7 +1580,10 @@ index 9d66f0e7b2..5531140890 100644
 +            && self.settings.resource_group_tag.is_none()
 +            && self.settings.commit_timestamp_upper_bound.is_none()
 +            && self.settings.disk_full_option == kvrpcpb::DiskFullOpt::NotAllowedOnFull
-+            && self.settings.transaction_source == 0;
++            && self.settings.transaction_source == 0
++            // Killed before the store is handed anything: the RPC path
++            // reports that, and the result is not undetermined.
++            && !killed_before_send(&self.settings.variables);
 +        if direct_local_eligible {
 +            if let Some(reg) = crate::local::active_local_backend().filter(|reg| {
 +                self.settings.resource_group_tagger.is_none()
@@ -1699,7 +1711,7 @@ index 9d66f0e7b2..5531140890 100644
          let pessimistic_for_update_ts = match &self.options.kind {
              TransactionKind::Pessimistic(for_update_ts)
                  if for_update_ts.version() == 0 && self.has_any_constraint_check_keys() =>
-@@ -12366,7 +12604,10 @@ mod tests {
+@@ -12366,7 +12616,10 @@ mod tests {
      use super::TxnFileAction;
      use super::WriteAccessLevel;
      use super::DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE;
@@ -1710,7 +1722,7 @@ index 9d66f0e7b2..5531140890 100644
      use crate::transaction::txn_file::{ChunkBatch, TxnChunkRange, TxnChunkSlice};
      use crate::transaction::unionstore::PipelinedError;
      use crate::transaction::ResolveLocksContext;
-@@ -14291,6 +14532,143 @@ mod tests {
+@@ -14291,6 +14544,152 @@ mod tests {
          assert!(matches!(error, Error::UndeterminedError(_)));
      }
 
@@ -1805,6 +1817,15 @@ index 9d66f0e7b2..5531140890 100644
 +        assert!(committer.undetermined);
 +        assert_eq!(submitted.load(Ordering::SeqCst), 2);
 +
++        // Killed before the commit: nothing is submitted.
++        let settings = own_kill_flag();
++        settings.variables.killed.store(1, Ordering::SeqCst);
++        let mut committer = local_one_pc_committer(settings);
++        let error = committer.prewrite().await.unwrap_err();
++        assert!(!matches!(error, Error::UndeterminedError(_)), "{error:?}");
++        assert!(!committer.undetermined);
++        assert_eq!(submitted.load(Ordering::SeqCst), 2);
++
 +        crate::local::unregister_local_backend_if(&backend);
 +    }
 +
@@ -1854,7 +1875,7 @@ index 9d66f0e7b2..5531140890 100644
      /// client-go `prewriteCancelled`: a batch that failed for good cancels
      /// the others, whose lost answers, before or after, leave nothing
      /// unknown. Its own lost answer does.
-@@ -23514,6 +23892,46 @@ mod tests {
+@@ -23514,6 +23913,46 @@ mod tests {
          restore();
      }
 

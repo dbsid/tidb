@@ -11294,7 +11294,16 @@ impl<PdC: PdClient> Committer<PdC> {
         loop {
             let next_check =
                 crate::util::monotonic::Instant::now() + DIRECT_PREWRITE_CHECK_INTERVAL;
-            if let Some(answer) = crate::go::timer::timeout_at(next_check, &mut answer).await {
+            let answered = async {
+                tokio::select! {
+                    biased;
+                    answer = &mut answer => Some(answer),
+                    () = ctx.done() => None,
+                }
+            };
+            if let Some(Some(answer)) =
+                crate::go::timer::timeout_at(next_check, answered).await
+            {
                 return answer;
             }
             let reason = if started.elapsed() >= timeout {
@@ -11358,7 +11367,10 @@ impl<PdC: PdClient> Committer<PdC> {
             && self.settings.resource_group_tag.is_none()
             && self.settings.commit_timestamp_upper_bound.is_none()
             && self.settings.disk_full_option == kvrpcpb::DiskFullOpt::NotAllowedOnFull
-            && self.settings.transaction_source == 0;
+            && self.settings.transaction_source == 0
+            // Killed before the store is handed anything: the RPC path
+            // reports that, and the result is not undetermined.
+            && !killed_before_send(&self.settings.variables);
         if direct_local_eligible {
             if let Some(reg) = crate::local::active_local_backend().filter(|reg| {
                 self.settings.resource_group_tagger.is_none()
@@ -14621,6 +14633,15 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, Error::UndeterminedError(_)), "{error:?}");
         assert!(committer.undetermined);
+        assert_eq!(submitted.load(Ordering::SeqCst), 2);
+
+        // Killed before the commit: nothing is submitted.
+        let settings = own_kill_flag();
+        settings.variables.killed.store(1, Ordering::SeqCst);
+        let mut committer = local_one_pc_committer(settings);
+        let error = committer.prewrite().await.unwrap_err();
+        assert!(!matches!(error, Error::UndeterminedError(_)), "{error:?}");
+        assert!(!committer.undetermined);
         assert_eq!(submitted.load(Ordering::SeqCst), 2);
 
         crate::local::unregister_local_backend_if(&backend);
