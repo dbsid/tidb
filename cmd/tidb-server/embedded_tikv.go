@@ -152,6 +152,9 @@ func startEmbeddedTiKV(guardRes *embeddedGuardResult) {
 			zap.String("total-mem", formatBytesIEC(guardRes.TotalMemBytes)),
 			zap.Float64("combined-ratio", guardRes.CombinedRatio))
 	}
+	if kerneltype.IsCSE() {
+		c.OneMemoryBytes = guardRes.TotalMemBytes
+	}
 	c.PDEndpoints = strings.Split(config.GetGlobalConfig().Path, ",")
 	start := time.Now()
 	logutil.BgLogger().Info("starting embedded TiKV", zap.Strings("args", c.Args()))

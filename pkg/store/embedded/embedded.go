@@ -115,6 +115,7 @@ var syncBufPool = sync.Pool{
 // Config describes the embedded TiKV. Fields map to tikv-server flags.
 type Config struct {
 	ConfigFile          string
+	OneMemoryBytes      uint64 // TiDB One CSE only. Zero preserves the legacy CLI.
 	Addr                string
 	AdvertiseAddr       string
 	StatusAddr          string
@@ -135,6 +136,9 @@ func (cfg *Config) Args() []string {
 		}
 	}
 	add("config", cfg.ConfigFile)
+	if cfg.OneMemoryBytes != 0 {
+		args = append(args, fmt.Sprintf("--one-memory-bytes=%d", cfg.OneMemoryBytes))
+	}
 	add("addr", cfg.Addr)
 	add("advertise-addr", cfg.AdvertiseAddr)
 	add("status-addr", cfg.StatusAddr)
