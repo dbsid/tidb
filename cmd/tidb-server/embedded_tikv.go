@@ -112,8 +112,17 @@ func preflightEmbeddedTiKV(cfg *config.Config) *embeddedGuardResult {
 		os.Exit(exitCodeErr)
 	}
 	in := buildEmbeddedGuardInput(cfg, totalMem, c.ConfigFile, c.DataDir)
+	if in.IsCSE {
+		if membership, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+			in.TotalMemBytes = cseMemoryTotal(totalMem, "/sys/fs/cgroup", string(membership))
+		}
+	}
 	in.AllowOvercommit = *embeddedTiKVAllowOvercommit
 	res := mustPassEmbeddedGuard(in)
+	// Freeze percentage limits in bytes when SQL would use a larger leaf quota.
+	if in.TotalMemBytes < totalMem && (res.SyncedTiDBLimitSpec == "25%" || strings.HasSuffix(strings.TrimSpace(in.TiDBMemoryLimitSpec), "%")) {
+		res.SyncedTiDBLimitSpec = fmt.Sprint(res.TiDBBudgetBytes)
+	}
 	res.EngineInfo = engineInfo
 	return res
 }
@@ -151,6 +160,9 @@ func startEmbeddedTiKV(guardRes *embeddedGuardResult) {
 			zap.String("tikv-budget", formatBytesIEC(guardRes.TiKVBudgetBytes)),
 			zap.String("total-mem", formatBytesIEC(guardRes.TotalMemBytes)),
 			zap.Float64("combined-ratio", guardRes.CombinedRatio))
+	}
+	if kerneltype.IsCSE() {
+		c.OneMemoryBytes = guardRes.TotalMemBytes
 	}
 	c.PDEndpoints = strings.Split(config.GetGlobalConfig().Path, ",")
 	start := time.Now()

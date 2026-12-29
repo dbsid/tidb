@@ -373,6 +373,40 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 		return p
 	}
 
+	t.Run("CSE inherited quota", func(t *testing.T) {
+		dir := filepath.Join(root, "parent", "child")
+		require.NoError(t, os.MkdirAll(dir, 0700))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "memory.max"), []byte("max"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "parent", "memory.max"), []byte("4096\n"), 0600))
+		require.Equal(t, uint64(4096), cseMemoryTotal(8192, root, "0::/parent/child\n"))
+		require.Equal(t, uint64(2048), cseMemoryTotal(2048, root, "0::/parent/child"))
+		require.Equal(t, uint64(8192), cseMemoryTotal(8192, root, "0::/../../parent"))
+	})
+
+	t.Run("CSE direct startup", func(t *testing.T) {
+		in := embeddedGuardInput{IsCSE: true, TotalMemBytes: 100 * gib}
+		res, err := validateEmbeddedResourceGuard(in)
+		require.NoError(t, err)
+		require.Equal(t, "25%", res.SyncedTiDBLimitSpec)
+		require.Equal(t, 25*gib, res.TiDBBudgetBytes)
+		require.Equal(t, 55*gib, res.TiKVBudgetBytes)
+		require.Equal(t, 30*gib, res.BlockCacheBytes)
+		in.TiKVConfigFile = writeTOML("partial.toml", "memory-usage-limit='11GiB'")
+		in.GoMemLimitEnv = "3GiB"
+		res, err = validateEmbeddedResourceGuard(in)
+		require.NoError(t, err)
+		require.Equal(t, 3*gib, res.TiDBBudgetBytes)
+		require.Equal(t, 11*gib, res.TiKVBudgetBytes)
+		require.Equal(t, 6*gib, res.BlockCacheBytes)
+		in.TiDBMemoryLimitSpec = "2GiB"
+		res, err = validateEmbeddedResourceGuard(in)
+		require.NoError(t, err)
+		require.Equal(t, 2*gib, res.TiDBBudgetBytes)
+		in.TiDBMemoryLimitSpec = "80%"
+		_, err = validateEmbeddedResourceGuard(in)
+		require.ErrorContains(t, err, "exceeds 85% limit")
+	})
+
 	// Classic TiKV converts complete legacy CF settings to a shared cache
 	// before deriving the limit. Partial settings must keep the default.
 	const legacy = "rocksdb.defaultcf.block-cache-size='40GiB'\nrocksdb.writecf.block-cache-size='40GiB'\nrocksdb.lockcf.block-cache-size='16GiB'\n"
@@ -423,13 +457,13 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 	}
 
 	// F4 regression: memory-usage-high-water is an eviction ratio on top of
-	// memory-usage-limit, never the budget itself. 30% TiDB + 75% default engine
-	// = 105% > 85% must still be rejected on both Classic TiKV and CSE.
+	// memory-usage-limit, never the budget itself. 31% TiDB + either default
+	// engine budget must still be rejected on both Classic TiKV and CSE.
 	highWaterTOML := writeTOML("hw.toml", "memory-usage-high-water = 0.5\n")
 	for _, isCSE := range []bool{false, true} {
 		_, err := validateEmbeddedResourceGuard(embeddedGuardInput{
 			TotalMemBytes:       16 * gib,
-			TiDBMemoryLimitSpec: "30%",
+			TiDBMemoryLimitSpec: "31%",
 			TiKVConfigFile:      highWaterTOML,
 			TiDBTempDir:         filepath.Join(root, "tmp"),
 			TiKVDataDirFlag:     filepath.Join(root, "kv"),
@@ -451,7 +485,7 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 
 	// Block-cache-derived engine memory limit when memory-usage-limit is omitted:
 	// Classic TiKV uses BLOCK_CACHE_RATE=0.45 (3.6GiB / 0.45 * 0.75 = 6GiB),
-	// whereas CSE uses BLOCK_CACHE_RATE=0.35 (3.6GiB / 0.35 * 0.75 = 7.71GiB).
+	// whereas CSE uses 55% of the quota independently of cache capacity.
 	bcTOML := writeTOML("bc.toml", "[storage.block-cache]\ncapacity = '3686MiB'\n")
 	classicRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
 		TotalMemBytes:       10 * gib,
@@ -464,7 +498,7 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 	require.NoError(t, err)
 	require.LessOrEqual(t, classicRes.CombinedRatio, 0.85)
 
-	_, err = validateEmbeddedResourceGuard(embeddedGuardInput{
+	cseRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
 		TotalMemBytes:       10 * gib,
 		TiDBMemoryLimitSpec: "2GiB",
 		TiKVConfigFile:      bcTOML,
@@ -472,7 +506,9 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 		TiKVDataDirFlag:     filepath.Join(root, "kv"),
 		IsCSE:               true,
 	})
-	require.ErrorContains(t, err, "exceeds 85% limit")
+	require.NoError(t, err)
+	require.Equal(t, 55*gib/10, cseRes.TiKVBudgetBytes)
+	require.Equal(t, uint64(3686<<20), cseRes.BlockCacheBytes)
 
 	// Classic TiKV partitioned-raft-kv: block cache defaults to 30% (-> 50%), but
 	// the default write-buffer-limit min(20%, 8GiB) / 0.2 * 0.75 wins below 40GiB,
@@ -511,8 +547,7 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, 12*gib-2, unsharedRes.TiKVBudgetBytes)
-	// CSE honours shared = false and sums its memory_limit_for_cf defaults:
-	// 25% + 15% (floored to MiB) + clamp(2%, 256MiB, 1GiB) + clamp(2%, 256MiB, 2GiB).
+	// Do not inject a shared cache when it was explicitly disabled.
 	unsharedRes, err = validateEmbeddedResourceGuard(embeddedGuardInput{
 		TotalMemBytes:   16 * gib,
 		AllowOvercommit: true,
@@ -522,10 +557,11 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 		IsCSE:           true,
 	})
 	require.NoError(t, err)
-	require.Equal(t, uint64(math.Round(float64((4096+2457+327+327)<<20)/0.35*0.75)), unsharedRes.TiKVBudgetBytes)
+	require.Zero(t, unsharedRes.BlockCacheBytes)
+	require.Equal(t, 16*gib*55/100, unsharedRes.TiKVBudgetBytes)
 
 	// CSE accepts a percentage block cache (AbsoluteOrPercentSize); the limit
-	// then stays at 75% of memory.
+	// then stays at 55% of memory.
 	csePctRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
 		TotalMemBytes:   16 * gib,
 		AllowOvercommit: true,
@@ -535,11 +571,11 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 		IsCSE:           true,
 	})
 	require.NoError(t, err)
-	require.Equal(t, 12*gib, csePctRes.TiKVBudgetBytes)
+	require.Equal(t, 16*gib*55/100, csePctRes.TiKVBudgetBytes)
 	require.Equal(t, uint64(math.Round(0.3*float64(16*gib))), csePctRes.BlockCacheBytes)
 
-	// A block cache implying more than the host is capped at the host, as both
-	// engines do, instead of failing startup.
+	// A cache above CSE's implicit cap is rejected even with allow-overcommit.
+	// Classic still derives the budget and caps it at the host.
 	for _, isCSE := range []bool{false, true} {
 		bigRes, err := validateEmbeddedResourceGuard(embeddedGuardInput{
 			TotalMemBytes:   10 * gib,
@@ -549,6 +585,10 @@ func TestEmbeddedHighWaterAndEngineMemoryDefaults(t *testing.T) {
 			TiKVDataDirFlag: filepath.Join(root, "kv"),
 			IsCSE:           isCSE,
 		})
+		if isCSE {
+			require.ErrorContains(t, err, "strictly less")
+			continue
+		}
 		require.NoError(t, err)
 		require.Equal(t, 10*gib, bigRes.TiKVBudgetBytes)
 	}
