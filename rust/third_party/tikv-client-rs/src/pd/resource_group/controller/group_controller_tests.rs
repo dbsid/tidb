@@ -1616,12 +1616,19 @@ fn a_served_request_is_charged_like_an_admitted_one() {
         assert!(get_ru_value_from_consumption(Some(&consumed)) > 0.0);
         assert_eq!(served.mu.consumption(), sent.mu.consumption());
 
-        // Store 2 hears of what was served on store 1.
-        let penalty =
-            |gc: &GroupCostController| gc.try_on_request_wait_sync(&request(2)).unwrap().unwrap().1;
-        penalty(&served);
+        // Store 2 hears of what was served on store 1, and so does store 1
+        // of a read, which it did not schedule.
+        let penalty = |store_id| {
+            let sent = served.try_on_request_wait_sync(&request(store_id));
+            sent.unwrap().unwrap().1
+        };
+        penalty(1);
+        penalty(2);
         served.charge_served(&request(1), &response).unwrap();
-        assert_eq!(penalty(&served), consumed);
+        assert_eq!(penalty(2), consumed);
+        let expected = if is_write { Consumption::default() } else { consumed.clone() };
+        assert_eq!(penalty(1), expected);
+        assert_eq!(penalty(1), Consumption::default());
 
         // The group got a limit before the charge: its tokens pay for it.
         served.burstable.store(false, Ordering::SeqCst);

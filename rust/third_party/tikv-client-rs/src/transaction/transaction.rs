@@ -11444,7 +11444,8 @@ impl<PdC: PdClient> Committer<PdC> {
                     let answer = reg.backend().try_direct_prewrite_one_pc(direct_req);
                     let outcome =
                         crate::go::block_on(self.wait_direct_prewrite(answer, READ_TIMEOUT_SHORT));
-                    if !matches!(outcome, Ok(LocalDirectPrewriteOutcome::Fallback)) {
+                    // An error is the store's refusal, before it proposed.
+                    if !matches!(outcome, Ok(LocalDirectPrewriteOutcome::Fallback) | Err(_)) {
                         let request = || {
                             let (replica_number, access_location) =
                                 self.rpc.local_replica_route(&region);
@@ -14744,6 +14745,8 @@ mod tests {
     /// Serves or turns down every request, and counts them.
     struct CountingLocalBackend {
         serves: AtomicBool,
+        /// Refuses prewrites with an error instead of a fallback.
+        fails: AtomicBool,
         requests: AtomicUsize,
     }
 
@@ -14783,6 +14786,9 @@ mod tests {
             _: crate::local::LocalDirectPrewriteReq<'_>,
         ) -> crate::local::LocalBoxFuture<crate::Result<LocalDirectPrewriteOutcome>> {
             self.requests.fetch_add(1, Ordering::SeqCst);
+            if self.fails.load(Ordering::SeqCst) {
+                return Box::pin(async { Err(Error::StringError("refused".to_owned())) });
+            }
             let outcome = if self.serves.load(Ordering::SeqCst) {
                 LocalDirectPrewriteOutcome::Committed {
                     one_pc_commit_ts: 9,
@@ -14810,6 +14816,7 @@ mod tests {
         enable_resource_control();
         let backend = Arc::new(CountingLocalBackend {
             serves: AtomicBool::new(true),
+            fails: AtomicBool::new(false),
             requests: AtomicUsize::new(0),
         });
         let registered: Arc<dyn crate::local::LocalBackend> = backend.clone();
@@ -14898,6 +14905,20 @@ mod tests {
         let (asked, sent, fallen_back, _) = run("unlimited").await;
         assert_eq!((asked, sent), (2, 2));
         assert_eq!(fallen_back, limited);
+
+        // Refused before it was proposed: nothing was written, so nothing
+        // is charged.
+        backend.fails.store(true, Ordering::SeqCst);
+        let mut refused = source_test_committer(
+            Arc::clone(&rpc),
+            Some(Key::from(b"k".to_vec())),
+            vec![source_test_mutation("k", kvrpcpb::Op::Put)],
+            TransactionOptions::new_optimistic().try_one_pc(),
+            own_kill_flag(),
+        );
+        refused.resource_group_name = Some("unlimited".to_owned());
+        refused.prewrite().await.unwrap_err();
+        assert!(charges.lock().unwrap().is_empty());
 
         assert!(crate::resource_group_grants_without_wait("unlimited"));
         assert!(!crate::resource_group_grants_without_wait("limited"));

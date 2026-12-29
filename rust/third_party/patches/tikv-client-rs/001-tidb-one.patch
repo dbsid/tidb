@@ -586,30 +586,36 @@ index 59d86b5785..71ab721c9d 100644
          self.is_background_request_cached(resource_group_name, request_source)
      }
 diff --git a/src/pd/resource_group/controller/group_controller.rs b/src/pd/resource_group/controller/group_controller.rs
-index 1035d252be..6445170504 100644
+index 1035d252be..c81579e216 100644
 --- a/src/pd/resource_group/controller/group_controller.rs
 +++ b/src/pd/resource_group/controller/group_controller.rs
-@@ -995,6 +995,35 @@ impl GroupCostController {
+@@ -995,6 +995,50 @@ impl GroupCostController {
          Ok(delta)
      }
 
 +    /// Charges a request the in-process store served without admission: the
-+    /// admission's consumption and the settlement's. The store's penalty is
-+    /// left for the next request that is sent.
++    /// admission's consumption and the settlement's.
++    ///
++    /// A store is told, as a penalty, what a group consumed that the store
++    /// did not schedule itself. For an RPC that is the work of the other
++    /// stores. A read served in process ran outside this store's read pool
++    /// too, so its next request carries it. A write does not: raftstore
++    /// counts its bytes.
 +    pub(crate) fn charge_served(
 +        &self,
 +        req: &dyn RequestInfo,
 +        resp: &dyn ResponseInfo,
 +    ) -> crate::Result<Consumption> {
-+        let mut consumption = Consumption::default();
++        let mut before = Consumption::default();
++        let mut after = Consumption::default();
 +        for calc in &self.calculators {
-+            calc.before_kv_request(&mut consumption, req);
++            calc.before_kv_request(&mut before, req);
++            calc.after_kv_request(&mut after, req, resp);
 +        }
-+        let reported = reported_request_consumption(&self.calculators, req, &consumption);
-+        add(
-+            Some(&mut self.mu.mine().consumption),
-+            Some(reported.as_ref()),
-+        );
++        let reported_before = reported_request_consumption(&self.calculators, req, &before);
++        let reported_after = reported_response_consumption(&self.calculators, req, &after);
++        let mut consumption = before.clone();
++        add(Some(&mut consumption), Some(&after));
 +        // The group may have got a limit since the request was let through.
 +        if !self.burstable.load(Ordering::Acquire) {
 +            let v = get_ru_value_from_consumption(Some(&consumption));
@@ -617,8 +623,17 @@ index 1035d252be..6445170504 100644
 +                .limiter
 +                .remove_tokens(Instant::now(), v);
 +        }
-+        let settled = self.on_response_impl(req, resp)?;
-+        add(Some(&mut consumption), Some(&settled));
++        let mut mu = self.mu.mine();
++        let mu = &mut *mu;
++        add(Some(&mut mu.consumption), Some(reported_before.as_ref()));
++        add(Some(&mut mu.consumption), Some(reported_after.as_ref()));
++        add(Some(&mut mu.global_counter), Some(&consumption));
++        if req.is_write() {
++            add(
++                mu.store_counter.get_mut(&req.store_id()),
++                Some(&consumption),
++            );
++        }
 +        Ok(consumption)
 +    }
 +
@@ -626,7 +641,7 @@ index 1035d252be..6445170504 100644
      pub(crate) async fn on_response_wait_impl(
          &self,
 diff --git a/src/pd/resource_group/controller/group_controller_tests.rs b/src/pd/resource_group/controller/group_controller_tests.rs
-index 55583298cb..166a71ed04 100644
+index 55583298cb..79c713425c 100644
 --- a/src/pd/resource_group/controller/group_controller_tests.rs
 +++ b/src/pd/resource_group/controller/group_controller_tests.rs
 @@ -21,14 +21,16 @@ use super::group_controller::{
@@ -648,7 +663,7 @@ index 55583298cb..166a71ed04 100644
  use crate::proto::resource_manager::{
      Consumption, TokenBucket, TokenBucketResponse, TokenLimitSettings,
  };
-@@ -1578,3 +1580,60 @@ fn threads_count_a_groups_consumption_and_penalties_apart() {
+@@ -1578,3 +1580,67 @@ fn threads_count_a_groups_consumption_and_penalties_apart() {
      gc.update_run_state();
      assert_in_delta(20.0 * one, gc.run.lock().unwrap().consumption.r_r_u, 1e-6, "the reported state");
  }
@@ -688,12 +703,19 @@ index 55583298cb..166a71ed04 100644
 +        assert!(get_ru_value_from_consumption(Some(&consumed)) > 0.0);
 +        assert_eq!(served.mu.consumption(), sent.mu.consumption());
 +
-+        // Store 2 hears of what was served on store 1.
-+        let penalty =
-+            |gc: &GroupCostController| gc.try_on_request_wait_sync(&request(2)).unwrap().unwrap().1;
-+        penalty(&served);
++        // Store 2 hears of what was served on store 1, and so does store 1
++        // of a read, which it did not schedule.
++        let penalty = |store_id| {
++            let sent = served.try_on_request_wait_sync(&request(store_id));
++            sent.unwrap().unwrap().1
++        };
++        penalty(1);
++        penalty(2);
 +        served.charge_served(&request(1), &response).unwrap();
-+        assert_eq!(penalty(&served), consumed);
++        assert_eq!(penalty(2), consumed);
++        let expected = if is_write { Consumption::default() } else { consumed.clone() };
++        assert_eq!(penalty(1), expected);
++        assert_eq!(penalty(1), Consumption::default());
 +
 +        // The group got a limit before the charge: its tokens pay for it.
 +        served.burstable.store(false, Ordering::SeqCst);
@@ -1809,7 +1831,7 @@ index d099e95cac..ee91074455 100644
      pub fn inner(&self) -> &crate::UnionStore<PdC> {
          &self.store
 diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
-index 9d66f0e7b2..829cf6d9c5 100644
+index 9d66f0e7b2..fb32d2ca8e 100644
 --- a/src/transaction/transaction.rs
 +++ b/src/transaction/transaction.rs
 @@ -22,6 +22,7 @@ use crate::kv::{
@@ -2022,7 +2044,7 @@ index 9d66f0e7b2..829cf6d9c5 100644
      /// [`Self::prewrite_with_retry_owner`] on the caller's goroutine (Part F): the same steps,
      /// with the commit chain's own calls synchronous and every other wait
      /// parking the goroutine.
-@@ -11245,6 +11366,182 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11245,6 +11366,183 @@ impl<PdC: PdClient> Committer<PdC> {
          if self.settings.session_id > 0 && crate::util::eval_failpoint_blocking("twoPCShortLockTTL", crate::util::FailpointValue).ok().flatten().is_some() {
              lock_ttl = 1;
          }
@@ -2104,7 +2126,8 @@ index 9d66f0e7b2..829cf6d9c5 100644
 +                    let answer = reg.backend().try_direct_prewrite_one_pc(direct_req);
 +                    let outcome =
 +                        crate::go::block_on(self.wait_direct_prewrite(answer, READ_TIMEOUT_SHORT));
-+                    if !matches!(outcome, Ok(LocalDirectPrewriteOutcome::Fallback)) {
++                    // An error is the store's refusal, before it proposed.
++                    if !matches!(outcome, Ok(LocalDirectPrewriteOutcome::Fallback) | Err(_)) {
 +                        let request = || {
 +                            let (replica_number, access_location) =
 +                                self.rpc.local_replica_route(&region);
@@ -2205,7 +2228,7 @@ index 9d66f0e7b2..829cf6d9c5 100644
          let pessimistic_for_update_ts = match &self.options.kind {
              TransactionKind::Pessimistic(for_update_ts)
                  if for_update_ts.version() == 0 && self.has_any_constraint_check_keys() =>
-@@ -12366,7 +12663,10 @@ mod tests {
+@@ -12366,7 +12664,10 @@ mod tests {
      use super::TxnFileAction;
      use super::WriteAccessLevel;
      use super::DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE;
@@ -2216,7 +2239,7 @@ index 9d66f0e7b2..829cf6d9c5 100644
      use crate::transaction::txn_file::{ChunkBatch, TxnChunkRange, TxnChunkSlice};
      use crate::transaction::unionstore::PipelinedError;
      use crate::transaction::ResolveLocksContext;
-@@ -14291,6 +14591,365 @@ mod tests {
+@@ -14291,6 +14592,385 @@ mod tests {
          assert!(matches!(error, Error::UndeterminedError(_)));
      }
 
@@ -2373,6 +2396,8 @@ index 9d66f0e7b2..829cf6d9c5 100644
 +    /// Serves or turns down every request, and counts them.
 +    struct CountingLocalBackend {
 +        serves: AtomicBool,
++        /// Refuses prewrites with an error instead of a fallback.
++        fails: AtomicBool,
 +        requests: AtomicUsize,
 +    }
 +
@@ -2412,6 +2437,9 @@ index 9d66f0e7b2..829cf6d9c5 100644
 +            _: crate::local::LocalDirectPrewriteReq<'_>,
 +        ) -> crate::local::LocalBoxFuture<crate::Result<LocalDirectPrewriteOutcome>> {
 +            self.requests.fetch_add(1, Ordering::SeqCst);
++            if self.fails.load(Ordering::SeqCst) {
++                return Box::pin(async { Err(Error::StringError("refused".to_owned())) });
++            }
 +            let outcome = if self.serves.load(Ordering::SeqCst) {
 +                LocalDirectPrewriteOutcome::Committed {
 +                    one_pc_commit_ts: 9,
@@ -2439,6 +2467,7 @@ index 9d66f0e7b2..829cf6d9c5 100644
 +        enable_resource_control();
 +        let backend = Arc::new(CountingLocalBackend {
 +            serves: AtomicBool::new(true),
++            fails: AtomicBool::new(false),
 +            requests: AtomicUsize::new(0),
 +        });
 +        let registered: Arc<dyn crate::local::LocalBackend> = backend.clone();
@@ -2528,6 +2557,20 @@ index 9d66f0e7b2..829cf6d9c5 100644
 +        assert_eq!((asked, sent), (2, 2));
 +        assert_eq!(fallen_back, limited);
 +
++        // Refused before it was proposed: nothing was written, so nothing
++        // is charged.
++        backend.fails.store(true, Ordering::SeqCst);
++        let mut refused = source_test_committer(
++            Arc::clone(&rpc),
++            Some(Key::from(b"k".to_vec())),
++            vec![source_test_mutation("k", kvrpcpb::Op::Put)],
++            TransactionOptions::new_optimistic().try_one_pc(),
++            own_kill_flag(),
++        );
++        refused.resource_group_name = Some("unlimited".to_owned());
++        refused.prewrite().await.unwrap_err();
++        assert!(charges.lock().unwrap().is_empty());
++
 +        assert!(crate::resource_group_grants_without_wait("unlimited"));
 +        assert!(!crate::resource_group_grants_without_wait("limited"));
 +        crate::local::unregister_local_backend_if(&registered);
@@ -2582,7 +2625,7 @@ index 9d66f0e7b2..829cf6d9c5 100644
      /// client-go `prewriteCancelled`: a batch that failed for good cancels
      /// the others, whose lost answers, before or after, leave nothing
      /// unknown. Its own lost answer does.
-@@ -23514,6 +24173,46 @@ mod tests {
+@@ -23514,6 +24194,46 @@ mod tests {
          restore();
      }
 
