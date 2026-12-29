@@ -1258,7 +1258,7 @@ where
     let job = move || {
         // A panic ends the goroutine, not its worker: the payload goes to
         // whoever joins it; the panic hook has already reported it.
-        let result = catch_unwind(AssertUnwindSafe(f));
+        let result = crate::recovered::catch(f);
         sender.send(result, true);
     };
     (job, JoinHandle { inner })
