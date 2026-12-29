@@ -71,34 +71,21 @@ impl RequestInfo {
 
         // Go `MakeRequestInfo` runs before `codecV2.EncodeRequest`. Native
         // transactions retain physical keys, so charge their logical lengths.
-        let prefix = context
+        let keyspace_id = context
             .filter(|context| context.api_version == kvrpcpb::ApiVersion::V2 as i32)
             .and_then(|context| match context.keyspace.as_ref() {
                 Some(kvrpcpb::context::Keyspace::KeyspaceId(id)) => Some(*id),
                 _ => None,
-            })
-            .and_then(|id| crate::request::ApiV2Codec::new(crate::request::KeyMode::Txn, id).ok())
-            .map(|codec| codec.prefix());
-        let logical_len = |key: &[u8]| {
-            prefix
-                .as_ref()
-                .and_then(|prefix| key.strip_prefix(prefix.as_slice()))
-                .unwrap_or(key)
-                .len()
-        };
+            });
+        let logical_len = logical_key_len(keyspace_id);
         let write_bytes =
             if let Some(prewrite) = request.as_any().downcast_ref::<kvrpcpb::PrewriteRequest>() {
-                prewrite
-                    .mutations
-                    .iter()
-                    .map(|mutation| (logical_len(&mutation.key) + mutation.value.len()) as u64)
-                    .sum::<u64>()
-                    + logical_len(&prewrite.primary_lock) as u64
-                    + prewrite
-                        .secondaries
-                        .iter()
-                        .map(|key| logical_len(key) as u64)
-                        .sum::<u64>()
+                prewrite_write_bytes(
+                    keyspace_id,
+                    &prewrite.mutations,
+                    &prewrite.primary_lock,
+                    prewrite.secondaries.iter().map(Vec::as_slice),
+                )
             } else if let Some(commit) = request.as_any().downcast_ref::<kvrpcpb::CommitRequest>() {
                 commit.keys.iter().map(|key| logical_len(key) as u64).sum()
             } else {
@@ -152,6 +139,36 @@ impl RequestInfo {
     }
 }
 
+/// The length a key has without the prefix of its API V2 keyspace.
+fn logical_key_len(keyspace_id: Option<u32>) -> impl Fn(&[u8]) -> usize {
+    let prefix = keyspace_id
+        .and_then(|id| crate::request::ApiV2Codec::new(crate::request::KeyMode::Txn, id).ok())
+        .map(|codec| codec.prefix());
+    move |key| {
+        prefix
+            .as_ref()
+            .and_then(|prefix| key.strip_prefix(prefix.as_slice()))
+            .unwrap_or(key)
+            .len()
+    }
+}
+
+/// The bytes a prewrite is charged for.
+pub(crate) fn prewrite_write_bytes<'k>(
+    keyspace_id: Option<u32>,
+    mutations: &[kvrpcpb::Mutation],
+    primary_lock: &[u8],
+    secondaries: impl Iterator<Item = &'k [u8]>,
+) -> u64 {
+    let logical_len = logical_key_len(keyspace_id);
+    let mutations: usize = mutations
+        .iter()
+        .map(|mutation| logical_len(&mutation.key) + mutation.value.len())
+        .sum();
+    let secondaries: usize = secondaries.map(&logical_len).sum();
+    (mutations + logical_len(primary_lock) + secondaries) as u64
+}
+
 pub(crate) fn should_bypass(request: &dyn Request) -> bool {
     let request_source = request
         .tikv_context()
@@ -162,7 +179,76 @@ pub(crate) fn should_bypass(request: &dyn Request) -> bool {
     {
         return true;
     }
+    source_bypasses(request_source)
+}
+
+fn source_bypasses(request_source: &str) -> bool {
     request_source.contains("internal_others")
+}
+
+/// The charge for a request the in-process store may serve without an RPC,
+/// and so without the RPC's admission and settlement.
+pub(crate) struct DirectCharge<'n> {
+    /// `None` for a request that is not charged at all.
+    controller: Option<Arc<ResourceGroupControllerHandle>>,
+    resource_group_name: &'n str,
+}
+
+/// Whether the in-process store may serve a request of this group without an
+/// RPC: `None` when the group's requests may have to wait for tokens, which
+/// only the RPC path does. The charge is settled once the request was
+/// served, because one the store turns down is sent, and charged, as an RPC.
+pub(crate) fn admit_direct<'n>(
+    resource_group_name: &'n str,
+    request_source: &str,
+) -> Option<DirectCharge<'n>> {
+    let controller = global_controller().filter(|controller| {
+        !resource_group_name.is_empty()
+            && !source_bypasses(request_source)
+            && !controller.is_background_request(resource_group_name, request_source)
+    });
+    if let Some(controller) = &controller {
+        if !controller.grants_without_wait(resource_group_name) {
+            return None;
+        }
+    }
+    Some(DirectCharge {
+        controller,
+        resource_group_name,
+    })
+}
+
+impl DirectCharge<'_> {
+    /// Charges the served request. `request` is made only when it is charged.
+    pub(crate) fn settle(
+        self,
+        request: impl FnOnce() -> RequestInfo,
+        response: ResponseInfo,
+        ru_details: Option<&Arc<crate::RuDetails>>,
+    ) {
+        let Some(controller) = self.controller else {
+            return;
+        };
+        match controller.charge_served(self.resource_group_name, request(), response) {
+            Ok(consumption) => {
+                if let Some(ru_details) = ru_details {
+                    ru_details.update(&consumption, Duration::ZERO);
+                }
+            }
+            // The group was dropped since it was admitted. The request is
+            // already served, so its result stands.
+            Err(error) => log::warn!(
+                "charge resource group {} for a local request: {error}",
+                self.resource_group_name
+            ),
+        }
+    }
+}
+
+/// Whether requests of `resource_group_name` are granted without waiting for
+/// tokens, which the in-process fast paths need. Unknown groups are not.
+pub fn resource_group_grants_without_wait(resource_group_name: &str) -> bool {
+    admit_direct(resource_group_name, "").is_some()
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -365,6 +451,24 @@ pub trait ResourceGroupController: Send + Sync {
         response: ResponseInfo,
     ) -> Result<ResponseWaitResult> {
         self.on_response_wait(resource_group_name, request, response)
+    }
+
+    /// Whether the group's requests never wait for tokens at the moment, so
+    /// that one may be served first and charged by
+    /// [`ResourceGroupController::charge_served`] afterwards.
+    fn grants_without_wait(&self, _resource_group_name: &str) -> bool {
+        false
+    }
+
+    /// Charges a request that was served without an admission: what
+    /// admission and settlement consume together. Never waits.
+    fn charge_served(
+        &self,
+        _resource_group_name: &str,
+        _request: RequestInfo,
+        _response: ResponseInfo,
+    ) -> Result<resource_manager::Consumption> {
+        Ok(Default::default())
     }
 
     /// Background work is charged and reported by TiKV itself, so client-go

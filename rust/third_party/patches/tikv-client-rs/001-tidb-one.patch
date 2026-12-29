@@ -1,5 +1,5 @@
 diff --git a/src/lib.rs b/src/lib.rs
-index 1e6f4fe5d7..f5c098abc2 100644
+index 1e6f4fe5d7..ee3fe31f85 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -233,6 +233,7 @@ mod common;
@@ -10,6 +10,16 @@ index 1e6f4fe5d7..f5c098abc2 100644
  mod locate;
  pub mod oracle;
  mod pd;
+@@ -392,7 +393,8 @@ pub use crate::request::RetryOptions;
+ #[doc(inline)]
+ pub use crate::resource_control::{
+     disable_resource_control, enable_resource_control, set_resource_control_interceptor,
+-    unset_resource_control_interceptor, RequestInfo as ResourceControlRequestInfo,
++    resource_group_grants_without_wait, unset_resource_control_interceptor,
++    RequestInfo as ResourceControlRequestInfo,
+     RequestWaitResult, ResourceGroupController, ResourceGroupControllerHandle,
+     ResponseInfo as ResourceControlResponseInfo, ResponseWaitResult,
+ };
 diff --git a/src/local.rs b/src/local.rs
 new file mode 100644
 index 0000000000..ba923bf5c9
@@ -451,10 +461,10 @@ index a020b737b6..d146c8ee98 100644
          Ok(RegionStore::new(region, Arc::new(self.client.clone())))
      }
 diff --git a/src/pd/client.rs b/src/pd/client.rs
-index 5780ac4864..e5d894b526 100644
+index 5780ac4864..abbe97410d 100644
 --- a/src/pd/client.rs
 +++ b/src/pd/client.rs
-@@ -216,6 +216,27 @@ pub trait PdClient: Send + Sync + 'static {
+@@ -216,6 +216,36 @@ pub trait PdClient: Send + Sync + 'static {
      ///
      /// Mock and custom PD implementations that do not model PD membership may
      /// retain the source-compatible default of zero.
@@ -476,13 +486,22 @@ index 5780ac4864..e5d894b526 100644
 +        None
 +    }
 +
++    /// The replica number of a cached local region and where its leader's
++    /// store is from this client, which a write's request units depend on.
++    fn local_replica_route(
++        &self,
++        _region: &crate::local::LocalRegionMeta,
++    ) -> (i64, crate::kv::AccessLocationType) {
++        (1, crate::kv::AccessLocationType::Unknown)
++    }
++
 +    /// Delivers local store health feedback into the region cache.
 +    fn record_local_health_feedback(&self, _feedback: &crate::proto::kvrpcpb::HealthFeedback) {}
 +
      async fn cluster_id(&self) -> u64 {
          0
      }
-@@ -2034,6 +2055,28 @@ where
+@@ -2034,6 +2064,36 @@ where
          Arc::clone(&self.pd).get_timestamp_async()
      }
 
@@ -502,6 +521,14 @@ index 5780ac4864..e5d894b526 100644
 +    ) -> Option<crate::local::LocalRegionMeta> {
 +        self.region_cache
 +            .try_get_cached_local_leader_for_keys(keys, local_store_id)
++    }
++
++    fn local_replica_route(
++        &self,
++        region: &crate::local::LocalRegionMeta,
++    ) -> (i64, crate::kv::AccessLocationType) {
++        self.region_cache
++            .local_replica_route(region, &self.zone_label)
 +    }
 +
 +    fn record_local_health_feedback(&self, feedback: &crate::proto::kvrpcpb::HealthFeedback) {
@@ -524,11 +551,169 @@ index 35be48e223..cb5d05ec00 100644
  }
 
  /// Go `AffinityGroupState`: the runtime state of an affinity group. Go embeds
+diff --git a/src/pd/resource_group/controller/global_controller.rs b/src/pd/resource_group/controller/global_controller.rs
+index 59d86b5785..71ab721c9d 100644
+--- a/src/pd/resource_group/controller/global_controller.rs
++++ b/src/pd/resource_group/controller/global_controller.rs
+@@ -1698,6 +1698,29 @@ impl crate::resource_control::ResourceGroupController for ResourceGroupsControll
+         })
+     }
+
++    fn grants_without_wait(&self, resource_group_name: &str) -> bool {
++        self.with_group_controller(resource_group_name, |gc| {
++            gc.burstable.load(Ordering::Acquire)
++        })
++        .unwrap_or(false)
++    }
++
++    fn charge_served(
++        &self,
++        resource_group_name: &str,
++        request: crate::resource_control::RequestInfo,
++        response: crate::resource_control::ResponseInfo,
++    ) -> crate::Result<Consumption> {
++        self.with_group_controller(resource_group_name, |gc| {
++            gc.charge_served(&request, &response)
++        })
++        .unwrap_or_else(|| {
++            Err(crate::Error::StringError(format!(
++                "resource group {resource_group_name} is not loaded"
++            )))
++        })
++    }
++
+     fn is_background_request(&self, resource_group_name: &str, request_source: &str) -> bool {
+         self.is_background_request_cached(resource_group_name, request_source)
+     }
+diff --git a/src/pd/resource_group/controller/group_controller.rs b/src/pd/resource_group/controller/group_controller.rs
+index 1035d252be..6445170504 100644
+--- a/src/pd/resource_group/controller/group_controller.rs
++++ b/src/pd/resource_group/controller/group_controller.rs
+@@ -995,6 +995,35 @@ impl GroupCostController {
+         Ok(delta)
+     }
+
++    /// Charges a request the in-process store served without admission: the
++    /// admission's consumption and the settlement's. The store's penalty is
++    /// left for the next request that is sent.
++    pub(crate) fn charge_served(
++        &self,
++        req: &dyn RequestInfo,
++        resp: &dyn ResponseInfo,
++    ) -> crate::Result<Consumption> {
++        let mut consumption = Consumption::default();
++        for calc in &self.calculators {
++            calc.before_kv_request(&mut consumption, req);
++        }
++        let reported = reported_request_consumption(&self.calculators, req, &consumption);
++        add(
++            Some(&mut self.mu.mine().consumption),
++            Some(reported.as_ref()),
++        );
++        // The group may have got a limit since the request was let through.
++        if !self.burstable.load(Ordering::Acquire) {
++            let v = get_ru_value_from_consumption(Some(&consumption));
++            self.request_unit_tokens
++                .limiter
++                .remove_tokens(Instant::now(), v);
++        }
++        let settled = self.on_response_impl(req, resp)?;
++        add(Some(&mut consumption), Some(&settled));
++        Ok(consumption)
++    }
++
+     /// Go `onResponseWaitImpl`.
+     pub(crate) async fn on_response_wait_impl(
+         &self,
+diff --git a/src/pd/resource_group/controller/group_controller_tests.rs b/src/pd/resource_group/controller/group_controller_tests.rs
+index 55583298cb..166a71ed04 100644
+--- a/src/pd/resource_group/controller/group_controller_tests.rs
++++ b/src/pd/resource_group/controller/group_controller_tests.rs
+@@ -21,14 +21,16 @@ use super::group_controller::{
+ };
+ use super::limiter::{is_throttled_error, NotifyMsg, TokenBucketReconfigureArgs};
+ use super::model::{
+-    calculate_cross_az_traffic, get_ru_value_from_consumption, new_kv_calculator,
++    add, calculate_cross_az_traffic, get_ru_value_from_consumption, new_kv_calculator,
+     AccessLocationType, RequestInfo, ResourceCalculator,
+ };
+ use super::test_support::{
+     closed_channel, counter_value, create_test_group_cost_controller,
+     create_test_group_cost_controller_with_config, eventually, histogram_sample_count, ru_group,
+ };
+-use super::testutil::{TestRequestInfo, TestResponseInfo};
++use super::testutil::{
++    new_test_request_info, new_test_response_info, TestRequestInfo, TestResponseInfo,
++};
+ use crate::proto::resource_manager::{
+     Consumption, TokenBucket, TokenBucketResponse, TokenLimitSettings,
+ };
+@@ -1578,3 +1580,60 @@ fn threads_count_a_groups_consumption_and_penalties_apart() {
+     gc.update_run_state();
+     assert_in_delta(20.0 * one, gc.run.lock().unwrap().consumption.r_r_u, 1e-6, "the reported state");
+ }
++
++/// A request served in process is charged what an admitted one is, and the
++/// penalty of its store stays for the next request that is sent.
++#[test]
++#[serial]
++fn a_served_request_is_charged_like_an_admitted_one() {
++    let response = new_test_response_info(1 << 20, Duration::from_millis(3), true);
++    for is_write in [false, true] {
++        let request = |store_id| {
++            let write_bytes = if is_write { 4096 } else { 0 };
++            let mut request = new_test_request_info(
++                is_write,
++                write_bytes,
++                store_id,
++                AccessLocationType::AccessUnknown,
++            );
++            request.num_replicas = 3;
++            request
++        };
++        let sent = create_test_group_cost_controller();
++        sent.burstable.store(true, Ordering::SeqCst);
++        let (mut consumed, _, _, _) = sent.try_on_request_wait_sync(&request(1)).unwrap().unwrap();
++        add(
++            Some(&mut consumed),
++            Some(&sent.on_response_impl(&request(1), &response).unwrap()),
++        );
++
++        let served = create_test_group_cost_controller();
++        served.burstable.store(true, Ordering::SeqCst);
++        assert_eq!(
++            served.charge_served(&request(1), &response).unwrap(),
++            consumed
++        );
++        assert!(get_ru_value_from_consumption(Some(&consumed)) > 0.0);
++        assert_eq!(served.mu.consumption(), sent.mu.consumption());
++
++        // Store 2 hears of what was served on store 1.
++        let penalty =
++            |gc: &GroupCostController| gc.try_on_request_wait_sync(&request(2)).unwrap().unwrap().1;
++        penalty(&served);
++        served.charge_served(&request(1), &response).unwrap();
++        assert_eq!(penalty(&served), consumed);
++
++        // The group got a limit before the charge: its tokens pay for it.
++        served.burstable.store(false, Ordering::SeqCst);
++        let limiter = &served.request_unit_tokens.limiter;
++        let before = limiter.available_tokens(Instant::now());
++        served.charge_served(&request(1), &response).unwrap();
++        let paid = before - limiter.available_tokens(Instant::now());
++        assert_in_delta(
++            get_ru_value_from_consumption(Some(&consumed)),
++            paid,
++            1.0,
++            "tokens",
++        );
++    }
++}
 diff --git a/src/region_cache.rs b/src/region_cache.rs
-index 00e32e5765..2d17021f86 100644
+index 00e32e5765..5997673792 100644
 --- a/src/region_cache.rs
 +++ b/src/region_cache.rs
-@@ -1888,6 +1888,89 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -1888,6 +1888,119 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
      }
 
      // Retrieve cache entry by key. If there's no entry, query PD and update cache.
@@ -568,6 +753,36 @@ index 00e32e5765..2d17021f86 100644
 +            peer_store_id: leader.store_id,
 +            peer_role: leader.role,
 +        })
++    }
++
++    /// See [`crate::pd::PdClient::local_replica_route`]. A region that left
++    /// the cache since it was looked up counts as one replica.
++    pub(crate) fn local_replica_route(
++        &self,
++        region: &crate::local::LocalRegionMeta,
++        self_zone_label: &str,
++    ) -> (i64, crate::kv::AccessLocationType) {
++        let ver_id = RegionVerId {
++            id: region.region_id,
++            conf_ver: region.epoch_conf_ver,
++            ver: region.epoch_version,
++        };
++        let replicas = self
++            .read_regions()
++            .ver_id_to_region
++            .get(&ver_id)
++            .map_or(1, |cached| {
++                crate::store::source_replica_number(&cached.region)
++            });
++        let location = self
++            .store_cache
++            .read()
++            .unwrap()
++            .get(&region.peer_store_id)
++            .map_or(crate::kv::AccessLocationType::Unknown, |store| {
++                crate::store::zone_access_location(self_zone_label, &store.zone_label)
++            });
++        (replicas, location)
 +    }
 +
 +    /// Lock-free lookup verifying that EVERY key in `keys` falls within the SAME
@@ -618,6 +833,195 @@ index 00e32e5765..2d17021f86 100644
      pub async fn get_region_by_key(&self, key: &Key) -> Result<RegionWithLeader> {
          self.get_region_by_key_inner(key, None).await
      }
+diff --git a/src/resource_control.rs b/src/resource_control.rs
+index 69e1f6fd10..217825bf9c 100644
+--- a/src/resource_control.rs
++++ b/src/resource_control.rs
+@@ -71,34 +71,21 @@ impl RequestInfo {
+
+         // Go `MakeRequestInfo` runs before `codecV2.EncodeRequest`. Native
+         // transactions retain physical keys, so charge their logical lengths.
+-        let prefix = context
++        let keyspace_id = context
+             .filter(|context| context.api_version == kvrpcpb::ApiVersion::V2 as i32)
+             .and_then(|context| match context.keyspace.as_ref() {
+                 Some(kvrpcpb::context::Keyspace::KeyspaceId(id)) => Some(*id),
+                 _ => None,
+-            })
+-            .and_then(|id| crate::request::ApiV2Codec::new(crate::request::KeyMode::Txn, id).ok())
+-            .map(|codec| codec.prefix());
+-        let logical_len = |key: &[u8]| {
+-            prefix
+-                .as_ref()
+-                .and_then(|prefix| key.strip_prefix(prefix.as_slice()))
+-                .unwrap_or(key)
+-                .len()
+-        };
++            });
++        let logical_len = logical_key_len(keyspace_id);
+         let write_bytes =
+             if let Some(prewrite) = request.as_any().downcast_ref::<kvrpcpb::PrewriteRequest>() {
+-                prewrite
+-                    .mutations
+-                    .iter()
+-                    .map(|mutation| (logical_len(&mutation.key) + mutation.value.len()) as u64)
+-                    .sum::<u64>()
+-                    + logical_len(&prewrite.primary_lock) as u64
+-                    + prewrite
+-                        .secondaries
+-                        .iter()
+-                        .map(|key| logical_len(key) as u64)
+-                        .sum::<u64>()
++                prewrite_write_bytes(
++                    keyspace_id,
++                    &prewrite.mutations,
++                    &prewrite.primary_lock,
++                    prewrite.secondaries.iter().map(Vec::as_slice),
++                )
+             } else if let Some(commit) = request.as_any().downcast_ref::<kvrpcpb::CommitRequest>() {
+                 commit.keys.iter().map(|key| logical_len(key) as u64).sum()
+             } else {
+@@ -152,6 +139,36 @@ impl RequestInfo {
+     }
+ }
+
++/// The length a key has without the prefix of its API V2 keyspace.
++fn logical_key_len(keyspace_id: Option<u32>) -> impl Fn(&[u8]) -> usize {
++    let prefix = keyspace_id
++        .and_then(|id| crate::request::ApiV2Codec::new(crate::request::KeyMode::Txn, id).ok())
++        .map(|codec| codec.prefix());
++    move |key| {
++        prefix
++            .as_ref()
++            .and_then(|prefix| key.strip_prefix(prefix.as_slice()))
++            .unwrap_or(key)
++            .len()
++    }
++}
++
++/// The bytes a prewrite is charged for.
++pub(crate) fn prewrite_write_bytes<'k>(
++    keyspace_id: Option<u32>,
++    mutations: &[kvrpcpb::Mutation],
++    primary_lock: &[u8],
++    secondaries: impl Iterator<Item = &'k [u8]>,
++) -> u64 {
++    let logical_len = logical_key_len(keyspace_id);
++    let mutations: usize = mutations
++        .iter()
++        .map(|mutation| logical_len(&mutation.key) + mutation.value.len())
++        .sum();
++    let secondaries: usize = secondaries.map(&logical_len).sum();
++    (mutations + logical_len(primary_lock) + secondaries) as u64
++}
++
+ pub(crate) fn should_bypass(request: &dyn Request) -> bool {
+     let request_source = request
+         .tikv_context()
+@@ -162,9 +179,78 @@ pub(crate) fn should_bypass(request: &dyn Request) -> bool {
+     {
+         return true;
+     }
++    source_bypasses(request_source)
++}
++
++fn source_bypasses(request_source: &str) -> bool {
+     request_source.contains("internal_others")
+ }
+
++/// The charge for a request the in-process store may serve without an RPC,
++/// and so without the RPC's admission and settlement.
++pub(crate) struct DirectCharge<'n> {
++    /// `None` for a request that is not charged at all.
++    controller: Option<Arc<ResourceGroupControllerHandle>>,
++    resource_group_name: &'n str,
++}
++
++/// Whether the in-process store may serve a request of this group without an
++/// RPC: `None` when the group's requests may have to wait for tokens, which
++/// only the RPC path does. The charge is settled once the request was
++/// served, because one the store turns down is sent, and charged, as an RPC.
++pub(crate) fn admit_direct<'n>(
++    resource_group_name: &'n str,
++    request_source: &str,
++) -> Option<DirectCharge<'n>> {
++    let controller = global_controller().filter(|controller| {
++        !resource_group_name.is_empty()
++            && !source_bypasses(request_source)
++            && !controller.is_background_request(resource_group_name, request_source)
++    });
++    if let Some(controller) = &controller {
++        if !controller.grants_without_wait(resource_group_name) {
++            return None;
++        }
++    }
++    Some(DirectCharge {
++        controller,
++        resource_group_name,
++    })
++}
++
++impl DirectCharge<'_> {
++    /// Charges the served request. `request` is made only when it is charged.
++    pub(crate) fn settle(
++        self,
++        request: impl FnOnce() -> RequestInfo,
++        response: ResponseInfo,
++        ru_details: Option<&Arc<crate::RuDetails>>,
++    ) {
++        let Some(controller) = self.controller else {
++            return;
++        };
++        match controller.charge_served(self.resource_group_name, request(), response) {
++            Ok(consumption) => {
++                if let Some(ru_details) = ru_details {
++                    ru_details.update(&consumption, Duration::ZERO);
++                }
++            }
++            // The group was dropped since it was admitted. The request is
++            // already served, so its result stands.
++            Err(error) => log::warn!(
++                "charge resource group {} for a local request: {error}",
++                self.resource_group_name
++            ),
++        }
++    }
++}
++
++/// Whether requests of `resource_group_name` are granted without waiting for
++/// tokens, which the in-process fast paths need. Unknown groups are not.
++pub fn resource_group_grants_without_wait(resource_group_name: &str) -> bool {
++    admit_direct(resource_group_name, "").is_some()
++}
++
+ #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+ pub struct ResponseInfo {
+     pub read_bytes: u64,
+@@ -367,6 +453,24 @@ pub trait ResourceGroupController: Send + Sync {
+         self.on_response_wait(resource_group_name, request, response)
+     }
+
++    /// Whether the group's requests never wait for tokens at the moment, so
++    /// that one may be served first and charged by
++    /// [`ResourceGroupController::charge_served`] afterwards.
++    fn grants_without_wait(&self, _resource_group_name: &str) -> bool {
++        false
++    }
++
++    /// Charges a request that was served without an admission: what
++    /// admission and settlement consume together. Never waits.
++    fn charge_served(
++        &self,
++        _resource_group_name: &str,
++        _request: RequestInfo,
++        _response: ResponseInfo,
++    ) -> Result<resource_manager::Consumption> {
++        Ok(Default::default())
++    }
++
+     /// Background work is charged and reported by TiKV itself, so client-go
+     /// bypasses controller-side admission and settlement for it.
+     fn is_background_request(&self, _resource_group_name: &str, _request_source: &str) -> bool {
 diff --git a/src/retry.rs b/src/retry.rs
 index 1763c93a02..077da56773 100644
 --- a/src/retry.rs
@@ -1111,6 +1515,19 @@ index d8c26a92ce..b5c3c8a2b7 100644
      /// client-go `ToBatchCommandsRequest` over `request`, with the
      /// resource-control interceptor's `patch` and the default request origin
      /// applied to what is sent (client-go's `tikvrpc.Request` carries them in
+diff --git a/src/store/mod.rs b/src/store/mod.rs
+index 6b96252833..20da2cb85b 100644
+--- a/src/store/mod.rs
++++ b/src/store/mod.rs
+@@ -318,7 +318,7 @@ impl Drop for StoreToken {
+     }
+ }
+
+-fn source_replica_number(region: &RegionWithLeader) -> i64 {
++pub(crate) fn source_replica_number(region: &RegionWithLeader) -> i64 {
+     if region.region.peers.is_empty() {
+         return 1;
+     }
 diff --git a/src/tikv.rs b/src/tikv.rs
 index d568ee3efc..af11c18e5d 100644
 --- a/src/tikv.rs
@@ -1163,10 +1580,10 @@ index 72ec078000..ac96a82f9c 100644
      pub fn keyspace(&self) -> Keyspace {
          self.keyspace
 diff --git a/src/transaction/kv_snapshot.rs b/src/transaction/kv_snapshot.rs
-index 1d73bda8c9..19bbb6af9d 100644
+index 1d73bda8c9..cc009b8fed 100644
 --- a/src/transaction/kv_snapshot.rs
 +++ b/src/transaction/kv_snapshot.rs
-@@ -421,6 +421,133 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
+@@ -421,6 +421,163 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
              }
              let leader_read = !mu.replica_read_config.read_type.is_follower_read()
                  && !mu.replica_read_config.stale_read;
@@ -1210,22 +1627,46 @@ index 1d73bda8c9..19bbb6af9d 100644
 +                            && mu.transaction_resource_group_tagger.is_none())
 +                            || reg.backend().may_omit_dynamic_resource_tag()
 +                    }) {
-+                        if let Some(region) = self
++                        let rg_name = mu
++                            .snapshot_resource_group_name
++                            .as_deref()
++                            .or(mu.resource_group_name.as_deref())
++                            .unwrap_or("");
++                        let request_source = mu.request_source.get_request_source();
++                        let direct = self
 +                            .store
 +                            .rpc
 +                            .try_get_cached_local_leader(&key, reg.store_id())
-+                        {
++                            .and_then(|region| {
++                                let charge = crate::resource_control::admit_direct(
++                                    rg_name,
++                                    &request_source,
++                                )?;
++                                Some((region, charge))
++                            });
++                        if let Some((region, charge)) = direct {
++                            let settle = |response| {
++                                let request = || {
++                                    crate::ResourceControlRequestInfo::new(
++                                        None,
++                                        region.peer_store_id,
++                                        0,
++                                        false,
++                                    )
++                                };
++                                let ru_details = mu.ru_details.as_ref().or_else(|| {
++                                    mu.caller_context
++                                        .as_ref()
++                                        .and_then(crate::util::ru_details_from_context)
++                                });
++                                charge.settle(request, response, ru_details);
++                            };
 +                            let started = std::time::Instant::now();
 +                            let (has_keyspace_id, keyspace_id) = match self.store.keyspace {
 +                                Keyspace::Enable { keyspace_id } => (true, keyspace_id),
 +                                Keyspace::ApiV2NoPrefix => (true, 0),
 +                                Keyspace::Disable | Keyspace::V1Ttl => (false, 0),
 +                            };
-+                            let rg_name = mu
-+                                .snapshot_resource_group_name
-+                                .as_deref()
-+                                .or(mu.resource_group_name.as_deref())
-+                                .unwrap_or("");
 +                            let max_exec_ms = mu
 +                                .read_timeout
 +                                .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
@@ -1244,13 +1685,18 @@ index 1d73bda8c9..19bbb6af9d 100644
 +                                task_id: mu.task_id,
 +                                max_execution_duration_ms: max_exec_ms,
 +                                resolved_locks: &[],
-+                                request_source: &mu.request_source.get_request_source(),
++                                request_source: &request_source,
 +                                resource_group_name: rg_name,
 +                            };
 +                            match reg.backend().try_direct_get_fast(direct_req) {
 +                                crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
 +                                    let elapsed = started.elapsed();
 +                                    crate::stats::record_local_request_ok("Get", elapsed);
++                                    settle(crate::ResourceControlResponseInfo {
++                                        read_bytes: resp.processed_versions_size,
++                                        kv_cpu: Duration::from_nanos(resp.process_wall_time_ns),
++                                        response_size: 0,
++                                    });
 +                                    reg.maybe_poll_health_feedback(false, |fb| {
 +                                        self.store.rpc.record_local_health_feedback(fb);
 +                                    });
@@ -1286,6 +1732,7 @@ index 1d73bda8c9..19bbb6af9d 100644
 +                                }
 +                                crate::local::LocalCallOutcome::Handled(Err(err)) => {
 +                                    crate::stats::record_local_request_err("Get");
++                                    settle(Default::default());
 +                                    drop(mu);
 +                                    return Err(err);
 +                                }
@@ -1362,7 +1809,7 @@ index d099e95cac..ee91074455 100644
      pub fn inner(&self) -> &crate::UnionStore<PdC> {
          &self.store
 diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
-index 9d66f0e7b2..9bbf885bc6 100644
+index 9d66f0e7b2..829cf6d9c5 100644
 --- a/src/transaction/transaction.rs
 +++ b/src/transaction/transaction.rs
 @@ -22,6 +22,7 @@ use crate::kv::{
@@ -1499,10 +1946,30 @@ index 9d66f0e7b2..9bbf885bc6 100644
          if self.settings.txn_file_disabled
              || self.settings.variables.disable_txn_file
              || self.settings.binlog.is_some()
-@@ -11222,6 +11274,55 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11222,6 +11274,75 @@ impl<PdC: PdClient> Committer<PdC> {
          result
      }
 
++    /// What the prewrite RPC of these mutations would be charged for: the
++    /// secondaries too, which only async commit sends.
++    fn direct_prewrite_write_bytes(&self, keyspace_id: Option<u32>) -> u64 {
++        let primary = self
++            .primary_key
++            .as_ref()
++            .map_or(&[][..], |primary| <&[u8]>::from(primary));
++        let secondaries = self.mutations.iter().filter(|mutation| {
++            self.options.async_commit
++                && mutation.key.as_slice() != primary
++                && mutation.op != kvrpcpb::Op::CheckNotExists as i32
++        });
++        crate::resource_control::prewrite_write_bytes(
++            keyspace_id,
++            &self.mutations,
++            primary,
++            secondaries.map(|mutation| mutation.key.as_slice()),
++        )
++    }
++
 +    /// Waits for the answer of a prewrite the local store has already been
 +    /// handed. As for the prewrite RPC, its timeout, the goroutine's RPC
 +    /// deadline and a cancelled context end the wait. A kill ends it too:
@@ -1555,7 +2022,7 @@ index 9d66f0e7b2..9bbf885bc6 100644
      /// [`Self::prewrite_with_retry_owner`] on the caller's goroutine (Part F): the same steps,
      /// with the commit chain's own calls synchronous and every other wait
      /// parking the goroutine.
-@@ -11245,6 +11346,155 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11245,6 +11366,182 @@ impl<PdC: PdClient> Committer<PdC> {
          if self.settings.session_id > 0 && crate::util::eval_failpoint_blocking("twoPCShortLockTTL", crate::util::FailpointValue).ok().flatten().is_some() {
              lock_ttl = 1;
          }
@@ -1591,10 +2058,16 @@ index 9d66f0e7b2..9bbf885bc6 100644
 +            }) {
 +                let key_slices: Vec<&[u8]> =
 +                    self.mutations.iter().map(|m| m.key.as_slice()).collect();
-+                if let Some(region) = self
++                let rg_name = self.resource_group_name.as_deref().unwrap_or("");
++                let req_source = self.settings.request_source.context_value();
++                let direct = self
 +                    .rpc
 +                    .try_get_cached_local_leader_for_keys(&key_slices, reg.store_id())
-+                {
++                    .and_then(|region| {
++                        let charge = crate::resource_control::admit_direct(rg_name, &req_source)?;
++                        Some((region, charge))
++                    });
++                if let Some((region, charge)) = direct {
 +                    let started = Instant::now();
 +                    let (has_keyspace_id, keyspace_id) = match self.keyspace {
 +                        Keyspace::Enable { keyspace_id } => (true, keyspace_id),
@@ -1606,8 +2079,6 @@ index 9d66f0e7b2..9bbf885bc6 100644
 +                        0,
 +                        self.min_commit_ts.get(),
 +                    );
-+                    let req_source = self.settings.request_source.context_value();
-+                    let rg_name = self.resource_group_name.as_deref().unwrap_or("");
 +                    let direct_req = crate::local::LocalDirectPrewriteReq {
 +                        region: &region,
 +                        cluster_id: 0,
@@ -1631,8 +2102,31 @@ index 9d66f0e7b2..9bbf885bc6 100644
 +                        resource_group_name: rg_name,
 +                    };
 +                    let answer = reg.backend().try_direct_prewrite_one_pc(direct_req);
-+                    match crate::go::block_on(self.wait_direct_prewrite(answer, READ_TIMEOUT_SHORT))
-+                    {
++                    let outcome =
++                        crate::go::block_on(self.wait_direct_prewrite(answer, READ_TIMEOUT_SHORT));
++                    if !matches!(outcome, Ok(LocalDirectPrewriteOutcome::Fallback)) {
++                        let request = || {
++                            let (replica_number, access_location) =
++                                self.rpc.local_replica_route(&region);
++                            let mut request = crate::ResourceControlRequestInfo::new(
++                                Some(self.direct_prewrite_write_bytes(
++                                    has_keyspace_id.then_some(keyspace_id),
++                                )),
++                                region.peer_store_id,
++                                replica_number,
++                                false,
++                            );
++                            request.access_location = access_location;
++                            request
++                        };
++                        let trace_context = crate::trace::current_trace_context();
++                        let ru_details = self
++                            .ru_details
++                            .as_ref()
++                            .or_else(|| crate::util::ru_details_from_context(&trace_context));
++                        charge.settle(request, Default::default(), ru_details);
++                    }
++                    match outcome {
 +                        Ok(crate::local::LocalDirectPrewriteOutcome::Committed {
 +                            one_pc_commit_ts,
 +                        }) => {
@@ -1711,7 +2205,7 @@ index 9d66f0e7b2..9bbf885bc6 100644
          let pessimistic_for_update_ts = match &self.options.kind {
              TransactionKind::Pessimistic(for_update_ts)
                  if for_update_ts.version() == 0 && self.has_any_constraint_check_keys() =>
-@@ -12366,7 +12616,10 @@ mod tests {
+@@ -12366,7 +12663,10 @@ mod tests {
      use super::TxnFileAction;
      use super::WriteAccessLevel;
      use super::DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE;
@@ -1722,7 +2216,7 @@ index 9d66f0e7b2..9bbf885bc6 100644
      use crate::transaction::txn_file::{ChunkBatch, TxnChunkRange, TxnChunkSlice};
      use crate::transaction::unionstore::PipelinedError;
      use crate::transaction::ResolveLocksContext;
-@@ -14291,6 +14544,152 @@ mod tests {
+@@ -14291,6 +14591,365 @@ mod tests {
          assert!(matches!(error, Error::UndeterminedError(_)));
      }
 
@@ -1829,6 +2323,219 @@ index 9d66f0e7b2..9bbf885bc6 100644
 +        crate::local::unregister_local_backend_if(&backend);
 +    }
 +
++    /// One group that never waits and one that may, and what each request
++    /// was charged as.
++    struct LocalChargeController(Arc<Mutex<Vec<(&'static str, ResourceControlRequestInfo)>>>);
++
++    #[async_trait::async_trait]
++    impl ResourceGroupController for LocalChargeController {
++        async fn on_request_wait(
++            &self,
++            _: &str,
++            request: ResourceControlRequestInfo,
++        ) -> crate::Result<RequestWaitResult> {
++            self.0.lock().unwrap().push(("admitted", request));
++            Ok(RequestWaitResult::default())
++        }
++
++        fn on_response_wait(
++            &self,
++            _: &str,
++            _: ResourceControlRequestInfo,
++            _: crate::ResourceControlResponseInfo,
++        ) -> crate::Result<ResponseWaitResult> {
++            Ok(ResponseWaitResult::default())
++        }
++
++        fn grants_without_wait(&self, name: &str) -> bool {
++            name == "unlimited"
++        }
++
++        fn charge_served(
++            &self,
++            name: &str,
++            request: ResourceControlRequestInfo,
++            response: crate::ResourceControlResponseInfo,
++        ) -> crate::Result<resource_manager::Consumption> {
++            assert_eq!(name, "unlimited");
++            if !request.is_write() {
++                assert_eq!(response.read_bytes, 10);
++                assert_eq!(response.kv_cpu, Duration::from_nanos(20));
++            }
++            self.0.lock().unwrap().push(("served", request));
++            Ok(resource_manager::Consumption {
++                r_r_u: 2.0,
++                ..Default::default()
++            })
++        }
++    }
++
++    /// Serves or turns down every request, and counts them.
++    struct CountingLocalBackend {
++        serves: AtomicBool,
++        requests: AtomicUsize,
++    }
++
++    impl crate::local::LocalBackend for CountingLocalBackend {
++        fn store_id(&self) -> u64 {
++            41
++        }
++
++        fn store_addr(&self) -> &str {
++            ""
++        }
++
++        fn try_direct_get_fast(
++            &self,
++            _: crate::local::LocalDirectGetReq<'_>,
++        ) -> crate::local::LocalCallOutcome<crate::Result<crate::local::LocalDirectGetResp>>
++        {
++            self.requests.fetch_add(1, Ordering::SeqCst);
++            if !self.serves.load(Ordering::SeqCst) {
++                return crate::local::LocalCallOutcome::Fallback;
++            }
++            crate::local::LocalCallOutcome::Handled(Ok(crate::local::LocalDirectGetResp {
++                value: Some(b"v".to_vec()),
++                commit_ts: 0,
++                total_rpc_wall_time_ns: 0,
++                process_wall_time_ns: 20,
++                wait_wall_time_ns: 0,
++                get_snapshot_nanos: 0,
++                total_versions: 1,
++                processed_versions: 1,
++                processed_versions_size: 10,
++            }))
++        }
++
++        fn try_direct_prewrite_one_pc(
++            &self,
++            _: crate::local::LocalDirectPrewriteReq<'_>,
++        ) -> crate::local::LocalBoxFuture<crate::Result<LocalDirectPrewriteOutcome>> {
++            self.requests.fetch_add(1, Ordering::SeqCst);
++            let outcome = if self.serves.load(Ordering::SeqCst) {
++                LocalDirectPrewriteOutcome::Committed {
++                    one_pc_commit_ts: 9,
++                }
++            } else {
++                LocalDirectPrewriteOutcome::Fallback
++            };
++            Box::pin(async { Ok(outcome) })
++        }
++
++        fn call_batch_cmd_bytes(
++            &self,
++            _: Vec<u8>,
++        ) -> Option<crate::local::LocalBoxFuture<crate::Result<Vec<u8>>>> {
++            None
++        }
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    #[serial_test::serial]
++    async fn local_requests_are_charged_to_their_group_and_wait_when_it_must() {
++        let _global_test_guard = GLOBAL_RESOURCE_CONTROL_TEST_LOCK.lock().unwrap();
++        let charges = Arc::new(Mutex::new(Vec::new()));
++        set_resource_control_interceptor(Arc::new(LocalChargeController(Arc::clone(&charges))));
++        enable_resource_control();
++        let backend = Arc::new(CountingLocalBackend {
++            serves: AtomicBool::new(true),
++            requests: AtomicUsize::new(0),
++        });
++        let registered: Arc<dyn crate::local::LocalBackend> = backend.clone();
++        crate::local::register_local_backend(Arc::clone(&registered));
++
++        let rpcs = Arc::new(AtomicUsize::new(0));
++        let sent = Arc::clone(&rpcs);
++        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
++            move |request: &dyn Any| {
++                sent.fetch_add(1, Ordering::SeqCst);
++                if request.is::<kvrpcpb::GetRequest>() {
++                    return Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn Any>);
++                }
++                assert!(request.is::<kvrpcpb::PrewriteRequest>());
++                Ok(Box::new(kvrpcpb::PrewriteResponse {
++                    one_pc_commit_ts: 9,
++                    ..Default::default()
++                }) as Box<dyn Any>)
++            },
++        )));
++        rpc.set_cached_local_leader(41);
++
++        // Every request of a group: how the store and the RPC path saw it,
++        // and what was charged.
++        let run = async |group: &str| {
++            backend.requests.store(0, Ordering::SeqCst);
++            rpcs.store(0, Ordering::SeqCst);
++            let ru_details = Arc::new(crate::RuDetails::new());
++            let mut reader = Transaction::new(
++                Timestamp::from_version(5),
++                Arc::clone(&rpc),
++                TransactionOptions::new_optimistic().read_only(),
++                Keyspace::Disable,
++            );
++            reader.set_resource_group_name(group);
++            reader.set_ru_details(Arc::clone(&ru_details));
++            reader.get("k".to_owned()).await.unwrap();
++
++            let mut committer = source_test_committer(
++                Arc::clone(&rpc),
++                Some(Key::from(b"k".to_vec())),
++                vec![
++                    source_test_mutation("k", kvrpcpb::Op::Put),
++                    source_test_mutation("k2", kvrpcpb::Op::Put),
++                ],
++                TransactionOptions::new_optimistic()
++                    .try_one_pc()
++                    .use_async_commit(),
++                own_kill_flag(),
++            );
++            committer.resource_group_name = Some(group.to_owned());
++            committer.prewrite().await.unwrap();
++            let charged: Vec<_> = std::mem::take(&mut *charges.lock().unwrap());
++            (
++                backend.requests.load(Ordering::SeqCst),
++                rpcs.load(Ordering::SeqCst),
++                charged
++                    .iter()
++                    .map(|(how, request)| (*how, request.write_bytes))
++                    .collect::<Vec<_>>(),
++                ru_details.read_ru(),
++            )
++        };
++
++        // Limited: both wait for tokens on the RPC path; the store is not asked.
++        let (asked, sent, limited, _) = run("limited").await;
++        assert_eq!((asked, sent), (0, 2));
++        assert!(
++            limited.iter().all(|(how, _)| *how == "admitted"),
++            "{limited:?}"
++        );
++        assert_eq!(limited.len(), 2);
++
++        // Unlimited: served, and charged for the same bytes.
++        let (asked, sent, served, read_ru) = run("unlimited").await;
++        assert_eq!((asked, sent), (2, 0));
++        assert!(served.iter().all(|(how, _)| *how == "served"), "{served:?}");
++        assert_eq!(
++            served.iter().map(|(_, bytes)| bytes).collect::<Vec<_>>(),
++            limited.iter().map(|(_, bytes)| bytes).collect::<Vec<_>>(),
++        );
++        assert_eq!(read_ru, 2.0);
++
++        // Turned down by the store: charged once, as the RPC it becomes.
++        backend.serves.store(false, Ordering::SeqCst);
++        let (asked, sent, fallen_back, _) = run("unlimited").await;
++        assert_eq!((asked, sent), (2, 2));
++        assert_eq!(fallen_back, limited);
++
++        assert!(crate::resource_group_grants_without_wait("unlimited"));
++        assert!(!crate::resource_group_grants_without_wait("limited"));
++        crate::local::unregister_local_backend_if(&registered);
++        disable_resource_control();
++        unset_resource_control_interceptor();
++        assert!(crate::resource_group_grants_without_wait("limited"));
++    }
++
 +    #[tokio::test(flavor = "multi_thread")]
 +    async fn the_wait_for_a_local_prewrite_ends_at_its_timeout() {
 +        let committer = local_one_pc_committer(own_kill_flag());
@@ -1875,7 +2582,7 @@ index 9d66f0e7b2..9bbf885bc6 100644
      /// client-go `prewriteCancelled`: a batch that failed for good cancels
      /// the others, whose lost answers, before or after, leave nothing
      /// unknown. Its own lost answer does.
-@@ -23514,6 +23913,46 @@ mod tests {
+@@ -23514,6 +24173,46 @@ mod tests {
          restore();
      }
 

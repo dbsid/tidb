@@ -461,22 +461,46 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                             && mu.transaction_resource_group_tagger.is_none())
                             || reg.backend().may_omit_dynamic_resource_tag()
                     }) {
-                        if let Some(region) = self
+                        let rg_name = mu
+                            .snapshot_resource_group_name
+                            .as_deref()
+                            .or(mu.resource_group_name.as_deref())
+                            .unwrap_or("");
+                        let request_source = mu.request_source.get_request_source();
+                        let direct = self
                             .store
                             .rpc
                             .try_get_cached_local_leader(&key, reg.store_id())
-                        {
+                            .and_then(|region| {
+                                let charge = crate::resource_control::admit_direct(
+                                    rg_name,
+                                    &request_source,
+                                )?;
+                                Some((region, charge))
+                            });
+                        if let Some((region, charge)) = direct {
+                            let settle = |response| {
+                                let request = || {
+                                    crate::ResourceControlRequestInfo::new(
+                                        None,
+                                        region.peer_store_id,
+                                        0,
+                                        false,
+                                    )
+                                };
+                                let ru_details = mu.ru_details.as_ref().or_else(|| {
+                                    mu.caller_context
+                                        .as_ref()
+                                        .and_then(crate::util::ru_details_from_context)
+                                });
+                                charge.settle(request, response, ru_details);
+                            };
                             let started = std::time::Instant::now();
                             let (has_keyspace_id, keyspace_id) = match self.store.keyspace {
                                 Keyspace::Enable { keyspace_id } => (true, keyspace_id),
                                 Keyspace::ApiV2NoPrefix => (true, 0),
                                 Keyspace::Disable | Keyspace::V1Ttl => (false, 0),
                             };
-                            let rg_name = mu
-                                .snapshot_resource_group_name
-                                .as_deref()
-                                .or(mu.resource_group_name.as_deref())
-                                .unwrap_or("");
                             let max_exec_ms = mu
                                 .read_timeout
                                 .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
@@ -495,13 +519,18 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                                 task_id: mu.task_id,
                                 max_execution_duration_ms: max_exec_ms,
                                 resolved_locks: &[],
-                                request_source: &mu.request_source.get_request_source(),
+                                request_source: &request_source,
                                 resource_group_name: rg_name,
                             };
                             match reg.backend().try_direct_get_fast(direct_req) {
                                 crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
                                     let elapsed = started.elapsed();
                                     crate::stats::record_local_request_ok("Get", elapsed);
+                                    settle(crate::ResourceControlResponseInfo {
+                                        read_bytes: resp.processed_versions_size,
+                                        kv_cpu: Duration::from_nanos(resp.process_wall_time_ns),
+                                        response_size: 0,
+                                    });
                                     reg.maybe_poll_health_feedback(false, |fb| {
                                         self.store.rpc.record_local_health_feedback(fb);
                                     });
@@ -537,6 +566,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                                 }
                                 crate::local::LocalCallOutcome::Handled(Err(err)) => {
                                     crate::stats::record_local_request_err("Get");
+                                    settle(Default::default());
                                     drop(mu);
                                     return Err(err);
                                 }

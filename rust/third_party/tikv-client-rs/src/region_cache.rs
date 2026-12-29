@@ -1926,6 +1926,36 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         })
     }
 
+    /// See [`crate::pd::PdClient::local_replica_route`]. A region that left
+    /// the cache since it was looked up counts as one replica.
+    pub(crate) fn local_replica_route(
+        &self,
+        region: &crate::local::LocalRegionMeta,
+        self_zone_label: &str,
+    ) -> (i64, crate::kv::AccessLocationType) {
+        let ver_id = RegionVerId {
+            id: region.region_id,
+            conf_ver: region.epoch_conf_ver,
+            ver: region.epoch_version,
+        };
+        let replicas = self
+            .read_regions()
+            .ver_id_to_region
+            .get(&ver_id)
+            .map_or(1, |cached| {
+                crate::store::source_replica_number(&cached.region)
+            });
+        let location = self
+            .store_cache
+            .read()
+            .unwrap()
+            .get(&region.peer_store_id)
+            .map_or(crate::kv::AccessLocationType::Unknown, |store| {
+                crate::store::zone_access_location(self_zone_label, &store.zone_label)
+            });
+        (replicas, location)
+    }
+
     /// Lock-free lookup verifying that EVERY key in `keys` falls within the SAME
     /// valid cached region currently led by `local_store_id`.
     pub fn try_get_cached_local_leader_for_keys(

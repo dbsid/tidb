@@ -21,14 +21,16 @@ use super::group_controller::{
 };
 use super::limiter::{is_throttled_error, NotifyMsg, TokenBucketReconfigureArgs};
 use super::model::{
-    calculate_cross_az_traffic, get_ru_value_from_consumption, new_kv_calculator,
+    add, calculate_cross_az_traffic, get_ru_value_from_consumption, new_kv_calculator,
     AccessLocationType, RequestInfo, ResourceCalculator,
 };
 use super::test_support::{
     closed_channel, counter_value, create_test_group_cost_controller,
     create_test_group_cost_controller_with_config, eventually, histogram_sample_count, ru_group,
 };
-use super::testutil::{TestRequestInfo, TestResponseInfo};
+use super::testutil::{
+    new_test_request_info, new_test_response_info, TestRequestInfo, TestResponseInfo,
+};
 use crate::proto::resource_manager::{
     Consumption, TokenBucket, TokenBucketResponse, TokenLimitSettings,
 };
@@ -1577,4 +1579,61 @@ fn threads_count_a_groups_consumption_and_penalties_apart() {
     assert_in_delta(20.0 * one, gc.mu.consumption().r_r_u, 1e-6, "every thread's requests");
     gc.update_run_state();
     assert_in_delta(20.0 * one, gc.run.lock().unwrap().consumption.r_r_u, 1e-6, "the reported state");
+}
+
+/// A request served in process is charged what an admitted one is, and the
+/// penalty of its store stays for the next request that is sent.
+#[test]
+#[serial]
+fn a_served_request_is_charged_like_an_admitted_one() {
+    let response = new_test_response_info(1 << 20, Duration::from_millis(3), true);
+    for is_write in [false, true] {
+        let request = |store_id| {
+            let write_bytes = if is_write { 4096 } else { 0 };
+            let mut request = new_test_request_info(
+                is_write,
+                write_bytes,
+                store_id,
+                AccessLocationType::AccessUnknown,
+            );
+            request.num_replicas = 3;
+            request
+        };
+        let sent = create_test_group_cost_controller();
+        sent.burstable.store(true, Ordering::SeqCst);
+        let (mut consumed, _, _, _) = sent.try_on_request_wait_sync(&request(1)).unwrap().unwrap();
+        add(
+            Some(&mut consumed),
+            Some(&sent.on_response_impl(&request(1), &response).unwrap()),
+        );
+
+        let served = create_test_group_cost_controller();
+        served.burstable.store(true, Ordering::SeqCst);
+        assert_eq!(
+            served.charge_served(&request(1), &response).unwrap(),
+            consumed
+        );
+        assert!(get_ru_value_from_consumption(Some(&consumed)) > 0.0);
+        assert_eq!(served.mu.consumption(), sent.mu.consumption());
+
+        // Store 2 hears of what was served on store 1.
+        let penalty =
+            |gc: &GroupCostController| gc.try_on_request_wait_sync(&request(2)).unwrap().unwrap().1;
+        penalty(&served);
+        served.charge_served(&request(1), &response).unwrap();
+        assert_eq!(penalty(&served), consumed);
+
+        // The group got a limit before the charge: its tokens pay for it.
+        served.burstable.store(false, Ordering::SeqCst);
+        let limiter = &served.request_unit_tokens.limiter;
+        let before = limiter.available_tokens(Instant::now());
+        served.charge_served(&request(1), &response).unwrap();
+        let paid = before - limiter.available_tokens(Instant::now());
+        assert_in_delta(
+            get_ru_value_from_consumption(Some(&consumed)),
+            paid,
+            1.0,
+            "tokens",
+        );
+    }
 }

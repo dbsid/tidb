@@ -829,11 +829,16 @@ impl ClusterSnapshot for LazySnapshot {
         if let Some(opened) = self.opened.get() {
             return opened.is_key_cached_local_leader_for_write(key);
         }
+        // Only the local 1PC checks the speculated version, and a group that
+        // may have to wait for tokens never commits through it.
         self.pending()
             .shared
             .speculative_source
             .as_ref()
-            .is_some_and(|(txns, _)| txns.is_key_cached_local_leader_for_write(key))
+            .is_some_and(|(txns, resource_group)| {
+                txns.is_key_cached_local_leader_for_write(key)
+                    && tikv_client::resource_group_grants_without_wait(resource_group)
+            })
     }
 
     fn try_speculative_max_ts_get_with_commit_ts(

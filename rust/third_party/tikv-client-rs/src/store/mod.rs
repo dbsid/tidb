@@ -318,7 +318,7 @@ impl Drop for StoreToken {
     }
 }
 
-fn source_replica_number(region: &RegionWithLeader) -> i64 {
+pub(crate) fn source_replica_number(region: &RegionWithLeader) -> i64 {
     if region.region.peers.is_empty() {
         return 1;
     }

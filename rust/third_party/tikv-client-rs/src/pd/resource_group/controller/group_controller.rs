@@ -995,6 +995,35 @@ impl GroupCostController {
         Ok(delta)
     }
 
+    /// Charges a request the in-process store served without admission: the
+    /// admission's consumption and the settlement's. The store's penalty is
+    /// left for the next request that is sent.
+    pub(crate) fn charge_served(
+        &self,
+        req: &dyn RequestInfo,
+        resp: &dyn ResponseInfo,
+    ) -> crate::Result<Consumption> {
+        let mut consumption = Consumption::default();
+        for calc in &self.calculators {
+            calc.before_kv_request(&mut consumption, req);
+        }
+        let reported = reported_request_consumption(&self.calculators, req, &consumption);
+        add(
+            Some(&mut self.mu.mine().consumption),
+            Some(reported.as_ref()),
+        );
+        // The group may have got a limit since the request was let through.
+        if !self.burstable.load(Ordering::Acquire) {
+            let v = get_ru_value_from_consumption(Some(&consumption));
+            self.request_unit_tokens
+                .limiter
+                .remove_tokens(Instant::now(), v);
+        }
+        let settled = self.on_response_impl(req, resp)?;
+        add(Some(&mut consumption), Some(&settled));
+        Ok(consumption)
+    }
+
     /// Go `onResponseWaitImpl`.
     pub(crate) async fn on_response_wait_impl(
         &self,

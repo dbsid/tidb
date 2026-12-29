@@ -1698,6 +1698,29 @@ impl crate::resource_control::ResourceGroupController for ResourceGroupsControll
         })
     }
 
+    fn grants_without_wait(&self, resource_group_name: &str) -> bool {
+        self.with_group_controller(resource_group_name, |gc| {
+            gc.burstable.load(Ordering::Acquire)
+        })
+        .unwrap_or(false)
+    }
+
+    fn charge_served(
+        &self,
+        resource_group_name: &str,
+        request: crate::resource_control::RequestInfo,
+        response: crate::resource_control::ResponseInfo,
+    ) -> crate::Result<Consumption> {
+        self.with_group_controller(resource_group_name, |gc| {
+            gc.charge_served(&request, &response)
+        })
+        .unwrap_or_else(|| {
+            Err(crate::Error::StringError(format!(
+                "resource group {resource_group_name} is not loaded"
+            )))
+        })
+    }
+
     fn is_background_request(&self, resource_group_name: &str, request_source: &str) -> bool {
         self.is_background_request_cached(resource_group_name, request_source)
     }
