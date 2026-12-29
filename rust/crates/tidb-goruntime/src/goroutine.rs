@@ -27,7 +27,6 @@
 //! must restore what they set, as they do on the per-core pool.
 
 use std::any::Any;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::PoisonError;
 use crate::sync::Mutex;
@@ -79,7 +78,7 @@ where
     run(Box::new(move || {
         // A panic ends the goroutine, not its thread: the payload goes to
         // whoever joins it, and the panic hook has already reported it.
-        let _ = result_tx.send(catch_unwind(AssertUnwindSafe(f)));
+        let _ = result_tx.send(crate::recovered::catch(f));
     }))?;
     Ok(GoHandle { result })
 }

@@ -77,7 +77,10 @@ impl<'scope, 'env> Scope<'scope, 'env> {
     {
         let (finished, done) = chan::unbounded::<()>();
         let alive = self.alive.clone();
+        // A panic here is thrown again where the scope or the join is.
+        let caught = crate::recovered::panic_is_caught();
         let inner = builder.spawn_scoped(self.inner, move || {
+            let _catching = caught.then(crate::recovered::Catching::enter);
             // Dropped when `f` returns or unwinds: the joins' signal.
             let _signals = (finished, alive);
             f()

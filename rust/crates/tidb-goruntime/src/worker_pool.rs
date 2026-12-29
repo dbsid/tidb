@@ -480,7 +480,7 @@ fn run_lane_thread(name: &'static str, id: u64, keep_alive: std::time::Duration,
         // A panicking lane is Go's crashed goroutine to its caller (the
         // panic hook has reported it and its result sender is dropped); the
         // thread stays usable for the next lane.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+        let _ = crate::recovered::catch(task);
         idle_lanes()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -566,7 +566,7 @@ where
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .next();
             let Some((index, task)) = next else { break };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+            let result = crate::recovered::catch(task);
             let _ = result_tx.send((index, result));
         };
         enqueue(Box::new(worker));

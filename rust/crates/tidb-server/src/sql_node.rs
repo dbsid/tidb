@@ -1103,7 +1103,7 @@ type Accepted = std::io::Result<(ClientSocket, PeerAddress)>;
 /// and hands connections to the one accept loop.
 struct Acceptors {
     stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
     socket_path: Option<std::path::PathBuf>,
 }
 
@@ -1151,11 +1151,14 @@ impl Acceptors {
         stop: &Arc<AtomicBool>,
         sender: &mpsc::Sender<Accepted>,
         mut accept: impl FnMut() -> Accepted + Send + 'static,
-    ) -> Result<JoinHandle<()>, SqlNodeError> {
+    ) -> Result<std::thread::JoinHandle<()>, SqlNodeError> {
         let stop = Arc::clone(stop);
         let sender = sender.clone();
-        tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
-            .name("tidb-sql-accept".to_owned()), move || loop {
+        // A plain thread, so that nothing hides its panic: a node that no
+        // longer accepts must not stay up.
+        std::thread::Builder::new()
+            .name("tidb-sql-accept".to_owned())
+            .spawn(move || loop {
                 let accepted = accept();
                 if stop.load(Ordering::Acquire) {
                     return;

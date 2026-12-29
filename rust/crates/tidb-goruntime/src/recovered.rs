@@ -11,9 +11,54 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A `recover()` value as Go prints it.
+//! A `recover()` value as Go prints it, and whether a panic gets that far.
 
 use std::any::Any;
+use std::cell::Cell;
+use std::marker::PhantomData;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+thread_local! {
+    /// How many [`Catching`] scopes the thread is in.
+    static CATCHING: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Whether a panic on the calling thread is caught: the thread runs a
+/// goroutine, or work this crate hands to a thread of its own and whose
+/// panic it reports to the joiner.
+///
+/// For a process-wide panic hook, which runs before any `catch_unwind` and
+/// may not return when nothing would catch the panic (`tidb-one` shares its
+/// process with a storage engine whose hook exits). Every thread not known
+/// here counts as one that nobody watches: the scheduler's own code, sysmon,
+/// tokio's threads and plain `std::thread`s.
+#[must_use]
+pub fn panic_is_caught() -> bool {
+    crate::proc::is_goroutine() || CATCHING.get() > 0
+}
+
+/// Marks a thread as one whose panics are caught, until dropped. Not for
+/// goroutines, which move between scopes on one thread.
+pub(crate) struct Catching(PhantomData<*const ()>);
+
+impl Catching {
+    pub(crate) fn enter() -> Self {
+        CATCHING.set(CATCHING.get() + 1);
+        Self(PhantomData)
+    }
+}
+
+impl Drop for Catching {
+    fn drop(&mut self) {
+        CATCHING.set(CATCHING.get() - 1);
+    }
+}
+
+/// `catch_unwind` that [`panic_is_caught`] knows of.
+pub(crate) fn catch<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    let _catching = (!crate::proc::is_goroutine()).then(Catching::enter);
+    catch_unwind(AssertUnwindSafe(f))
+}
 
 /// What a payload no Rust formatter knows prints as.
 pub const NON_STRING_PANIC: &str = "non-string panic payload";
@@ -37,6 +82,35 @@ pub fn sprint(payload: &(dyn Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{goroutine, proc, worker_pool};
+
+    #[test]
+    fn a_panic_is_caught_where_someone_receives_it() {
+        const STACK: usize = 256 * 1024;
+        assert!(!panic_is_caught());
+        assert!(!std::thread::spawn(panic_is_caught).join().unwrap());
+        assert!(proc::spawn(STACK, panic_is_caught).unwrap().join().unwrap());
+        assert!(proc::spawn_thread(std::thread::Builder::new(), panic_is_caught).unwrap().join().unwrap());
+        assert!(goroutine::spawn(panic_is_caught).join().unwrap());
+        assert!(worker_pool::spawn_lane("caught", panic_is_caught).recv().unwrap());
+        assert_eq!(worker_pool::map([panic_is_caught; 2], 2), [true; 2]);
+
+        // A goroutine that suspends leaves its worker unmarked, and a scoped
+        // thread's panic is its parent's.
+        let scoped = || crate::thread::scope(|scope| scope.spawn(panic_is_caught).join().unwrap());
+        assert!(!scoped());
+        assert!(proc::spawn(STACK, move || {
+            proc::sleep(std::time::Duration::from_millis(1));
+            scoped() && panic_is_caught()
+        })
+        .unwrap()
+        .join()
+        .unwrap());
+
+        // The scope ends with the work, also when it panicked.
+        assert!(catch(|| panic!("caught")).is_err());
+        assert!(!panic_is_caught());
+    }
 
     #[test]
     fn a_message_prints_as_itself() {
