@@ -85,6 +85,28 @@ pub struct LocalDirectGetResp {
     pub processed_versions_size: u64,
 }
 
+impl LocalDirectGetResp {
+    /// The execution details a `kvrpcpb::GetResponse` would carry.
+    pub(crate) fn exec_details(&self) -> kvrpcpb::ExecDetailsV2 {
+        kvrpcpb::ExecDetailsV2 {
+            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                total_rpc_wall_time_ns: self.total_rpc_wall_time_ns,
+                process_wall_time_ns: self.process_wall_time_ns,
+                wait_wall_time_ns: self.wait_wall_time_ns,
+                ..Default::default()
+            }),
+            scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                get_snapshot_nanos: self.get_snapshot_nanos,
+                total_versions: self.total_versions,
+                processed_versions: self.processed_versions,
+                processed_versions_size: self.processed_versions_size,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
+
 /// Flat zero-protobuf request for direct local optimistic 1PC `Prewrite`.
 #[derive(Clone, Copy, Debug)]
 pub struct LocalDirectPrewriteReq<'a> {

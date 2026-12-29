@@ -14929,6 +14929,37 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_local_point_get_reports_its_execution_details() {
+        let backend: Arc<dyn crate::local::LocalBackend> = Arc::new(CountingLocalBackend {
+            serves: AtomicBool::new(true),
+            requests: AtomicUsize::new(0),
+        });
+        crate::local::register_local_backend(Arc::clone(&backend));
+        let rpc = Arc::new(MockPdClient::default());
+        rpc.set_cached_local_leader(41);
+        let stats = Arc::new(crate::SnapshotRuntimeStats::default());
+        let mut reader = Transaction::new(
+            Timestamp::from_version(5),
+            rpc,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        reader.set_snapshot_runtime_stats(Some(Arc::clone(&stats)));
+        assert_eq!(
+            reader.get("k".to_owned()).await.unwrap(),
+            Some(b"v".to_vec())
+        );
+        crate::local::unregister_local_backend_if(&backend);
+
+        let shown = stats.to_string();
+        assert!(shown.contains("total_process_keys: 1"), "{shown}");
+        assert!(shown.contains("total_process_keys_size: 10"), "{shown}");
+        assert!(shown.contains("time_detail"), "{shown}");
+        assert!(stats.point_response_stats().scan_detail_complete());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_wait_for_a_local_prewrite_ends_at_its_timeout() {
         let committer = local_one_pc_committer(own_kill_flag());
         let outcome = committer

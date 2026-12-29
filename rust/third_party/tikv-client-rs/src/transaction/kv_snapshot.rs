@@ -535,9 +535,11 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                                         self.store.rpc.record_local_health_feedback(fb);
                                     });
                                     if let Some(stats) = mu.runtime_stats.as_ref() {
+                                        let payload =
+                                            resp.value.as_ref().map_or(0, |value| value.len());
                                         stats.record_rpc_and_point_response(
                                             Some((crate::SnapshotRpcCommand::Get, elapsed)),
-                                            None,
+                                            Some((Some(&resp.exec_details()), payload as u64)),
                                         );
                                     }
                                     let visibility = mu.visibility_validator.clone();
