@@ -22,10 +22,10 @@ index 1e6f4fe5d7..ee3fe31f85 100644
  };
 diff --git a/src/local.rs b/src/local.rs
 new file mode 100644
-index 0000000000..ba923bf5c9
+index 0000000000..e4f30ff97f
 --- /dev/null
 +++ b/src/local.rs
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,379 @@
 +// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 +
 +//! In-process local TiKV store hooks for embedded deployments (`tidb-one`).
@@ -111,6 +111,28 @@ index 0000000000..ba923bf5c9
 +    pub total_versions: u64,
 +    pub processed_versions: u64,
 +    pub processed_versions_size: u64,
++}
++
++impl LocalDirectGetResp {
++    /// The execution details a `kvrpcpb::GetResponse` would carry.
++    pub(crate) fn exec_details(&self) -> kvrpcpb::ExecDetailsV2 {
++        kvrpcpb::ExecDetailsV2 {
++            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
++                total_rpc_wall_time_ns: self.total_rpc_wall_time_ns,
++                process_wall_time_ns: self.process_wall_time_ns,
++                wait_wall_time_ns: self.wait_wall_time_ns,
++                ..Default::default()
++            }),
++            scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
++                get_snapshot_nanos: self.get_snapshot_nanos,
++                total_versions: self.total_versions,
++                processed_versions: self.processed_versions,
++                processed_versions_size: self.processed_versions_size,
++                ..Default::default()
++            }),
++            ..Default::default()
++        }
++    }
 +}
 +
 +/// Flat zero-protobuf request for direct local optimistic 1PC `Prewrite`.
@@ -1602,10 +1624,10 @@ index 72ec078000..ac96a82f9c 100644
      pub fn keyspace(&self) -> Keyspace {
          self.keyspace
 diff --git a/src/transaction/kv_snapshot.rs b/src/transaction/kv_snapshot.rs
-index 1d73bda8c9..cc009b8fed 100644
+index 1d73bda8c9..7b30846036 100644
 --- a/src/transaction/kv_snapshot.rs
 +++ b/src/transaction/kv_snapshot.rs
-@@ -421,6 +421,163 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
+@@ -421,6 +421,172 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
              }
              let leader_read = !mu.replica_read_config.read_type.is_follower_read()
                  && !mu.replica_read_config.stale_read;
@@ -1710,9 +1732,16 @@ index 1d73bda8c9..cc009b8fed 100644
 +                                request_source: &request_source,
 +                                resource_group_name: rg_name,
 +                            };
-+                            match reg.backend().try_direct_get_fast(direct_req) {
++                            let outcome = reg.backend().try_direct_get_fast(direct_req);
++                            let elapsed = started.elapsed();
++                            // As for an RPC, whether or not it succeeded.
++                            if let (crate::local::LocalCallOutcome::Handled(_), Some(details)) =
++                                (&outcome, mu.exec_details.as_ref())
++                            {
++                                details.add_wait_kv_response(elapsed);
++                            }
++                            match outcome {
 +                                crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
-+                                    let elapsed = started.elapsed();
 +                                    crate::stats::record_local_request_ok("Get", elapsed);
 +                                    settle(crate::ResourceControlResponseInfo {
 +                                        read_bytes: resp.processed_versions_size,
@@ -1723,9 +1752,11 @@ index 1d73bda8c9..cc009b8fed 100644
 +                                        self.store.rpc.record_local_health_feedback(fb);
 +                                    });
 +                                    if let Some(stats) = mu.runtime_stats.as_ref() {
++                                        let payload =
++                                            resp.value.as_ref().map_or(0, |value| value.len());
 +                                        stats.record_rpc_and_point_response(
 +                                            Some((crate::SnapshotRpcCommand::Get, elapsed)),
-+                                            None,
++                                            Some((Some(&resp.exec_details()), payload as u64)),
 +                                        );
 +                                    }
 +                                    let visibility = mu.visibility_validator.clone();
@@ -1831,7 +1862,7 @@ index d099e95cac..ee91074455 100644
      pub fn inner(&self) -> &crate::UnionStore<PdC> {
          &self.store
 diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
-index 9d66f0e7b2..fb32d2ca8e 100644
+index 9d66f0e7b2..b5e23cda5a 100644
 --- a/src/transaction/transaction.rs
 +++ b/src/transaction/transaction.rs
 @@ -22,6 +22,7 @@ use crate::kv::{
@@ -2044,7 +2075,7 @@ index 9d66f0e7b2..fb32d2ca8e 100644
      /// [`Self::prewrite_with_retry_owner`] on the caller's goroutine (Part F): the same steps,
      /// with the commit chain's own calls synchronous and every other wait
      /// parking the goroutine.
-@@ -11245,6 +11366,183 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11245,6 +11366,189 @@ impl<PdC: PdClient> Committer<PdC> {
          if self.settings.session_id > 0 && crate::util::eval_failpoint_blocking("twoPCShortLockTTL", crate::util::FailpointValue).ok().flatten().is_some() {
              lock_ttl = 1;
          }
@@ -2155,6 +2186,12 @@ index 9d66f0e7b2..fb32d2ca8e 100644
 +                        }) => {
 +                            let elapsed = started.elapsed();
 +                            crate::stats::record_local_request_ok("Prewrite", elapsed);
++                            self.detail.lock().unwrap().merge_prewrite_request_details(
++                                elapsed,
++                                region.region_id,
++                                reg.backend().store_addr(),
++                                None,
++                            );
 +                            reg.maybe_poll_health_feedback(false, |fb| {
 +                                self.rpc.record_local_health_feedback(fb);
 +                            });
@@ -2228,7 +2265,7 @@ index 9d66f0e7b2..fb32d2ca8e 100644
          let pessimistic_for_update_ts = match &self.options.kind {
              TransactionKind::Pessimistic(for_update_ts)
                  if for_update_ts.version() == 0 && self.has_any_constraint_check_keys() =>
-@@ -12366,7 +12664,10 @@ mod tests {
+@@ -12366,7 +12670,10 @@ mod tests {
      use super::TxnFileAction;
      use super::WriteAccessLevel;
      use super::DEFAULT_SNAPSHOT_SCAN_BATCH_SIZE;
@@ -2239,7 +2276,7 @@ index 9d66f0e7b2..fb32d2ca8e 100644
      use crate::transaction::txn_file::{ChunkBatch, TxnChunkRange, TxnChunkSlice};
      use crate::transaction::unionstore::PipelinedError;
      use crate::transaction::ResolveLocksContext;
-@@ -14291,6 +14592,385 @@ mod tests {
+@@ -14291,6 +14598,427 @@ mod tests {
          assert!(matches!(error, Error::UndeterminedError(_)));
      }
 
@@ -2407,7 +2444,7 @@ index 9d66f0e7b2..fb32d2ca8e 100644
 +        }
 +
 +        fn store_addr(&self) -> &str {
-+            ""
++            "local"
 +        }
 +
 +        fn try_direct_get_fast(
@@ -2580,6 +2617,48 @@ index 9d66f0e7b2..fb32d2ca8e 100644
 +    }
 +
 +    #[tokio::test(flavor = "multi_thread")]
++    #[serial_test::serial]
++    async fn a_local_point_get_reports_its_execution_details() {
++        let backend: Arc<dyn crate::local::LocalBackend> = Arc::new(CountingLocalBackend {
++            serves: AtomicBool::new(true),
++            fails: AtomicBool::new(false),
++            requests: AtomicUsize::new(0),
++        });
++        crate::local::register_local_backend(Arc::clone(&backend));
++        let rpc = Arc::new(MockPdClient::default());
++        rpc.set_cached_local_leader(41);
++        let stats = Arc::new(crate::SnapshotRuntimeStats::default());
++        let mut reader = Transaction::new(
++            Timestamp::from_version(5),
++            rpc,
++            TransactionOptions::new_optimistic().read_only(),
++            Keyspace::Disable,
++        );
++        reader.set_snapshot_runtime_stats(Some(Arc::clone(&stats)));
++        let exec_details = Arc::new(crate::util::ExecDetails::default());
++        reader.set_exec_details(Arc::clone(&exec_details));
++        assert_eq!(
++            reader.get("k".to_owned()).await.unwrap(),
++            Some(b"v".to_vec())
++        );
++        assert!(exec_details.snapshot().wait_kv_response_duration_ns > 0);
++
++        // The commit's slowest prewrite is the local one.
++        let mut committer = local_one_pc_committer(own_kill_flag());
++        committer.prewrite().await.unwrap();
++        let slowest = committer.detail.lock().unwrap().detail.slowest_prewrite.clone();
++        assert!(slowest.request_total_time > Duration::ZERO);
++        assert_eq!(slowest.store_address, "local");
++        crate::local::unregister_local_backend_if(&backend);
++
++        let shown = stats.to_string();
++        assert!(shown.contains("total_process_keys: 1"), "{shown}");
++        assert!(shown.contains("total_process_keys_size: 10"), "{shown}");
++        assert!(shown.contains("time_detail"), "{shown}");
++        assert!(stats.point_response_stats().scan_detail_complete());
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
 +    async fn the_wait_for_a_local_prewrite_ends_at_its_timeout() {
 +        let committer = local_one_pc_committer(own_kill_flag());
 +        let outcome = committer
@@ -2625,7 +2704,7 @@ index 9d66f0e7b2..fb32d2ca8e 100644
      /// client-go `prewriteCancelled`: a batch that failed for good cancels
      /// the others, whose lost answers, before or after, leave nothing
      /// unknown. Its own lost answer does.
-@@ -23514,6 +24194,46 @@ mod tests {
+@@ -23514,6 +24242,46 @@ mod tests {
          restore();
      }
 

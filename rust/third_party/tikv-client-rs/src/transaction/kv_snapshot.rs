@@ -522,9 +522,16 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                                 request_source: &request_source,
                                 resource_group_name: rg_name,
                             };
-                            match reg.backend().try_direct_get_fast(direct_req) {
+                            let outcome = reg.backend().try_direct_get_fast(direct_req);
+                            let elapsed = started.elapsed();
+                            // As for an RPC, whether or not it succeeded.
+                            if let (crate::local::LocalCallOutcome::Handled(_), Some(details)) =
+                                (&outcome, mu.exec_details.as_ref())
+                            {
+                                details.add_wait_kv_response(elapsed);
+                            }
+                            match outcome {
                                 crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
-                                    let elapsed = started.elapsed();
                                     crate::stats::record_local_request_ok("Get", elapsed);
                                     settle(crate::ResourceControlResponseInfo {
                                         read_bytes: resp.processed_versions_size,
@@ -535,9 +542,11 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                                         self.store.rpc.record_local_health_feedback(fb);
                                     });
                                     if let Some(stats) = mu.runtime_stats.as_ref() {
+                                        let payload =
+                                            resp.value.as_ref().map_or(0, |value| value.len());
                                         stats.record_rpc_and_point_response(
                                             Some((crate::SnapshotRpcCommand::Get, elapsed)),
-                                            None,
+                                            Some((Some(&resp.exec_details()), payload as u64)),
                                         );
                                     }
                                     let visibility = mu.visibility_validator.clone();
