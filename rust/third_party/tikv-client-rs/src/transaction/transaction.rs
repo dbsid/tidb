@@ -11473,6 +11473,12 @@ impl<PdC: PdClient> Committer<PdC> {
                         }) => {
                             let elapsed = started.elapsed();
                             crate::stats::record_local_request_ok("Prewrite", elapsed);
+                            self.detail.lock().unwrap().merge_prewrite_request_details(
+                                elapsed,
+                                region.region_id,
+                                reg.backend().store_addr(),
+                                None,
+                            );
                             reg.maybe_poll_health_feedback(false, |fb| {
                                 self.rpc.record_local_health_feedback(fb);
                             });
@@ -14756,7 +14762,7 @@ mod tests {
         }
 
         fn store_addr(&self) -> &str {
-            ""
+            "local"
         }
 
         fn try_direct_get_fast(
@@ -14933,6 +14939,7 @@ mod tests {
     async fn a_local_point_get_reports_its_execution_details() {
         let backend: Arc<dyn crate::local::LocalBackend> = Arc::new(CountingLocalBackend {
             serves: AtomicBool::new(true),
+            fails: AtomicBool::new(false),
             requests: AtomicUsize::new(0),
         });
         crate::local::register_local_backend(Arc::clone(&backend));
@@ -14946,10 +14953,20 @@ mod tests {
             Keyspace::Disable,
         );
         reader.set_snapshot_runtime_stats(Some(Arc::clone(&stats)));
+        let exec_details = Arc::new(crate::util::ExecDetails::default());
+        reader.set_exec_details(Arc::clone(&exec_details));
         assert_eq!(
             reader.get("k".to_owned()).await.unwrap(),
             Some(b"v".to_vec())
         );
+        assert!(exec_details.snapshot().wait_kv_response_duration_ns > 0);
+
+        // The commit's slowest prewrite is the local one.
+        let mut committer = local_one_pc_committer(own_kill_flag());
+        committer.prewrite().await.unwrap();
+        let slowest = committer.detail.lock().unwrap().detail.slowest_prewrite.clone();
+        assert!(slowest.request_total_time > Duration::ZERO);
+        assert_eq!(slowest.store_address, "local");
         crate::local::unregister_local_backend_if(&backend);
 
         let shown = stats.to_string();

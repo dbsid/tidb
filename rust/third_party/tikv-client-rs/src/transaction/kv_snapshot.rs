@@ -522,9 +522,16 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                                 request_source: &request_source,
                                 resource_group_name: rg_name,
                             };
-                            match reg.backend().try_direct_get_fast(direct_req) {
+                            let outcome = reg.backend().try_direct_get_fast(direct_req);
+                            let elapsed = started.elapsed();
+                            // As for an RPC, whether or not it succeeded.
+                            if let (crate::local::LocalCallOutcome::Handled(_), Some(details)) =
+                                (&outcome, mu.exec_details.as_ref())
+                            {
+                                details.add_wait_kv_response(elapsed);
+                            }
+                            match outcome {
                                 crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
-                                    let elapsed = started.elapsed();
                                     crate::stats::record_local_request_ok("Get", elapsed);
                                     settle(crate::ResourceControlResponseInfo {
                                         read_bytes: resp.processed_versions_size,
