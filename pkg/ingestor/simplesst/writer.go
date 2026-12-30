@@ -120,11 +120,23 @@ func GetAdjustedBlockSize(totalBufSize uint64, defBlockSize int) int {
 	// the memory size of each writer too large and cause OOM.
 	// So we adjust the block size when the aligned size is 1.1 times larger
 	// than memSizePerWriter to prevent OOM.
+	if totalBufSize == 0 {
+		return 1
+	}
 	alignedSize := membuf.GetAlignedSize(totalBufSize, uint64(defBlockSize))
 	if float64(alignedSize)/float64(totalBufSize) > 1.1 {
 		return int(totalBufSize)
 	}
 	return defBlockSize
+}
+
+// WriterBufferSize fits whole blocks into a per-writer budget. The membuf
+// allocator rounds up, which otherwise multiplies alignment slack across
+// every worker and every index.
+func WriterBufferSize(budget uint64, defaultBlock int) (uint64, int) {
+	budget = max(1, budget)
+	block := min(int(budget), GetAdjustedBlockSize(budget, defaultBlock))
+	return budget - budget%uint64(block), block
 }
 
 // RangePropertiesCollector collects range properties for each range. The zero
@@ -320,7 +332,7 @@ func (b *WriterBuilder) Build(
 	ret := &Writer{
 		rc:             NewRangePropertiesCollector(b.propSizeDist, b.propKeysDist),
 		store:          store,
-		kvBuffer:       p.NewBuffer(membuf.WithBufferMemoryLimit(b.memSizeLimit)),
+		kvBuffer:       p.NewBuffer(membuf.WithBufferMemoryLimit(max(1, b.memSizeLimit))),
 		currentSeq:     0,
 		filenamePrefix: filenamePrefix,
 		rnd:            rnd,
@@ -449,9 +461,11 @@ type Writer struct {
 
 	rc *RangePropertiesCollector
 
-	kvBuffer    *membuf.Buffer
-	kvLocations []membuf.SliceLocation
-	kvSize      int64
+	kvBuffer *membuf.Buffer
+	// regularBuffer is set only while a single oversized KV is pending.
+	regularBuffer *membuf.Buffer
+	kvLocations   []membuf.SliceLocation
+	kvSize        int64
 
 	onClose OnWriterCloseFunc
 	onDup   engineapi.OnDuplicateKey
@@ -488,13 +502,19 @@ func (w *Writer) WriteRow(ctx context.Context, key, val []byte, handle tidbkv.Ha
 	length := keyLen + len(val) + LengthBytes*2
 	dataBuf, loc := w.kvBuffer.AllocBytesWithSliceLocation(length)
 	if dataBuf == nil {
-		if err := w.flushKVs(ctx, false); err != nil {
+		if err := w.flushKVs(ctx); err != nil {
 			return err
 		}
 		dataBuf, loc = w.kvBuffer.AllocBytesWithSliceLocation(length)
-		// we now don't support KV larger than blockSize
 		if dataBuf == nil {
-			return errors.Errorf("failed to allocate kv buffer: %d", length)
+			// The budget controls buffering, not the maximum legal KV. Use
+			// one exact-size block and the normal flush/retry/summary path,
+			// then revert to the original block size. Do not retain both.
+			w.kvBuffer.Destroy()
+			w.regularBuffer = w.kvBuffer
+			pool := membuf.NewPool(membuf.WithBlockNum(0), membuf.WithBlockSize(length))
+			w.kvBuffer = pool.NewBuffer(membuf.WithBufferMemoryLimit(uint64(length)))
+			dataBuf, loc = w.kvBuffer.AllocBytesWithSliceLocation(length)
 		}
 	}
 	binary.BigEndian.AppendUint64(dataBuf[:0], uint64(keyLen))
@@ -506,6 +526,10 @@ func (w *Writer) WriteRow(ctx context.Context, key, val []byte, handle tidbkv.Ha
 	// TODO: maybe we can unify the size calculation during write to store.
 	w.kvSize += int64(keyLen + len(val))
 	w.batchSize += uint64(length)
+	if w.regularBuffer != nil {
+		// Do not retain an oversized entry in every index writer.
+		return w.flushKVs(ctx)
+	}
 	return nil
 }
 
@@ -528,9 +552,11 @@ func (w *Writer) Close(ctx context.Context) error {
 	}
 	w.closed = true
 	defer w.kvBuffer.Destroy()
-	err := w.flushKVs(ctx, true)
-	if err != nil {
+	if err := w.flushKVs(ctx); err != nil {
 		return err
+	}
+	if len(w.multiFileStats) > 0 {
+		w.multiFileStats[len(w.multiFileStats)-1].Build(w.fileMinKeys, w.fileMaxKeys)
 	}
 
 	logutil.Logger(ctx).Info("close writer",
@@ -571,7 +597,7 @@ func (w *Writer) recordMinMax(newMin, newMax tidbkv.Key) {
 
 const flushKVsRetryTimes = 3
 
-func (w *Writer) flushKVs(ctx context.Context, fromClose bool) (err error) {
+func (w *Writer) flushKVs(ctx context.Context) (err error) {
 	if len(w.kvLocations) == 0 {
 		return nil
 	}
@@ -666,9 +692,6 @@ func (w *Writer) flushKVs(ctx context.Context, fromClose bool) (err error) {
 
 		w.addNewKVFile2MultiFileStats(dataFile, statFile, minKey, maxKey)
 	}
-	if fromClose && len(w.multiFileStats) > 0 {
-		w.multiFileStats[len(w.multiFileStats)-1].Build(w.fileMinKeys, w.fileMaxKeys)
-	}
 
 	// maintain dup statistics
 	if len(dupLocs) > 0 {
@@ -680,7 +703,12 @@ func (w *Writer) flushKVs(ctx context.Context, fromClose bool) (err error) {
 
 	w.kvLocations = w.kvLocations[:0]
 	w.kvSize = 0
-	w.kvBuffer.Reset()
+	if w.regularBuffer != nil {
+		w.kvBuffer.Destroy()
+		w.kvBuffer, w.regularBuffer = w.regularBuffer, nil
+	} else {
+		w.kvBuffer.Reset()
+	}
 	w.batchSize = 0
 	w.currentSeq++
 	return nil

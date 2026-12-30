@@ -742,3 +742,243 @@ func TestChangeEngineConcurrency(t *testing.T) {
 		require.Zero(t, resizeEngine.inFlightDataCount.Load())
 	})
 }
+
+func TestLoadIngestDataUnderMemoryPressure(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		files, rows, valueSize, memMiB int
+	}{
+		{"many overlapping files", 25, 1, 4, 64},
+		{"small slot", 1, 1, 4, 2},
+		{"hotspot", 1, 128, 256*units.KiB - 32, 128},
+		{"single planned range across files", 3, 16, 256*units.KiB - 32, 8},
+		{"large values", 1, 7, 2 * units.MiB, 8},
+		{"large values across files", 3, 1, 2 * units.MiB, 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			store := objstore.NewMemStorage()
+			cfg := &EngineConfig{ExtStore: store, StartKey: []byte{0}, EndKey: []byte{255},
+				JobKeys: [][]byte{{0}, {255}}, MemCapacity: int64(tc.memMiB * units.MiB),
+				OnDup: engineapi.OnDuplicateKeyError}
+			value := make([]byte, tc.valueSize)
+			for f := range tc.files {
+				builder := simplesst.NewWriterBuilder().SetPropKeysDistance(4).
+					SetMemorySizeLimit(40 * units.MiB).SetBlockSize(4 * units.MiB).
+					SetOnCloseFunc(func(s *simplesst.WriterSummary) {
+						for _, st := range s.MultipleFilesStats {
+							for _, pair := range st.Filenames {
+								cfg.DataFiles = append(cfg.DataFiles, pair[0])
+								cfg.StatFiles = append(cfg.StatFiles, pair[1])
+							}
+						}
+					})
+				w := builder.Build(store, "/test", fmt.Sprint(f))
+				for r := range tc.rows {
+					key := byte(1 + r*tc.files + f)
+					value[0], value[len(value)-1] = key, ^key
+					require.NoError(t, w.WriteRow(ctx, []byte{key}, value, nil))
+				}
+				require.NoError(t, w.Close(ctx))
+			}
+			engine := NewExternalEngine(ctx, cfg, 1, 123)
+			defer func() { require.NoError(t, engine.Close()) }()
+			if tc.files > 1 && tc.valueSize > smallBlockSize {
+				// All three values fit in the pool after decoding. Parallel
+				// readers must still reject their combined transient buffers.
+				offsets := make([]uint64, len(cfg.DataFiles))
+				var output memKVsAndBuffers
+				err := readAllData(ctx, store, cfg.DataFiles, cfg.StatFiles, cfg.StartKey, cfg.EndKey,
+					offsets, offsets, engine.smallBlockBufPool, engine.largeBlockBufPool, &output)
+				require.ErrorIs(t, err, membuf.ErrCannotAcquireMemory)
+				require.Empty(t, output.memKVBuffers)
+			}
+			dataCh := make(chan engineapi.DataAndRanges)
+			done := make(chan error, 1)
+			go func() {
+				done <- engine.LoadIngestData(ctx, dataCh)
+				close(dataCh)
+			}()
+			lastEnd := cfg.StartKey
+			count, batches := 0, 0
+			for batch := range dataCh {
+				batch.Data.IncRef()
+				require.Len(t, batch.SortedRanges, 1)
+				require.Equal(t, lastEnd, batch.SortedRanges[0].Start)
+				lastEnd = batch.SortedRanges[0].End
+				batches++
+				for _, kv := range getAllDataFromDataAndRanges(t, &batch) {
+					count++
+					require.Equal(t, []byte{byte(count)}, kv.Key)
+					value[0], value[len(value)-1] = byte(count), ^byte(count)
+					require.True(t, slices.Equal(kv.Value, value))
+				}
+				batch.Data.DecRef()
+			}
+			require.NoError(t, <-done)
+			require.Equal(t, tc.rows*tc.files, count)
+			require.Equal(t, cfg.EndKey, lastEnd)
+			if tc.rows*tc.files*tc.valueSize > int(cfg.MemCapacity) {
+				require.Greater(t, batches, 1)
+			}
+			require.Zero(t, engine.inFlightDataCount.Load())
+		})
+	}
+}
+
+type failSecondDuplicateWriter struct {
+	objstore.NoopWriter
+	writes int
+}
+
+func (w *failSecondDuplicateWriter) Write(_ context.Context, b []byte) (int, error) {
+	w.writes++
+	if w.writes == 2 {
+		return 0, io.ErrClosedPipe
+	}
+	return len(b), nil
+}
+
+func TestLoadIngestDataRetryKeepsDuplicateGroup(t *testing.T) {
+	for _, valueSize := range []int{256*units.KiB - 32, 2*units.MiB - 32} {
+		t.Run(fmt.Sprint(valueSize), func(t *testing.T) {
+			testRetryDuplicateGroup(t, valueSize, false)
+		})
+	}
+	t.Run("duplicate across job and property boundary", func(t *testing.T) {
+		testRetryDuplicateGroup(t, 512*units.KiB, true)
+	})
+	t.Run("count only successful writes", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		store := objstore.NewMemStorage()
+		pair := simplesst.KVPair{Key: []byte{1}, Value: []byte{2}}
+		df, sf := prepareKVFiles(t, store, [][]simplesst.KVPair{{pair}, {pair}})
+		engine := NewExternalEngine(ctx, &EngineConfig{
+			ExtStore: store, DataFiles: df, StatFiles: sf,
+			JobKeys: [][]byte{{1}, {2}}, MemCapacity: 64 * units.MiB,
+			OnDup: engineapi.OnDuplicateKeyRecord,
+		}, 1, 123)
+		defer func() { require.NoError(t, engine.Close()) }()
+		engine.dupWriter = &failSecondDuplicateWriter{}
+		engine.dupKVStore = simplesst.NewKeyValueStore(ctx, engine.dupWriter, nil)
+		err := engine.LoadIngestData(ctx, make(chan engineapi.DataAndRanges, 1))
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.EqualValues(t, 1, engine.ConflictInfo().Count)
+		require.EqualValues(t, 2, engine.recordedDupSize)
+	})
+}
+
+func testRetryDuplicateGroup(t *testing.T, valueSize int, jobBoundary bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	store := objstore.NewMemStorage()
+	pair := func(k, v byte) simplesst.KVPair {
+		val := make([]byte, valueSize)
+		val[0] = v
+		return simplesst.KVPair{Key: []byte{k}, Value: val}
+	}
+	// The second file starts with a duplicate. Exercise both a group
+	// straddling a retry boundary and a group larger than the pool.
+	files := [][]simplesst.KVPair{
+		{pair(1, 1), pair(2, 2), pair(3, 7), pair(4, 4)},
+		{pair(3, 8), pair(5, 5)},
+	}
+	jobs := [][]byte{{1}, {6}}
+	if jobBoundary {
+		// Two 512 KiB values fill each 1 MiB property. The second job
+		// must see both copies of key 3 when the batch is retried.
+		files = [][]simplesst.KVPair{{
+			pair(0, 0), pair(1, 1), pair(2, 2), pair(3, 7),
+			pair(3, 8), pair(4, 4), pair(5, 5),
+		}}
+		jobs = [][]byte{{1}, {3}, {6}}
+	}
+	data, stats := prepareKVFiles(t, store, files)
+	engine := NewExternalEngine(ctx, &EngineConfig{
+		ExtStore: store, DataFiles: data, StatFiles: stats,
+		StartKey: []byte{1}, EndKey: []byte{6}, JobKeys: jobs,
+		MemCapacity: 2 * units.MiB, OnDup: engineapi.OnDuplicateKeyRecord,
+	}, len(jobs)-1, 123)
+	defer func() { require.NoError(t, engine.Close()) }()
+	ch := make(chan engineapi.DataAndRanges)
+	done := make(chan error, 1)
+	go func() {
+		done <- engine.LoadIngestData(ctx, ch)
+		close(ch)
+	}()
+	var keys []byte
+	for batch := range ch {
+		batch.Data.IncRef()
+		for _, p := range getAllDataFromDataAndRanges(t, &batch) {
+			keys = append(keys, p.Key[0])
+		}
+		batch.Data.DecRef()
+	}
+	require.NoError(t, <-done)
+	require.Equal(t, []byte{1, 2, 4, 5}, keys)
+	info := engine.ConflictInfo()
+	require.EqualValues(t, 2, info.Count)
+	require.Len(t, info.Files, 1)
+	conflicts := readKVFile(t, store, info.Files[0])
+	require.Len(t, conflicts, 2)
+	require.ElementsMatch(t, []byte{7, 8}, []byte{conflicts[0].Value[0], conflicts[1].Value[0]})
+	for _, kv := range conflicts {
+		require.Equal(t, []byte{3}, kv.Key)
+		require.Len(t, kv.Value, valueSize)
+	}
+}
+
+func TestLoadIngestDataOnlineMemoryReduction(t *testing.T) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ingestor/globalsort/fastHandleConcurrencyChangeTicker", "return(true)")
+	t.Run("between jobs", func(t *testing.T) {
+		testOnlineMemoryReduction(t, [][]byte{{1}, {2}, {11}}, 64*units.MiB)
+	})
+	t.Run("within oversized job", func(t *testing.T) {
+		testOnlineMemoryReduction(t, [][]byte{{1}, {11}}, 8*units.MiB)
+	})
+}
+
+func testOnlineMemoryReduction(t *testing.T, jobs [][]byte, initial int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	store := objstore.NewMemStorage()
+	var kvs []simplesst.KVPair
+	for i := range 10 {
+		kvs = append(kvs, simplesst.KVPair{Key: []byte{byte(i + 1)}, Value: make([]byte, 512*units.KiB-32)})
+	}
+	df, sf := prepareKVFiles(t, store, [][]simplesst.KVPair{kvs})
+	var engine *Engine
+	engine = NewExternalEngine(ctx, &EngineConfig{
+		ExtStore: store, DataFiles: df, StatFiles: sf,
+		JobKeys: jobs, MemCapacity: initial,
+		CurrentMemCapacity: func() int64 {
+			if engine.totalLoadedKVsCount.Load() == 0 {
+				return initial
+			}
+			return 2 * units.MiB
+		},
+	}, 1, 123)
+	defer func() { require.NoError(t, engine.Close()) }()
+	ch := make(chan engineapi.DataAndRanges)
+	done := make(chan error, 1)
+	go func() {
+		done <- engine.LoadIngestData(ctx, ch)
+		close(ch)
+	}()
+	var keys []byte
+	batches := 0
+	for batch := range ch {
+		batches++
+		batch.Data.IncRef()
+		for _, p := range getAllDataFromDataAndRanges(t, &batch) {
+			keys = append(keys, p.Key[0])
+		}
+		batch.Data.DecRef()
+	}
+	require.NoError(t, <-done)
+	require.Equal(t, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, keys)
+	require.Equal(t, getEngineMemoryLimit(2*units.MiB), engine.smallBlockBufPool.MemoryLimit())
+	require.Greater(t, batches, 2)
+}

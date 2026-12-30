@@ -198,6 +198,15 @@ func (r *byteReader) switchToConcurrentReader() error {
 	readerFields.largeBuf = make([][]byte, readerFields.concurrency)
 	for i := range readerFields.largeBuf {
 		readerFields.largeBuf[i], err = readerFields.largeBufferPool.TryAllocBytes(readerFields.bufSizePerConc)
+		if goerrors.Is(err, membuf.ErrCannotAcquireMemory) {
+			// No concurrent read has started yet. The storage reader is
+			// still at the next byte, even in the middle of a KV.
+			readerFields.largeBufferPool.Destroy()
+			readerFields.largeBuf = nil
+			readerFields.reader = nil
+			readerFields.expected = false
+			return nil
+		}
 		if err != nil {
 			return err
 		}

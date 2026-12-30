@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
+	tidbconfig "github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
 	"github.com/pingcap/tidb/pkg/dxf/operator"
@@ -200,9 +201,18 @@ func subtaskPrefix(taskID, subtaskID int64) string {
 }
 
 func getWriterMemorySizeLimit(resource *proto.StepResource, plan *importer.Plan) (
-	dataKVMemSizePerCon, perIndexKVMemSizePerCon uint64) {
+	dataKVMemSizePerCon, perIndexKVMemSizePerCon uint64, concurrency int) {
 	indexKVGroupCnt := importer.GetNumOfIndexGenKV(plan.DesiredTableInfo)
-	memPerCon := resource.MemoryPerCore()
+	concurrency = max(1, int(resource.CPU.Capacity()))
+	total := getIngestMemoryLimit(resource)
+	if plan.IsGlobalSort() {
+		// Consolidate small slots into fewer workers so a data block can
+		// normally hold a default-size transaction entry. A lone worker may
+		// still receive a smaller budget or a larger entry.
+		minPerWriter := int64(tidbconfig.DefTxnEntrySizeLimit+2*simplesst.LengthBytes) * (int64(indexKVGroupCnt) + 3) / 3
+		concurrency = min(concurrency, max(1, int(float64(total)*writerMemBudgetRatio)/int(minPerWriter)))
+	}
+	memPerCon := total / int64(concurrency)
 	// we use writerMemBudgetRatio of available memory per core for the writer,
 	// and the remaining memory for encoding and other stuffs.
 	// Then we divide those memory into indexKVGroupCnt + 3 shares, data KV writer
@@ -215,5 +225,5 @@ func getWriterMemorySizeLimit(resource *proto.StepResource, plan *importer.Plan)
 	// 	| 5               | 384/128 MiB           |
 	// 	| 13              | 192/64 MiB            |
 	memPerShare := float64(memPerCon) * writerMemBudgetRatio / float64(indexKVGroupCnt+3)
-	return uint64(memPerShare * 3), uint64(memPerShare)
+	return max(1, uint64(memPerShare*3)), max(1, uint64(memPerShare)), concurrency
 }

@@ -157,8 +157,9 @@ func (a *Allocatable) Free(n int64) {
 // it's also the max resource that a subtask can use, as we run subtasks of task
 // step in sequence.
 type StepResource struct {
-	CPU *Allocatable
-	Mem *Allocatable
+	CPU     *Allocatable
+	Mem     *Allocatable
+	nodeCPU int
 }
 
 // String implements Stringer interface.
@@ -170,8 +171,46 @@ func (s *StepResource) String() string {
 // MemoryPerCore returns the memory per core of the StepResource.
 // When CPU capacity is not positive, it falls back to returning total memory.
 func (s *StepResource) MemoryPerCore() int64 {
-	if s.CPU.Capacity() <= 0 {
+	if s.CPU == nil || s.CPU.Capacity() <= 0 {
 		return s.Mem.Capacity()
 	}
 	return s.Mem.Capacity() / s.CPU.Capacity()
+}
+
+// MemoryPerCoreWithLimit caps each slot at its share of the current server
+// memory limit. Concurrent jobs share the same node-wide pool, even when
+// DXF itself is limited to fewer cores. Zero disables the server limit.
+func (s *StepResource) MemoryPerCoreWithLimit(serverLimit uint64) int64 {
+	cores := s.nodeCPU
+	if s.CPU != nil {
+		cores = max(cores, int(s.CPU.Capacity()))
+	}
+	return limitMemoryPerCore(s.MemoryPerCore(), cores, serverLimit)
+}
+
+// MemoryCapacityWithLimit returns this step's share of the current server
+// budget. A step may use only its own slots, even on a CPU-limited DXF node.
+func (s *StepResource) MemoryCapacityWithLimit(serverLimit uint64) int64 {
+	if serverLimit == 0 {
+		return s.Mem.Capacity()
+	}
+	slots := int64(1)
+	if s.CPU != nil {
+		slots = max(slots, s.CPU.Capacity())
+	}
+	// Apply the node share even when the per-core quotient happens to
+	// equal the physical quotient after integer division. Rounding down
+	// before multiplication also keeps the calculation overflow-safe.
+	cores := max(slots, int64(s.nodeCPU))
+	stepLimit := serverLimit / uint64(cores) * uint64(slots)
+	return max(1, int64(min(uint64(max(0, s.Mem.Capacity())), stepLimit)))
+}
+
+func limitMemoryPerCore(perCore int64, nodeCPU int, serverLimit uint64) int64 {
+	if serverLimit == 0 {
+		return max(1, perCore)
+	}
+	// Avoid zero-sized range and writer budgets if the limit is less than
+	// one byte per CPU or a resource was built without a core count.
+	return max(1, int64(min(uint64(max(0, perCore)), serverLimit/uint64(max(1, nodeCPU)))))
 }

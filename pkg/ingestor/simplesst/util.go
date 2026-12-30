@@ -152,11 +152,8 @@ var (
 	getReadRangeFromPropsConcurrency = 64
 )
 
-// GetReadRangeFromProps reads the statistic files to find the largest offset of
-// corresponding sorted data file such that the key at offset is less than or
-// equal to the given start keys. These returned offsets can be used to seek data
-// file reader, read, parse and skip few smaller keys, and then locate the needed
-// data.
+// GetReadRangeFromProps finds an offset in each sorted file at or before
+// the first occurrence of each start key. Readers skip any smaller keys.
 //
 // Caller can specify multiple ascending keys and GetReadRangeFromProps will return
 // the offsets per file for each key. For a range [keyA, keyB), the caller can use
@@ -203,39 +200,33 @@ func GetReadRangeFromProps(
 			}()
 
 			keyIdx := 0
-			curKey := starts[keyIdx]
-
-			p, err3 := r.NextProp()
-			var firstKey kv.Key
-			if err3 == nil {
-				firstKey = kv.Key(p.FirstKey)
-			}
-			for {
+			var prevOffset uint64
+			for keyIdx < len(starts) {
+				p, err3 := r.NextProp()
+				if errors.Is(err3, io.EOF) {
+					break
+				}
 				if err3 != nil {
-					if errors.Is(err3, io.EOF) {
-						// fill the rest of the offsets with the last offset
-						off := readRangesPerKey[keyIdx][i]
-						for keyIdx++; keyIdx < len(starts); keyIdx++ {
-							readRangesPerKey[keyIdx][i] = off
-						}
-						return nil
-					}
 					return errors2.Trace(err3)
 				}
-				for firstKey.Cmp(curKey) > 0 {
+				// For gaps, seek to the preceding property as before.
+				for keyIdx < len(starts) && starts[keyIdx].Cmp(p.FirstKey) < 0 {
+					readRangesPerKey[keyIdx][i] = prevOffset
 					keyIdx++
-					if keyIdx >= len(starts) {
-						return nil
-					}
-					readRangesPerKey[keyIdx][i] = readRangesPerKey[keyIdx-1][i]
-					curKey = starts[keyIdx]
 				}
-				readRangesPerKey[keyIdx][i] = p.Offset
-				p, err3 = r.NextProp()
-				if err3 == nil {
-					firstKey = kv.Key(p.FirstKey)
+				// A duplicate group can span multiple properties. Resolve
+				// its start at the first property containing the key, even
+				// if the next property starts with exactly the same key.
+				for keyIdx < len(starts) && starts[keyIdx].Cmp(p.LastKey) <= 0 {
+					readRangesPerKey[keyIdx][i] = p.Offset
+					keyIdx++
 				}
+				prevOffset = p.Offset
 			}
+			for ; keyIdx < len(starts); keyIdx++ {
+				readRangesPerKey[keyIdx][i] = prevOffset
+			}
+			return nil
 		})
 	}
 

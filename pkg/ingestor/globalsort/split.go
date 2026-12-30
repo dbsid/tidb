@@ -63,7 +63,7 @@ func (h *exhaustedHeap) Pop() any {
 // CalRangeSize calculates the range size and range keys.
 // see writeStepMemShareCount for more info.
 func CalRangeSize(memPerCore int64, regionSplitSize, regionSplitKeys int64) (int64, int64) {
-	ss := int64(float64(memPerCore) / writeStepMemShareCount)
+	ss := max(1, int64(float64(memPerCore)/writeStepMemShareCount))
 	var rangeSize int64
 	if ss < regionSplitSize {
 		rangeCnt := int64(math.Ceil(float64(regionSplitSize) / float64(ss)))
@@ -72,7 +72,7 @@ func CalRangeSize(memPerCore int64, regionSplitSize, regionSplitKeys int64) (int
 		rangeSize = (ss / regionSplitSize) * regionSplitSize
 	}
 	avgKeySize := float64(regionSplitSize) / float64(regionSplitKeys)
-	return rangeSize, int64(float64(rangeSize) / avgKeySize)
+	return rangeSize, max(1, int64(float64(rangeSize)/avgKeySize))
 }
 
 // RangeSplitter is used to split key ranges of an external engine. Please see

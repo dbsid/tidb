@@ -138,6 +138,23 @@ func TestPoolMemLimit(t *testing.T) {
 		buf2.Destroy()
 	})
 
+	t.Run("oversized allocation is charged until release", func(t *testing.T) {
+		limiter := NewLimiter(4096)
+		pool := NewPool(WithBlockSize(1024), WithPoolMemoryLimiter(limiter))
+		defer pool.Destroy()
+		buf := pool.NewBuffer()
+		_, err := buf.TryAllocBytes(3072)
+		require.NoError(t, err)
+		_, err = buf.TryAllocBytes(2048)
+		require.ErrorIs(t, err, ErrCannotAcquireMemory)
+		buf.Reset()
+		require.Equal(t, 4096, limiter.limit)
+		_, err = buf.TryAllocBytes(4096)
+		require.NoError(t, err)
+		buf.Destroy()
+		require.Equal(t, 4096, limiter.limit)
+	})
+
 	t.Run("failed try allocation keeps buffer unchanged", func(t *testing.T) {
 		const blockSize = 1024
 		limiter := NewLimiter(blockSize)

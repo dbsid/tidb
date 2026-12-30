@@ -74,6 +74,14 @@ func NewKVReader(
 // the returned key and value will be reused in later calls, so if the caller want
 // to save the KV for later use, it should copy the key and value.
 func (r *KVReader) NextKV() (key, val []byte, err error) {
+	return r.NextKVWithLimit(0)
+}
+
+// NextKVWithLimit reads a record like NextKV, but rejects a payload larger
+// than maxBytes before allocating its temporary decode buffer. Zero disables
+// the limit. On ErrCannotAcquireMemory the length header has been consumed,
+// so the caller must reopen the reader at the original record offset.
+func (r *KVReader) NextKVWithLimit(maxBytes int) (key, val []byte, err error) {
 	lenBytes, err := r.byteReader.readNBytes(8)
 	if err != nil {
 		return nil, nil, err
@@ -84,6 +92,12 @@ func (r *KVReader) NextKV() (key, val []byte, err error) {
 		return nil, nil, noEOF(err)
 	}
 	valLen := int(binary.BigEndian.Uint64(lenBytes))
+	if keyLen < 0 || valLen < 0 || keyLen+valLen < 0 {
+		return nil, nil, errors.New("invalid key/value lengths")
+	}
+	if maxBytes > 0 && keyLen+valLen > maxBytes {
+		return nil, nil, membuf.ErrCannotAcquireMemory
+	}
 	keyAndValue, err := r.byteReader.readNBytes(keyLen + valLen)
 	if err != nil {
 		return nil, nil, noEOF(err)

@@ -936,3 +936,31 @@ func TestRandPartitionedPrefix(t *testing.T) {
 	require.True(t, IsValidPartition([]byte("p00000000")))
 	require.True(t, IsValidPartition([]byte("p11110000")))
 }
+
+func TestWriterSingleKVExceedsBudget(t *testing.T) {
+	ctx := context.Background()
+	for _, budget := range []uint64{0, 438 * units.KiB} {
+		store := objstore.NewMemStorage()
+		var summary *WriterSummary
+		w := NewWriterBuilder().SetMemorySizeLimit(budget).
+			SetBlockSize(GetAdjustedBlockSize(budget, tidbconfig.MaxTxnEntrySizeLimit)).
+			SetOnCloseFunc(func(s *WriterSummary) { summary = s }).
+			Build(store, "/test", "writer")
+		values := [][]byte{[]byte("before"), bytes.Repeat([]byte{1}, 512*units.KiB), bytes.Repeat([]byte{2}, 6*units.MiB), []byte("after")}
+		for i, v := range values {
+			require.NoError(t, w.WriteRow(ctx, []byte{byte(i)}, v, nil))
+		}
+		require.NoError(t, w.Close(ctx))
+		require.EqualValues(t, len(values), summary.TotalCnt)
+		require.Equal(t, len(values), summary.KVFileCount)
+		for i, pair := range summary.MultipleFilesStats[0].Filenames {
+			r, err := NewKVReader(ctx, pair[0], store, 0, units.KiB)
+			require.NoError(t, err)
+			k, v, err := r.NextKV()
+			require.NoError(t, err)
+			require.Equal(t, []byte{byte(i)}, k)
+			require.True(t, bytes.Equal(v, values[i]))
+			require.NoError(t, r.Close())
+		}
+	}
+}

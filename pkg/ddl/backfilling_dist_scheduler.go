@@ -53,6 +53,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/util/backoff"
 	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/zap"
@@ -843,7 +844,7 @@ func getRangeSplitter(
 		}
 	}
 	nodeRc := diststorage.GetNodeResource()
-	rangeSize, rangeKeys := globalsort.CalRangeSize(nodeRc.TotalMem/int64(nodeRc.TotalCPU), regionSplitSize, regionSplitKeys)
+	rangeSize, rangeKeys := globalsort.CalRangeSize(nodeRc.MemoryPerCoreWithLimit(memory.ServerMemoryLimit.Load()), regionSplitSize, regionSplitKeys)
 	logutil.DDLIngestLogger().Info("split kv range with split size and keys",
 		zap.Int64("region-split-size", regionSplitSize),
 		zap.Int64("region-split-keys", regionSplitKeys),

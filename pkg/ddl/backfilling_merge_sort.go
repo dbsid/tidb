@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/memory"
 )
 
 type mergeSortExecutor struct {
@@ -112,7 +113,7 @@ func (m *mergeSortExecutor) RunSubtask(ctx context.Context, subtask *proto.Subta
 	op := globalsort.NewMergeOperator(
 		wctx,
 		objStore,
-		res.MemoryPerCore(),
+		res.MemoryPerCoreWithLimit(memory.ServerMemoryLimit.Load()),
 		prefix,
 		simplesst.DefaultBlockSize,
 		onWriterClose,

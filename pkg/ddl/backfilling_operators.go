@@ -53,6 +53,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/tikv/client-go/v2/tikv"
 	kvutil "github.com/tikv/client-go/v2/util"
@@ -174,8 +175,8 @@ func NewWriteIndexToExternalStoragePipeline(
 	srcChkPool := createChunkPool(copCtx, reorgMeta)
 	readerCnt, writerCnt := expectedIngestWorkerCnt(concurrency, avgRowSize, reorgMeta.UseCloudStorage)
 
-	memCap := resource.Mem.Capacity()
-	memSizePerIndex := uint64(memCap / int64(writerCnt*2*len(idxInfos)))
+	memCap := resource.MemoryCapacityWithLimit(memory.ServerMemoryLimit.Load())
+	memSizePerIndex := max(1, uint64(memCap/int64(writerCnt*2*len(idxInfos))))
 	failpoint.Inject("mockWriterMemSizeInKB", func(val failpoint.Value) {
 		if v, ok := val.(int); ok {
 			memSizePerIndex = uint64(v) * size.KB
@@ -669,7 +670,7 @@ func NewWriteExternalStoreOperator(
 	})
 
 	totalCount := new(atomic.Int64)
-	blockSize := simplesst.GetAdjustedBlockSize(memoryQuota, simplesst.DefaultBlockSize)
+	memoryQuota, blockSize := simplesst.WriterBufferSize(memoryQuota, simplesst.DefaultBlockSize)
 	pool := workerpool.NewWorkerPool(
 		"WriteExternalStoreOperator",
 		util.DDL,

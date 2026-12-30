@@ -42,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"go.uber.org/zap"
 )
 
@@ -748,7 +749,9 @@ func getRangeSplitter(
 	regionSplitSize = max(regionSplitSize, defRegionSplitSize)
 	regionSplitKeys = max(regionSplitKeys, defRegionSplitKeys)
 	nodeRc := storage.GetNodeResource()
-	rangeSize, rangeKeys := globalsort.CalRangeSize(nodeRc.TotalMem/int64(nodeRc.TotalCPU), regionSplitSize, regionSplitKeys)
+	// Size the jobs for the same memory budget used to read them during ingest.
+	perCore := nodeRc.MemoryPerCoreWithLimit(memory.ServerMemoryLimit.Load())
+	rangeSize, rangeKeys := globalsort.CalRangeSize(perCore, regionSplitSize, regionSplitKeys)
 	logutil.Logger(ctx).Info("split kv range with split size and keys",
 		zap.Int64("region-split-size", regionSplitSize),
 		zap.Int64("region-split-keys", regionSplitKeys),

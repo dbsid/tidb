@@ -35,9 +35,11 @@ import (
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	utilmock "github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
 )
 
 func TestEncodeAndSortOperator(t *testing.T) {
@@ -136,6 +138,61 @@ func TestEncodeAndSortOperator(t *testing.T) {
 	require.Equal(t, err2.Error(), "mock error from executor2")
 }
 
+func TestWriterMemoryUnderServerLimit(t *testing.T) {
+	oldLimit := memory.ServerMemoryLimit.Load()
+	t.Cleanup(func() { memory.ServerMemoryLimit.Store(oldLimit) })
+	// Two four-slot jobs share one 8-core, 64 GiB node. Their combined
+	// writer budget should never exceed half the current SQL memory limit.
+	node := proto.NewNodeResource(8, 64*units.GiB, 0)
+	task := &proto.TaskBase{Type: proto.ImportInto, Step: proto.ImportStepEncodeAndSort, RequiredSlots: 4}
+	// Use a clustered primary key and one secondary index.
+	info := &model.TableInfo{PKIsHandle: true, Indices: []*model.IndexInfo{{ID: 1, State: model.StatePublic}}}
+	plan := &importer.Plan{DesiredTableInfo: info, ThreadCnt: 16}
+	for _, tc := range []struct {
+		limit, wantPerSlot uint64
+	}{
+		{0, 4 * units.GiB},
+		{80 * units.GiB, 4 * units.GiB},
+		{32 * units.GiB, 2 * units.GiB},
+		{16 * units.GiB, units.GiB},
+	} {
+		memory.ServerMemoryLimit.Store(tc.limit)
+		for _, pct := range []int{100, 50} {
+			res := node.LimitDXFResource(pct).GetStepResource(task)
+			data, index, workers := getWriterMemorySizeLimit(res, plan)
+			require.Equal(t, 4, workers)
+			require.Equal(t, tc.wantPerSlot, data+index, "limit=%d DXF=%d%%", tc.limit, pct)
+			require.Equal(t, 3*index, data)
+		}
+	}
+}
+
+func TestGlobalSortIngestMemoryUnderServerLimit(t *testing.T) {
+	oldLimit := memory.ServerMemoryLimit.Load()
+	t.Cleanup(func() { memory.ServerMemoryLimit.Store(oldLimit) })
+	node := proto.NewNodeResource(8, 64*units.GiB, 0)
+	for _, tc := range []struct {
+		limit   uint64
+		perCore int64
+	}{
+		{0, 8 * units.GiB},
+		{80 * units.GiB, 8 * units.GiB},
+		{32 * units.GiB, 4 * units.GiB},
+	} {
+		memory.ServerMemoryLimit.Store(tc.limit)
+		for _, pct := range []int{100, 50} {
+			limited := node.LimitDXFResource(pct)
+			require.Equal(t, tc.perCore, limited.MemoryPerCoreWithLimit(tc.limit))
+			for _, slots := range []int{1, 4, limited.TotalCPU} {
+				task := &proto.TaskBase{Type: proto.ImportInto, Step: proto.ImportStepWriteAndIngest, RequiredSlots: slots}
+				res := limited.GetStepResource(task)
+				require.Equal(t, tc.perCore*int64(slots), getIngestMemoryLimit(res))
+				require.EqualValues(t, slots, res.CPU.Capacity())
+			}
+		}
+	}
+}
+
 func TestGetWriterMemorySizeLimit(t *testing.T) {
 	cases := []struct {
 		createSQL               string
@@ -219,7 +276,7 @@ func TestGetWriterMemorySizeLimit(t *testing.T) {
 				}
 			}
 			require.Equal(t, c.numOfUKGenKV, ukCountGenKV, c.createSQL)
-			dataKVMemSizePerCon, perIndexKVMemSizePerCon := getWriterMemorySizeLimit(&proto.StepResource{
+			dataKVMemSizePerCon, perIndexKVMemSizePerCon, _ := getWriterMemorySizeLimit(&proto.StepResource{
 				CPU: proto.NewAllocatable(1),
 				Mem: proto.NewAllocatable(2 * units.GiB),
 			}, &importer.Plan{
@@ -233,4 +290,67 @@ func TestGetWriterMemorySizeLimit(t *testing.T) {
 			require.LessOrEqual(t, c.dataKVMemSizePerCon+c.perIndexKVMemSizePerCon*uint64(c.numOfIndexGenKV), uint64(units.GiB))
 		})
 	}
+}
+
+func TestLimitedStepResourceLiteral(t *testing.T) {
+	resource := &proto.StepResource{CPU: proto.NewAllocatable(8), Mem: proto.NewAllocatable(64 * units.GiB)}
+	old := memory.ServerMemoryLimit.Load()
+	t.Cleanup(func() { memory.ServerMemoryLimit.Store(old) })
+	memory.ServerMemoryLimit.Store(32 * units.GiB)
+	require.EqualValues(t, 4*units.GiB, resource.MemoryPerCoreWithLimit(32*units.GiB))
+	require.EqualValues(t, 32*units.GiB, getIngestMemoryLimit(resource))
+	require.EqualValues(t, 1, resource.MemoryPerCoreWithLimit(1))
+	node := proto.NewNodeResource(64, 128*units.GiB, 0)
+	require.EqualValues(t, 1, node.MemoryPerCoreWithLimit(32))
+	partial := proto.NewNodeResource(8, 27, 0).GetStepResource(&proto.TaskBase{RequiredSlots: 3})
+	require.EqualValues(t, 10, partial.MemoryCapacityWithLimit(0))
+	require.EqualValues(t, 9, partial.MemoryCapacityWithLimit(24))
+}
+
+func TestRefreshWriterBudget(t *testing.T) {
+	old := memory.ServerMemoryLimit.Load()
+	t.Cleanup(func() { memory.ServerMemoryLimit.Store(old) })
+	info := &model.TableInfo{PKIsHandle: true}
+	for i := range 25 {
+		info.Indices = append(info.Indices, &model.IndexInfo{ID: int64(i + 1), State: model.StatePublic})
+	}
+	plan := &importer.Plan{DesiredTableInfo: info, CloudStorageURI: "s3://test"}
+	step := &importStepExecutor{logger: zap.NewNop()}
+	node := proto.NewNodeResource(64, 128*units.GiB, 0)
+	for _, tc := range []struct {
+		slots       int
+		serverLimit uint64
+		workers     int
+	}{
+		{32, 32 * units.GiB, 32},
+		{32, 512 * units.MiB, 2},
+		{1, 512 * units.MiB, 1},
+		{16, 32 * units.GiB, 16},
+	} {
+		res := node.GetStepResource(&proto.TaskBase{Type: proto.ImportInto, Step: proto.ImportStepEncodeAndSort, RequiredSlots: tc.slots})
+		memory.ServerMemoryLimit.Store(tc.serverLimit)
+		step.refreshWriterBudget(res, plan)
+		require.Equal(t, tc.workers, step.concurrency)
+		require.Positive(t, step.dataBlockSize)
+		require.Positive(t, step.indexBlockSize)
+		require.Zero(t, step.dataKVMemSizePerCon%uint64(step.dataBlockSize))
+		require.Zero(t, step.perIndexKVMemSizePerCon%uint64(step.indexBlockSize))
+		perWorker := step.dataKVMemSizePerCon + 25*step.perIndexKVMemSizePerCon
+		require.LessOrEqual(t, perWorker*uint64(step.concurrency), tc.serverLimit*uint64(tc.slots)/64/2)
+	}
+}
+
+func TestRefreshImportMemoryShares(t *testing.T) {
+	old := memory.ServerMemoryLimit.Load()
+	t.Cleanup(func() { memory.ServerMemoryLimit.Store(old) })
+	node := proto.NewNodeResource(8, 64*units.GiB, 0)
+	res := node.GetStepResource(&proto.TaskBase{Type: proto.ImportInto, RequiredSlots: 8})
+	for _, limit := range []int64{32 * units.GiB, 16 * units.GiB} {
+		memory.ServerMemoryLimit.Store(uint64(limit))
+		budget := getIngestMemoryLimit(res)
+		require.Equal(t, limit/2, memoryShare(budget, 0.5))
+		require.Equal(t, limit/4, memoryShare(budget, queryMemBudgetRatio))
+		require.Equal(t, limit*3/10, memoryShare(budget, readerMemBudgetRatio))
+	}
+	require.EqualValues(t, 1, memoryShare(1, queryMemBudgetRatio))
 }

@@ -556,6 +556,11 @@ func Test3KFilesRangeSplitter(t *testing.T) {
 }
 
 func TestCalRangeSize(t *testing.T) {
+	for _, budget := range []int64{0, 1, 6} {
+		size, keys := CalRangeSize(budget, 96*1024*1024, 960000)
+		require.Positive(t, size)
+		require.Positive(t, keys)
+	}
 	var17 := 1.7
 	var35 := 3.5
 	commonUsedRegionSizeSettings := [][2]int64{

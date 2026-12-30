@@ -84,9 +84,9 @@ func TestByteReader(t *testing.T) {
 		pool := membuf.NewPool(
 			membuf.WithBlockNum(0),
 			membuf.WithBlockSize(1),
-			membuf.WithPoolMemoryLimiter(membuf.NewLimiter(0)),
+			membuf.WithPoolMemoryLimiter(membuf.NewLimiter(256*1024+1)),
 		)
-		br.enableConcurrentRead(st, "testfile", 1, 1, pool.NewBuffer())
+		br.enableConcurrentRead(st, "testfile", 2, 1, pool.NewBuffer())
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -99,7 +99,14 @@ func TestByteReader(t *testing.T) {
 		}()
 		select {
 		case err := <-errCh:
-			require.ErrorIs(t, err, membuf.ErrCannotAcquireMemory)
+			require.NoError(t, err)
+			require.False(t, br.concurrentReader.now)
+			require.False(t, br.concurrentReader.expected)
+			rest, err := br.readNBytes(4)
+			require.NoError(t, err)
+			require.Equal(t, "cdef", string(rest))
+			_, err = pool.NewBuffer().TryAllocBytes(1)
+			require.NoError(t, err, "partially allocated buffers must be released")
 		case <-time.After(time.Second):
 			require.Fail(t, "switchConcurrentMode blocked on limited memory")
 		}

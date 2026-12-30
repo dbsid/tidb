@@ -60,6 +60,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -98,8 +99,7 @@ type importStepExecutor struct {
 	dataBlockSize           int
 	// concurrency is the number of workers to use for encode and sort.
 	// For parquet format, this is capped by memory to avoid OOM.
-	concurrency      int
-	estimateConcOnce sync.Once
+	concurrency int
 
 	importCtx    context.Context
 	importCancel context.CancelFunc
@@ -167,9 +167,7 @@ func (s *importStepExecutor) Init(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	// when creating the table importer, it's using plan.ThreadCnt, not the resource
-	// CPU, we should refactor it later, that requires refactors the local backend.
-	tableImporter.Backend().SetWorkerConcurrency(int(s.GetResource().CPU.Capacity()))
+
 	s.tableImporter = tableImporter
 	defer func() {
 		if err == nil {
@@ -191,22 +189,25 @@ func (s *importStepExecutor) Init(ctx context.Context) (err error) {
 			s.tableImporter.CheckDiskQuota(s.importCtx)
 		}()
 	}
-	s.dataKVMemSizePerCon, s.perIndexKVMemSizePerCon = getWriterMemorySizeLimit(s.GetResource(), s.tableImporter.Plan)
-	s.dataBlockSize = simplesst.GetAdjustedBlockSize(s.dataKVMemSizePerCon, tidbconfig.MaxTxnEntrySizeLimit)
-	s.indexBlockSize = simplesst.GetAdjustedBlockSize(s.perIndexKVMemSizePerCon, simplesst.DefaultBlockSize)
-	s.concurrency = int(s.GetResource().CPU.Capacity())
+	return nil
+}
+
+// refreshWriterBudget takes a fresh resource snapshot before starting any
+// workers. Slots and the server limit can change between subtasks.
+func (s *importStepExecutor) refreshWriterBudget(resource *proto.StepResource, plan *importer.Plan) {
+	s.dataKVMemSizePerCon, s.perIndexKVMemSizePerCon, s.concurrency = getWriterMemorySizeLimit(resource, plan)
+	s.dataKVMemSizePerCon, s.dataBlockSize = simplesst.WriterBufferSize(s.dataKVMemSizePerCon, tidbconfig.MaxTxnEntrySizeLimit)
+	s.perIndexKVMemSizePerCon, s.indexBlockSize = simplesst.WriterBufferSize(s.perIndexKVMemSizePerCon, simplesst.DefaultBlockSize)
 	s.logger.Info("KV writer memory buf info",
 		zap.String("data-buf-limit", units.BytesSize(float64(s.dataKVMemSizePerCon))),
 		zap.String("per-index-buf-limit", units.BytesSize(float64(s.perIndexKVMemSizePerCon))),
 		zap.String("data-buf-block-size", units.BytesSize(float64(s.dataBlockSize))),
 		zap.String("index-buf-block-size", units.BytesSize(float64(s.indexBlockSize))))
-	return nil
 }
 
 // estimateAndSetConcurrency estimates the memory usage for the data reader
 // and adjusts concurrency if needed. For parquet format, it reads the first
-// row group with a tracking allocator to measure peak memory. This should only
-// be called once.
+// row group with a tracking allocator to measure peak memory for this subtask.
 func (s *importStepExecutor) estimateAndSetConcurrency(ctx context.Context, chunks []importer.Chunk) {
 	if len(chunks) == 0 || chunks[0].Type != mydump.SourceTypeParquet {
 		return
@@ -229,9 +230,9 @@ func (s *importStepExecutor) estimateAndSetConcurrency(ctx context.Context, chun
 		return
 	}
 
-	totalMem := s.GetResource().Mem.Capacity()
+	totalMem := getIngestMemoryLimit(s.GetResource())
 	// Use a fixed fraction of total memory for parquet reader-side budget.
-	readerMemBudget := int64(float64(totalMem) * readerMemBudgetRatio)
+	readerMemBudget := memoryShare(totalMem, readerMemBudgetRatio)
 	memBasedConcurrency := max(1, int(readerMemBudget/peakMem))
 
 	if memBasedConcurrency < s.concurrency {
@@ -300,6 +301,9 @@ func (s *importStepExecutor) RunSubtask(ctx context.Context, subtask *proto.Subt
 		}
 	}
 	logger.Info("start processing chunks", zap.Int("chunkCount", len(subtaskMeta.Chunks)))
+	resource := s.GetResource()
+	s.refreshWriterBudget(resource, s.tableImporter.Plan)
+	s.tableImporter.Backend().SetWorkerConcurrency(int(resource.CPU.Capacity()))
 
 	var dataEngine, indexEngine *backend.OpenedEngine
 	defer func() {
@@ -341,9 +345,7 @@ func (s *importStepExecutor) RunSubtask(ctx context.Context, subtask *proto.Subt
 		s.sharedVars.Delete(subtaskMeta.ID)
 	}()
 
-	s.estimateConcOnce.Do(func() {
-		s.estimateAndSetConcurrency(ctx, subtaskMeta.Chunks)
-	})
+	s.estimateAndSetConcurrency(ctx, subtaskMeta.Chunks)
 
 	wctx := workerpool.NewContext(ctx)
 	chunks := subtaskMeta.Chunks
@@ -451,7 +453,7 @@ func (s *importStepExecutor) readQuery(
 
 	return executor.RunImportQuery(
 		ctx, se, s.taskMeta.Plan.QuerySource, s.taskMeta.Stmt,
-		int64(float64(s.GetResource().Mem.Capacity())*queryMemBudgetRatio), selected)
+		memoryShare(getIngestMemoryLimit(s.GetResource()), queryMemBudgetRatio), selected)
 }
 
 func (s *importStepExecutor) RealtimeSummary() *execute.SubtaskSummary {
@@ -609,7 +611,7 @@ func (m *mergeSortStepExecutor) RunSubtask(ctx context.Context, subtask *proto.S
 	op := globalsort.NewMergeOperator(
 		wctx,
 		objStore,
-		res.MemoryPerCore(),
+		res.MemoryPerCoreWithLimit(memory.ServerMemoryLimit.Load()),
 		prefix,
 		simplesst.DefaultOneWriterBlockSize,
 		onWriterClose,
@@ -765,7 +767,6 @@ func (e *writeAndIngestStepExecutor) Init(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tableImporter.Backend().SetWorkerConcurrency(int(e.GetResource().CPU.Capacity()))
 	e.tableImporter = tableImporter
 	return nil
 }
@@ -806,6 +807,10 @@ func (e *writeAndIngestStepExecutor) RunSubtask(ctx context.Context, subtask *pr
 	}()
 
 	localBackend := e.tableImporter.Backend()
+	// A slot change between subtasks must apply to both the engine and workers.
+	resource := e.GetResource()
+	slots := int(resource.CPU.Capacity())
+	localBackend.SetWorkerConcurrency(slots)
 	// compatible with old version task meta
 	jobKeys := sm.RangeJobKeys
 	if jobKeys == nil {
@@ -837,20 +842,21 @@ func (e *writeAndIngestStepExecutor) RunSubtask(ctx context.Context, subtask *pr
 		ts = ver.Ver
 	}
 	eng := globalsort.NewExternalEngine(ctx, &globalsort.EngineConfig{
-		ExtStore:      objStore,
-		DataFiles:     sm.DataFiles,
-		StatFiles:     sm.StatFiles,
-		StartKey:      sm.StartKey,
-		EndKey:        sm.EndKey,
-		JobKeys:       jobKeys,
-		SplitKeys:     sm.RangeSplitKeys,
-		TotalFileSize: int64(sm.TotalKVSize),
-		TotalKVCount:  0,
-		CheckHotspot:  false,
-		MemCapacity:   e.GetResource().Mem.Capacity(),
-		OnDup:         onDup,
-		FilePrefix:    subtaskPrefix(e.taskID, subtask.ID),
-	}, int(e.GetResource().CPU.Capacity()), ts)
+		ExtStore:           objStore,
+		DataFiles:          sm.DataFiles,
+		StatFiles:          sm.StatFiles,
+		StartKey:           sm.StartKey,
+		EndKey:             sm.EndKey,
+		JobKeys:            jobKeys,
+		SplitKeys:          sm.RangeSplitKeys,
+		TotalFileSize:      int64(sm.TotalKVSize),
+		TotalKVCount:       0,
+		CheckHotspot:       false,
+		MemCapacity:        getIngestMemoryLimit(resource),
+		CurrentMemCapacity: func() int64 { return getIngestMemoryLimit(e.GetResource()) },
+		OnDup:              onDup,
+		FilePrefix:         subtaskPrefix(e.taskID, subtask.ID),
+	}, slots, ts)
 	defer func() {
 		if err := eng.Close(); err != nil {
 			e.logger.Warn("failed to close engine", zap.Error(err))
@@ -861,6 +867,15 @@ func (e *writeAndIngestStepExecutor) RunSubtask(ctx context.Context, subtask *pr
 		return errors.Trace(err)
 	}
 	return e.onFinished(ctx, subtask, objStore, eng.ConflictInfo())
+}
+
+// memoryShare keeps small nonzero quotas from becoming "unlimited".
+func memoryShare(capacity int64, fraction float64) int64 {
+	return max(1, int64(float64(capacity)*fraction))
+}
+
+func getIngestMemoryLimit(resource *proto.StepResource) int64 {
+	return resource.MemoryCapacityWithLimit(memory.ServerMemoryLimit.Load())
 }
 
 func (e *writeAndIngestStepExecutor) RealtimeSummary() *execute.SubtaskSummary {

@@ -36,6 +36,8 @@ type NodeResource struct {
 	TotalCPU  int
 	TotalMem  int64
 	TotalDisk uint64
+	// Preserve the original core count when DXF is limited to a subset.
+	nodeCPU int
 }
 
 // NewNodeResource creates a new NodeResource.
@@ -47,16 +49,28 @@ func NewNodeResource(totalCPU int, totalMem int64, totalDisk uint64) *NodeResour
 	}
 }
 
+// MemoryPerCoreWithLimit gives range planning the same per-slot memory
+// budget as executors, even when DXF is restricted to a subset of the CPUs.
+func (nr *NodeResource) MemoryPerCoreWithLimit(serverLimit uint64) int64 {
+	if nr.TotalCPU <= 0 {
+		return limitMemoryPerCore(nr.TotalMem, nr.nodeCPU, serverLimit)
+	}
+	return limitMemoryPerCore(nr.TotalMem/int64(nr.TotalCPU), max(nr.nodeCPU, nr.TotalCPU), serverLimit)
+}
+
 // LimitDXFResource returns the resource available to DXF under the given percentage limit.
 func (nr *NodeResource) LimitDXFResource(limit int) *NodeResource {
 	usableCPU := getLimitedDXFCPU(nr.TotalCPU, limit)
+	limited := *nr
 	if usableCPU == nr.TotalCPU || nr.TotalCPU <= 0 {
-		return NewNodeResource(nr.TotalCPU, nr.TotalMem, nr.TotalDisk)
+		return &limited
 	}
-	usableMem := int64(float64(usableCPU) / float64(nr.TotalCPU) * float64(nr.TotalMem))
+	limited.nodeCPU = max(nr.nodeCPU, nr.TotalCPU)
+	limited.TotalCPU = usableCPU
+	limited.TotalMem = int64(float64(usableCPU) / float64(nr.TotalCPU) * float64(nr.TotalMem))
 	// this feature is for premium based cluster, in which we are only support
 	// global sort, there is no local disk. so we leave the disk as is.
-	return NewNodeResource(usableCPU, usableMem, nr.TotalDisk)
+	return &limited
 }
 
 // getLimitedDXFCPU returns the CPU slots available to DXF under the given percentage limit.
@@ -80,7 +94,8 @@ var NodeResourceForTest = NewNodeResource(32, 32*units.GB, 100*units.GB)
 func (nr *NodeResource) GetStepResource(task *TaskBase) *StepResource {
 	slots := task.GetRuntimeSlots()
 	return &StepResource{
-		CPU: NewAllocatable(int64(slots)),
+		nodeCPU: max(nr.nodeCPU, nr.TotalCPU),
+		CPU:     NewAllocatable(int64(slots)),
 		// same proportion as CPU
 		Mem: NewAllocatable(int64(float64(slots) / float64(nr.TotalCPU) * float64(nr.TotalMem))),
 	}

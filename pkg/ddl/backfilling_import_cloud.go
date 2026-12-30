@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"go.uber.org/zap"
 )
 
@@ -144,18 +145,19 @@ func (e *cloudImportExecutor) RunSubtask(ctx context.Context, subtask *proto.Sub
 		}
 	}
 	eng := globalsort.NewExternalEngine(ctx, &globalsort.EngineConfig{
-		ExtStore:      objStore,
-		DataFiles:     sm.DataFiles,
-		StatFiles:     sm.StatFiles,
-		StartKey:      all.StartKey,
-		EndKey:        all.EndKey,
-		JobKeys:       jobKeys,
-		SplitKeys:     sm.RangeSplitKeys,
-		TotalFileSize: int64(all.TotalKVSize),
-		TotalKVCount:  0,
-		CheckHotspot:  true,
-		MemCapacity:   e.GetResource().Mem.Capacity(),
-		OnDup:         engineapi.OnDuplicateKeyError,
+		ExtStore:           objStore,
+		DataFiles:          sm.DataFiles,
+		StatFiles:          sm.StatFiles,
+		StartKey:           all.StartKey,
+		EndKey:             all.EndKey,
+		JobKeys:            jobKeys,
+		SplitKeys:          sm.RangeSplitKeys,
+		TotalFileSize:      int64(all.TotalKVSize),
+		TotalKVCount:       0,
+		CheckHotspot:       true,
+		MemCapacity:        e.GetResource().MemoryCapacityWithLimit(memory.ServerMemoryLimit.Load()),
+		CurrentMemCapacity: func() int64 { return e.GetResource().MemoryCapacityWithLimit(memory.ServerMemoryLimit.Load()) },
+		OnDup:              engineapi.OnDuplicateKeyError,
 	}, int(e.GetResource().CPU.Capacity()), ts)
 	defer func() {
 		if err := eng.Close(); err != nil {
@@ -249,7 +251,7 @@ func (e *cloudImportExecutor) ResourceModified(ctx context.Context, newResource 
 		return goerrors.New("engine not started")
 	}
 
-	if err := eng.UpdateResource(ctx, newConcurrency, newResource.Mem.Capacity()); err != nil {
+	if err := eng.UpdateResource(ctx, newConcurrency, newResource.MemoryCapacityWithLimit(memory.ServerMemoryLimit.Load())); err != nil {
 		return err
 	}
 

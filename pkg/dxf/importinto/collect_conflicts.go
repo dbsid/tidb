@@ -330,7 +330,7 @@ func (e *collectConflictsStepExecutor) resetForNewSubtask(subtaskID int64) {
 	e.sizeOfRowKeysFromIndex.Store(0)
 	e.sizeOfConflictRowFiles.Store(0)
 	// we use half of the subtask memory to cache conflict row keys from indexes.
-	e.sizeLimitOfRowKeysFromIndex = e.GetResource().Mem.Capacity() / 2
+	e.sizeLimitOfRowKeysFromIndex = memoryShare(getIngestMemoryLimit(e.GetResource()), 0.5)
 	e.result = conflictedkv.NewCollectResult(e.store.GetCodec().GetKeyspace())
 	e.sharedRowKeySet = conflictedkv.NewBoundedKeySet(e.logger, &e.sizeOfRowKeysFromIndex, e.sizeLimitOfRowKeysFromIndex)
 }

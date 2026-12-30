@@ -130,6 +130,14 @@ func (p *Pool) Destroy() {
 	}
 }
 
+// MemoryLimit returns the pool's configured quota, or zero for an unlimited pool.
+func (p *Pool) MemoryLimit() int {
+	if p.limiter == nil {
+		return 0
+	}
+	return p.limiter.initLimit
+}
+
 // TotalSize is the total memory size of this Pool, not considering its Buffer.
 func (p *Pool) TotalSize() int64 {
 	return int64(len(p.blockCache) * p.blockSize)
@@ -144,6 +152,7 @@ type Buffer struct {
 	curBlockIdx   int
 	curIdx        int
 
+	largeAllocations      int
 	smallObjOverhead      int
 	smallObjOverheadCache int
 }
@@ -205,11 +214,11 @@ func (b *Buffer) recordSmallObjOverhead(n int) {
 	b.smallObjOverheadCache -= n
 }
 
-// releaseSmallObjOverhead releases the memory cost of []byte or SliceLocation
-// that are acquired from this Buffer before to the pool's limiter. The caller
-// will ensure the pool's limiter is not nil.
-func (b *Buffer) releaseSmallObjOverhead() {
-	b.pool.limiter.Release(b.smallObjOverhead)
+// releaseAllocationQuota returns slice bookkeeping and out-of-block
+// allocations to the limiter. The pool must have a limiter.
+func (b *Buffer) releaseAllocationQuota() {
+	b.pool.limiter.Release(b.smallObjOverhead + b.largeAllocations)
+	b.largeAllocations = 0
 	b.smallObjOverhead = 0
 	b.smallObjOverheadCache = 0
 }
@@ -219,7 +228,7 @@ func (b *Buffer) releaseSmallObjOverhead() {
 // calling Reset.
 func (b *Buffer) Reset() {
 	if b.pool.limiter != nil {
-		b.releaseSmallObjOverhead()
+		b.releaseAllocationQuota()
 	}
 	if len(b.blocks) > 0 {
 		b.curBlock = b.blocks[0]
@@ -232,7 +241,7 @@ func (b *Buffer) Reset() {
 // the returned []byte or SliceLocation before calling Destroy.
 func (b *Buffer) Destroy() {
 	if b.pool.limiter != nil {
-		b.releaseSmallObjOverhead()
+		b.releaseAllocationQuota()
 	}
 	for _, buf := range b.blocks {
 		b.pool.release(buf)
@@ -268,6 +277,15 @@ func (b *Buffer) AllocBytes(n int) []byte {
 // If it returns an error, the buffer state is unchanged.
 func (b *Buffer) TryAllocBytes(n int) ([]byte, error) {
 	if n > b.pool.blockSize {
+		if limiter := b.pool.limiter; limiter != nil {
+			// An object larger than the entire pool can only be admitted
+			// alone. Retain its quota until this buffer is reset or freed.
+			charge := min(n, limiter.initLimit)
+			if charge <= 0 || !limiter.TryAcquire(charge) {
+				return nil, ErrCannotAcquireMemory
+			}
+			b.largeAllocations += charge
+		}
 		return make([]byte, n), nil
 	}
 

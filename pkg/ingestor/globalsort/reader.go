@@ -73,20 +73,49 @@ func readAllData(
 				err = gcs.Reset(ctx)
 			}
 		}
-		task.End(zap.ErrorLevel, err)
+		if errors.Cause(err) == membuf.ErrCannotAcquireMemory {
+			task.End(zap.DebugLevel, err)
+		} else {
+			task.End(zap.ErrorLevel, err)
+		}
 	}()
 
+	readConn := min(1000, len(dataFiles))
+	budget := smallBlockBufPool.MemoryLimit()
+	if budget > 0 {
+		// Reserve space for each reader's 1 MiB block, bookkeeping and
+		// additional data. Hotspot prefetch shares the same limiter.
+		readConn = min(readConn, max(1, budget/(2*smallBlockSize)))
+	}
+	if retry := output.retry; retry != nil {
+		readConn = 1
+		retry.nextOffsets = append([]uint64(nil), startOffsets...)
+		retry.splitKey = nil
+		retry.sawStart = false
+	}
+	// NextKV may need a temporary copy of the whole payload before the
+	// destination buffer acquires its quota. Bound that peak across files.
+	// Oversized records are retried with one reader at the original offsets.
+	maxKVBytes := 0
+	if budget > 0 && readConn > 1 {
+		maxKVBytes = budget / (2 * readConn)
+	}
 	concurrences := make([]uint64, len(statsFiles))
 	totalFileSize := uint64(0)
 	bufSize := uint64(simplesst.ConcurrentReaderBufferSizePerConc)
 	for i := range statsFiles {
-		size := estimatedEndOffsets[i] - startOffsets[i]
+		size := max(estimatedEndOffsets[i], startOffsets[i]) - startOffsets[i]
 		totalFileSize += size
 		expectedConc := size / bufSize
 		// let the stat internals cover the [startKey, endKey) since the offsets
 		// always point to a position that is less than or equal to the key.
 		expectedConc += 1
 
+		if output.retry != nil {
+			expectedConc = 1
+		} else if budget > 0 {
+			expectedConc = min(expectedConc, uint64(budget/2/max(1, readConn))/bufSize)
+		}
 		if expectedConc >= readAllDataConcThreshold {
 			concurrences[i] = expectedConc
 		} else {
@@ -106,8 +135,6 @@ func readAllData(
 		zap.String("totalSize", units.BytesSize(float64(totalFileSize))))
 
 	eg, egCtx := util.NewErrorGroupWithRecoverWithCtx(ctx)
-	readConn := 1000
-	readConn = min(readConn, len(dataFiles))
 	taskCh := make(chan int)
 	output.memKVBuffers = make([]*membuf.Buffer, readConn*2)
 	for readIdx := range readConn {
@@ -125,14 +152,19 @@ func readAllData(
 					if !ok {
 						return nil
 					}
+					if output.retry != nil && startOffsets[fileIdx] == fileExhausted {
+						continue
+					}
 					err2 := readOneFile(
 						egCtx,
+						fileIdx,
 						store,
 						dataFiles[fileIdx],
 						startKey,
 						endKey,
 						startOffsets[fileIdx],
 						concurrences[fileIdx],
+						maxKVBytes,
 						smallBlockBuf,
 						largeBlockBuf,
 						output,
@@ -156,13 +188,17 @@ func readAllData(
 	return eg.Wait()
 }
 
+const fileExhausted = ^uint64(0)
+
 func readOneFile(
 	ctx context.Context,
+	fileIdx int,
 	storage storeapi.Storage,
 	dataFile string,
 	startKey, endKey []byte,
 	startOffset uint64,
 	concurrency uint64,
+	maxKVBytes int,
 	smallBlockBuf *membuf.Buffer,
 	largeBlockBuf *membuf.Buffer,
 	output *memKVsAndBuffers,
@@ -192,36 +228,58 @@ func readOneFile(
 		}
 	}
 
-	kvs := make([]simplesst.KVPair, 0, 1024)
+	var kvs []simplesst.KVPair
 	size := 0
 	droppedSize := 0
 
 	for {
-		k, v, err := rd.NextKV()
+		k, v, err := rd.NextKVWithLimit(maxKVBytes)
 		if err != nil {
 			if goerrors.Is(err, io.EOF) {
+				if output.retry != nil {
+					output.retry.nextOffsets[fileIdx] = fileExhausted
+				}
 				break
 			}
 			return errors.Trace(err)
+		}
+		if bytes.Compare(k, endKey) >= 0 {
+			break
+		}
+		if output.retry != nil {
+			output.retry.nextOffsets[fileIdx] += uint64(2*simplesst.LengthBytes + len(k) + len(v))
 		}
 		if bytes.Compare(k, startKey) < 0 {
 			droppedSize += len(k) + len(v)
 			continue
 		}
-		if bytes.Compare(k, endKey) >= 0 {
-			break
+		if retry := output.retry; retry != nil && retry.consumeDuplicate != nil {
+			if err := retry.consumeDuplicate(k, v); err != nil {
+				return err
+			}
+			continue
 		}
-		// TODO(lance6716): we are copying every KV from rd's buffer to memBuf, can we
-		// directly read into memBuf?
-		key, err := smallBlockBuf.TryAddBytes(k)
+		pair, err := copyKVToBuffer(smallBlockBuf, k, v)
 		if err != nil {
+			if retry := output.retry; retry != nil {
+				// Retry reads files serially. A later file can start
+				// before every key already read in earlier files.
+				pivot := k
+				if bytes.Equal(pivot, startKey) {
+					for _, file := range output.kvsPerFile {
+						if len(file) > 0 && bytes.Compare(file[len(file)-1].Key, pivot) > 0 {
+							pivot = file[len(file)-1].Key
+						}
+					}
+				}
+				retry.splitKey = bytes.Clone(pivot)
+			}
 			return err
 		}
-		value, err := smallBlockBuf.TryAddBytes(v)
-		if err != nil {
-			return err
+		if retry := output.retry; retry != nil && bytes.Equal(k, startKey) {
+			retry.sawStart = true
 		}
-		kvs = append(kvs, simplesst.KVPair{Key: key, Value: value})
+		kvs = append(kvs, pair)
 		size += len(k) + len(v)
 	}
 	readAndSortDurHist.Observe(time.Since(ts).Seconds())
@@ -231,6 +289,27 @@ func readOneFile(
 	output.droppedSizePerFile = append(output.droppedSizePerFile, droppedSize)
 	output.mu.Unlock()
 	return nil
+}
+
+func copyKVToBuffer(b *membuf.Buffer, k, v []byte) (simplesst.KVPair, error) {
+	if len(k)+len(v) > smallBlockSize {
+		// Reserve an oversized entry as a unit. Allocating the key first
+		// could keep its value from ever acquiring the full pool.
+		buf, err := b.TryAllocBytes(len(k) + len(v))
+		if err != nil {
+			return simplesst.KVPair{}, err
+		}
+		copy(buf, k)
+		copy(buf[len(k):], v)
+		return simplesst.KVPair{Key: buf[:len(k):len(k)], Value: buf[len(k):]}, nil
+	}
+	// Account for both slice headers on the small-record path.
+	key, err := b.TryAddBytes(k)
+	if err != nil {
+		return simplesst.KVPair{}, err
+	}
+	val, err := b.TryAddBytes(v)
+	return simplesst.KVPair{Key: key, Value: val}, err
 }
 
 // ReadKVFilesAsync reads multiple KV files asynchronously and sends the KV pairs

@@ -324,6 +324,19 @@ func TestGetReadRangeFromProps(t *testing.T) {
 	got, err = GetReadRangeFromProps(ctx, [][]byte{[]byte("key3")}, []string{file1, file2, file3}, store)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{30, 20, 0}, got[0])
+
+	t.Run("duplicate spans consecutive properties", func(t *testing.T) {
+		rc := &RangePropertiesCollector{props: []*RangeProperty{
+			{FirstKey: []byte("a"), LastKey: []byte("k"), Offset: 10},
+			{FirstKey: []byte("k"), LastKey: []byte("k"), Offset: 30},
+			{FirstKey: []byte("k"), LastKey: []byte("z"), Offset: 50},
+		}}
+		require.NoError(t, store.WriteFile(ctx, "/duplicates", rc.Encode()))
+		starts := [][]byte{[]byte("k"), []byte("k"), []byte("m")}
+		offsets, err := GetReadRangeFromProps(ctx, starts, []string{"/duplicates"}, store)
+		require.NoError(t, err)
+		require.Equal(t, [][]uint64{{10}, {10}, {50}}, offsets)
+	})
 }
 
 func TestGetReadRangeFromPropsEmptyJobKeys(t *testing.T) {

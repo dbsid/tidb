@@ -89,12 +89,25 @@ const writeStepMemShareCount = 6.5
 // to the memory capacity.
 func getEngineMemoryLimit(memCapacity int64) int {
 	// at most 3 batches can be loaded in memory, see writeStepMemShareCount.
-	return int(float64(memCapacity) / writeStepMemShareCount * 3)
+	// Allow one small data block plus slice bookkeeping to make progress
+	// even when a high-core node has a tiny memory budget per slot.
+	return max(2*smallBlockSize, int(float64(memCapacity)/writeStepMemShareCount*3))
+}
+
+// rangeRetry is used only by the single-reader recovery path. Track the
+// exact next record in each file. Re-seeking via sparse statistics could
+// skip equal keys when a retry boundary falls inside a duplicate group.
+type rangeRetry struct {
+	nextOffsets      []uint64
+	splitKey         []byte
+	sawStart         bool
+	consumeDuplicate func(key, value []byte) error
 }
 
 type memKVsAndBuffers struct {
-	mu  sync.Mutex
-	kvs []simplesst.KVPair
+	retry *rangeRetry
+	mu    sync.Mutex
+	kvs   []simplesst.KVPair
 	// memKVBuffers contains two types of buffer, first half are used for small block
 	// buffer, second half are used for large one.
 	memKVBuffers []*membuf.Buffer
@@ -146,6 +159,9 @@ type EngineConfig struct {
 	CheckHotspot bool
 	// MemCapacity is the memory capacity for the whole subtask.
 	MemCapacity int64
+	// CurrentMemCapacity optionally reports an online reduction in the
+	// subtask's budget independent of DXF slot changes.
+	CurrentMemCapacity func() int64
 	// OnDup is the action when a duplicate key is found during global sort.
 	OnDup engineapi.OnDuplicateKey
 	// this is the prefix of files recording conflicted KVs
@@ -184,7 +200,8 @@ type Engine struct {
 	// 	more load routine + read each file using 1 reader (import-into uses this one)
 	checkHotspot bool
 
-	workerConcurrency atomic.Int32
+	workerConcurrency  atomic.Int32
+	currentMemCapacity func() int64
 
 	// readyCh is used to notify that the engine's resource has been updated
 	readyCh chan struct{}
@@ -248,18 +265,19 @@ func NewExternalEngine(
 			membuf.WithPoolMemoryLimiter(memLimiter),
 			membuf.WithBlockSize(simplesst.ConcurrentReaderBufferSizePerConc),
 		),
-		checkHotspot:      cfg.CheckHotspot,
-		workerConcurrency: *atomic.NewInt32(int32(workerConcurrency)),
-		readyCh:           make(chan struct{}),
-		ts:                ts,
-		totalKVSize:       cfg.TotalFileSize,
-		totalKVCount:      cfg.TotalKVCount,
-		importedKVSize:    atomic.NewInt64(0),
-		importedKVCount:   atomic.NewInt64(0),
-		memLimit:          memLimit,
-		onDup:             cfg.OnDup,
-		filePrefix:        cfg.FilePrefix,
-		dataReleaseCh:     make(chan struct{}, 1),
+		checkHotspot:       cfg.CheckHotspot,
+		workerConcurrency:  *atomic.NewInt32(int32(workerConcurrency)),
+		currentMemCapacity: cfg.CurrentMemCapacity,
+		readyCh:            make(chan struct{}),
+		ts:                 ts,
+		totalKVSize:        cfg.TotalFileSize,
+		totalKVCount:       cfg.TotalKVCount,
+		importedKVSize:     atomic.NewInt64(0),
+		importedKVCount:    atomic.NewInt64(0),
+		memLimit:           memLimit,
+		onDup:              cfg.OnDup,
+		filePrefix:         cfg.FilePrefix,
+		dataReleaseCh:      make(chan struct{}, 1),
 	}
 }
 
@@ -395,10 +413,8 @@ func (e *Engine) loadRangeBatchData(
 				return err
 			}
 			deduplicatedKVs, dups, dupCount = simplesst.RemoveDuplicates(deduplicatedKVs, getPairKey, true)
-			e.recordedDupCnt += len(dups)
 			for _, p := range dups {
-				e.recordedDupSize += int64(len(p.Key) + len(p.Value))
-				if err = e.dupKVStore.AddRawKV(p.Key, p.Value); err != nil {
+				if err = e.recordDuplicate(p.Key, p.Value); err != nil {
 					return err
 				}
 			}
@@ -490,9 +506,16 @@ func (e *Engine) handleConcurrencyChange(ctx context.Context, currBatchSize int)
 		newBatchSize = currBatchSize
 	})
 
+	var reducedLimit int
 	if newBatchSize == currBatchSize {
 		e.updateActiveIngestDataFlags()
-		return currBatchSize
+		if e.currentMemCapacity == nil {
+			return currBatchSize
+		}
+		reducedLimit = getEngineMemoryLimit(e.currentMemCapacity())
+		if reducedLimit >= e.smallBlockBufPool.MemoryLimit() {
+			return currBatchSize
+		}
 	}
 
 	logger := logutil.Logger(ctx).With(
@@ -511,19 +534,20 @@ func (e *Engine) handleConcurrencyChange(ctx context.Context, currBatchSize int)
 		tick.Stop()
 	}()
 
-	for {
+	for len(e.activeIngestDataFlags) > 0 {
 		select {
 		case <-ctx.Done():
 			return currBatchSize
 		case <-tick.C:
 			e.updateActiveIngestDataFlags()
 		}
-		if len(e.activeIngestDataFlags) == 0 {
-			break
-		}
 	}
 
-	// Now we can safely reset the memory pool.
+	// A SQL memory limit reduction does not have a waiting DXF tuner.
+	if reducedLimit > 0 {
+		e.resetMemoryPools(reducedLimit)
+		return currBatchSize
+	}
 	e.Reset()
 
 	logger.Info("load ingest data batch size changed", zap.Duration("used time", time.Since(startTime)))
@@ -594,14 +618,95 @@ func (e *Engine) LoadIngestData(
 		startOffsets := readRangesPerKey[start]
 		estimatedEndOffsets := readRangesPerKey[end-1]
 		err = e.loadRangeBatchData(ctx, e.jobKeys[start:end], startOffsets, estimatedEndOffsets, outCh)
+		if errors.Cause(err) == membuf.ErrCannotAcquireMemory {
+			// There are no outstanding batches left to release. Recover one
+			// job at a time, including a single oversized planned range.
+			for i := start; i < end-1; i++ {
+				err = e.loadSmallerBatches(ctx, e.jobKeys[i], e.jobKeys[i+1], readRangesPerKey[i], readRangesPerKey[i+1], outCh, &currBatchSize)
+				if err != nil {
+					return err
+				}
+			}
+		}
 		if err != nil {
 			return err
 		}
-		start += currBatchSize
+		// A retry may have changed the worker count. Advance by the ranges actually consumed.
+		start = end - 1
 	}
 
 	// All data has been generated, no need to change the concurrency
 	close(e.readyCh)
+	return nil
+}
+
+// loadSmallerBatches retries a planned range under a smaller executor budget.
+// Never emit a partial read. A retry cuts the upper bound at a key seen under
+// memory pressure and rereads all files up to that exclusive bound, so every
+// copy of a key goes through duplicate detection in the same batch.
+func (e *Engine) loadSmallerBatches(
+	ctx context.Context, start, end []byte, offsets, estimatedEnd []uint64,
+	outCh chan<- engineapi.DataAndRanges, currBatchSize *int,
+) error {
+	retry := &rangeRetry{}
+	e.memKVsAndBuffers.retry = retry
+	defer func() { e.memKVsAndBuffers.retry = nil }()
+	upper := end
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// A single job can span many sub-batches. Apply resource changes
+		// before reading more data, even without another planned job.
+		*currBatchSize = e.handleConcurrencyChange(ctx, *currBatchSize)
+		err := e.loadRangeBatchData(ctx, [][]byte{start, upper}, offsets, estimatedEnd, outCh)
+		if errors.Cause(err) == membuf.ErrCannotAcquireMemory && retry.consumeDuplicate == nil {
+			if bytes.Compare(start, retry.splitKey) < 0 && bytes.Compare(retry.splitKey, upper) < 0 {
+				upper = retry.splitKey
+				continue
+			}
+			if retry.sawStart && bytes.Equal(start, retry.splitKey) {
+				// A second copy of start did not fit even in isolation.
+				// Stream this confirmed duplicate group, including the
+				// copies already discarded by the failed read.
+				upper = append(bytes.Clone(start), 0)
+				retry.consumeDuplicate = func(k, v []byte) error {
+					return e.consumeDuplicate(ctx, k, v)
+				}
+				continue
+			}
+		}
+		if err != nil || bytes.Equal(upper, end) {
+			return err
+		}
+		retry.consumeDuplicate = nil
+		start, upper, offsets = upper, end, retry.nextOffsets
+	}
+}
+
+// consumeDuplicate applies the same policy as loadRangeBatchData when a
+// duplicate group is too large to be sorted in memory.
+func (e *Engine) consumeDuplicate(ctx context.Context, key, value []byte) error {
+	switch e.onDup {
+	case engineapi.OnDuplicateKeyIgnore:
+		return errors.Errorf("duplicate key found: %s", hex.EncodeToString(key))
+	case engineapi.OnDuplicateKeyError:
+		return common.ErrFoundDuplicateKeys.FastGenByArgs(bytes.Clone(key), bytes.Clone(value))
+	case engineapi.OnDuplicateKeyRecord:
+		if err := e.lazyInitDupWriter(ctx); err != nil {
+			return err
+		}
+		return e.recordDuplicate(key, value)
+	}
+	return nil
+}
+
+func (e *Engine) recordDuplicate(key, value []byte) error {
+	if err := e.dupKVStore.AddRawKV(key, value); err != nil {
+		return err
+	}
+	e.recordedDupCnt++
+	e.recordedDupSize += int64(len(key) + len(value))
 	return nil
 }
 
@@ -772,7 +877,11 @@ func (e *Engine) Close() error {
 
 // Reset resets the memory buffer pool.
 func (e *Engine) Reset() {
-	memLimiter := membuf.NewLimiter(e.memLimit)
+	e.resetMemoryPools(e.memLimit)
+}
+
+func (e *Engine) resetMemoryPools(limit int) {
+	memLimiter := membuf.NewLimiter(limit)
 	if e.smallBlockBufPool != nil {
 		e.smallBlockBufPool.Destroy()
 		e.smallBlockBufPool = membuf.NewPool(
