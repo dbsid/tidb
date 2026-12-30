@@ -32,6 +32,10 @@ var (
 	// DefaultReadBufferSize default read buf size of KVReader, this buf is split
 	// into 3 parts, 2 for prefetch from storage, 1 for read by user.
 	DefaultReadBufferSize = 64 * units.KiB
+
+	// ErrKVExceedsReadLimit indicates that the record needs a larger
+	// per-reader allowance. Waiting for pool space cannot change that limit.
+	ErrKVExceedsReadLimit = errors.Annotate(membuf.ErrCannotAcquireMemory, "KV exceeds read limit")
 )
 
 // KVReader reads a file in sorted KV format.
@@ -79,7 +83,7 @@ func (r *KVReader) NextKV() (key, val []byte, err error) {
 
 // NextKVWithLimit reads a record like NextKV, but rejects a payload larger
 // than maxBytes before allocating its temporary decode buffer. Zero disables
-// the limit. On ErrCannotAcquireMemory the length header has been consumed,
+// the limit. On ErrKVExceedsReadLimit the length header has been consumed,
 // so the caller must reopen the reader at the original record offset.
 func (r *KVReader) NextKVWithLimit(maxBytes int) (key, val []byte, err error) {
 	lenBytes, err := r.byteReader.readNBytes(8)
@@ -96,7 +100,7 @@ func (r *KVReader) NextKVWithLimit(maxBytes int) (key, val []byte, err error) {
 		return nil, nil, errors.New("invalid key/value lengths")
 	}
 	if maxBytes > 0 && keyLen+valLen > maxBytes {
-		return nil, nil, membuf.ErrCannotAcquireMemory
+		return nil, nil, ErrKVExceedsReadLimit
 	}
 	keyAndValue, err := r.byteReader.readNBytes(keyLen + valLen)
 	if err != nil {

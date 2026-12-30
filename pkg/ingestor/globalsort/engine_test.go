@@ -789,8 +789,9 @@ func TestLoadIngestDataUnderMemoryPressure(t *testing.T) {
 				// readers must still reject their combined transient buffers.
 				offsets := make([]uint64, len(cfg.DataFiles))
 				var output memKVsAndBuffers
-				err := readAllData(ctx, store, cfg.DataFiles, cfg.StatFiles, cfg.StartKey, cfg.EndKey,
-					offsets, offsets, engine.smallBlockBufPool, engine.largeBlockBufPool, &output)
+				err := readAllDataOnce(ctx, store, cfg.DataFiles, cfg.StatFiles, cfg.StartKey, cfg.EndKey,
+					offsets, offsets, engine.smallBlockBufPool, engine.largeBlockBufPool, &output, len(cfg.DataFiles))
+				require.ErrorIs(t, err, simplesst.ErrKVExceedsReadLimit)
 				require.ErrorIs(t, err, membuf.ErrCannotAcquireMemory)
 				require.Empty(t, output.memKVBuffers)
 			}
@@ -825,6 +826,42 @@ func TestLoadIngestDataUnderMemoryPressure(t *testing.T) {
 			require.Zero(t, engine.inFlightDataCount.Load())
 		})
 	}
+
+	t.Run("one large row keeps the batch parallel", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		store := objstore.NewMemStorage()
+		cfg := &EngineConfig{ExtStore: store, StartKey: []byte{0}, EndKey: []byte{16},
+			JobKeys: [][]byte{{0}, {8}, {16}}, MemCapacity: 36 * units.MiB,
+			OnDup: engineapi.OnDuplicateKeyError}
+		// With ~16.6 MiB for the engine, a 3 MiB row exceeds the decode
+		// allowance at eight and four readers but fits at two.
+		files := make([][]simplesst.KVPair, 8)
+		kvs := make([]simplesst.KVPair, 16)
+		for i := range kvs {
+			v := []byte{byte(i)}
+			if i == len(kvs)-1 {
+				v = make([]byte, 3*units.MiB)
+				v[len(v)-1] = byte(i)
+			}
+			kvs[i] = simplesst.KVPair{Key: []byte{byte(i)}, Value: v}
+			f := i % len(files)
+			files[f] = append(files[f], kvs[i])
+		}
+		cfg.DataFiles, cfg.StatFiles = prepareKVFiles(t, store, files)
+		engine := NewExternalEngine(ctx, cfg, 2, 123)
+		defer func() { require.NoError(t, engine.Close()) }()
+		dataCh := make(chan engineapi.DataAndRanges, len(kvs))
+		require.NoError(t, engine.LoadIngestData(ctx, dataCh))
+		require.Len(t, dataCh, 1)
+		batch := <-dataCh
+		batch.Data.IncRef()
+		defer batch.Data.DecRef()
+		require.Len(t, batch.SortedRanges, 2)
+		// Each reader owns a small and a large block buffer.
+		require.Len(t, batch.Data.(*MemoryIngestData).memBuf, 2*2)
+		testNewIter(t, batch.Data, cfg.StartKey, cfg.EndKey, kvs)
+	})
 }
 
 type failSecondDuplicateWriter struct {

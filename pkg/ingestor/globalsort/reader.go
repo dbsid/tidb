@@ -48,10 +48,48 @@ func readAllData(
 	smallBlockBufPool *membuf.Pool,
 	largeBlockBufPool *membuf.Pool,
 	output *memKVsAndBuffers,
+) error {
+	readConn := min(1000, len(dataFiles))
+	budget := smallBlockBufPool.MemoryLimit()
+	if budget > 0 {
+		// Reserve space for each reader's 1 MiB block, bookkeeping and
+		// additional data. Hotspot prefetch shares the same limiter.
+		readConn = min(readConn, max(1, budget/(2*smallBlockSize)))
+	}
+	if output.retry != nil {
+		readConn = 1
+	}
+	for {
+		err := readAllDataOnce(ctx, store, dataFiles, statsFiles, startKey, endKey,
+			startOffsets, estimatedEndOffsets, smallBlockBufPool, largeBlockBufPool, output, readConn)
+		if readConn <= 1 || !goerrors.Is(err, simplesst.ErrKVExceedsReadLimit) {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// The failed attempt released all readers and partial buffers. Keep
+		// the whole batch and its original offsets, but give each remaining
+		// reader a larger share of the same decode budget.
+		readConn = (readConn + 1) / 2
+	}
+}
+
+func readAllDataOnce(
+	ctx context.Context,
+	store storeapi.Storage,
+	dataFiles, statsFiles []string,
+	startKey, endKey []byte,
+	startOffsets, estimatedEndOffsets []uint64,
+	smallBlockBufPool *membuf.Pool,
+	largeBlockBufPool *membuf.Pool,
+	output *memKVsAndBuffers,
+	readConn int,
 ) (err error) {
 	task := log.BeginTask(logutil.Logger(ctx), "read all data")
 	task.Info("arguments",
 		zap.Int("data-file-count", len(dataFiles)),
+		zap.Int("readers", readConn),
 		zap.Int("stat-file-count", len(statsFiles)),
 		zap.String("start-key", hex.EncodeToString(startKey)),
 		zap.String("end-key", hex.EncodeToString(endKey)),
@@ -80,22 +118,14 @@ func readAllData(
 		}
 	}()
 
-	readConn := min(1000, len(dataFiles))
 	budget := smallBlockBufPool.MemoryLimit()
-	if budget > 0 {
-		// Reserve space for each reader's 1 MiB block, bookkeeping and
-		// additional data. Hotspot prefetch shares the same limiter.
-		readConn = min(readConn, max(1, budget/(2*smallBlockSize)))
-	}
 	if retry := output.retry; retry != nil {
-		readConn = 1
 		retry.nextOffsets = append([]uint64(nil), startOffsets...)
 		retry.splitKey = nil
 		retry.sawStart = false
 	}
 	// NextKV may need a temporary copy of the whole payload before the
 	// destination buffer acquires its quota. Bound that peak across files.
-	// Oversized records are retried with one reader at the original offsets.
 	maxKVBytes := 0
 	if budget > 0 && readConn > 1 {
 		maxKVBytes = budget / (2 * readConn)
