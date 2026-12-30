@@ -682,7 +682,26 @@ func TestParseBackend(t *testing.T) {
 }
 
 func TestS3DefaultForceStylePath(t *testing.T) {
-	s, err := ParseBackend(`s3://bucket3/prefix/path?endpoint=http://xxx.amazonaws.com`, nil)
+	for _, tc := range []struct {
+		uri  string
+		want bool
+	}{
+		{"s3://bucket?provider=AWS", false},
+		{"s3://bucket?role-arn=role", false},
+		{"s3://bucket?endpoint=http://minio.svc:9000&role-arn=role", true},
+		{"s3://bucket?endpoint=http://minio.svc:9000&role-arn=role&force-path-style=false", false},
+	} {
+		backend, err := ParseBackend(tc.uri, nil)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, backend.GetS3().ForcePathStyle, tc.uri)
+	}
+	s, err := ParseBackend("s3://bucket?endpoint=http://minio.svc:9000", &BackendOptions{})
+	require.NoError(t, err)
+	require.True(t, s.GetS3().ForcePathStyle)
+	s, err = ParseBackend("s3://bucket?endpoint=http://minio.svc:9000&force-path-style=false", &BackendOptions{})
+	require.NoError(t, err)
+	require.False(t, s.GetS3().ForcePathStyle)
+	s, err = ParseBackend(`s3://bucket3/prefix/path?endpoint=http://xxx.amazonaws.com`, nil)
 	require.NoError(t, err)
 	require.False(t, s.GetS3().ForcePathStyle)
 	s, err = ParseBackend(`s3://bucket3/prefix/path?force-path-style=false`, nil)

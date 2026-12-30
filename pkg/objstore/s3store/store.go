@@ -67,6 +67,7 @@ func NewS3Storage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Opti
 	}
 	qs := *backend
 	gcsS3Compatible := isGCSS3Compatible(&qs)
+	explicitAWS := strings.EqualFold(qs.Provider, "aws")
 
 	// Start with default configuration loading
 	var configOpts []func(*config.LoadOptions) error
@@ -158,7 +159,7 @@ func NewS3Storage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Opti
 	// Setting a global endpoint will break AssumeRoleWithWebIdentity,
 	// as it overrides the STS endpoint and causes authentication to fail.
 	// See: https://github.com/aws/aws-sdk-go/issues/3972
-	if len(qs.Endpoint) != 0 && qs.Provider != "aws" {
+	if len(qs.Endpoint) != 0 && !explicitAWS {
 		s3Opts = append(s3Opts, func(o *s3.Options) {
 			o.BaseEndpoint = aws.String(qs.Endpoint)
 		})
@@ -226,7 +227,7 @@ func NewS3Storage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Opti
 	client := s3.NewFromConfig(cfg, s3Opts...)
 
 	// Handle AWS provider endpoint configuration (must be done after client creation)
-	if len(qs.Endpoint) != 0 && qs.Provider == "aws" {
+	if len(qs.Endpoint) != 0 && explicitAWS {
 		s3Opts = append(s3Opts, func(o *s3.Options) {
 			o.BaseEndpoint = &qs.Endpoint
 			o.EndpointOptions.UseFIPSEndpoint = aws.FIPSEndpointStateDisabled
@@ -255,12 +256,12 @@ func NewS3Storage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Opti
 
 	// Perform region detection and validation
 	var detectedRegion string
-	awsProvider := len(qs.Provider) == 0 || qs.Provider == "aws"
+	customEndpoint := aws.ToString(client.Options().BaseEndpoint) != ""
 	// GCS S3-compatible endpoints must skip AWS bucket-region discovery:
 	// GCS interoperability can reject the HeadBucket request before normal
 	// object access starts, and the configured region is only used for signing.
-	officialS3 := awsProvider && !gcsS3Compatible
-	if officialS3 {
+	detectRegion := (qs.Provider == "" || explicitAWS) && !gcsS3Compatible
+	if detectRegion {
 		// For AWS provider, detect the actual bucket region
 		// In AWS SDK v2, GetBucketRegion has a simpler signature
 		detectedRegion, err = manager.GetBucketRegion(ctx, client, qs.Bucket, func(o *s3.Options) {
@@ -271,7 +272,7 @@ func NewS3Storage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Opti
 			}
 			// s3manager.GetBucketRegionWithClient use path style addressing default.
 			// we need set S3ForcePathStyle by our config if we set endpoint.
-			if qs.Endpoint != "" {
+			if customEndpoint {
 				o.UsePathStyle = client.Options().UsePathStyle
 			}
 			// When GetBucketRegion probes AWS S3 using the configured/default region,
@@ -321,7 +322,9 @@ func NewS3Storage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Opti
 		svc:          client,
 		BucketPrefix: bucketPrefix,
 		options:      &qs,
-		s3Compatible: !officialS3,
+		// An unlabelled endpoint (URI, profile, or environment) may still
+		// require Content-MD5 on writes and deletes after region discovery.
+		s3Compatible: !detectRegion || (qs.Provider == "" && customEndpoint),
 	}
 	// Perform permission checks
 	if err := s3like.CheckPermissions(ctx, s3Cli, opts.CheckPermissions); err != nil {
