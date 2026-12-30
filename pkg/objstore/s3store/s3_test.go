@@ -18,6 +18,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/base64"
 	stderrors "errors"
 	"fmt"
 	"io"
@@ -1969,4 +1971,126 @@ func TestOpenRangeMismatchErrorMsg(t *testing.T) {
 	// other function will throw error
 	require.ErrorContains(t, err, "ContentRange is empty")
 	require.Nil(t, reader)
+}
+
+func TestDeleteFilesCustomEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		provider, env         string
+		wantMD5, detectRegion bool
+	}{
+		{"", "", true, true},
+		{"", "AWS_ENDPOINT_URL_S3", true, true},
+		{"", "AWS_ENDPOINT_URL", true, true},
+		{"minio", "", true, false},
+		{"aws", "", false, true},
+		{"AWS", "", false, true},
+	} {
+		t.Run("provider="+tc.provider+"/"+tc.env, func(t *testing.T) {
+			var probes, deletes, puts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodHead:
+					probes.Add(1)
+					w.Header().Set(bucketRegionHeader, "us-west-2")
+					return
+				case http.MethodDelete:
+					return
+				case http.MethodPut:
+					puts.Add(1)
+				case http.MethodPost:
+					if !r.URL.Query().Has("delete") {
+						t.Errorf("unexpected request: %s", r.URL)
+					}
+					deletes.Add(1)
+					_, _ = io.WriteString(w, "<DeleteResult/>")
+				default:
+					t.Errorf("unexpected request: %s", r.Method)
+				}
+				checkS3Checksum(t, r, tc.wantMD5)
+			}))
+			defer server.Close()
+			backend := &backuppb.S3{
+				Bucket: "bucket", Prefix: "redo", Provider: tc.provider,
+				Endpoint: server.URL, ForcePathStyle: true,
+				AccessKey: "access", SecretAccessKey: "secret",
+			}
+			if tc.env != "" {
+				t.Setenv(tc.env, server.URL)
+				backend.Endpoint = ""
+			}
+			ctx := t.Context()
+			storage, err := NewS3Storage(ctx, backend, &storeapi.Options{
+				HTTPClient: server.Client(), CheckPermissions: []storeapi.Permission{storeapi.PutAndDeleteObject},
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.detectRegion, probes.Load() > 0)
+			if tc.detectRegion {
+				require.Equal(t, "us-west-2", backend.Region)
+			}
+			require.NoError(t, storage.WriteFile(ctx, "new.meta", []byte("new")))
+			require.NoError(t, storage.DeleteFiles(ctx, []string{"old.meta", "old.log"}))
+			require.Equal(t, int32(1), deletes.Load())
+			require.Equal(t, int32(2), puts.Load())
+		})
+	}
+}
+
+func checkS3Checksum(t *testing.T, r *http.Request, wantMD5 bool) {
+	t.Helper()
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Errorf("read request body: %v", err)
+		return
+	}
+	want := ""
+	if wantMD5 {
+		sum := md5.Sum(body)
+		want = base64.StdEncoding.EncodeToString(sum[:])
+		if r.Header.Get("X-Amz-Checksum-Crc32") != "" || r.Header.Get("X-Amz-Sdk-Checksum-Algorithm") != "" {
+			t.Errorf("unexpected flexible checksum on %s %s", r.Method, r.URL)
+		}
+	}
+	if got := r.Header.Get("Content-MD5"); got != want {
+		t.Errorf("%s %s: Content-MD5 = %q, want %q", r.Method, r.URL, got, want)
+	}
+}
+
+func TestMultipartCustomEndpoint(t *testing.T) {
+	for _, concurrency := range []int{1, 2} {
+		t.Run(fmt.Sprint(concurrency), func(t *testing.T) {
+			var parts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodHead:
+					w.Header().Set(bucketRegionHeader, "us-east-1")
+				case r.URL.Query().Has("uploads"):
+					if r.Header.Get("X-Amz-Checksum-Algorithm") != "" {
+						t.Error("unexpected flexible checksum on CreateMultipartUpload")
+					}
+					_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>")
+				case r.Method == http.MethodPut && r.URL.Query().Has("partNumber"):
+					checkS3Checksum(t, r, true)
+					parts.Add(1)
+					w.Header().Set("ETag", `"etag"`)
+				case r.Method == http.MethodPost && r.URL.Query().Has("uploadId"):
+					_, _ = io.WriteString(w, "<CompleteMultipartUploadResult/>")
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+			}))
+			defer server.Close()
+			ctx := t.Context()
+			storage, err := NewS3Storage(ctx, &backuppb.S3{
+				Bucket: "bucket", Endpoint: server.URL, ForcePathStyle: true, AccessKey: "access", SecretAccessKey: "secret",
+			}, &storeapi.Options{HTTPClient: server.Client()})
+			require.NoError(t, err)
+			const partSize = 5 << 20
+			writer, err := storage.Create(ctx, "redo.log", &storeapi.WriterOption{Concurrency: concurrency, PartSize: partSize})
+			require.NoError(t, err)
+			_, err = writer.Write(ctx, make([]byte, partSize+1))
+			require.NoError(t, err)
+			require.NoError(t, writer.Close(ctx))
+			require.Positive(t, parts.Load())
+		})
+	}
 }

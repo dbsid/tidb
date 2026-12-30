@@ -194,7 +194,7 @@ func (options *S3BackendOptions) Apply(s3 *backuppb.S3) error {
 	}
 	// AWS rejects a context header unless the request explicitly selects
 	// SSE-KMS, even when the bucket default is SSE-KMS.
-	if encryptionContext != "" && (options.Provider == "" || options.Provider == "aws") &&
+	if encryptionContext != "" && (options.Provider == "" || strings.EqualFold(options.Provider, "aws")) &&
 		options.Sse != sseAWSKMS && options.Sse != sseAWSKMSDSSE {
 		return errors.Annotatef(berrors.ErrStorageInvalidConfig,
 			"sse-kms-context requires sse=%s or sse=%s", sseAWSKMS, sseAWSKMSDSSE)
@@ -284,7 +284,8 @@ func useVirtualHostStyleForAWSS3(opts *S3BackendOptions, rawURL string) bool {
 		return false
 	}
 
-	return opts.Provider == "aws" || strings.Contains(opts.Endpoint, domainAWS) || opts.RoleARN != ""
+	return strings.EqualFold(opts.Provider, "aws") || strings.Contains(opts.Endpoint, domainAWS) ||
+		(opts.RoleARN != "" && opts.Endpoint == "")
 }
 
 // DefineS3Flags defines the command line flags for S3BackendOptions.
