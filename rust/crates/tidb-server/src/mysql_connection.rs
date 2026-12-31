@@ -20,6 +20,7 @@ use std::io::Write;
 use crate::client_socket::ClientSocket;
 use crate::packet_io::PacketIo;
 use tidb_session::domain::peer_address::PeerAddress;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::time::Instant;
 
@@ -842,6 +843,10 @@ thread_local! {
 /// to this server. Connection count, authentication and idle sockets do not
 /// consume these permits.
 pub(crate) struct CommandLimiter {
+    // CSE counts holders and waiters together. The channel then carries only
+    // handoffs, including those sent before the waiter enters recv().
+    claims: AtomicUsize,
+    limit: usize,
     available: tidb_goruntime::chan::Receiver<()>,
     returned: tidb_goruntime::chan::Sender<()>,
 }
@@ -851,10 +856,14 @@ impl CommandLimiter {
         // A goroutine waiting for a token suspends (Go's channel): the
         // command holding one may run on the same worker.
         let (returned, available) = tidb_goruntime::chan::bounded(limit);
-        for _ in 0..limit {
-            returned.send(()).expect("new token channel is connected");
+        if !tidb_config_kerneltype::is_cse() {
+            for _ in 0..limit {
+                returned.send(()).expect("new token channel is connected");
+            }
         }
         Self {
+            claims: AtomicUsize::new(0),
+            limit,
             available,
             returned,
         }
@@ -862,7 +871,13 @@ impl CommandLimiter {
 
     fn acquire(&self) -> CommandToken<'_> {
         let started = Instant::now();
-        self.available.recv().expect("server owns the token sender");
+        // Once counted a request must either take its slot or wait for a
+        // handoff. There is no timeout or cancellation between these steps.
+        if !tidb_config_kerneltype::is_cse()
+            || self.claims.fetch_add(1, Ordering::AcqRel) >= self.limit
+        {
+            self.available.recv().expect("server owns the token sender");
+        }
         tidb_metrics::server::TOKENS.inc();
         // Go records integer microseconds on acquisition, not command runtime
         // (despite the histogram's `_seconds` name).
@@ -880,10 +895,18 @@ struct CommandToken<'a> {
 
 impl Drop for CommandToken<'_> {
     fn drop(&mut self) {
-        self.limiter
-            .returned
-            .send(())
-            .expect("server owns the token receiver");
+        // The decrement reserves the returned slot for a waiter if we
+        // were over capacity. A later arrival still counts that waiter,
+        // so it cannot also take that slot. At most limit handoffs can
+        // be outstanding, which fits in the original channel.
+        if !tidb_config_kerneltype::is_cse()
+            || self.limiter.claims.fetch_sub(1, Ordering::AcqRel) > self.limiter.limit
+        {
+            self.limiter
+                .returned
+                .send(())
+                .expect("server owns the token receiver");
+        }
         tidb_metrics::server::TOKENS.dec();
     }
 }
@@ -914,6 +937,16 @@ mod command_token_tests {
         );
     }
 
+    fn free_slots(limiter: &CommandLimiter) -> usize {
+        if tidb_config_kerneltype::is_cse() {
+            limiter
+                .limit
+                .saturating_sub(limiter.claims.load(Ordering::Acquire))
+        } else {
+            limiter.available.len()
+        }
+    }
+
     #[test]
     fn command_token_returns_on_unwind_and_zero_has_no_permits() {
         let _metrics = METRICS.lock().unwrap();
@@ -921,14 +954,90 @@ mod command_token_tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _first = limiter.acquire();
             let _second = limiter.acquire();
-            assert!(limiter.available.is_empty());
+            assert_eq!(free_slots(&limiter), 0);
             panic!("command failed");
         }));
         assert!(result.is_err());
-        assert_eq!(limiter.available.len(), 2);
+        assert_eq!(free_slots(&limiter), 2);
         // Go normalizes zero only while loading a config file. An explicit
         // zero CLI override produces an empty token channel, not unlimited.
-        assert!(CommandLimiter::new(0).available.is_empty());
+        let zero = CommandLimiter::new(0);
+        assert_eq!(free_slots(&zero), 0);
+        assert!(zero.available.is_empty());
+    }
+
+    #[test]
+    fn command_token_release_before_waiter_parks() {
+        if !tidb_config_kerneltype::is_cse() {
+            return;
+        }
+        let _metrics = METRICS.lock().unwrap();
+        let limiter = CommandLimiter::new(1);
+        let token = limiter.acquire();
+        // Stop a second acquire immediately before its blocking receive.
+        assert_eq!(limiter.claims.fetch_add(1, Ordering::AcqRel), 1);
+        drop(token);
+        assert_eq!(free_slots(&limiter), 0);
+        assert_eq!(limiter.available.try_recv(), Ok(()));
+        assert!(limiter.available.is_empty());
+        // Finish the simulated claim with the same gauge and drop as acquire.
+        tidb_metrics::server::TOKENS.inc();
+        drop(CommandToken { limiter: &limiter });
+        assert_eq!(free_slots(&limiter), 1);
+        assert!(limiter.available.is_empty());
+    }
+
+    #[test]
+    fn command_token_waiter_suspends_on_same_worker() {
+        use tidb_goruntime::{chan, proc};
+        let _metrics = METRICS.lock().unwrap();
+        const STACK: usize = 2 * 1024 * 1024;
+        proc::spawn(STACK, || {
+            let limiter = Arc::new(CommandLimiter::new(1));
+            let first = limiter.acquire();
+            let other = Arc::clone(&limiter);
+            let (ready, wait) = chan::bounded(1);
+            let sibling = proc::spawn_local(STACK, move || {
+                ready.send(()).unwrap();
+                let _token = other.acquire();
+                assert_eq!(free_slots(&other), 0);
+            })
+            .unwrap();
+            wait.recv().unwrap();
+            assert_eq!(free_slots(&limiter), 0);
+            drop(first);
+            sibling.join().unwrap();
+            assert_eq!(free_slots(&limiter), 1);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn command_token_limits_parallel_commands() {
+        let _metrics = METRICS.lock().unwrap();
+        let limiter = CommandLimiter::new(3);
+        let active = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(12);
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..1000 {
+                        let _token = limiter.acquire();
+                        assert!(active.fetch_add(1, Ordering::SeqCst) < 3);
+                        std::thread::yield_now();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(free_slots(&limiter), 3);
+        if tidb_config_kerneltype::is_cse() {
+            assert!(limiter.available.is_empty());
+        }
     }
 }
 
