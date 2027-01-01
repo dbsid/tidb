@@ -226,6 +226,13 @@ impl QuerySession for Session {
         Session::connection_id(self)
     }
 
+    fn try_execute_fast_literal_insert(
+        &mut self,
+        sql: &str,
+    ) -> Result<Option<(u64, u64)>, SqlQueryError> {
+        self.node_conn().try_execute_fast_literal_insert(sql)
+    }
+
     fn split_statements(
         &mut self,
         sql: &str,
@@ -331,6 +338,23 @@ impl QuerySession for Session {
             .add_prepared_stmt()
             .map_err(|error| tidb_executor::ddl_exec::map_error(error.into()))?;
         Ok(prepared)
+    }
+    fn try_execute_fast_prepared_update_non_index(
+        &mut self,
+        statement: &PreparedGeneral,
+        values: &[tidb_param::PreparedValue],
+    ) -> Result<Option<tidb_executor::ddl_exec::WriteOutcome>, SqlQueryError> {
+        self.node_conn()
+            .try_execute_fast_prepared_update_non_index(statement, values)
+    }
+    fn try_execute_fast_prepared_point_get(
+        &mut self,
+        statement: &PreparedGeneral,
+        values: &[tidb_param::PreparedValue],
+        row_buf: &mut Vec<u8>,
+    ) -> Result<Option<tidb_session::FastPointGetOutcome>, SqlQueryError> {
+        self.node_conn()
+            .try_execute_fast_prepared_point_get(statement, values, row_buf)
     }
     fn execute_general<'a>(
         &'a mut self,

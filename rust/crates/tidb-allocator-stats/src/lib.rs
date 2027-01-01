@@ -139,19 +139,55 @@ mod sql_arenas {
         static ENGINE_ARENA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     }
 
+    static THREAD_ARENA_MIB: OnceLock<Option<([usize; 2], usize)>> = OnceLock::new();
+
+    #[inline]
+    fn thread_arena_mib() -> Option<&'static [usize]> {
+        THREAD_ARENA_MIB
+            .get_or_init(|| {
+                let mut mib = [0usize; 2];
+                let mut miblen = mib.len();
+                // SAFETY: "thread.arena" has depth 2; mallctlnametomib writes up to miblen entries.
+                let rc = unsafe {
+                    tikv_jemalloc_sys::mallctlnametomib(
+                        c"thread.arena".as_ptr(),
+                        mib.as_mut_ptr(),
+                        &mut miblen,
+                    )
+                };
+                (rc == 0 && miblen > 0 && miblen <= mib.len()).then_some((mib, miblen))
+            })
+            .as_ref()
+            .map(|(mib, len)| &mib[..*len])
+    }
+
+    #[inline]
     fn set_arena(mut target: u32) -> Option<u32> {
         let mut old = 0_u32;
         let mut size = std::mem::size_of::<u32>();
         // SAFETY: thread.arena swaps two unsigned arena indices. Both u32
         // objects live across this thread-local mallctl call.
-        let rc = unsafe {
-            tikv_jemalloc_sys::mallctl(
-                c"thread.arena".as_ptr(),
-                (&mut old as *mut u32).cast::<c_void>(),
-                &mut size,
-                (&mut target as *mut u32).cast::<c_void>(),
-                std::mem::size_of::<u32>(),
-            )
+        let rc = if let Some(mib) = thread_arena_mib() {
+            unsafe {
+                tikv_jemalloc_sys::mallctlbymib(
+                    mib.as_ptr(),
+                    mib.len(),
+                    (&mut old as *mut u32).cast::<c_void>(),
+                    &mut size,
+                    (&mut target as *mut u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>(),
+                )
+            }
+        } else {
+            unsafe {
+                tikv_jemalloc_sys::mallctl(
+                    c"thread.arena".as_ptr(),
+                    (&mut old as *mut u32).cast::<c_void>(),
+                    &mut size,
+                    (&mut target as *mut u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>(),
+                )
+            }
         };
         (rc == 0).then_some(old)
     }

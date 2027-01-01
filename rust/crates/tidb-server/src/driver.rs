@@ -197,6 +197,15 @@ pub trait QuerySession {
     /// `CLIENT_MULTI_STATEMENTS` bit, else by the session's
     /// `@@tidb_multi_statement_mode`. Sessions without a parser keep the
     /// default: the text is one statement, exactly as before.
+    /// Optional zero-AST fast path for single-row autocommit literal `INSERT`.
+    /// Returning `Ok(None)` falls through to `split_statements` + `parse_statement`.
+    fn try_execute_fast_literal_insert(
+        &mut self,
+        _sql: &str,
+    ) -> Result<Option<(u64, u64)>, SqlQueryError> {
+        Ok(None)
+    }
+
     fn split_statements(
         &mut self,
         sql: &str,
@@ -319,6 +328,25 @@ pub trait QuerySession {
     /// reads to try `executeWithLazyCursor` first. Default: off.
     fn enable_lazy_cursor_fetch(&self) -> bool {
         false
+    }
+
+    /// Fast path for prepared single-row autocommit non-index `UPDATE`.
+    fn try_execute_fast_prepared_update_non_index(
+        &mut self,
+        _statement: &PreparedGeneral,
+        _values: &[tidb_param::PreparedValue],
+    ) -> Result<Option<tidb_executor::ddl_exec::WriteOutcome>, SqlQueryError> {
+        Ok(None)
+    }
+
+    /// Fast path for prepared single-key primary-key `PointGet` queries.
+    fn try_execute_fast_prepared_point_get(
+        &mut self,
+        _statement: &PreparedGeneral,
+        _values: &[tidb_param::PreparedValue],
+        _row_buf: &mut Vec<u8>,
+    ) -> Result<Option<tidb_session::FastPointGetOutcome>, SqlQueryError> {
+        Ok(None)
     }
 
     /// Binds and runs one general prepared statement.

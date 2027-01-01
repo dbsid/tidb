@@ -118,6 +118,7 @@ impl StmtSummaryByDigestEvicted {
         let Some(evicted_value) = evicted_value else {
             return;
         };
+        evicted_value.flush_sharded();
 
         // Go's `h`: a cursor into `ssbde.history` that starts at the back and
         // is carried across every iteration of the outer loop. `None` is Go's

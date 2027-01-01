@@ -1549,7 +1549,7 @@ pub fn background_runtime() -> std::io::Result<Arc<tokio::runtime::Runtime>> {
     static RUNTIME: OnceLock<Result<Arc<tokio::runtime::Runtime>, String>> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(gomaxprocs().min(2))
+            .worker_threads(gomaxprocs().min(8))
             .thread_name("tidb-background")
             .enable_all()
             .build()
@@ -2390,16 +2390,22 @@ impl LocalSched {
         }
         let chunk_end = end.min(now.saturating_add(SPIN_CHUNK_NS));
         let mut clock = now;
+        let mut iters: u32 = 0;
         let found = loop {
             if self.shared.has_injected() || self.shared.runq_len.load(Ordering::Relaxed) != 0
                 || !self.shared.io.is_empty() {
+                if iters > 0 {
+                    clock = nanotime();
+                }
                 break true;
             }
-            clock = nanotime();
-            if clock >= chunk_end {
-                break false;
+            iters = iters.wrapping_add(1);
+            if (iters & 15) == 0 {
+                clock = nanotime();
+                if clock >= chunk_end {
+                    break false;
+                }
             }
-            std::hint::spin_loop();
             std::hint::spin_loop();
         };
         spinning.fetch_sub(1, Ordering::AcqRel);
