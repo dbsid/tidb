@@ -1025,6 +1025,11 @@ impl RetryClient<Cluster> {
     /// while request handles are retained. A cancelled close can be resumed.
     pub async fn close(&self) {
         self.cancellation.cancel();
+        if let Some(slot) = self.tso_slot.get() {
+            if let Some(tso) = slot.load_full() {
+                tso.ctx().cancel();
+            }
+        }
         let mut worker = self.discovery_worker.lock().await;
         if let Some(handle) = worker.as_mut() {
             let _ = handle.await;
@@ -1608,13 +1613,24 @@ impl RetryClientTrait for RetryClient<Cluster> {
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
         let started = Instant::now();
         let slot = self.tso_slot().await;
+        #[cfg(not(test))]
+        if self.cancellation.is_cancelled() {
+            crate::util::record_pd_wait_time(started);
+            return Err(Error::ContextCanceled);
+        }
         let request = super::tso_retry::get_ts_with_retry(
             &self.cancellation,
             super::tso_retry::MAX_TSO_RETRY_TIMES,
             || {
-                super::tso::get_ts_async(|| slot.read().unwrap().clone())
+                super::tso::get_ts_async(|| slot.load_full())
             },
         );
+        #[cfg(not(test))]
+        let result = match request.await {
+            Err(_) if self.cancellation.is_cancelled() => Err(Error::ContextCanceled),
+            result => result,
+        };
+        #[cfg(test)]
         let result = tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => Err(Error::ContextCanceled),
@@ -1628,24 +1644,47 @@ impl RetryClientTrait for RetryClient<Cluster> {
     /// `tsoRetryFuture.Wait`'s reissues after a leader change or a closed
     /// TSO stream.
     async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
+        #[cold]
+        #[inline(never)]
+        fn retry_cold(
+            cancellation: crate::async_util::Cancellation,
+            slot: super::cluster::TsoSlot,
+            error: Error,
+        ) -> futures::future::BoxFuture<'static, Result<Timestamp>> {
+            Box::pin(async move {
+                super::tso_retry::retry_async_tso(&cancellation, error, |on_dispatch| {
+                    super::tso::redispatch_tso_request(|| slot.load_full(), on_dispatch)
+                })
+                .await
+            })
+        }
+
         let started = Instant::now();
         let slot = self.tso_slot().await;
-        let request = async {
-            let first = super::tso::get_ts_async(|| slot.read().unwrap().clone()).await;
-            match first {
-                Err(error) if super::tso_retry::is_tso_leader_or_stream_error(&error) => {
-                    super::tso_retry::retry_async_tso(&self.cancellation, error, |on_dispatch| {
-                        super::tso::redispatch_tso_request(|| slot.read().unwrap().clone(), on_dispatch)
-                    })
-                    .await
-                }
+        #[cfg(not(test))]
+        let first = if self.cancellation.is_cancelled() {
+            Err(Error::ContextCanceled)
+        } else {
+            match super::tso::get_ts_async(|| slot.load_full()).await {
+                Err(_) if self.cancellation.is_cancelled() => Err(Error::ContextCanceled),
                 result => result,
             }
         };
-        let result = tokio::select! {
+        #[cfg(test)]
+        let first = tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => Err(Error::ContextCanceled),
-            result = request => result,
+            result = super::tso::get_ts_async(|| slot.load_full()) => result,
+        };
+        let result = match first {
+            Err(error) if super::tso_retry::is_tso_leader_or_stream_error(&error) => {
+                tokio::select! {
+                    biased;
+                    _ = self.cancellation.cancelled() => Err(Error::ContextCanceled),
+                    result = retry_cold(self.cancellation.clone(), slot.clone(), error) => result,
+                }
+            }
+            result => result,
         };
         crate::util::record_pd_wait_time(started);
         result

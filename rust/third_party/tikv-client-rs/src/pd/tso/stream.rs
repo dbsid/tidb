@@ -30,10 +30,18 @@ pub(crate) struct TsoRequestResult {
     pub(crate) suffix_bits: u32,
 }
 
+/// Deferred client wakeup run after yielding once so the next TSO batch is
+/// written to the wire in parallel with waking callers of the finished batch.
+pub(crate) type FinishClientsCallback = Box<dyn FnOnce() + Send + 'static>;
+
 /// Go `onFinishedCallback`: invoked exactly once per batch, with the result
-/// or the error that ended it.
-pub(crate) type OnFinishedCallback =
-    Box<dyn FnOnce(TsoRequestResult, u32, Option<Error>) + Send + 'static>;
+/// or the error that ended it. Optionally returns a deferred client-waking
+/// callback that `recv_loop` executes after yielding once to the dispatcher.
+pub(crate) type OnFinishedCallback = Box<
+    dyn FnOnce(TsoRequestResult, u32, Option<Error>) -> Option<FinishClientsCallback>
+        + Send
+        + 'static,
+>;
 
 struct BatchedRequests {
     start_time: Instant,
@@ -159,6 +167,7 @@ pub(crate) struct TsoStream {
     pub(crate) stream_id: Arc<str>,
     ongoing_gauge: prometheus::Gauge,
     outbound: mpsc::UnboundedSender<WireRequest>,
+    raw_h2_target: Option<(String, u16, String)>,
     pending_requests: mpsc::Sender<BatchedRequests>,
     /// The stream's own ctx, distinct from its connection ctx (Go derives one
     /// so the dispatcher's error handling can tell them apart).
@@ -189,14 +198,24 @@ impl TsoStream {
         let ongoing_gauge = crate::pd::metrics::global_metrics()
             .ongoing_request_count_gauge
             .with_label_values(&[stream_id.as_ref()]);
-        let (outbound, outbound_rx) = mpsc::unbounded_channel();
         let (pending_requests, pending_rx) = mpsc::channel(MAX_PENDING_REQUESTS_IN_TSO_STREAM);
         let server_url_arc: Arc<str> = Arc::from(server_url.as_str());
+        let raw_h2_target = if crate::pd::home::raw_h2_tso_enabled()
+            && matches!(factory, StreamBuilderFactory::Pd)
+            && forwarded_host.is_none()
+            && matches!(channel, Channel::Tonic(_))
+        {
+            super::raw_h2::parse_plain_http_target(&server_url)
+        } else {
+            None
+        };
+        let (outbound, outbound_rx) = mpsc::unbounded_channel();
         let stream = Arc::new(Self {
             server_url: server_url_arc,
             stream_id,
             ongoing_gauge,
             outbound,
+            raw_h2_target,
             pending_requests,
             cancel: ctx.child(),
             state: AtomicI32::new(STREAM_STATE_IDLE),
@@ -319,10 +338,17 @@ impl TsoStream {
         self.evicted.store(true, Ordering::Release);
     }
 
+    #[inline]
+    pub(crate) fn raw_h2_target(&self) -> Option<(&str, u16, &str)> {
+        self.raw_h2_target
+            .as_ref()
+            .map(|(h, p, a)| (h.as_str(), *p, a.as_str()))
+    }
+
     /// Go `canceledErr`: the error that finishes the pending requests once
     /// the stream is canceled. An evicted stream fails them with
     /// `ErrClientTSOStreamClosed`, which callers retry as a leader change.
-    fn canceled_err(&self) -> Error {
+    pub(crate) fn canceled_err(&self) -> Error {
         if self.evicted.load(Ordering::Acquire) {
             return errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into();
         }
@@ -441,6 +467,7 @@ fn open_responses(
     }
 }
 
+
 /// Go `recvLoop`.
 async fn recv_loop(
     stream: Arc<TsoStream>,
@@ -448,6 +475,12 @@ async fn recv_loop(
     mut pending_requests: mpsc::Receiver<BatchedRequests>,
 ) {
     let metrics = crate::pd::metrics::global_metrics();
+    let estimate_latency_gauge = metrics
+        .estimate_tso_latency_gauge
+        .with_label_values(&[&stream.stream_id]);
+    let local_request_duration_tso = metrics.request_duration_tso.local();
+    let local_tso_batch_size = metrics.tso_batch_size.local();
+    let mut local_metric_ticks: u32 = 0;
     let mut filter = RcFilter::new(FILTER_CUTOFF_FREQ, FILTER_NEW_SAMPLE_WEIGHT_UPPER_BOUND);
     let mut current_req: Option<BatchedRequests> = None;
     let finish_with_err: Error = 'recv: {
@@ -509,8 +542,13 @@ async fn recv_loop(
             let Some(request) = current_req.take() else {
                 break 'recv Error::StringError("tsoStream timing order broken".to_owned());
             };
-            metrics.request_duration_tso.observe(latency.as_secs_f64());
-            metrics.tso_batch_size.observe(f64::from(result.count));
+            local_request_duration_tso.observe(latency.as_secs_f64());
+            local_tso_batch_size.observe(f64::from(result.count));
+            local_metric_ticks = local_metric_ticks.wrapping_add(1);
+            if (local_metric_ticks & 63) == 0 {
+                local_request_duration_tso.flush();
+                local_tso_batch_size.flush();
+            }
             // Go `updateEstimatedLatency`, over log(latency in micros).
             let micros = latency.as_micros().max(1) as f64;
             let filtered = filter.update(request.start_time, micros.ln());
@@ -518,26 +556,34 @@ async fn recv_loop(
             stream
                 .estimated_latency_micros
                 .store(estimated as u64, Ordering::Release);
-            metrics
-                .estimate_tso_latency_gauge
-                .with_label_values(&[&stream.stream_id])
-                .set(estimated * 1e-6);
+            estimate_latency_gauge.set(estimated * 1e-6);
             if i64::from(result.count) != request.count {
                 current_req = Some(request);
                 break 'recv errs::ERR_TSO_LENGTH.error().with_stack().into();
             }
             stream.ongoing_gauge.dec();
-            (request.callback)(result, request.req_keyspace_group_id, None);
+            let batch_count = result.count;
+            if let Some(finish_clients) =
+                (request.callback)(result, request.req_keyspace_group_id, None)
+            {
+                if batch_count <= 1 {
+                    finish_clients();
+                } else {
+                    crate::pd::home::dispatch_wake(finish_clients);
+                }
+            }
         }
     };
 
     // The deferred half of Go's recvLoop.
     if let Some(request) = current_req.take() {
-        (request.callback)(
+        if let Some(finish_clients) = (request.callback)(
             TsoRequestResult::default(),
             request.req_keyspace_group_id,
             Some(dup_error(&finish_with_err)),
-        );
+        ) {
+            finish_clients();
+        }
     }
     let message = finish_with_err.to_string();
     *stream.stopped_with_err.lock().unwrap() = Some(dup_error(&finish_with_err));
@@ -568,11 +614,13 @@ async fn recv_loop(
     );
     pending_requests.close();
     while let Some(request) = pending_requests.recv().await {
-        (request.callback)(
+        if let Some(finish_clients) = (request.callback)(
             TsoRequestResult::default(),
             request.req_keyspace_group_id,
             Some(dup_error(&finish_with_err)),
-        );
+        ) {
+            finish_clients();
+        }
     }
     stream.ongoing_gauge.set(0.0);
     let _ = metrics
