@@ -113,3 +113,45 @@ pub const fn get_kv_priority(priority: tidb_ast::StatementPriority) -> tidb_mysq
     }
 }
 
+
+/// Whether the statement context permits zero-protobuf synchronous local scan/batch-get.
+pub(crate) fn direct_local_read_eligible(ctx: &crate::StmtContext) -> bool {
+    !ctx.in_explain_analyze_stmt()
+        && !ctx.is_staleness()
+        && ctx.replica_read() == crate::ReplicaReadType::Leader
+        && !ctx.weak_consistency()
+        && !ctx.rc_check_ts()
+        && !ctx.not_fill_cache()
+        && ctx.rpc_interceptor().handle().is_none_or(|i| i.is_passthrough())
+        && ctx.keys_read().max() == 0
+        && ctx.runaway_checker().is_none()
+}
+
+/// Builds a [`crate::point_get::PointOutput`] mapping each output schema column of a
+/// plain non-virtual IntHandle table scan directly to stored table offsets.
+pub(crate) fn direct_table_output(
+    table: &tidb_table::tables::TableCommon,
+    schema_cols: &[tidb_expr::expression::Column],
+) -> Option<crate::point_get::PointOutput> {
+    if schema_cols.is_empty() {
+        return None;
+    }
+    let stored_cols = table.columns();
+    let mut output_cols = Vec::with_capacity(schema_cols.len());
+    for col in schema_cols {
+        if col.id == tidb_model::column::EXTRA_HANDLE_ID {
+            output_cols.push(crate::access_path::HandleOutputColumn::ExtraHandle);
+            continue;
+        }
+        let pos = stored_cols
+            .iter()
+            .position(|c| {
+                let c = c.read();
+                c.id == col.id
+                    && c.state == tidb_model::SchemaState::PUBLIC
+                    && !c.is_generated()
+            })?;
+        output_cols.push(crate::access_path::HandleOutputColumn::Stored(pos));
+    }
+    Some(crate::point_get::PointOutput::new(table, output_cols))
+}

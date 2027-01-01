@@ -1947,12 +1947,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // every statement and clears the statement collector while it is OFF.
         // The session collector may outlive a toggle, so its presence alone
         // must not decide whether this statement reports index usage.
+        let cache = self
+            .session_vars()
+            .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new);
         let collect_execution_info = self.session_vars().enable_collect_execution_info();
-        let runtime_stats_coll = collect_execution_info.then(|| {
-            self.session_vars()
-                .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new)
-                .runtime_stats_coll(reuse_runtime_stats)
-        });
+        let runtime_stats_coll =
+            collect_execution_info.then(|| cache.runtime_stats_coll(reuse_runtime_stats));
         let runtime_stats_source: Option<
             Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
         > = runtime_stats_coll.clone().map(|coll| {
@@ -1960,16 +1960,31 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         });
         // Go `selectResult.updateCopRuntimeStats` feeds the statement's
         // `RuntimeStatsColl` with every response it reads.
+        let extra_cop_sink = self.statement_cop_response_sink();
         let cop_response_sink: Option<Arc<dyn crate::CopResponseSink>> =
             match &runtime_stats_coll {
+                Some(coll) if extra_cop_sink.is_none() => {
+                    let restricted = self.session_vars().restricted_sql;
+                    let cached: Arc<crate::statement_cop_stats::RuntimeStatsCollSink> =
+                        cache.cached_cop_sink(coll, restricted, || {
+                            Arc::new(
+                                crate::statement_cop_stats::RuntimeStatsCollSink::new(
+                                    Arc::clone(coll),
+                                    None,
+                                )
+                                .with_in_restricted_sql(restricted),
+                            )
+                        });
+                    Some(cached as Arc<dyn crate::CopResponseSink>)
+                }
                 Some(coll) => Some(Arc::new(
                     crate::statement_cop_stats::RuntimeStatsCollSink::new(
                         Arc::clone(coll),
-                        self.statement_cop_response_sink(),
+                        extra_cop_sink,
                     )
                     .with_in_restricted_sql(self.session_vars().restricted_sql),
                 )),
-                None => self.statement_cop_response_sink(),
+                None => extra_cop_sink,
             };
         self.statement_result_authority_ref()
             .replace(Some(result_authority));
@@ -2038,9 +2053,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             locked_tables: self.locked_tables(),
             ddl_sql_mode: snapshot.sql_mode.0,
         };
-        let cache = self
-            .session_vars()
-            .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new);
         // A read and a write differ in their error levels alone (Go's
         // per-statement arms of `ResetContextOfStmt`); every setting below is
         // the session's, whichever statement reads it.
@@ -2076,7 +2088,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_string_type_flags(string_type_flags)
                     .with_mview_maintenance(vars.in_mview_maintenance, vars.restricted_sql)
                     .with_request_source(session_request_source(vars))
-                    .with_kv_exec_counter(self.statement_kv_exec_counter())
                     .with_keys_read(crate::KeysReadBudget::new(
                         Arc::clone(self.statement_keys_read_ref()),
                         vars.max_keys_read(*self.statement_in_select_ref()),

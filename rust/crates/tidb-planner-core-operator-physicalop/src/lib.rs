@@ -3587,10 +3587,21 @@ pub struct PhysicalIndexMergeReader {
 
 /// Go `ExtractCorColumns` over each access condition: whether one reads a
 /// correlated column.
-fn have_cor_col(access_condition: &[Expression]) -> bool {
-    access_condition
-        .iter()
-        .any(|cond| !tidb_expr::simple_expr::extract_cor_columns(cond).is_empty())
+fn have_cor_col(access_condition: &tidb_expr::expression::SharedConditions) -> bool {
+    if access_condition.is_empty() {
+        return false;
+    }
+    match access_condition.cached_tag() {
+        1 => false,
+        2 => true,
+        _ => {
+            let has = access_condition
+                .iter()
+                .any(tidb_expr::simple_expr::has_cor_column);
+            access_condition.set_cached_tag(if has { 2 } else { 1 });
+            has
+        }
+    }
 }
 
 impl PhysicalTableScan {

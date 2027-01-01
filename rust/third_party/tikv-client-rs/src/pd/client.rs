@@ -234,6 +234,17 @@ pub trait PdClient: Send + Sync + 'static {
         None
     }
 
+    /// Lock-free check whether `[start_key, end_key)` lies wholly within one
+    /// fresh cached region led by `local_store_id`.
+    fn is_single_local_region_cached(
+        &self,
+        _start_key: &[u8],
+        _end_key: &[u8],
+        _local_store_id: u64,
+    ) -> bool {
+        false
+    }
+
     /// The replica number of a cached local region and where its leader's
     /// store is from this client, which a write's request units depend on.
     fn local_replica_route(
@@ -2080,6 +2091,16 @@ where
     ) -> Option<crate::local::LocalRegionMeta> {
         self.region_cache
             .try_get_cached_local_leader_for_keys(keys, local_store_id)
+    }
+
+    fn is_single_local_region_cached(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        local_store_id: u64,
+    ) -> bool {
+        self.region_cache
+            .is_single_local_region_cached(start_key, end_key, local_store_id)
     }
 
     fn local_replica_route(

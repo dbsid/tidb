@@ -18,7 +18,9 @@ use super::{txn_start_ts, ProviderSessionVars};
 use crate::{EnterNewTxnType, TxnContext, TxnContextProvider};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
-use tidb_planner::common_plans::is_point_get_with_pk_or_unique_key_by_auto_commit;
+use tidb_planner::common_plans::{
+    is_point_get_with_pk_or_unique_key_by_auto_commit, single_region_atomic_max_ts_bounds,
+};
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
@@ -114,24 +116,31 @@ impl tidb_sessionctx::TxnPlanAdvisor for OptimisticPlanAdvisor {
     fn advise_optimize_with_plan(
         &self,
         plan: &dyn std::any::Any,
-        _insert_replace_or_on_duplicate: bool,
+        insert_replace_or_on_duplicate: bool,
     ) -> bool {
         // `p.isTidbSnapshotEnabled()` / `p.isBeginStmtWithStaleRead()`: no
         // advisor is published for those statements.
-        if self.optimize_with_max_ts.load(Ordering::Relaxed) {
+        if self.optimize_with_max_ts.load(Ordering::Relaxed) || insert_replace_or_on_duplicate {
             return false;
         }
         let Some(plan) = plan.downcast_ref::<PhysicalPlan>() else {
             return false;
         };
-        if is_point_get_with_pk_or_unique_key_by_auto_commit(self.auto_commit_txn, plan)
-            // A refusal is Go's `p.txn != nil`: the transaction has already
-            // been activated, so its start ts has already been used.
-            && self
-                .future
+        let eligible = if is_point_get_with_pk_or_unique_key_by_auto_commit(self.auto_commit_txn, plan) {
+            self.future
                 .upgrade()
                 .is_some_and(|future| future.force_prepare_const_start_ts(u64::MAX).is_ok())
+        } else if let Some((table_start, table_end)) =
+            single_region_atomic_max_ts_bounds(self.auto_commit_txn, plan)
         {
+            self.future.upgrade().is_some_and(|future| {
+                future.is_single_region_cached(&table_start, &table_end)
+                    && future.force_prepare_const_start_ts(u64::MAX).is_ok()
+            })
+        } else {
+            false
+        };
+        if eligible {
             self.optimize_with_max_ts.store(true, Ordering::Relaxed);
         }
         false

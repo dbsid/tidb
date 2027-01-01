@@ -87,8 +87,8 @@ struct Shared {
     partition_handle_from_table: bool,
     /// Go `keepOrder`.
     keep_order: bool,
-    /// Go `startTS`.
-    start_ts: u64,
+    /// Go `startTS` (atomic so a `u64::MAX` single-region miss upgrades to a real PD TSO before fallback).
+    start_ts: std::sync::atomic::AtomicU64,
     /// Go `columns`, which each task's table reader decodes.
     columns: Arc<[tidb_model::GoShared<tidb_model::ColumnInfo>]>,
     /// Go `getPhysicalTableID(e.table)`.
@@ -310,6 +310,19 @@ pub struct IndexLookUpExecutor {
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's rows over (`setDummy`).
     dummy: bool,
+    /// Pre-validated zero-protobuf local lookup decoder (non-unique IntHandle index + plain TableScan).
+    direct_lookup: Option<DirectLocalLookup>,
+    /// True when direct local lookup handled open().
+    direct_active: bool,
+    /// Materialized chunk from direct local lookup.
+    direct_chunk: Option<Chunk>,
+}
+
+struct DirectLocalLookup {
+    table: Arc<tidb_table::tables::TableCommon>,
+    output: crate::point_get::PointOutput,
+    index_cols_len: usize,
+    physical_table_id: i64,
 }
 
 impl IndexLookUpExecutor {
@@ -538,7 +551,7 @@ impl IndexLookUpExecutor {
             partition_handle_from_index,
             partition_handle_from_table,
             keep_order,
-            start_ts: store.start_ts(),
+            start_ts: std::sync::atomic::AtomicU64::new(store.start_ts()),
             columns: ts.columns.as_slice().into(),
             physical_table_id: ts.physical_table_id,
             avg_row_size: avg_table_row_size,
@@ -570,6 +583,37 @@ impl IndexLookUpExecutor {
                     index_end_recorded: false,
                 }
             }),
+        };
+        let direct_local_lookup = if !dummy
+            && !partition_table_mode
+            && table_ids.len() == 1
+            && !is_common_handle
+            && !index_info.unique
+            && !index_info.global
+            && index_plans.len() == 1
+            && table_plans.len() == 1
+            && matches!(index_plans[0], PhysicalPlan::IndexScan(_))
+            && matches!(table_plans[0], PhysicalPlan::TableScan(_))
+            && by_items.is_empty()
+            && scan.grouped_ranges.is_empty()
+            && v.pushed_limit.is_none()
+            && shared.check_index_value.is_none()
+            && !keep_order
+            && !partition_handle_from_index
+            && !partition_handle_from_table
+            && table_info.temp_table_type == tidb_model::TempTableType::NONE
+            && table_info.table_cache_status_type == tidb_model::TableCacheStatusType::DISABLE
+        {
+            crate::remote_scan::direct_table_output(&table, &meta.schema().columns).map(|output| {
+                DirectLocalLookup {
+                    table: Arc::clone(&table),
+                    output,
+                    index_cols_len: index_info.columns.len(),
+                    physical_table_id: ts.physical_table_id,
+                }
+            })
+        } else {
+            None
         };
         Ok(Some(Self {
             index_root_plan_id: *index_plan_ids.last().unwrap_or(&(meta.id() as isize)),
@@ -607,6 +651,9 @@ impl IndexLookUpExecutor {
             worker_cancel: None,
             workers: None,
             dummy,
+            direct_lookup: direct_local_lookup,
+            direct_active: false,
+            direct_chunk: None,
         }))
     }
 
@@ -1242,7 +1289,7 @@ impl IndexWorker {
                     &self.statement,
                     dag,
                     tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_range),
-                    self.shared.start_ts,
+                    self.shared.start_ts.load(Ordering::Acquire),
                     field_types,
                 )
             },
@@ -1768,7 +1815,7 @@ fn execute_table_task(
             physical_table_id,
             is_common_handle: shared.table_info.read().is_common_handle,
             columns: shared.columns.clone(),
-            start_ts: shared.start_ts,
+            start_ts: shared.start_ts.load(Ordering::Acquire),
             net_data_size: shared.avg_row_size * handles.len() as f64,
         },
         &mut handles,
@@ -2094,11 +2141,24 @@ impl Executor for IndexLookUpExecutor {
     /// statement's, the key ranges built (charging it), then `open`'s reset
     /// and attach again; the workers start at the first `Next`.
     fn open(&mut self) -> Result<(), ExecError> {
+        self.direct_active = false;
+        self.direct_chunk = None;
         self.shared.mem_tracker.reset();
         self.shared.mem_tracker.attach_to(&self.stmt_mem_tracker);
         self.kv_ranges = self.build_table_key_ranges()?;
         if self.dummy {
             return Ok(());
+        }
+        if self.try_open_direct_local_lookup()? {
+            return Ok(());
+        }
+        if self.shared.start_ts.load(Ordering::Acquire) == u64::MAX {
+            let real_ts = self
+                .shared
+                .client
+                .current_timestamp()
+                .map_err(|e| ExecError::Internal(e.into()))?;
+            self.shared.start_ts.store(real_ts, Ordering::Release);
         }
         self.open_inner()
     }
@@ -2107,6 +2167,15 @@ impl Executor for IndexLookUpExecutor {
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         if self.dummy {
             req.reset();
+            return Ok(());
+        }
+        if self.direct_active {
+            req.reset();
+            if let Some(mut chunk) = self.direct_chunk.take() {
+                let rows = chunk.num_rows() as u64;
+                req.swap_columns(&mut chunk);
+                tidb_kv::storage::note_storage_op(|ops| ops.cop_rows += rows);
+            }
             return Ok(());
         }
         if self.workers.is_none() {
@@ -2134,6 +2203,8 @@ impl Executor for IndexLookUpExecutor {
 
     /// Go `IndexLookUpExecutor.Close`.
     fn close(&mut self) -> Result<(), ExecError> {
+        self.direct_active = false;
+        self.direct_chunk = None;
         self.shared.finished.store(true, Ordering::Release);
         // Go `e.cancelFunc()`: wakes an index worker waiting for adaptive
         // admission.
@@ -2185,3 +2256,163 @@ impl Executor for IndexLookUpExecutor {
 #[cfg(test)]
 #[path = "index_lookup_adaptive_tests.rs"]
 mod adaptive_tests;
+
+impl IndexLookUpExecutor {
+    fn try_open_direct_local_lookup(&mut self) -> Result<bool, ExecError> {
+        let Some(direct) = self.direct_lookup.as_ref() else {
+            return Ok(false);
+        };
+        if self.adaptive_limit_controller.is_some()
+            || self.partition_range_map.is_some()
+            || self.kv_ranges.len() != 1
+            || !crate::remote_scan::direct_local_read_eligible(&self.shared.ctx)
+        {
+            return Ok(false);
+        }
+        let ranges = &self.kv_ranges[0];
+        if ranges.is_empty() {
+            self.direct_active = true;
+            return Ok(true);
+        }
+        let mut sorted: Vec<(&[u8], &[u8])> = ranges
+            .iter()
+            .map(|r| (r.start_key.as_slice(), r.end_key.as_slice()))
+            .collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        let src = self.shared.ctx.request_source();
+        let req_src: &str = &src.source_type;
+        let rg_name = self.shared.ctx.resource_group_name();
+        let max_exec_ms = self.shared.ctx.max_execution_time_ms();
+        let max_rows = self.meta.max_chunk_size().clamp(64, 1024);
+        let start_ts = self.shared.start_ts.load(Ordering::Acquire);
+
+        // Single-region unified atomic snapshot fast path (1 snapshot for BOTH index
+        // scan AND record BatchGet, legal even at `start_ts == u64::MAX`).
+        if direct.physical_table_id > 0 && direct.physical_table_id < i64::MAX {
+            let mut table_start = [0u8; 9];
+            let mut table_end = [0u8; 9];
+            table_start[0] = b't';
+            table_start[1..9]
+                .copy_from_slice(&((direct.physical_table_id as u64) ^ (1u64 << 63)).to_be_bytes());
+            table_end[0] = b't';
+            table_end[1..9].copy_from_slice(
+                &(((direct.physical_table_id + 1) as u64) ^ (1u64 << 63)).to_be_bytes(),
+            );
+            if let Some(lookup_res) = self.shared.client.try_index_lookup_local_fast(
+                &sorted,
+                direct.physical_table_id,
+                direct.index_cols_len,
+                &table_start,
+                &table_end,
+                start_ts,
+                self.desc,
+                max_rows,
+                max_exec_ms,
+                rg_name,
+                req_src,
+            ) {
+                if !lookup_res.flat_rows.is_empty() {
+                    let mut chunk = Chunk::new_chunk_with_capacity(
+                        self.meta.ret_field_types(),
+                        lookup_res.flat_rows.len(),
+                    );
+                    let decode_ctx = crate::RowDecodeContext::for_query(&self.shared.ctx);
+                    let mut datums = None;
+                    for &(h, off, end) in &lookup_res.flat_rows {
+                        let val = &lookup_res.flat_buf[off as usize..end as usize];
+                        direct.output.append_row(
+                            &mut datums,
+                            &direct.table,
+                            None,
+                            &decode_ctx,
+                            &mut chunk,
+                            &tidb_table::tables::TableHandle::Int(h),
+                            val,
+                        )?;
+                    }
+                    self.direct_chunk = Some(chunk);
+                }
+                self.direct_active = true;
+                tidb_kv::storage::note_storage_op(|ops| ops.cop_scans += 1);
+                return Ok(true);
+            }
+        }
+
+        // Two-step local fallback is ONLY valid for real snapshot timestamps (`!= u64::MAX`),
+        // because two separate calls at `u64::MAX` could observe two different MVCC snapshots!
+        if start_ts == u64::MAX {
+            return Ok(false);
+        }
+
+        let Some(scan_res) = self.shared.client.try_scan_local_fast(
+            &sorted,
+            start_ts,
+            self.desc,
+            tidb_kv::LocalFastScanMode::KeysOnly,
+            max_rows,
+            max_exec_ms,
+            rg_name,
+            req_src,
+        ) else {
+            return Ok(false);
+        };
+
+        if scan_res.keys.is_empty() {
+            self.direct_active = true;
+            tidb_kv::storage::note_storage_op(|ops| ops.cop_scans += 1);
+            return Ok(true);
+        }
+
+        let mut handles: Vec<i64> = Vec::with_capacity(scan_res.keys.len());
+        for key in &scan_res.keys {
+            let Ok(Some(tidb_kv::Handle::Int(h))) =
+                tidb_tablecodec::decode_index_handle(key, &[], direct.index_cols_len)
+            else {
+                return Ok(false);
+            };
+            handles.push(h.value());
+        }
+        handles.sort_unstable();
+        handles.dedup();
+
+        let mut record_keys: Vec<Vec<u8>> = Vec::with_capacity(handles.len());
+        for &h in &handles {
+            record_keys.push(
+                tidb_tablecodec::table_key::encode_int_row_key(direct.physical_table_id, h).to_vec(),
+            );
+        }
+        let Some(pairs) = self.shared.client.try_batch_get_local_fast(
+            &record_keys,
+            start_ts,
+            max_exec_ms,
+            rg_name,
+            req_src,
+        ) else {
+            return Ok(false);
+        };
+
+        let mut chunk = Chunk::new_chunk_with_capacity(self.meta.ret_field_types(), pairs.len());
+        let decode_ctx = crate::RowDecodeContext::for_query(&self.shared.ctx);
+        let mut datums = None;
+        for (raw_key, val) in &pairs {
+            let Ok(tidb_tablecodec::table_key::RecordHandle::Int(h)) = tidb_tablecodec::table_key::decode_row_key(raw_key)
+            else {
+                return Ok(false);
+            };
+            direct.output.append_row(
+                &mut datums,
+                &direct.table,
+                None,
+                &decode_ctx,
+                &mut chunk,
+                &tidb_table::tables::TableHandle::Int(h),
+                val,
+            )?;
+        }
+        self.direct_chunk = Some(chunk);
+        self.direct_active = true;
+        tidb_kv::storage::note_storage_op(|ops| ops.cop_scans += 1);
+        Ok(true)
+    }
+}

@@ -568,6 +568,9 @@ struct CachedStmtCtxSlots {
     /// one released on top: the next statement takes the one whose memory is
     /// still in the CPU's caches.
     free: Vec<Shared<StmtContextData>>,
+    /// Recycled `Arc<StatementHandles>` slots so hot queries avoid allocating a
+    /// fresh `Arc<StatementHandles>` on every statement.
+    free_handles: Vec<Arc<StatementHandles>>,
     /// Go `StatementContext.cache.{MemTracker, DiskTracker}` for each of the
     /// two `cachedStmtCtx[2]` slots (`pkg/sessionctx/stmtctx/stmtctx.go:428-434, 1078-1088`).
     trackers: [Option<(Arc<tidb_memory::Tracker>, Arc<tidb_memory::Tracker>)>; 2],
@@ -578,6 +581,7 @@ impl Default for CachedStmtCtxSlots {
     fn default() -> Self {
         Self {
             free: Vec::with_capacity(FREE_STMT_CTXS),
+            free_handles: Vec::with_capacity(FREE_STMT_CTXS),
             trackers: [None, None],
             // Start at 1 so the first statement acquires slot 0, then 1, then 0...
             last_tracker_slot: 1,
@@ -591,19 +595,33 @@ struct CachedStmtCtxPool {
     /// Go `StmtCtx.RuntimeStatsColl`: the collection the current (or last)
     /// statement took.
     runtime_stats: Mutex<Option<Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl>>>,
+    /// Cached `RuntimeStatsCollSink` keyed by `(Arc::as_ptr(coll) as usize, restricted_sql)`
+    /// so repeated statements avoid allocating a fresh `Arc<RuntimeStatsCollSink>` per query.
+    cop_sink: Mutex<Option<(usize, bool, Arc<dyn std::any::Any + Send + Sync>)>>,
     /// A statement boundary opened ([`CachedStmtCtx::begin_statement`]) and
     /// the statement has not taken its collection yet.
     new_statement: std::sync::atomic::AtomicBool,
 }
 
 impl CachedStmtCtxPool {
-    fn release(&self, data: Shared<StmtContextData>) {
+    fn release(&self, data: Shared<StmtContextData>, handles: Option<Arc<StatementHandles>>) {
         let mut slots = self
             .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slots.free.len() < FREE_STMT_CTXS {
             slots.free.push(data);
+        }
+        if let Some(mut h) = handles {
+            if slots.free_handles.len() < FREE_STMT_CTXS {
+                if let Some(inner) = Arc::get_mut(&mut h) {
+                    inner.process_plan_info = None;
+                    inner.statement_hooks = None;
+                    inner.cop_response_sink = None;
+                    inner.session_txn_future = None;
+                    slots.free_handles.push(h);
+                }
+            }
         }
     }
 }
@@ -649,12 +667,22 @@ impl CachedStmtCtx {
     pub fn runtime_stats_coll(&self, reuse: bool) -> Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl> {
         let mut kept = self.pool.runtime_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let new_statement = self.pool.new_statement.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let base_refs = if !new_statement {
+            let sink = self.pool.cop_sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            1 + usize::from(
+                kept.as_ref()
+                    .zip(sink.as_ref())
+                    .is_some_and(|(c, (k, _, _))| *k == Arc::as_ptr(c) as usize),
+            )
+        } else {
+            1
+        };
         let coll = match kept.take() {
             Some(previous) if new_statement && reuse => {
                 previous.reset();
                 previous
             }
-            Some(current) if !new_statement && Arc::strong_count(&current) > 1 => current,
+            Some(current) if !new_statement && Arc::strong_count(&current) > base_refs => current,
             Some(previous) if !new_statement && Arc::weak_count(&previous) == 0 => {
                 previous.reset();
                 previous
@@ -663,6 +691,34 @@ impl CachedStmtCtx {
         };
         *kept = Some(Arc::clone(&coll));
         coll
+    }
+
+    /// Reuses or builds a cached object tied to `coll` and `restricted_sql`.
+    #[must_use]
+    pub fn cached_cop_sink<T: Send + Sync + 'static>(
+        &self,
+        coll: &Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl>,
+        restricted_sql: bool,
+        build: impl FnOnce() -> Arc<T>,
+    ) -> Arc<T> {
+        let key = Arc::as_ptr(coll) as usize;
+        let mut slot = self
+            .pool
+            .cop_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_key, cached_restricted, ref any_arc)) = *slot {
+            if cached_key == key && cached_restricted == restricted_sql {
+                if let Ok(typed) = Arc::clone(any_arc).downcast::<T>() {
+                    return typed;
+                }
+            }
+        }
+        let created = build();
+        let erased: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::clone(&created) as Arc<dyn std::any::Any + Send + Sync>;
+        *slot = Some((key, restricted_sql, erased));
+        created
     }
 
     /// Initializes the statement memory and disk trackers backed by the two
@@ -777,14 +833,23 @@ impl CachedStmtCtx {
         memory: StatementMemory,
         mut session: StmtContextSessionState,
     ) -> StmtContext {
-        let handles = session.statement_handles.take().map(Arc::new);
-        let recycled = self
-            .pool
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .free
-            .pop();
+        let (recycled, recycled_handles) = {
+            let mut slots = self
+                .pool
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (slots.free.pop(), slots.free_handles.pop())
+        };
+        let handles = session.statement_handles.take().map(|fresh| {
+            if let Some(mut h) = recycled_handles {
+                if let Some(inner) = Arc::get_mut(&mut h) {
+                    *inner = fresh;
+                    return h;
+                }
+            }
+            Arc::new(fresh)
+        });
         if let Some(mut arc_data) = recycled {
             if let Some(data) = Shared::get_mut(&mut arc_data) {
                 data.reset_for_reuse(
@@ -1264,7 +1329,7 @@ impl Drop for StmtContext {
             return;
         };
         data.clear_for_pool();
-        pool.release(self.0.clone());
+        pool.release(self.0.clone(), self.1.take());
     }
 }
 
@@ -3724,7 +3789,10 @@ context_configuration! {
     /// Retains the statement counter through every execution context clone.
     #[must_use]
     pub fn with_kv_exec_counter(mut self, counter: tidb_topsql_stmtstats::KvExecCounterHandle) -> Self {
-        self.rpc_interceptor = tidb_kv::RpcInterceptorOption::new(counter.rpc_interceptor());
+        self.rpc_interceptor = match counter.rpc_interceptor_if_enabled() {
+            Some(handle) => tidb_kv::RpcInterceptorOption::new(handle),
+            None => tidb_kv::RpcInterceptorOption::default(),
+        };
         self.kv_exec_counter = counter;
         self
     }

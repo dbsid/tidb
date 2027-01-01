@@ -947,6 +947,24 @@ impl<PdC: PdClient> Client<PdC> {
             .is_some()
     }
 
+    /// Lock-free check whether `[start_key, end_key)` is wholly contained in a
+    /// single fresh cached region led by the embedded local store.
+    #[inline]
+    pub fn is_single_region_cached(&self, start_key: &[u8], end_key: &[u8]) -> bool {
+        if !matches!(self.keyspace, Keyspace::Disable) {
+            return false;
+        }
+        let Some(reg) = crate::local::active_local_backend() else {
+            return false;
+        };
+        let store_id = reg.store_id();
+        if store_id == 0 {
+            return false;
+        }
+        self.pd
+            .is_single_local_region_cached(start_key, end_key, store_id)
+    }
+
     /// Go `KVStore.GetCodec`: the immutable keyspace codec selection.
     pub fn keyspace(&self) -> Keyspace {
         self.keyspace

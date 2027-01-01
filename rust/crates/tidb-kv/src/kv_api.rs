@@ -184,6 +184,96 @@ pub trait Client: fmt::Debug + Send + Sync {
 
     /// Go `Client.IsRequestTypeSupported`.
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool;
+
+    /// Zero-protobuf synchronous multi-range local MVCC scan over raw key ranges.
+    #[allow(clippy::too_many_arguments)]
+    fn try_scan_local_fast(
+        &self,
+        _ranges: &[(&[u8], &[u8])],
+        _start_ts: u64,
+        _desc: bool,
+        _mode: LocalFastScanMode,
+        _max_rows: usize,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<LocalFastScanResult> {
+        None
+    }
+
+    /// Zero-protobuf synchronous local `BatchGet` over sorted raw keys.
+    fn try_batch_get_local_fast(
+        &self,
+        _keys: &[Vec<u8>],
+        _start_ts: u64,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        None
+    }
+
+    /// Zero-protobuf synchronous single-region atomic secondary-index lookup.
+    #[allow(clippy::too_many_arguments)]
+    fn try_index_lookup_local_fast(
+        &self,
+        _index_ranges: &[(&[u8], &[u8])],
+        _table_id: i64,
+        _index_cols_len: usize,
+        _table_start: &[u8],
+        _table_end: &[u8],
+        _start_ts: u64,
+        _desc: bool,
+        _max_rows: usize,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<LocalFastIndexLookupResult> {
+        None
+    }
+
+    /// Fetches a real TSO from the store oracle (used to upgrade `u64::MAX`
+    /// single-region atomic reads before falling back to multi-region coprocessor).
+    fn current_timestamp(&self) -> Result<u64, String> {
+        Err("current_timestamp is unavailable from this client".to_owned())
+    }
+}
+
+/// Mode for [`Client::try_scan_local_fast`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalFastScanMode {
+    /// Count visible rows without allocating keys or values.
+    CountOnly,
+    /// Return visible raw user keys without allocating values.
+    KeysOnly,
+    /// Return visible `(raw_key, value)` pairs.
+    KeysAndValues,
+    /// Return visible row values only (omitting keys) in a single flat buffer.
+    ValuesOnly,
+}
+
+/// Result returned by [`Client::try_scan_local_fast`].
+#[derive(Debug)]
+pub struct LocalFastScanResult {
+    /// Visible row count (populated in `CountOnly` mode).
+    pub count: u64,
+    /// Visible raw user keys (populated in `KeysOnly` mode).
+    pub keys: Vec<Vec<u8>>,
+    /// Visible `(raw_key, value)` pairs (legacy fallback).
+    pub pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Flat contiguous buffer holding keys and/or values (`KeysAndValues` / `ValuesOnly`).
+    pub flat_buf: Vec<u8>,
+    /// `(key_off, val_off, val_end)` byte offsets into `flat_buf`.
+    pub flat_spans: Vec<(u32, u32, u32)>,
+}
+
+/// Result returned by [`Client::try_index_lookup_local_fast`].
+#[derive(Debug)]
+pub struct LocalFastIndexLookupResult {
+    /// Flat contiguous buffer holding all fetched record values.
+    pub flat_buf: Vec<u8>,
+    /// `(int_handle, val_off, val_end)` byte offsets into `flat_buf`.
+    pub flat_rows: Vec<(i64, u32, u32)>,
 }
 
 /// Go `copErrorResponse`: the response of a request that failed before any

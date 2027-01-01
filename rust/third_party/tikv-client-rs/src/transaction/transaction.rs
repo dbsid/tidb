@@ -1421,6 +1421,7 @@ impl crate::interceptor::RpcInterceptor for PrimaryCommitAmbiguity {
 }
 
 /// How often a commit waiting for the local store checks whether to give up.
+#[cfg(test)]
 const DIRECT_PREWRITE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// client-go `Backoffer.CheckKilled`, as `KVSnapshot.get`'s first pass
@@ -11311,19 +11312,15 @@ impl<PdC: PdClient> Committer<PdC> {
         let started = crate::util::monotonic::Instant::now();
         let ctx = crate::context::Context::from_scopes();
         let rpc_deadline = crate::go::rpc_deadline();
+        let mut tick_rx = crate::local::subscribe_direct_prewrite_tick();
         loop {
-            let next_check =
-                crate::util::monotonic::Instant::now() + DIRECT_PREWRITE_CHECK_INTERVAL;
-            let answered = async {
-                tokio::select! {
-                    biased;
-                    answer = &mut answer => Some(answer),
-                    () = ctx.done() => None,
-                }
+            let answered = tokio::select! {
+                biased;
+                answer = &mut answer => Some(answer),
+                () = ctx.done() => None,
+                _ = tick_rx.changed() => None,
             };
-            if let Some(Some(answer)) =
-                crate::go::timer::timeout_at(next_check, answered).await
-            {
+            if let Some(answer) = answered {
                 return answer;
             }
             let reason = if started.elapsed() >= timeout {
@@ -11373,11 +11370,12 @@ impl<PdC: PdClient> Committer<PdC> {
             || (self.mutations.len() == 1
                 && (self.settings.expected_prev_commit_ts_key.is_empty()
                     || self.mutations[0].key == self.settings.expected_prev_commit_ts_key));
+        let is_pessimistic = matches!(self.options.kind, TransactionKind::Pessimistic(_));
         let direct_local_eligible = self.options.try_one_pc
-            && matches!(self.options.kind, TransactionKind::Optimistic)
             && !self.mutations.is_empty()
-            && self.mutations.len() <= 8
+            && self.mutations.len() <= 16
             && expected_prev_key_matches
+            && (!is_pessimistic || (expected_prev == 0 && self.for_update_ts_constraints.is_empty()))
             && self
                 .rpc_interceptor
                 .as_ref()
@@ -11396,13 +11394,16 @@ impl<PdC: PdClient> Committer<PdC> {
                 self.settings.resource_group_tagger.is_none()
                     || reg.backend().may_omit_dynamic_resource_tag()
             }) {
-                let key_slices: Vec<&[u8]> =
-                    self.mutations.iter().map(|m| m.key.as_slice()).collect();
+                let mut key_slices_buf: [&[u8]; 16] = [&[]; 16];
+                for (slot, m) in key_slices_buf.iter_mut().zip(self.mutations.iter()) {
+                    *slot = m.key.as_slice();
+                }
+                let key_slices = &key_slices_buf[..self.mutations.len()];
                 let rg_name = self.resource_group_name.as_deref().unwrap_or("");
                 let req_source = self.settings.request_source.context_value();
                 let direct = self
                     .rpc
-                    .try_get_cached_local_leader_for_keys(&key_slices, reg.store_id())
+                    .try_get_cached_local_leader_for_keys(key_slices, reg.store_id())
                     .and_then(|region| {
                         let charge = crate::resource_control::admit_direct(rg_name, &req_source)?;
                         Some((region, charge))
@@ -11414,9 +11415,38 @@ impl<PdC: PdClient> Committer<PdC> {
                         Keyspace::ApiV2NoPrefix => (true, 0),
                         Keyspace::Disable | Keyspace::V1Ttl => (false, 0),
                     };
+                    let direct_for_update_ts = match &self.options.kind {
+                        TransactionKind::Pessimistic(for_update_ts)
+                            if for_update_ts.version() == 0
+                                && self.has_any_constraint_check_keys() =>
+                        {
+                            self.start_version.version()
+                        }
+                        TransactionKind::Pessimistic(for_update_ts) => for_update_ts.version(),
+                        TransactionKind::Optimistic => 0,
+                    };
+                    let mut pess_actions_buf = [0i32; 16];
+                    let pess_actions_slice: &[i32] = if is_pessimistic {
+                        for (index, mutation) in self.mutations.iter().enumerate() {
+                            pess_actions_buf[index] =
+                                if self.is_pessimistic_lock_mutation(index, &mutation.key) {
+                                    kvrpcpb::prewrite_request::PessimisticAction::DoPessimisticCheck
+                                        as i32
+                                } else if self.is_constraint_check_mutation(index, &mutation.key) {
+                                    kvrpcpb::prewrite_request::PessimisticAction::DoConstraintCheck
+                                        as i32
+                                } else {
+                                    kvrpcpb::prewrite_request::PessimisticAction::SkipPessimisticCheck
+                                        as i32
+                                };
+                        }
+                        &pess_actions_buf[..self.mutations.len()]
+                    } else {
+                        &[]
+                    };
                     let min_commit_ts = prewrite_min_commit_ts(
                         self.start_version.version(),
-                        0,
+                        direct_for_update_ts,
                         self.min_commit_ts.get(),
                     );
                     let direct_req = crate::local::LocalDirectPrewriteReq {
@@ -11432,6 +11462,8 @@ impl<PdC: PdClient> Committer<PdC> {
                         expected_prev_commit_ts: expected_prev,
                         assertion_level: self.settings.assertion_level as i32,
                         skip_constraint_check: false,
+                        for_update_ts: direct_for_update_ts,
+                        pessimistic_actions: pess_actions_slice,
                         priority: self.options.priority.to_pb() as i32,
                         api_version: self.keyspace.api_version() as i32,
                         keyspace_id,
@@ -11505,6 +11537,15 @@ impl<PdC: PdClient> Committer<PdC> {
                                     reason,
                                 },
                             }));
+                        }
+                        Ok(crate::local::LocalDirectPrewriteOutcome::AlreadyExist { key }) => {
+                            let elapsed = started.elapsed();
+                            crate::stats::record_local_request_ok("Prewrite", elapsed);
+                            return Err(crate::error::KeyExistsError {
+                                already_exist: kvrpcpb::AlreadyExist { key },
+                                value: Vec::new(),
+                            }
+                            .into());
                         }
                         Ok(crate::local::LocalDirectPrewriteOutcome::WriteError(msg)) => {
                             crate::stats::record_local_request_err("Prewrite");

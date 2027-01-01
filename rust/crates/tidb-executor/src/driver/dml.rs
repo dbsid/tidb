@@ -173,12 +173,266 @@ pub(crate) fn run_insert_stmt_with_physical_and_visits(
 /// # Errors
 ///
 /// The build's refusals, the optimizer's and the privilege check's errors.
+struct FastInsertLayoutEntry {
+    table: std::sync::Arc<tidb_table::tables::TableCommon>,
+    columns_specified: bool,
+    col_names: Vec<String>,
+    layout: std::sync::Arc<InsertTargetLayout>,
+    plain_fast_eligible: bool,
+    table_mode: tidb_model::TableMode,
+}
+
+std::thread_local! {
+    static FAST_INSERT_LAYOUT_CACHE: std::cell::RefCell<Vec<FastInsertLayoutEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn try_cached_insert_layout(
+    insert: &tidb_ast::InsertStmt,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> Result<Option<(std::sync::Arc<InsertTargetLayout>, bool, tidb_model::TableMode)>, DriverError> {
+    let Ok((database, table_name)) = split_table_path(&insert.table, current_db) else {
+        return Ok(None);
+    };
+    let Some(TableEntry::Kv(kv)) = catalog.get_in(database, table_name) else {
+        return Ok(None);
+    };
+    // Only cache simple unqualified column lists (most common OLTP INSERT form).
+    if insert.columns.iter().any(|p| p.len() != 1) {
+        return Ok(None);
+    }
+    let hit = FAST_INSERT_LAYOUT_CACHE.with(|cache| {
+        let entries = cache.borrow();
+        for entry in entries.iter() {
+            if std::sync::Arc::ptr_eq(&entry.table, kv)
+                && entry.columns_specified == insert.columns_specified
+                && entry.col_names.len() == insert.columns.len()
+                && entry
+                    .col_names
+                    .iter()
+                    .zip(insert.columns.iter())
+                    .all(|(a, b)| a.as_str() == b[0].as_str())
+            {
+                return Some((
+                    std::sync::Arc::clone(&entry.layout),
+                    entry.plain_fast_eligible,
+                    entry.table_mode,
+                ));
+            }
+        }
+        None
+    });
+    if let Some((layout, eligible, mode)) = hit {
+        refuse_row_id_write(layout.extra_handle_offset, ctx)?;
+        return Ok(Some((layout, eligible, mode)));
+    }
+    let layout = std::sync::Arc::new(resolve_insert_target(insert, catalog, current_db, ctx)?);
+    let (plain_fast_eligible, table_mode) = {
+        let meta = kv.read_meta();
+        let all_public_non_gen = kv.columns().iter().all(|c| {
+            let c = c.read();
+            c.state == tidb_model::SchemaState::PUBLIC && !c.is_generated()
+        });
+        let eligible = layout.extra_handle_offset.is_none()
+            && !layout.generated_targets.iter().any(|&g| g)
+            && meta.foreign_keys.is_empty()
+            && meta.constraints.is_empty()
+            && meta.partition.is_none()
+            && meta.materialized_view.is_none()
+            && meta.materialized_view_base.is_none()
+            && meta.materialized_view_log.is_none()
+            && meta.materialized_view_shadow.is_none()
+            && meta.temp_table_type == tidb_model::TempTableType::NONE
+            && meta.table_cache_status_type == tidb_model::TableCacheStatusType::DISABLE
+            && meta.lock.is_none()
+            && meta.exchange_partition_info.is_none()
+            && all_public_non_gen;
+        (eligible, meta.mode)
+    };
+    if plain_fast_eligible {
+        let col_names: Vec<String> = insert
+            .columns
+            .iter()
+            .map(|p| p[0].to_string())
+            .collect();
+        FAST_INSERT_LAYOUT_CACHE.with(|cache| {
+            let mut entries = cache.borrow_mut();
+            if entries.len() >= 64 {
+                entries.remove(0);
+            }
+            entries.push(FastInsertLayoutEntry {
+                table: std::sync::Arc::clone(kv),
+                columns_specified: insert.columns_specified,
+                col_names,
+                layout: std::sync::Arc::clone(&layout),
+                plain_fast_eligible,
+                table_mode,
+            });
+        });
+    }
+    Ok(Some((layout, plain_fast_eligible, table_mode)))
+}
+
+fn int_digits_u64(mut n: u64) -> usize {
+    let mut d = 1usize;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
+fn try_lower_fast_literal_expr(
+    expr: &tidb_ast::Expr,
+    charset: &str,
+    collation: &str,
+) -> Option<Expression> {
+    match expr {
+        tidb_ast::Expr::Int(digits) => {
+            let (datum, unsigned, printed_len) = match digits.parse::<i64>() {
+                Ok(v) => {
+                    let len = if v < 0 {
+                        1 + int_digits_u64(v.unsigned_abs())
+                    } else {
+                        int_digits_u64(v as u64)
+                    };
+                    (Datum::Int(v), false, len)
+                }
+                Err(_) => {
+                    let v = digits.parse::<u64>().ok()?;
+                    (Datum::UInt(v), true, int_digits_u64(v))
+                }
+            };
+            let mut ft = FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
+            ft.set_flen(printed_len as i64);
+            ft.set_decimal(0);
+            ft.set_charset_name("binary");
+            ft.set_collation_name("binary");
+            ft.add_flags(
+                tidb_datatype::FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::BINARY,
+            );
+            if unsigned {
+                ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
+            }
+            Some(Expression::Constant(tidb_expr::expression::Constant::new(datum, ft)))
+        }
+        tidb_ast::Expr::String(text) => {
+            // Only pure UTF-8/ASCII strings without raw_bytes escapes take the fast path.
+            if !text.is_ascii() {
+                return None;
+            }
+            let bytes = text.as_bytes().to_vec();
+            let mut ft = FieldType::new(tidb_datatype::FieldTypeCode::VarString);
+            ft.set_flen(bytes.len() as i64);
+            ft.set_charset_name(charset);
+            ft.set_collation_name(collation);
+            ft.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+            ft.set_decimal(-1);
+            let datum = Datum::new_collation_string_datum(bytes, ft.collation());
+            Some(Expression::Constant(tidb_expr::expression::Constant::new(datum, ft)))
+        }
+        tidb_ast::Expr::Null => Some(Expression::Constant(tidb_expr::expression::Constant::new(
+            Datum::Null,
+            tidb_expr::result_type::null_literal_type(),
+        ))),
+        _ => None,
+    }
+}
+
 pub fn compile_insert_plan(
     insert: &tidb_ast::InsertStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<CompiledInsert, DriverError> {
+    // Fast zero-planner path for pure literal `INSERT INTO tbl [(cols)] VALUES (...)`:
+    // starts TSO warmup immediately, validates privileges and table mode identically,
+    // and skips logical+physical plan construction and EXPLAIN formatting.
+    let fast_candidate = !insert.replace
+        && !insert.ignore
+        && !insert.set_syntax
+        && insert.source.is_none()
+        && insert.on_duplicate.is_empty()
+        && insert.partitions.is_empty()
+        && insert.returning.is_empty()
+        && insert.hints.is_empty()
+        && !insert.rows.is_empty()
+        && insert.rows.len() <= 16
+        && !ctx.in_explain_analyze_stmt();
+    if fast_candidate {
+        if let Some((layout, plain_fast_eligible, table_mode)) =
+            try_cached_insert_layout(insert, catalog, current_db, ctx)?
+        {
+            if plain_fast_eligible
+                && !layout.target_offsets.is_empty()
+                && insert
+                    .rows
+                    .iter()
+                    .all(|r| r.len() == layout.target_offsets.len())
+            {
+                let (conn_charset, conn_collation) = ctx.connection_charset_info();
+                let mut lists: Vec<Vec<Option<Expression>>> =
+                    Vec::with_capacity(insert.rows.len());
+                let mut all_literals = true;
+                'rows: for row in &insert.rows {
+                    let mut exprs = Vec::with_capacity(row.len());
+                    for expr in row {
+                        if let Some(c) =
+                            try_lower_fast_literal_expr(expr, conn_charset, conn_collation)
+                        {
+                            exprs.push(Some(c));
+                        } else {
+                            all_literals = false;
+                            break 'rows;
+                        }
+                    }
+                    lists.push(exprs);
+                }
+                if all_literals {
+                    let optimize = super::start_optimize_region();
+                    ctx.advise_txn_warmup();
+                    let visit = tidb_planner::plan_builder::visit_info::VisitInfo {
+                        privilege: tidb_mysql::InsertPriv,
+                        database: layout.database.to_ascii_lowercase(),
+                        table: layout.table_name.to_ascii_lowercase(),
+                        column: String::new(),
+                        error: tidb_planner::plan_builder::visit_info::VisitAuthError::TableAccessDenied {
+                            command: "INSERT",
+                            table: layout.table_name.to_ascii_lowercase(),
+                        },
+                        dynamic_privs: Vec::new(),
+                        dynamic_with_grant: false,
+                        alter_writable: false,
+                    };
+                    let visits = vec![visit];
+                    let table_mode_check_tables =
+                        vec![(layout.table_name.clone(), table_mode)];
+                    crate::table_privilege::check_plan_privilege(ctx, catalog, &visits)?;
+                    tidb_planner::privilege_check::check_table_mode_check_tables(
+                        &table_mode_check_tables,
+                    )?;
+                    optimize.end();
+                    let planned = PlannedInsert {
+                        expressions: std::sync::Arc::new(
+                            tidb_planner_core_operator_physicalop::InsertExpressions {
+                                lists,
+                                on_duplicate: Vec::new(),
+                                generated: Vec::new(),
+                            },
+                        ),
+                        actual_col_len: None,
+                        scalar_subqueries: Vec::new(),
+                        visits,
+                        table_mode_check_tables,
+                    };
+                    return Ok(CompiledInsert::FastLiteral { layout, planned });
+                }
+            }
+        }
+    }
+
     let layout = std::sync::Arc::new(resolve_insert_target(insert, catalog, current_db, ctx)?);
     let optimize = super::start_optimize_region();
     // Go `Optimize`'s warm-up: an INSERT has no fast plan (`optimize.go:361`).
@@ -190,14 +444,20 @@ pub fn compile_insert_plan(
     // Go's `Insert` plan keeps its `Columns`: the execution reads the target
     // resolved here.
     layout.keep_in(&dml_root(&physical, "Insert")?.exec_memo);
-    Ok(CompiledInsert { physical: std::sync::Arc::new(physical), planned })
+    Ok(CompiledInsert::Full { physical: std::sync::Arc::new(physical), planned })
 }
 
 /// An INSERT's final plan and the planner's expressions over its target, as
 /// [`compile_insert_plan`] built them (Go's `ExecStmt.Plan`).
-pub struct CompiledInsert {
-    physical: std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
-    planned: PlannedInsert,
+pub enum CompiledInsert {
+    Full {
+        physical: std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+        planned: PlannedInsert,
+    },
+    FastLiteral {
+        layout: std::sync::Arc<InsertTargetLayout>,
+        planned: PlannedInsert,
+    },
 }
 
 /// Go `ExecStmt.Exec` for a compiled INSERT: the executor over the final
@@ -214,7 +474,27 @@ pub fn run_compiled_insert(
     compiled: &mut CompiledInsert,
     batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(u64, Option<u64>), DriverError> {
-    execute_insert_plan(insert, catalog, current_db, ctx, &mut compiled.physical, &compiled.planned, batch)
+    match compiled {
+        CompiledInsert::Full { physical, planned } => {
+            execute_insert_plan(insert, catalog, current_db, ctx, physical, planned, batch)
+        }
+        CompiledInsert::FastLiteral { layout, planned } => {
+            crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
+            let _execution = super::begin_dml_execution("*executor.InsertExec.Next");
+            run_insert_rows(
+                insert,
+                layout,
+                Some(planned),
+                catalog,
+                ctx,
+                None,
+                None,
+                None,
+                None,
+                batch,
+            )
+        }
+    }
 }
 
 fn execute_insert_plan(

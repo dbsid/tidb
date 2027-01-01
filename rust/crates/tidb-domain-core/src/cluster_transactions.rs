@@ -178,6 +178,53 @@ pub trait ClusterTransactions: Send + Sync {
     fn keyspace_id(&self) -> u32 { u32::MAX }
     /// Go `session.store`: the same transaction authority used by this owner.
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
+    /// Lock-free check whether `[start_key, end_key)` is wholly contained in a
+    /// single fresh cached region led by the embedded local store.
+    fn is_single_region_cached(&self, _start_key: &[u8], _end_key: &[u8]) -> bool {
+        false
+    }
+
+    /// Zero-protobuf direct local point `Get` for single-key primary-key lookups.
+    fn try_direct_local_point_get(
+        &self,
+        _key: &[u8],
+        _start_ts: u64,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<Option<Vec<u8>>> {
+        None
+    }
+
+    /// Zero-protobuf direct local point `Get` returning `(value, commit_ts)`.
+    fn try_direct_local_point_get_with_commit_ts(
+        &self,
+        _key: &[u8],
+        _start_ts: u64,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<Option<(Vec<u8>, u64)>> {
+        None
+    }
+
+    /// Zero-protobuf direct local single-region 1PC prewrite for single-row autocommit writes.
+    #[allow(clippy::too_many_arguments)]
+    fn try_direct_local_one_pc_prewrite(
+        &self,
+        _start_ts: u64,
+        _expected_prev_commit_ts: u64,
+        _primary_key: &[u8],
+        _mutations: &[tikv_client::proto::kvrpcpb::Mutation],
+        _lock_ttl: u64,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+        _killed: Option<&std::sync::atomic::AtomicU32>,
+    ) -> Result<tikv_client::local::LocalDirectPrewriteOutcome, String> {
+        Ok(tikv_client::local::LocalDirectPrewriteOutcome::Fallback)
+    }
+
     /// A fresh TSO from the store's oracle (Go `GetOracle().GetTimestamp`):
     /// what `NewTxnInStmt` takes for the session transaction a DDL, account or
     /// ANALYZE statement runs under.
@@ -642,6 +689,12 @@ pub trait TxnFuturePreparer: Send + Sync {
     /// transaction is active).
     fn is_txn_prepared(&self) -> bool;
 
+    /// Checks whether `[start_key, end_key)` is wholly contained in one fresh
+    /// cached local-leader region without activating the transaction.
+    fn is_single_region_cached(&self, _start_key: &[u8], _end_key: &[u8]) -> bool {
+        false
+    }
+
     /// Go `prepareTxn` -> `sctx.PrepareTSFuture` as `ActivateTxn` runs it:
     /// requests the start timestamp of a transaction not yet prepared, its
     /// future pipelined as `pipelined` answers (Go `usePipelinedDmlOrWarn`,
@@ -1021,6 +1074,79 @@ where
         self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
     }
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {self.opener.clone()}
+    fn is_single_region_cached(&self, start_key: &[u8], end_key: &[u8]) -> bool {
+        self.opener
+            .store()
+            .store()
+            .is_single_region_cached(start_key, end_key)
+    }
+
+    fn try_direct_local_point_get(
+        &self,
+        key: &[u8],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<Option<Vec<u8>>> {
+        self.opener.store().store().try_direct_local_point_get(
+            key,
+            start_ts,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+        )
+    }
+
+    fn try_direct_local_point_get_with_commit_ts(
+        &self,
+        key: &[u8],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<Option<(Vec<u8>, u64)>> {
+        self.opener
+            .store()
+            .store()
+            .try_direct_local_point_get_with_commit_ts(
+                key,
+                start_ts,
+                max_execution_duration_ms,
+                resource_group_name,
+                request_source,
+            )
+    }
+
+    fn try_direct_local_one_pc_prewrite(
+        &self,
+        start_ts: u64,
+        expected_prev_commit_ts: u64,
+        primary_key: &[u8],
+        mutations: &[tikv_client::proto::kvrpcpb::Mutation],
+        lock_ttl: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+        killed: Option<&std::sync::atomic::AtomicU32>,
+    ) -> Result<tikv_client::local::LocalDirectPrewriteOutcome, String> {
+        self.opener
+            .store()
+            .store()
+            .try_direct_local_one_pc_prewrite(
+                start_ts,
+                expected_prev_commit_ts,
+                primary_key,
+                mutations,
+                lock_ttl,
+                max_execution_duration_ms,
+                resource_group_name,
+                request_source,
+                killed,
+            )
+            .map_err(|e| e.to_string())
+    }
+
     fn fresh_timestamp(&self) -> Result<u64, String> {
         self.opener.store().get_timestamp_async().wait()
     }

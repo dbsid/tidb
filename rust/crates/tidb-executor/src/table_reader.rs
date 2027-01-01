@@ -304,6 +304,99 @@ pub struct TableReaderExecutor {
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's rows over (`setDummy`).
     dummy: bool,
+    /// Pre-validated zero-protobuf local table scan plan.
+    direct_plan: Option<DirectTablePlan>,
+    /// True when direct local scan handled open().
+    direct_active: bool,
+    /// Materialized chunk from direct local scan.
+    direct_chunk: Option<Chunk>,
+}
+
+#[derive(Clone, Copy)]
+enum FastSingleColKind {
+    RawBytes,
+    SignedInt,
+    UnsignedInt,
+}
+
+enum DirectTablePlan {
+    PlainScan {
+        table: Arc<tidb_table::tables::TableCommon>,
+        output: crate::point_get::PointOutput,
+        fast_single_col: Option<(i64, FastSingleColKind)>,
+    },
+    SumInt {
+        table: Arc<tidb_table::tables::TableCommon>,
+        output: crate::point_get::PointOutput,
+        col_type: FieldType,
+        unsigned: bool,
+        ret_is_decimal: bool,
+        fast_col_id: Option<i64>,
+    },
+    DistinctBinString {
+        table: Arc<tidb_table::tables::TableCommon>,
+        output: crate::point_get::PointOutput,
+        col_type: FieldType,
+        fast_col_id: Option<i64>,
+    },
+}
+
+#[inline]
+fn fast_non_handle_col_id(
+    table: &tidb_table::tables::TableCommon,
+    col: &tidb_expr::expression::Column,
+) -> Option<i64> {
+    if col.id <= 0 || col.id == tidb_model::column::EXTRA_HANDLE_ID {
+        return None;
+    }
+    let meta = table.read_meta();
+    if meta.pk_is_handle
+        && meta
+            .get_pk_col_info()
+            .is_some_and(|pk| pk.read().id == col.id)
+    {
+        return None;
+    }
+    Some(col.id)
+}
+
+#[inline]
+fn fast_single_col_spec(
+    table: &tidb_table::tables::TableCommon,
+    cols: &[tidb_expr::expression::Column],
+    ret_types: &[FieldType],
+) -> Option<(i64, FastSingleColKind)> {
+    if cols.len() != 1 || ret_types.len() != 1 {
+        return None;
+    }
+    let col_id = fast_non_handle_col_id(table, &cols[0])?;
+    let col_ft = cols[0].ret_type.as_deref()?;
+    let ret_ft = &ret_types[0];
+    if col_ft.code() != ret_ft.code() || col_ft.is_unsigned() != ret_ft.is_unsigned() {
+        return None;
+    }
+    let kind = match col_ft.code() {
+        tidb_datatype::FieldTypeCode::String
+        | tidb_datatype::FieldTypeCode::VarString
+        | tidb_datatype::FieldTypeCode::Varchar
+        | tidb_datatype::FieldTypeCode::Blob
+        | tidb_datatype::FieldTypeCode::TinyBlob
+        | tidb_datatype::FieldTypeCode::MediumBlob
+        | tidb_datatype::FieldTypeCode::LongBlob => FastSingleColKind::RawBytes,
+        tidb_datatype::FieldTypeCode::Tiny
+        | tidb_datatype::FieldTypeCode::Short
+        | tidb_datatype::FieldTypeCode::Int24
+        | tidb_datatype::FieldTypeCode::Long
+        | tidb_datatype::FieldTypeCode::LongLong => {
+            if col_ft.is_unsigned() {
+                FastSingleColKind::UnsignedInt
+            } else {
+                FastSingleColKind::SignedInt
+            }
+        }
+        _ => return None,
+    };
+    Some((col_id, kind))
 }
 
 impl TableReaderExecutor {
@@ -413,6 +506,9 @@ impl TableReaderExecutor {
             dag_size: e.dag.len(),
             plan_memo: Arc::default(),
             dummy: false,
+            direct_plan: None,
+            direct_active: false,
+            direct_chunk: None,
             meta: e.meta,
         };
         let statement = crate::remote_scan::pushdown_statement_context(&reader.ctx);
@@ -614,6 +710,17 @@ impl TableReaderExecutor {
         };
         let (virtual_column_index, virtual_column_ret_field_types) =
             crate::mpp_gather::build_virtual_column_info(meta.schema(), &ts.columns);
+        let direct_plan = build_direct_table_plan(
+            is,
+            table_plan,
+            ts.physical_table_id,
+            is_common_handle,
+            temporary,
+            store_type,
+            batch_cop,
+            &virtual_column_index,
+            &meta,
+        );
         Ok(Self {
             meta,
             ctx: ctx.clone(),
@@ -649,6 +756,9 @@ impl TableReaderExecutor {
             // Go: a temporary table's reader is a dummy; its rows are the
             // union scan's.
             dummy: temporary,
+            direct_plan,
+            direct_active: false,
+            direct_chunk: None,
         })
     }
 
@@ -1063,6 +1173,11 @@ impl Executor for TableReaderExecutor {
 
     /// Go `TableReaderExecutor.Open`.
     fn open(&mut self) -> Result<(), ExecError> {
+        self.direct_active = false;
+        self.direct_chunk = None;
+        if self.try_open_direct_local_scan()? {
+            return Ok(());
+        }
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
         let dag = self.reader_dag(&statement)?;
         self.dag_size = dag.encoded.len();
@@ -1155,6 +1270,14 @@ impl Executor for TableReaderExecutor {
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.reset();
         if self.dummy {
+            return Ok(());
+        }
+        if self.direct_active {
+            if let Some(mut chunk) = self.direct_chunk.take() {
+                let rows = chunk.num_rows() as u64;
+                req.swap_columns(&mut chunk);
+                tidb_kv::storage::note_storage_op(|ops| ops.cop_rows += rows);
+            }
             return Ok(());
         }
         // Go `tableResultHandler.nextChunk` over `serialSelectResults`: the
@@ -1302,5 +1425,500 @@ mod reader_plan_memo_tests {
         let listed = memo.columns(&columns);
         assert!(listed.len() == 1 && listed[0].ptr_eq(&columns[0]));
         assert!(Arc::ptr_eq(&listed, &memo.columns(&columns)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_direct_table_plan(
+    is: &tidb_infoschema::SessionExtendedInfoSchema,
+    table_plan: &PhysicalPlan,
+    physical_table_id: i64,
+    is_common_handle: bool,
+    temporary: bool,
+    store_type: tidb_kv::store_type::StoreType,
+    batch_cop: bool,
+    virtual_column_index: &[usize],
+    meta: &ExecutorMeta,
+) -> Option<DirectTablePlan> {
+    if temporary
+        || is_common_handle
+        || store_type != tidb_kv::store_type::StoreType::TiKv
+        || batch_cop
+        || !virtual_column_index.is_empty()
+    {
+        return None;
+    }
+    let table = is.physical_kv_table_by_id(physical_table_id)?;
+    {
+        let m = table.read_meta();
+        if m.temp_table_type != tidb_model::TempTableType::NONE
+            || m.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
+            || m.partition.is_some()
+        {
+            return None;
+        }
+    }
+    let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(table_plan);
+    match plans.as_slice() {
+        [PhysicalPlan::TableScan(_)] => {
+            let output = crate::remote_scan::direct_table_output(&table, &meta.schema().columns)?;
+            let fast_single_col =
+                fast_single_col_spec(&table, &meta.schema().columns, meta.ret_field_types());
+            Some(DirectTablePlan::PlainScan {
+                table,
+                output,
+                fast_single_col,
+            })
+        }
+        [PhysicalPlan::TableScan(_), PhysicalPlan::Projection(proj)] => {
+            if proj.exprs.len() != meta.ret_field_types().len() {
+                return None;
+            }
+            let mut cols = Vec::with_capacity(proj.exprs.len());
+            for expr in &proj.exprs {
+                match expr {
+                    tidb_expr::expression::Expression::Column(col) => cols.push(col.clone()),
+                    _ => return None,
+                }
+            }
+            let output = crate::remote_scan::direct_table_output(&table, &cols)?;
+            let fast_single_col = fast_single_col_spec(&table, &cols, meta.ret_field_types());
+            Some(DirectTablePlan::PlainScan {
+                table,
+                output,
+                fast_single_col,
+            })
+        }
+        [PhysicalPlan::TableScan(_), agg_plan] => {
+            let (agg_funcs, group_by_items) = match agg_plan {
+                PhysicalPlan::StreamAgg(agg) => (&agg.agg_funcs, &agg.group_by_items),
+                PhysicalPlan::HashAgg(agg) => (&agg.agg_funcs, &agg.group_by_items),
+                _ => return None,
+            };
+            if group_by_items.is_empty()
+                && agg_funcs.len() == 1
+                && meta.ret_field_types().len() == 1
+            {
+                let f = &agg_funcs[0];
+                if f.base.name.as_str() == "sum"
+                    && !f.has_distinct
+                    && f.order_by_items.is_empty()
+                    && f.base.args.len() == 1
+                {
+                    let sum_col = match &f.base.args[0] {
+                        tidb_expr::expression::Expression::Column(col) => Some(col),
+                        tidb_expr::expression::Expression::ScalarFunction(sf)
+                            if sf.func_name.lowercase() == "cast" && sf.args.len() == 1 =>
+                        {
+                            match &sf.args[0] {
+                                tidb_expr::expression::Expression::Column(col) => Some(col),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(col) = sum_col {
+                        let col_ft = col.ret_type.as_deref()?;
+                        let is_int = matches!(
+                            col_ft.code(),
+                            tidb_datatype::FieldTypeCode::Tiny
+                                | tidb_datatype::FieldTypeCode::Short
+                                | tidb_datatype::FieldTypeCode::Int24
+                                | tidb_datatype::FieldTypeCode::Long
+                                | tidb_datatype::FieldTypeCode::LongLong
+                        );
+                        let ret_code = meta.ret_field_types()[0].code();
+                        let ret_is_decimal = ret_code == tidb_datatype::FieldTypeCode::NewDecimal;
+                        if is_int
+                            && (ret_is_decimal
+                                || ret_code == tidb_datatype::FieldTypeCode::LongLong)
+                        {
+                            let output = crate::remote_scan::direct_table_output(
+                                &table,
+                                std::slice::from_ref(col),
+                            )?;
+                            let fast_col_id = fast_non_handle_col_id(&table, col);
+                            return Some(DirectTablePlan::SumInt {
+                                table,
+                                output,
+                                col_type: col_ft.clone(),
+                                unsigned: col_ft.is_unsigned(),
+                                ret_is_decimal,
+                                fast_col_id,
+                            });
+                        }
+                    }
+                }
+            }
+            if group_by_items.len() == 1 && meta.ret_field_types().len() == 1 {
+                if let tidb_expr::expression::Expression::Column(col) = &group_by_items[0] {
+                    let funcs_ok = agg_funcs.is_empty()
+                        || (agg_funcs.len() == 1
+                            && agg_funcs[0].base.name.as_str() == "firstrow"
+                            && !agg_funcs[0].has_distinct
+                            && agg_funcs[0].order_by_items.is_empty()
+                            && matches!(
+                                agg_funcs[0].base.args.as_slice(),
+                                [tidb_expr::expression::Expression::Column(c2)]
+                                    if c2.unique_id == col.unique_id
+                            ));
+                    if !funcs_ok {
+                        return None;
+                    }
+                    let col_ft = col.ret_type.as_deref()?;
+                    let is_str = matches!(
+                        col_ft.code(),
+                        tidb_datatype::FieldTypeCode::String
+                            | tidb_datatype::FieldTypeCode::VarString
+                            | tidb_datatype::FieldTypeCode::Varchar
+                    );
+                    let is_bin_coll = matches!(
+                        col_ft.collation_name(),
+                        "utf8mb4_bin" | "utf8_bin" | "binary" | "ascii_bin" | "latin1_bin"
+                    );
+                    if is_str && is_bin_coll {
+                        let output = crate::remote_scan::direct_table_output(
+                            &table,
+                            std::slice::from_ref(col),
+                        )?;
+                        let fast_col_id = fast_non_handle_col_id(&table, col);
+                        return Some(DirectTablePlan::DistinctBinString {
+                            table,
+                            output,
+                            col_type: meta.ret_field_types()[0].clone(),
+                            fast_col_id,
+                        });
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+impl TableReaderExecutor {
+    fn try_open_direct_local_scan(&mut self) -> Result<bool, ExecError> {
+        let Some(direct) = self.direct_plan.as_ref() else {
+            return Ok(false);
+        };
+        if self.dummy
+            || self.partitions.is_some()
+            || !self.grouped_ranges.is_empty()
+            || !self.group_by_col_idxs.is_empty()
+            || !self.by_items.is_empty()
+            || self.range_rebuild.is_some()
+            || !crate::remote_scan::direct_local_read_eligible(&self.ctx)
+        {
+            return Ok(false);
+        }
+        let (signed_ranges, unsigned_ranges) = tidb_distsql::split_ranges_across_int64_boundary(
+            self.ranges.as_slice(),
+            self.keep_order,
+            self.desc,
+            false,
+        );
+        if !unsigned_ranges.is_empty() {
+            return Ok(false);
+        }
+        if signed_ranges.is_empty() {
+            self.direct_active = true;
+            return Ok(true);
+        }
+        let zone = self.ctx.session_zone();
+        let mut kv_ranges =
+            table_handle_ranges_to_kv_ranges(&zone, self.physical_table_id, false, &signed_ranges)?;
+        if kv_ranges.is_empty() {
+            self.direct_active = true;
+            return Ok(true);
+        }
+        kv_ranges.sort_by(compare_range_start);
+        let mut raw_ranges: Vec<(&[u8], &[u8])> = Vec::with_capacity(kv_ranges.len());
+        for r in &kv_ranges {
+            raw_ranges.push((r.start_key.as_slice(), r.end_key.as_slice()));
+        }
+        let src = self.ctx.request_source();
+        let req_src: &str = &src.source_type;
+        let rg_name = self.ctx.resource_group_name();
+        let max_exec_ms = self.ctx.max_execution_time_ms();
+        let max_rows = self.meta.max_chunk_size().clamp(64, 1024);
+
+        let use_values_only = match direct {
+            DirectTablePlan::PlainScan {
+                fast_single_col, ..
+            } => fast_single_col.is_some(),
+            DirectTablePlan::SumInt { fast_col_id, .. } => fast_col_id.is_some(),
+            DirectTablePlan::DistinctBinString { fast_col_id, .. } => fast_col_id.is_some(),
+        };
+        let scan_mode = if use_values_only {
+            tidb_kv::LocalFastScanMode::ValuesOnly
+        } else {
+            tidb_kv::LocalFastScanMode::KeysAndValues
+        };
+        let Some(scan_res) = self.client.try_scan_local_fast(
+            &raw_ranges,
+            self.start_ts,
+            self.desc,
+            scan_mode,
+            max_rows,
+            max_exec_ms,
+            rg_name,
+            req_src,
+        ) else {
+            return Ok(false);
+        };
+
+        let n_rows = scan_res.flat_spans.len();
+        match direct {
+            DirectTablePlan::PlainScan {
+                table,
+                output,
+                fast_single_col,
+            } => {
+                let mut chunk = Chunk::new_chunk_with_capacity(self.meta.ret_field_types(), n_rows);
+                if let Some((col_id, kind)) = *fast_single_col {
+                    for &(_, v_off, v_end) in &scan_res.flat_spans {
+                        let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
+                        let Ok((raw_row, _)) = tidb_rowcodec::RowDecoder::parse(val) else {
+                            return Ok(false);
+                        };
+                        match raw_row.column(col_id) {
+                            Ok(tidb_rowcodec::RawRowValue::NotNull { bytes, .. }) => match kind {
+                                FastSingleColKind::RawBytes => chunk.append_bytes(0, bytes),
+                                FastSingleColKind::SignedInt => {
+                                    let Ok(v) = tidb_rowcodec::decode_raw_int(bytes) else {
+                                        return Ok(false);
+                                    };
+                                    chunk.append_int64(0, v);
+                                }
+                                FastSingleColKind::UnsignedInt => {
+                                    let Ok(v) = tidb_rowcodec::decode_raw_uint(bytes) else {
+                                        return Ok(false);
+                                    };
+                                    chunk.append_uint64(0, v);
+                                }
+                            },
+                            Ok(tidb_rowcodec::RawRowValue::Null) => chunk.append_null(0),
+                            _ => return Ok(false),
+                        }
+                    }
+                } else {
+                    let decode_ctx = crate::RowDecodeContext::for_query(&self.ctx);
+                    let mut datums = None;
+                    for &(k_off, v_off, v_end) in &scan_res.flat_spans {
+                        let raw_key = &scan_res.flat_buf[k_off as usize..v_off as usize];
+                        let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
+                        let Ok(tidb_tablecodec::table_key::RecordHandle::Int(h)) =
+                            tidb_tablecodec::table_key::decode_row_key(raw_key)
+                        else {
+                            return Ok(false);
+                        };
+                        output.append_row(
+                            &mut datums,
+                            table,
+                            None,
+                            &decode_ctx,
+                            &mut chunk,
+                            &tidb_table::tables::TableHandle::Int(h),
+                            val,
+                        )?;
+                    }
+                }
+                self.direct_chunk = Some(chunk);
+            }
+            DirectTablePlan::SumInt {
+                table,
+                output,
+                col_type,
+                unsigned,
+                ret_is_decimal,
+                fast_col_id,
+            } => {
+                if n_rows > 0 {
+                    let mut has_non_null = false;
+                    let mut sum_i128: i128 = 0;
+                    let mut sum_u128: u128 = 0;
+                    if let Some(col_id) = *fast_col_id {
+                        for &(_, v_off, v_end) in &scan_res.flat_spans {
+                            let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
+                            let Ok((raw_row, _)) = tidb_rowcodec::RowDecoder::parse(val) else {
+                                return Ok(false);
+                            };
+                            match raw_row.column(col_id) {
+                                Ok(tidb_rowcodec::RawRowValue::NotNull { bytes, .. }) => {
+                                    has_non_null = true;
+                                    if *unsigned {
+                                        let Ok(v) = tidb_rowcodec::decode_raw_uint(bytes) else {
+                                            return Ok(false);
+                                        };
+                                        sum_u128 = sum_u128.saturating_add(u128::from(v));
+                                    } else {
+                                        let Ok(v) = tidb_rowcodec::decode_raw_int(bytes) else {
+                                            return Ok(false);
+                                        };
+                                        sum_i128 += i128::from(v);
+                                    }
+                                }
+                                Ok(tidb_rowcodec::RawRowValue::Null) => {}
+                                _ => return Ok(false),
+                            }
+                        }
+                    } else {
+                        let decode_ctx = crate::RowDecodeContext::for_query(&self.ctx);
+                        let mut datums = None;
+                        let mut tmp =
+                            Chunk::new_chunk_with_capacity(std::slice::from_ref(col_type), n_rows);
+                        for &(k_off, v_off, v_end) in &scan_res.flat_spans {
+                            let raw_key = &scan_res.flat_buf[k_off as usize..v_off as usize];
+                            let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
+                            let Ok(tidb_tablecodec::table_key::RecordHandle::Int(h)) =
+                                tidb_tablecodec::table_key::decode_row_key(raw_key)
+                            else {
+                                return Ok(false);
+                            };
+                            output.append_row(
+                                &mut datums,
+                                table,
+                                None,
+                                &decode_ctx,
+                                &mut tmp,
+                                &tidb_table::tables::TableHandle::Int(h),
+                                val,
+                            )?;
+                        }
+                        let col = tmp.column(0);
+                        for row_idx in 0..tmp.num_rows() {
+                            if col.is_null(row_idx) {
+                                continue;
+                            }
+                            has_non_null = true;
+                            if *unsigned {
+                                sum_u128 =
+                                    sum_u128.saturating_add(u128::from(col.get_uint64(row_idx)));
+                            } else {
+                                sum_i128 += i128::from(col.get_int64(row_idx));
+                            }
+                        }
+                    }
+                    if has_non_null {
+                        let mut out =
+                            Chunk::new_chunk_with_capacity(self.meta.ret_field_types(), 1);
+                        if *ret_is_decimal {
+                            let dec = if *unsigned {
+                                let Ok(v) = u64::try_from(sum_u128) else {
+                                    return Ok(false);
+                                };
+                                tidb_datatype::MyDecimal::from_uint(v)
+                            } else {
+                                let Ok(v) = i64::try_from(sum_i128) else {
+                                    return Ok(false);
+                                };
+                                tidb_datatype::MyDecimal::from_int(v)
+                            };
+                            out.append_my_decimal(0, &dec);
+                        } else if *unsigned {
+                            let Ok(v) = i64::try_from(sum_u128) else {
+                                return Ok(false);
+                            };
+                            out.append_int64(0, v);
+                        } else {
+                            let Ok(v) = i64::try_from(sum_i128) else {
+                                return Ok(false);
+                            };
+                            out.append_int64(0, v);
+                        }
+                        self.direct_chunk = Some(out);
+                    }
+                }
+            }
+            DirectTablePlan::DistinctBinString {
+                table,
+                output,
+                col_type,
+                fast_col_id,
+            } => {
+                if n_rows > 0 {
+                    if let Some(col_id) = *fast_col_id {
+                        let mut out =
+                            Chunk::new_chunk_with_capacity(self.meta.ret_field_types(), n_rows);
+                        let mut seen: std::collections::HashSet<&[u8]> =
+                            std::collections::HashSet::with_capacity(n_rows);
+                        let mut seen_null = false;
+                        for &(_, v_off, v_end) in &scan_res.flat_spans {
+                            let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
+                            let Ok((raw_row, _)) = tidb_rowcodec::RowDecoder::parse(val) else {
+                                return Ok(false);
+                            };
+                            match raw_row.column(col_id) {
+                                Ok(tidb_rowcodec::RawRowValue::NotNull { bytes, .. }) => {
+                                    if seen.insert(bytes) {
+                                        out.append_bytes(0, bytes);
+                                    }
+                                }
+                                Ok(tidb_rowcodec::RawRowValue::Null) => {
+                                    if !seen_null {
+                                        seen_null = true;
+                                        out.append_null(0);
+                                    }
+                                }
+                                _ => return Ok(false),
+                            }
+                        }
+                        self.direct_chunk = Some(out);
+                    } else {
+                        let decode_ctx = crate::RowDecodeContext::for_query(&self.ctx);
+                        let mut datums = None;
+                        let mut tmp =
+                            Chunk::new_chunk_with_capacity(std::slice::from_ref(col_type), n_rows);
+                        for &(k_off, v_off, v_end) in &scan_res.flat_spans {
+                            let raw_key = &scan_res.flat_buf[k_off as usize..v_off as usize];
+                            let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
+                            let Ok(tidb_tablecodec::table_key::RecordHandle::Int(h)) =
+                                tidb_tablecodec::table_key::decode_row_key(raw_key)
+                            else {
+                                return Ok(false);
+                            };
+                            output.append_row(
+                                &mut datums,
+                                table,
+                                None,
+                                &decode_ctx,
+                                &mut tmp,
+                                &tidb_table::tables::TableHandle::Int(h),
+                                val,
+                            )?;
+                        }
+                        let col = tmp.column(0);
+                        let mut out = Chunk::new_chunk_with_capacity(
+                            self.meta.ret_field_types(),
+                            tmp.num_rows(),
+                        );
+                        let mut seen: std::collections::HashSet<Vec<u8>> =
+                            std::collections::HashSet::with_capacity(tmp.num_rows());
+                        let mut seen_null = false;
+                        for row_idx in 0..tmp.num_rows() {
+                            if col.is_null(row_idx) {
+                                if !seen_null {
+                                    seen_null = true;
+                                    out.append_null(0);
+                                }
+                            } else {
+                                let b = col.get_bytes(row_idx);
+                                let slice: &[u8] = b.as_ref();
+                                if !seen.contains(slice) {
+                                    seen.insert(slice.to_vec());
+                                    out.append_bytes(0, slice);
+                                }
+                            }
+                        }
+                        self.direct_chunk = Some(out);
+                    }
+                }
+            }
+        }
+        self.kv_ranges = Some(tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into());
+        self.direct_active = true;
+        tidb_kv::storage::note_storage_op(|ops| ops.cop_scans += 1);
+        Ok(true)
     }
 }
