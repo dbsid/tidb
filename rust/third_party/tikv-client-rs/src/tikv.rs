@@ -1275,7 +1275,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         }
         let reg = crate::local::active_local_backend()?;
         let store_id = reg.store_id();
-        if store_id == 0 {
+        if store_id == 0 || !reg.backend().may_omit_dynamic_resource_tag() {
             return None;
         }
         let region = self
@@ -1475,7 +1475,7 @@ impl KvStore {
         }
         let reg = crate::local::active_local_backend()?;
         let store_id = reg.store_id();
-        if store_id == 0 {
+        if store_id == 0 || !reg.backend().may_omit_dynamic_resource_tag() {
             return None;
         }
         let groups = self
@@ -1633,7 +1633,7 @@ impl KvStore {
         }
         let reg = crate::local::active_local_backend()?;
         let store_id = reg.store_id();
-        if store_id == 0 {
+        if store_id == 0 || !reg.backend().may_omit_dynamic_resource_tag() {
             return None;
         }
         let (region, region_start, region_end) = self
@@ -1727,7 +1727,7 @@ impl KvStore {
         }
         let reg = crate::local::active_local_backend()?;
         let store_id = reg.store_id();
-        if store_id == 0 {
+        if store_id == 0 || !reg.backend().may_omit_dynamic_resource_tag() {
             return None;
         }
         let groups = self

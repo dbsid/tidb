@@ -2304,6 +2304,9 @@ impl<'s> ClusterServerSession<'s> {
         if values.len() != 1 || !tikv_client::local::has_local_backend() {
             return Ok(None);
         }
+        // Clear any lingering `/*+ SET_VAR(...) */` overlay from the preceding
+        // statement before inspecting session variables (idempotent on fallback).
+        self.session.restore_statement_variables();
         // Strictly autocommit single-key reads only: explicit transactions
         // (including READ COMMITTED, MDL metadata pinning, and read-your-own-writes)
         // always run through `execute_general`.
@@ -2322,10 +2325,17 @@ impl<'s> ClusterServerSession<'s> {
             },
             _ => return Ok(None),
         };
+        let read_engines = self.session.vars().isolation_read_engines();
         if self.session.in_sandbox_mode()
             || tidb_sem_v2::is_enabled()
             || self.session.vars().restricted_sql
             || self.session.vars().in_multi_stmts
+            || self.session.vars().enable_external_ts_read()
+            || !self.session.vars().explicit_request_source_type().is_empty()
+            || (!read_engines.is_empty()
+                && !read_engines
+                    .split(',')
+                    .any(|e| e.trim().eq_ignore_ascii_case("tikv")))
             || self.session.vars().snapshot_ts() != 0
             || self.session.vars().txn_read_ts() != 0
             || self.session.vars().read_staleness() != 0
@@ -2407,7 +2417,7 @@ impl<'s> ClusterServerSession<'s> {
             read_ts,
             max_exec_ms,
             &self.session.vars.resource_group,
-            "external",
+            "external_Select",
         ) else {
             return Ok(None);
         };
@@ -2438,12 +2448,14 @@ impl<'s> ClusterServerSession<'s> {
             std::mem::take(&mut self.session.vars.found_in_plan_cache);
         self.session.vars.prev_found_in_binding =
             std::mem::take(&mut self.session.vars.found_in_binding);
-        self.session.drop_previous_statement_warnings();
+        self.session.begin_cached_prepared_query_boundary();
         self.session.clear_statement_message();
         self.session.vars.prev_row_count = -1;
         self.session.vars.last_found_rows = u64::from(found);
         self.session.vars.last_query_info.start_ts = read_ts;
         self.session.vars.last_query_info.for_update_ts = 0;
+        self.session.vars.last_query_info.ru_consumption = 0.0;
+        self.session.vars.last_query_info.ru_v2_consumption = 0.0;
         self.session.vars.last_query_info.err_msg.clear();
         self.node.ok_packet = WriteOutcome::default();
         self.session.count_executed_statement();

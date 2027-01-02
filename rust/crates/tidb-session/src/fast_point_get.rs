@@ -19,6 +19,7 @@ use crate::domain::session_api::PreparedGeneral;
 use tidb_executor::adapter::ResultFieldMetadata;
 
 const MAX_FAST_PG_COLS: usize = 16;
+const _: () = assert!(MAX_FAST_PG_COLS < 251);
 const MAX_CACHED_STMTS: usize = 64;
 
 /// Outcome returned to `tidb-server` when the direct prepared `PointGet` fast path handled the query.
@@ -170,6 +171,8 @@ fn build_fast_point_get(
         || select.is_in_braces
         || select.with.is_some()
         || !select.hints.is_empty()
+        || select.sql_no_cache
+        || select.priority != tidb_ast::StatementPriority::None
         || select.calc_found_rows
         || select.distinct
         || !select.values.is_empty()
@@ -252,6 +255,12 @@ fn build_fast_point_get(
         || meta.is_common_handle
         || meta.partition.is_some()
         || meta.view.is_some()
+        || meta.materialized_view_shadow.is_some()
+        || meta.materialized_view_log.is_some()
+        || meta
+            .materialized_view
+            .as_ref()
+            .is_some_and(|mv| !mv.read().init_build_state.is_ready())
         || table.is_temporary()
         || meta.mode != TableMode::NORMAL
         || meta.sequence.is_some()
@@ -393,14 +402,17 @@ impl FastPointGetCache {
             e.schema_version == schema_version && e.source_weak.strong_count() > 0
         });
 
-        let plan = statement.prepared_ast().and_then(|prepared| {
-            build_fast_point_get(
-                prepared.statement(),
-                statement.result_fields(),
-                current_db,
-                catalog,
-            )
-        });
+        let plan = statement
+            .prepared_ast()
+            .filter(|prepared| prepared.snapshot_ts_evaluator().is_none())
+            .and_then(|prepared| {
+                build_fast_point_get(
+                    prepared.statement(),
+                    statement.result_fields(),
+                    current_db,
+                    catalog,
+                )
+            });
 
         if self.entries.len() >= MAX_CACHED_STMTS {
             self.entries.remove(0);
@@ -573,6 +585,41 @@ pub(crate) fn decode_row_to_mysql_binary_packet(
 ) -> bool {
     if raw_row.len() < 6 || raw_row[0] != 0x80 || (raw_row[1] & !0x01) != 0 {
         return false;
+    }
+    let large = (raw_row[1] & 0x01) != 0;
+    let num_not_null = u16::from_le_bytes([raw_row[2], raw_row[3]]) as usize;
+    let num_null = u16::from_le_bytes([raw_row[4], raw_row[5]]) as usize;
+    if !large {
+        let offsets_start = 6 + num_not_null + num_null;
+        let data_start = offsets_start + num_not_null * 2;
+        if raw_row.len() < data_start {
+            return false;
+        }
+        let expected_data_len = if num_not_null == 0 {
+            0
+        } else {
+            let p = data_start - 2;
+            u16::from_le_bytes([raw_row[p], raw_row[p + 1]]) as usize
+        };
+        if raw_row.len() - data_start != expected_data_len {
+            return false;
+        }
+    } else {
+        let offsets_start = 6 + (num_not_null + num_null) * 4;
+        let data_start = offsets_start + num_not_null * 4;
+        if raw_row.len() < data_start {
+            return false;
+        }
+        let expected_data_len = if num_not_null == 0 {
+            0
+        } else {
+            let p = data_start - 4;
+            u32::from_le_bytes([raw_row[p], raw_row[p + 1], raw_row[p + 2], raw_row[p + 3]])
+                as usize
+        };
+        if raw_row.len() - data_start != expected_data_len {
+            return false;
+        }
     }
     out.clear();
     let header_len = 1 + (proj_cols.len() + 7 + 2) / 8;
@@ -794,5 +841,56 @@ mod tests {
         assert_eq!(out.len(), 25);
         raw.pop();
         assert!(!decode_row_to_mysql_binary_packet(&raw, 1, &cols, &mut out));
+    }
+
+    #[test]
+    fn decode_v2_row_rejects_trailing_or_truncated_unprojected_column_data() {
+        // 2 non-null cols (id=2 -> i32(42), id=3 -> b"abc"), but query only projects PK + col 2.
+        let mut raw = vec![0x80u8, 0x00, 2, 0, 0, 0];
+        raw.extend_from_slice(&[2u8, 3u8]);
+        raw.extend_from_slice(&4u16.to_le_bytes());
+        raw.extend_from_slice(&7u16.to_le_bytes());
+        raw.extend_from_slice(&42i32.to_le_bytes());
+        raw.extend_from_slice(b"abc");
+
+        let proj_partial = [
+            FastProjCol {
+                col_id: 1,
+                is_pk: true,
+                kind: FastProjKind::LongInt,
+            },
+            FastProjCol {
+                col_id: 2,
+                is_pk: false,
+                kind: FastProjKind::LongInt,
+            },
+        ];
+        let mut out = Vec::new();
+        assert!(decode_row_to_mysql_binary_packet(
+            &raw,
+            7,
+            &proj_partial,
+            &mut out
+        ));
+
+        // Trailing garbage byte must be rejected even though col 3 isn't projected.
+        let mut trailing = raw.clone();
+        trailing.push(0x99);
+        assert!(!decode_row_to_mysql_binary_packet(
+            &trailing,
+            7,
+            &proj_partial,
+            &mut out
+        ));
+
+        // Truncated byte inside unprojected col 3 must also be rejected.
+        let mut truncated = raw;
+        truncated.pop();
+        assert!(!decode_row_to_mysql_binary_packet(
+            &truncated,
+            7,
+            &proj_partial,
+            &mut out
+        ));
     }
 }

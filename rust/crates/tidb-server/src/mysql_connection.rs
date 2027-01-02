@@ -3678,7 +3678,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         && !retried
                         && values.len() == 1
                         && !events.extensions.has_stmt_event_listeners()
-                        && !tidb_topsql_state::top_sql_enabled()
+                        && !tidb_topsql_state::top_profiling_enabled()
                         && result_encoder.can_skip_data_encoding(crate::handshake::DEFAULT_COLLATION_ID as u16)
                     {
                         thread_local! {
