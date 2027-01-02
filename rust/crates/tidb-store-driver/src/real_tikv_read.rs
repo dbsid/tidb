@@ -76,6 +76,101 @@ impl RealTiKvSessionTransportFactory for ProductionReadSessionFactory {
     ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         tidb_copr::batch_coprocessor::send_batch(&self.tikv_store, request)
     }
+
+    fn try_scan_local_fast(
+        &self,
+        ranges: &[(&[u8], &[u8])],
+        start_ts: u64,
+        desc: bool,
+        mode: tidb_kv::LocalFastScanMode,
+        max_rows: usize,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<tidb_kv::LocalFastScanResult> {
+        let client_mode = match mode {
+            tidb_kv::LocalFastScanMode::CountOnly => tikv_client::local::LocalScanMode::CountOnly,
+            tidb_kv::LocalFastScanMode::KeysOnly => tikv_client::local::LocalScanMode::KeysOnly,
+            tidb_kv::LocalFastScanMode::KeysAndValues => {
+                tikv_client::local::LocalScanMode::KeysAndValues
+            }
+            tidb_kv::LocalFastScanMode::ValuesOnly => {
+                tikv_client::local::LocalScanMode::ValuesOnly
+            }
+        };
+        let (count, keys, pairs, flat_buf, flat_spans) =
+            self.tikv_store.store().try_direct_local_scan(
+                ranges,
+                start_ts,
+                desc,
+                client_mode,
+                max_rows,
+                max_execution_duration_ms,
+                resource_group_name,
+                request_source,
+            )?;
+        Some(tidb_kv::LocalFastScanResult {
+            count,
+            keys,
+            pairs,
+            flat_buf,
+            flat_spans,
+        })
+    }
+
+    fn try_batch_get_local_fast(
+        &self,
+        keys: &[Vec<u8>],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.tikv_store.store().try_direct_local_batch_get(
+            keys,
+            start_ts,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+        )
+    }
+
+    fn try_index_lookup_local_fast(
+        &self,
+        index_ranges: &[(&[u8], &[u8])],
+        table_id: i64,
+        index_cols_len: usize,
+        table_start: &[u8],
+        table_end: &[u8],
+        start_ts: u64,
+        desc: bool,
+        max_rows: usize,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<tidb_kv::LocalFastIndexLookupResult> {
+        let (flat_buf, flat_rows) = self.tikv_store.store().try_direct_local_index_lookup(
+            index_ranges,
+            table_id,
+            index_cols_len,
+            table_start,
+            table_end,
+            start_ts,
+            desc,
+            max_rows,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+        )?;
+        Some(tidb_kv::LocalFastIndexLookupResult {
+            flat_buf,
+            flat_rows,
+        })
+    }
+
+    fn current_timestamp(&self) -> Result<u64, String> {
+        self.tikv_store.current_timestamp()
+    }
 }
 
 /// Write capability re-exported so the server never depends on `tidb-kv`

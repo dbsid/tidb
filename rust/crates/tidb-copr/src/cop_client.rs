@@ -69,6 +69,58 @@ pub trait RealTiKvSessionTransportFactory: Send + Sync {
     ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         Err("batch coprocessor is not supported by this store".to_owned())
     }
+
+    /// Optional zero-protobuf synchronous multi-range local MVCC scan.
+    #[allow(clippy::too_many_arguments)]
+    fn try_scan_local_fast(
+        &self,
+        _ranges: &[(&[u8], &[u8])],
+        _start_ts: u64,
+        _desc: bool,
+        _mode: tidb_kv::LocalFastScanMode,
+        _max_rows: usize,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<tidb_kv::LocalFastScanResult> {
+        None
+    }
+
+    /// Optional zero-protobuf synchronous local `BatchGet`.
+    fn try_batch_get_local_fast(
+        &self,
+        _keys: &[Vec<u8>],
+        _start_ts: u64,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        None
+    }
+
+    /// Optional zero-protobuf synchronous single-region atomic index lookup.
+    #[allow(clippy::too_many_arguments)]
+    fn try_index_lookup_local_fast(
+        &self,
+        _index_ranges: &[(&[u8], &[u8])],
+        _table_id: i64,
+        _index_cols_len: usize,
+        _table_start: &[u8],
+        _table_end: &[u8],
+        _start_ts: u64,
+        _desc: bool,
+        _max_rows: usize,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<tidb_kv::LocalFastIndexLookupResult> {
+        None
+    }
+
+    /// Fetches a real TSO from the store oracle.
+    fn current_timestamp(&self) -> Result<u64, String> {
+        Err("current_timestamp is unavailable from this factory".to_owned())
+    }
 }
 
 /// Go `copr.CopClient` over the node's transport factory.
@@ -124,6 +176,79 @@ where
 
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
         RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
+    }
+
+    fn try_scan_local_fast(
+        &self,
+        ranges: &[(&[u8], &[u8])],
+        start_ts: u64,
+        desc: bool,
+        mode: tidb_kv::LocalFastScanMode,
+        max_rows: usize,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<tidb_kv::LocalFastScanResult> {
+        self.factory.try_scan_local_fast(
+            ranges,
+            start_ts,
+            desc,
+            mode,
+            max_rows,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+        )
+    }
+
+    fn try_batch_get_local_fast(
+        &self,
+        keys: &[Vec<u8>],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.factory.try_batch_get_local_fast(
+            keys,
+            start_ts,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+        )
+    }
+
+    fn try_index_lookup_local_fast(
+        &self,
+        index_ranges: &[(&[u8], &[u8])],
+        table_id: i64,
+        index_cols_len: usize,
+        table_start: &[u8],
+        table_end: &[u8],
+        start_ts: u64,
+        desc: bool,
+        max_rows: usize,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<tidb_kv::LocalFastIndexLookupResult> {
+        self.factory.try_index_lookup_local_fast(
+            index_ranges,
+            table_id,
+            index_cols_len,
+            table_start,
+            table_end,
+            start_ts,
+            desc,
+            max_rows,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+        )
+    }
+
+    fn current_timestamp(&self) -> Result<u64, String> {
+        self.factory.current_timestamp()
     }
 }
 
