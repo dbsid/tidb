@@ -1265,6 +1265,75 @@ impl<PdC: PdClient> KvStore<PdC> {
     pub fn is_single_region_cached(&self, start_key: &[u8], end_key: &[u8]) -> bool {
         self.inner.is_single_region_cached(start_key, end_key)
     }
+
+    /// Zero-protobuf direct synchronous local point `Get` for single-key primary-key lookups.
+    /// Returns `None` on any cache miss, lock, non-local region, or resource-control fallback.
+    /// Returns `Some(None)` if the key does not exist, or `Some(Some(value))` if found.
+    pub fn try_direct_local_point_get(
+        &self,
+        key: &[u8],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<Option<Vec<u8>>> {
+        if self.keyspace_meta().is_some() || key.is_empty() {
+            return None;
+        }
+        let reg = crate::local::active_local_backend()?;
+        let store_id = reg.store_id();
+        if store_id == 0 {
+            return None;
+        }
+        let region = self
+            .runtime
+            .pd
+            .try_get_cached_local_leader_for_keys(&[key], store_id)?;
+        let charge = crate::resource_control::admit_direct(resource_group_name, request_source)?;
+        let started = std::time::Instant::now();
+        let direct_req = crate::local::LocalDirectGetReq {
+            region: &region,
+            cluster_id: 0,
+            key,
+            version: start_ts,
+            need_commit_ts: false,
+            priority: 0,
+            isolation_level: 0,
+            api_version: crate::proto::kvrpcpb::ApiVersion::V1 as i32,
+            keyspace_id: 0,
+            has_keyspace_id: false,
+            not_fill_cache: false,
+            task_id: 0,
+            max_execution_duration_ms,
+            resolved_locks: &[],
+            request_source,
+            resource_group_name,
+        };
+        match reg.backend().try_direct_get_fast(direct_req) {
+            crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
+                let elapsed = started.elapsed();
+                crate::stats::record_local_request_ok("Get", elapsed);
+                let req_info = || {
+                    crate::ResourceControlRequestInfo::new(None, region.peer_store_id, 0, false)
+                };
+                charge.settle(
+                    req_info,
+                    crate::ResourceControlResponseInfo {
+                        read_bytes: resp.processed_versions_size,
+                        kv_cpu: Duration::from_nanos(resp.process_wall_time_ns),
+                        response_size: 0,
+                    },
+                    None,
+                );
+                reg.maybe_poll_health_feedback(false, |fb| {
+                    self.runtime.pd.record_local_health_feedback(fb);
+                });
+                Some(resp.value)
+            }
+            _ => None,
+        }
+    }
+
 }
 
 impl KvStore {

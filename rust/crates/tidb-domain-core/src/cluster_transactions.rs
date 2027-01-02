@@ -184,6 +184,19 @@ pub trait ClusterTransactions: Send + Sync {
     fn is_single_region_cached(&self, _start_key: &[u8], _end_key: &[u8]) -> bool {
         false
     }
+
+    /// Zero-protobuf direct local point `Get` for single-key primary-key lookups.
+    fn try_direct_local_point_get(
+        &self,
+        _key: &[u8],
+        _start_ts: u64,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<Option<Vec<u8>>> {
+        None
+    }
+
     /// A fresh TSO from the store's oracle (Go `GetOracle().GetTimestamp`):
     /// what `NewTxnInStmt` takes for the session transaction a DDL, account or
     /// ANALYZE statement runs under.
@@ -1039,6 +1052,24 @@ where
             .store()
             .is_single_region_cached(start_key, end_key)
     }
+
+    fn try_direct_local_point_get(
+        &self,
+        key: &[u8],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<Option<Vec<u8>>> {
+        self.opener.store().store().try_direct_local_point_get(
+            key,
+            start_ts,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+        )
+    }
+
     fn fresh_timestamp(&self) -> Result<u64, String> {
         self.opener.store().get_timestamp_async().wait()
     }

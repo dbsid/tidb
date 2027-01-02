@@ -321,6 +321,16 @@ pub trait QuerySession {
         false
     }
 
+    /// Fast path for prepared single-key primary-key `PointGet` queries.
+    fn try_execute_fast_prepared_point_get(
+        &mut self,
+        _statement: &PreparedGeneral,
+        _values: &[tidb_param::PreparedValue],
+        _row_buf: &mut Vec<u8>,
+    ) -> Result<Option<tidb_session::FastPointGetOutcome>, SqlQueryError> {
+        Ok(None)
+    }
+
     /// Binds and runs one general prepared statement.
     fn execute_general<'a>(
         &'a mut self,

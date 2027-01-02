@@ -332,6 +332,15 @@ impl QuerySession for Session {
             .map_err(|error| tidb_executor::ddl_exec::map_error(error.into()))?;
         Ok(prepared)
     }
+    fn try_execute_fast_prepared_point_get(
+        &mut self,
+        statement: &PreparedGeneral,
+        values: &[tidb_param::PreparedValue],
+        row_buf: &mut Vec<u8>,
+    ) -> Result<Option<tidb_session::FastPointGetOutcome>, SqlQueryError> {
+        self.node_conn()
+            .try_execute_fast_prepared_point_get(statement, values, row_buf)
+    }
     fn execute_general<'a>(
         &'a mut self,
         statement: &PreparedGeneral,

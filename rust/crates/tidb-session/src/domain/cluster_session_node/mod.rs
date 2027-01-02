@@ -2293,7 +2293,138 @@ impl<'s> ClusterServerSession<'s> {
 
 
     /// Go `QueryCtx.ExecuteStmt` of a prepared statement with its parameter
-    /// `values`.
+    /// `values`.    /// Direct local KV fast path for prepared primary-key `PointGet` queries.
+    /// Returns `Ok(Some(FastPointGetOutcome))` if handled directly; returns `Ok(None)`
+    /// without mutating session state if ineligible (caller falls back to `execute_general`).
+    pub fn try_execute_fast_prepared_point_get(
+        &mut self,
+        statement: &PreparedGeneral,
+        values: &[tidb_param::PreparedValue],
+        row_buf: &mut Vec<u8>,
+    ) -> Result<Option<crate::FastPointGetOutcome>, SqlQueryError> {
+        if values.len() != 1 || !tikv_client::local::has_local_backend() {
+            return Ok(None);
+        }
+        let handle = match values[0] {
+            tidb_param::PreparedValue::SignedLongLong(v) => v,
+            tidb_param::PreparedValue::UnsignedLongLong(u) => match i64::try_from(u) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if self.session.in_sandbox_mode()
+            || tidb_sem_v2::is_enabled()
+            || self.session.vars().restricted_sql
+            || self.session.vars().in_multi_stmts
+            || self.session.vars().snapshot_ts() != 0
+            || self.session.vars().read_staleness() != 0
+            || self.session.vars().replica_read() != tidb_kv::ReplicaReadType::Leader
+            || self.session.vars().sql_mode().has_pad_char_to_full_length_mode()
+            || self.session.sql_killer().signal.load(std::sync::atomic::Ordering::Acquire) != 0
+        {
+            return Ok(None);
+        }
+
+        // Determine strictly linearizable MVCC read timestamp:
+        // - Autocommit single-key read: `u64::MAX` (verified single local-leader region below).
+        // - Explicit transaction: real PD `start_ts` ONLY when already active AND session
+        //   write buffer is empty (preserving lazy BEGIN activation and read-your-own-writes).
+        let read_ts = if let Some(explicit) = self.node.txn.explicit() {
+            if !self.node.buffer.is_empty() {
+                return Ok(None);
+            }
+            match explicit.start_ts_if_active() {
+                Some(ts) if ts != 0 => ts,
+                _ => return Ok(None),
+            }
+        } else if !self.session.in_transaction() && self.session.is_autocommit() {
+            u64::MAX
+        } else {
+            return Ok(None);
+        };
+
+        let schema_version = self.node.follower.schema_version();
+        let (db_name, table_name, table_id, pk_min, pk_max, proj_cols, proj_len) = {
+            let catalog = self.node.latest_info_schema();
+            let Some(cached) = self.session.fast_point_get_cache.lookup_or_build(
+                schema_version,
+                &self.session.vars.current_db,
+                statement,
+                catalog.as_ref(),
+            ) else {
+                return Ok(None);
+            };
+            (
+                std::sync::Arc::clone(&cached.db_name),
+                std::sync::Arc::clone(&cached.table_name),
+                cached.table_id,
+                cached.pk_min,
+                cached.pk_max,
+                cached.proj_cols,
+                cached.proj_len,
+            )
+        };
+        if handle < pk_min || handle > pk_max {
+            return Ok(None);
+        }
+        // Live privilege check on every execution.
+        if !self.session.privilege_bypassed
+            && !self.session.has_any_scoped_privilege(
+                &db_name,
+                &table_name,
+                tidb_mysql::privilege::SelectPriv.0,
+            )
+        {
+            return Ok(None);
+        }
+
+        let key = tidb_tablecodec::table_key::encode_int_row_key(table_id, handle);
+        let max_exec_ms = self.session.vars().max_execution_time();
+        let Some(maybe_row) = self.node.transactions.try_direct_local_point_get(
+            &key,
+            read_ts,
+            max_exec_ms,
+            &self.session.vars.resource_group,
+            "external",
+        ) else {
+            return Ok(None);
+        };
+
+        let found = match maybe_row {
+            None => {
+                row_buf.clear();
+                false
+            }
+            Some(raw_row) => {
+                if !crate::fast_point_get::decode_row_to_mysql_binary_packet(
+                    &raw_row,
+                    handle,
+                    &proj_cols[..proj_len],
+                    row_buf,
+                ) {
+                    return Ok(None);
+                }
+                true
+            }
+        };
+
+        self.session.drop_previous_statement_warnings();
+        self.session.clear_statement_message();
+        self.session.vars.prev_row_count = if found { 1 } else { 0 };
+        self.session.vars.last_query_info.start_ts = read_ts;
+        self.session.vars.last_query_info.for_update_ts = 0;
+        self.session.vars.last_query_info.err_msg.clear();
+        self.node.ok_packet = WriteOutcome::default();
+        self.session.count_executed_statement();
+        self.session.update_telemetry_metric();
+
+        Ok(Some(crate::FastPointGetOutcome {
+            schema_version,
+            found,
+        }))
+    }
+
     pub fn execute_general(
         mut self,
         statement: &PreparedGeneral,
