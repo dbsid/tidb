@@ -114,9 +114,46 @@ pub const fn get_kv_priority(priority: tidb_ast::StatementPriority) -> tidb_mysq
 }
 
 
+/// A pending local result owns its charge until the parent takes the columns
+/// or the executor closes. Keep the original size across a column swap.
+pub(crate) struct DirectChunk {
+    chunk: tidb_chunk::chunk::Chunk,
+    tracker: std::sync::Arc<tidb_memory::Tracker>,
+    bytes: i64,
+}
+
+impl DirectChunk {
+    pub(crate) fn new(
+        chunk: tidb_chunk::chunk::Chunk,
+        tracker: &std::sync::Arc<tidb_memory::Tracker>,
+    ) -> Result<Self, tidb_memory::KillStop> {
+        let pending = Self {
+            bytes: chunk.memory_usage(),
+            chunk,
+            tracker: tracker.clone(),
+        };
+        // consume accounts the bytes before delivering a kill signal.
+        pending.tracker.consume(pending.bytes)?;
+        Ok(pending)
+    }
+
+    pub(crate) fn deliver(mut self, req: &mut tidb_chunk::chunk::Chunk) {
+        let rows = self.chunk.num_rows() as u64;
+        req.swap_columns(&mut self.chunk);
+        tidb_kv::storage::note_storage_op(|ops| ops.cop_rows += rows);
+    }
+}
+
+impl Drop for DirectChunk {
+    fn drop(&mut self) {
+        self.tracker.release(self.bytes);
+    }
+}
+
 /// Whether the statement context permits zero-protobuf synchronous local scan/batch-get.
 pub(crate) fn direct_local_read_eligible(ctx: &crate::StmtContext) -> bool {
     !ctx.in_explain_analyze_stmt()
+        && !ctx.session_sql_mode().has_pad_char_to_full_length_mode()
         && !ctx.is_staleness()
         && ctx.replica_read() == crate::ReplicaReadType::Leader
         && !ctx.weak_consistency()

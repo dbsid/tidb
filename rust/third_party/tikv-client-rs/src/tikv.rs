@@ -1328,6 +1328,44 @@ impl<PdC: PdClient> KvStore<PdC> {
     }
 }
 
+// Match the storage-side cap across regions and cache-miss reloads.
+const DIRECT_READ_BYTES: usize = 16 * 1024 * 1024;
+
+// Aggregations and counts cannot tolerate visiting the same key twice.
+fn disjoint_local_ranges(ranges: &[(&[u8], &[u8])]) -> bool {
+    !ranges.is_empty()
+        && ranges.iter().all(|&(start, end)| start < end)
+        && ranges.windows(2).all(|w| w[0].1 <= w[1].0)
+}
+
+#[test]
+fn local_range_order_and_overlap_guard() {
+    let a = b"a".as_slice();
+    let b = b"b".as_slice();
+    let c = b"c".as_slice();
+    assert!(disjoint_local_ranges(&[(a, b), (b, c)]));
+    assert!(!disjoint_local_ranges(&[(b, c), (a, b)]));
+    assert!(!disjoint_local_ranges(&[(a, c), (b, c)]));
+    assert!(!disjoint_local_ranges(&[(a, a)]));
+}
+
+fn reserve_direct_bytes(remaining: &mut usize, bytes: usize) -> Option<()> {
+    *remaining = remaining.checked_sub(bytes)?;
+    Some(())
+}
+
+#[test]
+fn local_read_budget_is_shared_by_regions_and_reloads() {
+    let mut remaining = DIRECT_READ_BYTES;
+    assert_eq!(
+        reserve_direct_bytes(&mut remaining, DIRECT_READ_BYTES - 2),
+        Some(())
+    );
+    assert_eq!(reserve_direct_bytes(&mut remaining, 3), None);
+    assert_eq!(reserve_direct_bytes(&mut remaining, 2), Some(()));
+    assert_eq!(reserve_direct_bytes(&mut remaining, usize::MAX), None);
+}
+
 impl KvStore {
     pub async fn new<S: Into<String>>(pd_endpoints: Vec<S>) -> Result<Self> {
         Self::new_with_config(pd_endpoints, Config::default()).await
@@ -1414,7 +1452,10 @@ impl KvStore {
     )> {
         // Multi-key reads on `kvengine` must use a real snapshot `start_ts < u64::MAX`
         // to preserve Snapshot Isolation against concurrent writes to live `mem_tbls[0]`.
-        if self.keyspace_meta().is_some() || ranges.is_empty() || start_ts == u64::MAX {
+        if self.keyspace_meta().is_some()
+            || !disjoint_local_ranges(ranges)
+            || matches!(start_ts, 0 | u64::MAX)
+        {
             return None;
         }
         let reg = crate::local::active_local_backend()?;
@@ -1432,6 +1473,7 @@ impl KvStore {
         let mut all_flat_spans: Vec<(u32, u32, u32)> = Vec::new();
         let mut exec_stats = crate::local::LocalDirectExecStats::default();
         let mut remaining_rows = max_rows;
+        let mut remaining_bytes = DIRECT_READ_BYTES;
         for (region, sub_ranges) in &groups {
             let charge = crate::resource_control::admit_direct(resource_group_name, request_source)?;
             let mut slice_buf: Vec<(&[u8], &[u8])> = Vec::with_capacity(sub_ranges.len());
@@ -1497,7 +1539,17 @@ impl KvStore {
                         }
                         remaining_rows -= got;
                     }
-                    total_count += resp.count;
+                    total_count = total_count.checked_add(resp.count)?;
+                    reserve_direct_bytes(&mut remaining_bytes, resp.flat_buf.len())?;
+                    for key in &resp.keys {
+                        reserve_direct_bytes(&mut remaining_bytes, key.len())?;
+                    }
+                    for (key, value) in &resp.pairs {
+                        reserve_direct_bytes(
+                            &mut remaining_bytes,
+                            key.len().checked_add(value.len())?,
+                        )?;
+                    }
                     if !resp.keys.is_empty() {
                         if all_keys.is_empty() {
                             all_keys = resp.keys;
@@ -1558,8 +1610,8 @@ impl KvStore {
         request_source: &str,
     ) -> Option<(Vec<u8>, Vec<(i64, u32, u32)>, crate::local::LocalDirectExecStats)> {
         if self.keyspace_meta().is_some()
-            || index_ranges.is_empty()
-            || start_ts == u64::MAX
+            || !disjoint_local_ranges(index_ranges)
+            || matches!(start_ts, 0 | u64::MAX)
             || desc
         {
             return None;
@@ -1629,6 +1681,11 @@ impl KvStore {
                     },
                     None,
                 );
+                if resp.flat_buf.len() > DIRECT_READ_BYTES
+                    || (max_rows != 0 && resp.flat_rows.len() > max_rows)
+                {
+                    return None;
+                }
                 Some((resp.flat_buf, resp.flat_rows, exec_stats))
             }
             _ => None,
@@ -1646,7 +1703,7 @@ impl KvStore {
         resource_group_name: &str,
         request_source: &str,
     ) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, crate::local::LocalDirectExecStats)> {
-        if self.keyspace_meta().is_some() || keys.is_empty() || start_ts == u64::MAX {
+        if self.keyspace_meta().is_some() || keys.is_empty() || matches!(start_ts, 0 | u64::MAX) {
             return None;
         }
         let reg = crate::local::active_local_backend()?;
@@ -1660,6 +1717,7 @@ impl KvStore {
         let mut all_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(keys.len());
         let mut exec_stats = crate::local::LocalDirectExecStats::default();
         let mut any_missed = false;
+        let mut remaining_bytes = DIRECT_READ_BYTES;
         for (region, idxs) in &groups {
             let charge = crate::resource_control::admit_direct(resource_group_name, request_source)?;
             let mut key_slices: Vec<&[u8]> = Vec::with_capacity(idxs.len());
@@ -1709,6 +1767,12 @@ impl KvStore {
                         },
                         None,
                     );
+                    for (key, value) in &resp.pairs {
+                        reserve_direct_bytes(
+                            &mut remaining_bytes,
+                            key.len().checked_add(value.len())?,
+                        )?;
+                    }
                     all_pairs.extend(resp.pairs);
                     if !resp.missed_keys.is_empty() {
                         any_missed = true;
@@ -1809,6 +1873,10 @@ impl KvStore {
                             if p.error.is_some() {
                                 return None;
                             }
+                            reserve_direct_bytes(
+                                &mut remaining_bytes,
+                                p.key.len().checked_add(p.value.len())?,
+                            )?;
                             all_pairs.push((p.key, p.value));
                         }
                     }

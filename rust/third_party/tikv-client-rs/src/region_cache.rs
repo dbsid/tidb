@@ -2077,7 +2077,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             return None;
         }
         let leader = cached.region.leader.as_ref()?;
-        if leader.store_id != local_store_id {
+        if leader.store_id != local_store_id || leader.role != metapb::PeerRole::Voter as i32 {
             return None;
         }
         let epoch = cached.region.region.region_epoch.as_ref();
@@ -2131,7 +2131,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     return None;
                 }
                 let leader = cached.region.leader.as_ref()?;
-                if leader.store_id != local_store_id {
+                if leader.store_id != local_store_id
+                    || leader.role != metapb::PeerRole::Voter as i32
+                {
                     return None;
                 }
                 let epoch = cached.region.region.region_epoch.as_ref();
@@ -2212,7 +2214,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 return None;
             }
             let leader = cached.region.leader.as_ref()?;
-            if leader.store_id != local_store_id {
+            if leader.store_id != local_store_id || leader.role != metapb::PeerRole::Voter as i32 {
                 return None;
             }
             let epoch = cached.region.region.region_epoch.as_ref();

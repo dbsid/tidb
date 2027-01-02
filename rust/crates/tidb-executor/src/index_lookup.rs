@@ -315,7 +315,7 @@ pub struct IndexLookUpExecutor {
     /// True when direct local lookup handled open().
     direct_active: bool,
     /// Materialized chunk from direct local lookup.
-    direct_chunk: Option<Chunk>,
+    direct_chunk: Option<crate::remote_scan::DirectChunk>,
 }
 
 struct DirectLocalLookup {
@@ -2163,10 +2163,8 @@ impl Executor for IndexLookUpExecutor {
         }
         if self.direct_active {
             req.reset();
-            if let Some(mut chunk) = self.direct_chunk.take() {
-                let rows = chunk.num_rows() as u64;
-                req.swap_columns(&mut chunk);
-                tidb_kv::storage::note_storage_op(|ops| ops.cop_rows += rows);
+            if let Some(chunk) = self.direct_chunk.take() {
+                chunk.deliver(req);
             }
             return Ok(());
         }
@@ -2280,7 +2278,7 @@ impl IndexLookUpExecutor {
         let max_exec_ms = self.shared.ctx.max_execution_time_ms();
         let max_rows = self.meta.max_chunk_size().clamp(64, 1024);
         let start_ts = self.shared.start_ts;
-        if start_ts == u64::MAX {
+        if matches!(start_ts, 0 | u64::MAX) {
             return Ok(false);
         }
 
@@ -2328,8 +2326,10 @@ impl IndexLookUpExecutor {
                             val,
                         )?;
                     }
-                    self.shared.mem_tracker.consume(chunk.memory_usage())?;
-                    self.direct_chunk = Some(chunk);
+                    self.direct_chunk = Some(crate::remote_scan::DirectChunk::new(
+                        chunk,
+                        &self.shared.mem_tracker,
+                    )?);
                 }
                 crate::remote_scan::record_direct_local_cop_stats(
                     &self.shared.ctx,
@@ -2378,7 +2378,9 @@ impl IndexLookUpExecutor {
             handles.push(h.value());
         }
         handles.sort_unstable();
-        handles.dedup();
+        if handles.windows(2).any(|w| w[0] == w[1]) {
+            return Ok(false);
+        }
 
         let mut record_keys: Vec<Vec<u8>> = Vec::with_capacity(handles.len());
         for &h in &handles {
@@ -2396,6 +2398,11 @@ impl IndexLookUpExecutor {
             return Ok(false);
         };
 
+        // A dangling index entry must reach report_lookup_inconsistent.
+        // The local client restores key order after partial reloads.
+        if !complete_lookup(&record_keys, &bg_res.pairs) {
+            return Ok(false);
+        }
         let mut chunk = Chunk::new_chunk_with_capacity(self.meta.ret_field_types(), bg_res.pairs.len());
         let decode_ctx = crate::RowDecodeContext::for_query(&self.shared.ctx);
         let mut datums = None;
@@ -2414,7 +2421,7 @@ impl IndexLookUpExecutor {
                 val,
             )?;
         }
-        self.shared.mem_tracker.consume(chunk.memory_usage())?;
+        let chunk = crate::remote_scan::DirectChunk::new(chunk, &self.shared.mem_tracker)?;
         let mut combined_stats = scan_res.exec_stats;
         combined_stats.total_versions = combined_stats
             .total_versions
@@ -2448,4 +2455,19 @@ impl IndexLookUpExecutor {
         tidb_kv::storage::note_storage_op(|ops| ops.cop_scans += 1);
         Ok(true)
     }
+}
+
+fn complete_lookup(keys: &[Vec<u8>], rows: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    keys.iter().eq(rows.iter().map(|(key, _)| key))
+}
+
+#[test]
+fn direct_lookup_requires_one_record_per_index_entry() {
+    let keys = vec![vec![1], vec![2]];
+    let mut rows = vec![(vec![1], vec![])];
+    assert!(!complete_lookup(&keys, &rows));
+    rows.push((vec![1], vec![]));
+    assert!(!complete_lookup(&keys, &rows));
+    rows[1].0[0] = 2;
+    assert!(complete_lookup(&keys, &rows));
 }
