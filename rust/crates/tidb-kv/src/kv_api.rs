@@ -184,6 +184,124 @@ pub trait Client: fmt::Debug + Send + Sync {
 
     /// Go `Client.IsRequestTypeSupported`.
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool;
+
+    /// Zero-protobuf synchronous multi-range local MVCC scan over raw key ranges.
+    #[allow(clippy::too_many_arguments)]
+    fn try_scan_local_fast(
+        &self,
+        _ranges: &[(&[u8], &[u8])],
+        _start_ts: u64,
+        _desc: bool,
+        _mode: LocalFastScanMode,
+        _max_rows: usize,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<LocalFastScanResult> {
+        None
+    }
+
+    /// Zero-protobuf synchronous local `BatchGet` over sorted raw keys.
+    fn try_batch_get_local_fast(
+        &self,
+        _keys: &[Vec<u8>],
+        _start_ts: u64,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+        _cancel_signal: Option<&std::sync::atomic::AtomicU32>,
+    ) -> Option<LocalFastBatchGetResult> {
+        None
+    }
+
+    /// Zero-protobuf synchronous schema-agnostic single-region secondary-scan + primary-get.
+    #[allow(clippy::too_many_arguments)]
+    fn try_scan_and_get_local_fast(
+        &self,
+        _scan_ranges: &[(&[u8], &[u8])],
+        _scan_mode: LocalFastScanMode,
+        _lock_check_start: &[u8],
+        _lock_check_end: &[u8],
+        _start_ts: u64,
+        _desc: bool,
+        _keep_order: bool,
+        _max_rows: usize,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+        _map_entry: &mut dyn FnMut(&[u8], &[u8], &mut Vec<u8>) -> bool,
+    ) -> Option<LocalFastLookupResult> {
+        None
+    }
+}
+
+/// Execution telemetry returned by zero-protobuf synchronous local reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalFastExecStats {
+    /// Total RPC wall time in nanoseconds.
+    pub total_rpc_wall_time_ns: u64,
+    /// Storage processing wall time in nanoseconds.
+    pub process_wall_time_ns: u64,
+    /// Snapshot/schedule wait wall time in nanoseconds.
+    pub wait_wall_time_ns: u64,
+    /// Snapshot acquisition duration in nanoseconds.
+    pub get_snapshot_nanos: u64,
+    /// Total MVCC versions scanned.
+    pub total_versions: u64,
+    /// Visible MVCC versions processed.
+    pub processed_versions: u64,
+    /// Processed version payload bytes.
+    pub processed_versions_size: u64,
+}
+
+/// Mode for [`Client::try_scan_local_fast`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalFastScanMode {
+    /// Count visible rows without allocating keys or values.
+    CountOnly,
+    /// Return visible raw user keys without allocating values.
+    KeysOnly,
+    /// Return visible `(raw_key, value)` pairs.
+    KeysAndValues,
+    /// Return visible row values only (omitting keys) in a single flat buffer.
+    ValuesOnly,
+}
+
+/// Result returned by [`Client::try_scan_local_fast`].
+#[derive(Debug)]
+pub struct LocalFastScanResult {
+    /// Visible row count (populated in `CountOnly` mode).
+    pub count: u64,
+    /// Visible raw user keys (populated in `KeysOnly` mode).
+    pub keys: Vec<Vec<u8>>,
+    /// Visible `(raw_key, value)` pairs (legacy fallback).
+    pub pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Flat contiguous buffer holding keys and/or values (`KeysAndValues` / `ValuesOnly`).
+    pub flat_buf: Vec<u8>,
+    /// `(key_off, val_off, val_end)` byte offsets into `flat_buf`.
+    pub flat_spans: Vec<(u32, u32, u32)>,
+    /// Storage execution telemetry for `CopResponseSink` / `ExecDetails`.
+    pub exec_stats: LocalFastExecStats,
+}
+
+/// Result returned by [`Client::try_batch_get_local_fast`].
+#[derive(Debug)]
+pub struct LocalFastBatchGetResult {
+    /// Retrieved `(raw_key, value)` pairs.
+    pub pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Storage execution telemetry for `CopResponseSink` / `ExecDetails`.
+    pub exec_stats: LocalFastExecStats,
+}
+
+/// Result returned by [`Client::try_scan_and_get_local_fast`].
+#[derive(Debug)]
+pub struct LocalFastLookupResult {
+    /// Flat contiguous buffer holding all fetched `(raw_primary_key, raw_value)` records.
+    pub flat_buf: Vec<u8>,
+    /// `(key_off, val_off, val_end)` byte offsets into `flat_buf`.
+    pub flat_spans: Vec<(u32, u32, u32)>,
+    /// Storage execution telemetry for `CopResponseSink` / `ExecDetails`.
+    pub exec_stats: LocalFastExecStats,
 }
 
 /// Go `copErrorResponse`: the response of a request that failed before any

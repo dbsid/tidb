@@ -119,6 +119,12 @@ pub struct IndexReaderExecutor {
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's entries over (`setDummy`).
     dummy: bool,
+    /// Pre-validated zero-protobuf local covering-index subplan specification.
+    direct_subplan: Option<crate::local_subplan::LocalIndexSubplan>,
+    /// Direct local scan active for this open().
+    direct_active: bool,
+    /// Materialized chunk queued for next().
+    direct_chunk: Option<crate::remote_scan::DirectChunk>,
 }
 
 impl IndexReaderExecutor {
@@ -194,11 +200,11 @@ impl IndexReaderExecutor {
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| ExecError::Internal("the index reader's table is absent from the catalog".into()))?;
         let table_info = table.read_meta();
-        let global = table_info
+        let stored_index = table_info
             .indices
             .iter_deref()
-            .find(|index| index.read().id == scan.index_id)
-            .is_some_and(|index| index.read().global);
+            .find(|index| index.read().id == scan.index_id);
+        let global = stored_index.as_ref().is_some_and(|idx| idx.read().global);
         let mut table_ids = vec![scan.physical_table_id];
         let mut partition_id_map = std::collections::BTreeSet::new();
         // Go `buildIndexReader`: a dynamically pruned partitioned table reads
@@ -246,6 +252,16 @@ impl IndexReaderExecutor {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let direct_subplan = stored_index.as_ref().and_then(|idx| {
+            crate::local_subplan::LocalIndexSubplan::build(
+                &table_info,
+                &idx.read(),
+                ctx.new_collation_enabled(),
+                index_plan,
+                &output_offsets,
+                &meta,
+            )
+        });
         Ok(Some(Self {
             meta,
             ctx: ctx.clone(),
@@ -276,6 +292,9 @@ impl IndexReaderExecutor {
             // Go: a temporary table's reader is a dummy; its rows are the
             // union scan's.
             dummy: table_info.temp_table_type != tidb_model::TempTableType::NONE,
+            direct_subplan,
+            direct_active: false,
+            direct_chunk: None,
         }))
     }
 
@@ -459,8 +478,125 @@ impl Executor for IndexReaderExecutor {
 
     /// Go `IndexReaderExecutor.Open` / `open`.
     fn open(&mut self) -> Result<(), ExecError> {
-        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
+        self.direct_active = false;
+        self.direct_chunk = None;
         let (mut kv_ranges, open_ranges) = self.build_kv_ranges()?;
+        let mem = self.ctx.statement_memory();
+        self.mem_tracker = match self.mem_tracker.take() {
+            Some(tracker) => {
+                tracker.reset();
+                tracker.attach_to(mem.stmt_tracker());
+                Some(tracker)
+            }
+            None => (self.meta.id() > 0).then(|| mem.operator_tracker(self.meta.id())),
+        };
+        if !self.dummy
+            && self.table_ids.len() == 1
+            && self.grouped_ranges.is_empty()
+            && self.group_by_col_idxs.is_empty()
+            && (self.by_items.is_empty() || kv_ranges.len() <= 1)
+            && self.part_range_map.as_ref().is_none_or(|m| m.is_empty())
+            && self.partition_id_map.is_empty()
+            && self.range_rebuild.is_none()
+            && self.meta.max_chunk_size() > 0
+            && crate::remote_scan::direct_local_read_eligible(&self.ctx)
+        {
+            if let Some(direct) = self.direct_subplan.as_ref() {
+                let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(
+                    &self.index_plan,
+                );
+                let tracker = match self.mem_tracker.as_ref() {
+                    Some(t) => Arc::clone(t),
+                    None => Arc::clone(mem.stmt_tracker()),
+                };
+                if kv_ranges.is_empty() {
+                    if plans.len() > 1 {
+                        if let Some(out) = direct.execute_from_scan(
+                            &self.ctx,
+                            &plans,
+                            &self.output_offsets,
+                            self.meta.ret_field_types(),
+                            0,
+                            &[],
+                            &[],
+                        )? {
+                            if out.num_rows() > 0 {
+                                self.direct_chunk =
+                                    Some(crate::remote_scan::DirectChunk::new(out, &tracker)?);
+                            }
+                            self.result = None;
+                            self.kv_ranges = kv_ranges;
+                            self.direct_active = true;
+                            return Ok(());
+                        }
+                    } else {
+                        self.result = None;
+                        self.kv_ranges = kv_ranges;
+                        self.direct_active = true;
+                        return Ok(());
+                    }
+                } else {
+                    kv_ranges.sort_by(|a, b| a.start_key.cmp(&b.start_key));
+                    let mut raw_ranges: Vec<(&[u8], &[u8])> = Vec::with_capacity(kv_ranges.len());
+                    for r in &kv_ranges {
+                        raw_ranges.push((r.start_key.as_slice(), r.end_key.as_slice()));
+                    }
+                    let src = self.ctx.request_source();
+                    let req_src = tikv_client::util::build_request_source(
+                        src.internal,
+                        &src.source_type,
+                        &src.explicit_source_type,
+                    );
+                    let req_src: &str = &req_src;
+                    let rg_name = self.ctx.resource_group_name();
+                    let max_exec_ms = self.ctx.max_execution_time_ms();
+                    let scan_mode = direct.preferred_scan_mode();
+                    let max_rows = if scan_mode == tidb_kv::LocalFastScanMode::CountOnly {
+                        8192
+                    } else {
+                        crate::local_subplan::MAX_LOCAL_SUBPLAN_ROWS
+                    };
+                    if let Some(res) = self.client.try_scan_local_fast(
+                        &raw_ranges,
+                        self.start_ts,
+                        self.desc,
+                        scan_mode,
+                        max_rows,
+                        max_exec_ms,
+                        rg_name,
+                        req_src,
+                    ) {
+                        if let Some(out) = direct.execute_from_scan(
+                            &self.ctx,
+                            &plans,
+                            &self.output_offsets,
+                            self.meta.ret_field_types(),
+                            res.count,
+                            &res.flat_buf,
+                            &res.flat_spans,
+                        )? {
+                            if out.num_rows() > 0 {
+                                self.direct_chunk =
+                                    Some(crate::remote_scan::DirectChunk::new(out, &tracker)?);
+                            }
+                            crate::remote_scan::record_direct_local_cop_stats(
+                                &self.ctx,
+                                self.plan_ids.clone(),
+                                self.meta.id() as isize,
+                                self.meta.ret_field_types().len(),
+                                &res.exec_stats,
+                            );
+                            self.result = None;
+                            self.kv_ranges = kv_ranges;
+                            self.direct_active = true;
+                            tidb_kv::storage::note_storage_op(|ops| ops.cop_scans += 1);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
         // Go `ConstructDAGReq(b.sctx, v.IndexPlans, kv.TiKV)`, rebuilt here,
         // so a correlated filter reads the outer row as `corColInFilter` does.
         let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
@@ -482,16 +618,6 @@ impl Executor for IndexReaderExecutor {
             self.kv_ranges = kv_ranges;
             return Ok(());
         }
-        // Go `memTracker`, reset or made (`NewTracker(e.ID(), -1)`), under
-        // the statement's.
-        self.mem_tracker = match self.mem_tracker.take() {
-            Some(tracker) => {
-                tracker.reset();
-                tracker.attach_to(statement.memory.stmt_tracker());
-                Some(tracker)
-            }
-            None => (self.meta.id() > 0).then(|| statement.memory.operator_tracker(self.meta.id())),
-        };
         kv_ranges.sort_by(|a, b| a.start_key.cmp(&b.start_key));
         self.kv_ranges.clone_from(&kv_ranges);
         // Go `needMergeSort(e.byItems, len(kvRanges))`: one request a key
@@ -528,6 +654,14 @@ impl Executor for IndexReaderExecutor {
         if self.dummy {
             return Ok(());
         }
+        if self.direct_active {
+            if let Some(pending) = self.direct_chunk.as_mut() {
+                if pending.deliver_next(req) {
+                    self.direct_chunk = None;
+                }
+            }
+            return Ok(());
+        }
         let Some(result) = self.result.as_mut() else {
             return Ok(());
         };
@@ -538,6 +672,8 @@ impl Executor for IndexReaderExecutor {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
+        self.direct_active = false;
+        self.direct_chunk = None;
         self.kv_ranges.clear();
         match self.result.take() {
             Some(mut result) => result.close(),

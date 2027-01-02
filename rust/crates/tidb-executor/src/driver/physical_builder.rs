@@ -1828,6 +1828,368 @@ fn build_stream_agg_from_child_exec(
     })))
 }
 
+fn build_unparallel_hash_agg_from_child_exec(
+    plan: &PhysicalPlan,
+    descriptors: &[AggFuncDesc],
+    group_by: &[Expression],
+    child: &Box<dyn Executor>,
+    ctx: &crate::StmtContext,
+) -> Result<
+    Option<Box<dyn FnOnce(Box<dyn Executor>) -> tidb_executor_aggregate::agg_hash_executor::HashAggExec<crate::StmtContext>>>,
+    DriverError,
+> {
+    let output_schema = plan_schema(plan)?;
+    if output_schema.len() != descriptors.len() {
+        return Ok(None);
+    }
+    let child_schema = child.schema();
+    let group_by = resolve_expressions(group_by, child_schema)?;
+    let has_distinct = descriptors.iter().any(|descriptor| descriptor.has_distinct);
+    let Some(resolved) = resolved_descriptors(descriptors, child_schema)? else {
+        return Ok(None);
+    };
+    let mut partial_agg_funcs = Vec::with_capacity(resolved.len());
+    for (i, descriptor) in resolved.iter().enumerate() {
+        let Some(agg_func) = tidb_executor_aggfuncs::agg_builder::build(ctx, descriptor, i) else {
+            return Ok(None);
+        };
+        partial_agg_funcs.push(agg_func);
+    }
+    let executor_meta = meta(ctx, plan, output_schema);
+    let default_val = (group_by.is_empty()
+        && !tidb_expression_aggregation::is_all_first_row(descriptors)
+        && is_final_agg(descriptors))
+    .then(|| {
+        let mut default_val =
+            executor_meta.new_chunk_with_capacity(executor_meta.ret_field_types(), 1, 1);
+        for (i, descriptor) in descriptors.iter().enumerate() {
+            default_val.append_datum(i, &descriptor.base.get_default_value());
+        }
+        default_val
+    });
+    let track_aggregate_memory_usage = track_aggregate_memory_usage(ctx);
+    let memory = ctx.statement_memory();
+    let ctx = ctx.clone();
+    Ok(Some(Box::new(move |child| {
+        tidb_executor_aggregate::agg_hash_executor::HashAggExec::new(
+            executor_meta,
+            child,
+            ctx,
+            memory,
+            tidb_executor_aggregate::agg_hash_executor::HashAggExecBuild {
+                partial_agg_funcs,
+                final_agg_funcs: Vec::new(),
+                group_by_items: group_by,
+                default_val,
+                is_unparallel_exec: true,
+                has_distinct,
+                partial_concurrency: 1,
+                final_concurrency: 1,
+                track_aggregate_memory_usage,
+                enable_parallel_hashagg_spill: false,
+            },
+        )
+        .with_suppress_empty_group_when_no_default(true)
+    })))
+}
+
+fn subplan_exprs_admissible(exprs: &[Expression]) -> bool {
+    !tidb_expr::expr_util::predicates::contain_virtual_column(exprs)
+        && !tidb_expr::expr_util::predicates::contain_correlated_column(exprs)
+}
+
+/// Static pre-check for whether a flattened list-based pushed Coprocessor subplan
+/// (`plans[0]` = `TableScan` or `IndexScan`, `plans[1..]` = pushed unary operators)
+/// can be executed synchronously in-process using TiDB's vectorized operators.
+pub(crate) fn can_build_local_pushed_subplan(plans: &[&PhysicalPlan]) -> bool {
+    if plans.is_empty() {
+        return false;
+    }
+    for &plan in &plans[1..] {
+        let Some(schema) = plan.schema() else {
+            return false;
+        };
+        match plan {
+            PhysicalPlan::Selection(sel) => {
+                if !subplan_exprs_admissible(&sel.conditions) {
+                    return false;
+                }
+            }
+            PhysicalPlan::Projection(proj) => {
+                if schema.len() != proj.exprs.len() || !subplan_exprs_admissible(&proj.exprs) {
+                    return false;
+                }
+            }
+            PhysicalPlan::Limit(limit) => {
+                if !limit.partition_by.is_empty() || limit.prefix_col.is_some() {
+                    return false;
+                }
+            }
+            PhysicalPlan::TopN(topn) => {
+                if !topn.partition_by.is_empty() {
+                    return false;
+                }
+                for item in &topn.by_items {
+                    if !subplan_exprs_admissible(std::slice::from_ref(&item.expr)) {
+                        return false;
+                    }
+                }
+            }
+            PhysicalPlan::StreamAgg(agg) => {
+                if !agg_subplan_admissible(&agg.agg_funcs, &agg.group_by_items, schema) {
+                    return false;
+                }
+            }
+            PhysicalPlan::HashAgg(agg) => {
+                if !agg_subplan_admissible(&agg.agg_funcs, &agg.group_by_items, schema) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn agg_subplan_admissible(
+    agg_funcs: &[AggFuncDesc],
+    group_by_items: &[Expression],
+    output_schema: &Schema,
+) -> bool {
+    let matches_len = output_schema.len() == agg_funcs.len()
+        || (!group_by_items.is_empty()
+            && output_schema.len() == agg_funcs.len() + group_by_items.len());
+    if !matches_len || !subplan_exprs_admissible(group_by_items) {
+        return false;
+    }
+    for f in agg_funcs {
+        if f.has_distinct || !subplan_exprs_admissible(&f.base.args) {
+            return false;
+        }
+        for item in &f.order_by_items {
+            if !subplan_exprs_admissible(std::slice::from_ref(&item.expr)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Wraps a decoded leaf `Executor` (`LocalChunkSourceExec`) bottom-up with
+/// TiDB's own vectorized `SelectionExec`, `ProjectionExec`, `LimitExec`,
+/// `TopNExec`, `StreamAggExec`, and unparallel `HashAggExec` for `plans[1..]`.
+///
+/// Returns `Ok(None)` if any pushed operator or aggregate descriptor cannot be
+/// constructed locally, allowing the caller to fall back cleanly to DistSQL
+/// Coprocessor before any rows are emitted (Probe-before-Emit).
+pub(crate) fn build_local_pushed_subplan(
+    plans: &[&PhysicalPlan],
+    mut current: Box<dyn Executor>,
+    ctx: &crate::StmtContext,
+) -> Result<Option<Box<dyn Executor>>, DriverError> {
+    let memory = ctx.statement_memory();
+    for &plan in &plans[1..] {
+        match plan {
+            PhysicalPlan::Selection(sel) => {
+                let filters = resolve_expressions(&sel.conditions, current.schema())?;
+                let schema = unary_schema(plan, current.as_ref());
+                if schema.len() != current.schema().len() {
+                    return Ok(None);
+                }
+                current = checked_executor(
+                    Box::new(SelectionExec::new(
+                        meta(ctx, plan, schema),
+                        filters,
+                        current,
+                        ctx.clone(),
+                        memory.clone(),
+                    )),
+                    memory.clone(),
+                );
+            }
+            PhysicalPlan::Projection(proj) => {
+                let expressions = resolve_expressions(&proj.exprs, current.schema())?;
+                let schema = plan_schema(plan)?;
+                if schema.len() != expressions.len() {
+                    return Ok(None);
+                }
+                let exec = ProjectionExec::new_projection_exec(
+                    meta(ctx, plan, schema),
+                    expressions,
+                    current,
+                    ctx.clone(),
+                    proj.avoid_column_evaluator,
+                )
+                .with_workers(0)
+                .in_coprocessor(true)
+                .with_mem_tracker(memory.operator_tracker(i64::from(plan.id())));
+                current = checked_executor(Box::new(exec), memory.clone());
+            }
+            PhysicalPlan::Limit(limit) => {
+                if !limit.partition_by.is_empty() || limit.prefix_col.is_some() {
+                    return Ok(None);
+                }
+                let schema = unary_schema(plan, current.as_ref());
+                if current.schema().columns_indices(&schema.columns).is_none() {
+                    return Ok(None);
+                }
+                let max_chunk_size = ctx.executor_chunk_sizes().1;
+                let init_cap = limit.count.min(max_chunk_size as u64) as usize;
+                let exec = LimitExec::new(
+                    ExecutorMeta::new_shared(
+                        schema,
+                        i64::from(plan.base().base.id()),
+                        init_cap,
+                        max_chunk_size,
+                    )
+                    .with_alloc_pool(ctx.chunk_allocator()),
+                    limit.offset,
+                    limit.count,
+                    current,
+                );
+                current = checked_executor(Box::new(exec), memory.clone());
+            }
+            PhysicalPlan::TopN(topn) => {
+                if !topn.partition_by.is_empty() {
+                    return Ok(None);
+                }
+                let mut by_items = Vec::with_capacity(topn.by_items.len());
+                for item in &topn.by_items {
+                    let expr = resolve_expression(item.expr.clone(), current.schema())?;
+                    by_items.push(ByItems {
+                        expr,
+                        desc: item.desc,
+                    });
+                }
+                let schema = unary_schema(plan, current.as_ref());
+                let output_offsets = inline_projection_offsets(&schema, current.schema());
+                if output_offsets.is_none() && schema.len() != current.schema().len() {
+                    return Ok(None);
+                }
+                let child_schema = current.schema().clone();
+                let child_field_types = current.ret_field_types().to_vec();
+                let mut exec = TopNExec::new(
+                    meta(ctx, plan, schema),
+                    by_items,
+                    current,
+                    ctx.clone(),
+                    topn.offset,
+                    topn.count,
+                    memory.clone(),
+                )
+                .with_output_offsets(output_offsets)
+                .with_parallelism(1);
+                if let Some(prefix_col) = topn.prefix_col {
+                    let Some(index) = child_schema
+                        .columns
+                        .iter()
+                        .position(|c| c.unique_id == prefix_col)
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(ft) = child_field_types.get(index).cloned() else {
+                        return Ok(None);
+                    };
+                    exec = exec.with_rank_prefix(index, topn.prefix_len as i64, ft);
+                }
+                current = checked_executor(Box::new(exec), memory.clone());
+            }
+            PhysicalPlan::StreamAgg(_) | PhysicalPlan::HashAgg(_) => {
+                let (orig_descriptors, group_by, is_stream) = match plan {
+                    PhysicalPlan::StreamAgg(a) => (&a.agg_funcs[..], &a.group_by_items[..], true),
+                    PhysicalPlan::HashAgg(a) => (&a.agg_funcs[..], &a.group_by_items[..], false),
+                    _ => unreachable!(),
+                };
+                let output_schema = plan_schema(plan)?;
+                let mut descriptors: Vec<AggFuncDesc> = orig_descriptors.to_vec();
+                if output_schema.len() != descriptors.len() {
+                    if !group_by.is_empty()
+                        && output_schema.len() == descriptors.len() + group_by.len()
+                    {
+                        let Ok(mut first_rows) =
+                            tidb_planner_core_operator_physicalop::final_mode_agg::gen_first_row_agg_for_group_by(
+                                ctx,
+                                group_by,
+                            )
+                        else {
+                            return Ok(None);
+                        };
+                        let base_idx = descriptors.len();
+                        for (j, fr) in first_rows.iter_mut().enumerate() {
+                            fr.mode = AggFunctionMode::Partial1;
+                            if let Some(ft) = output_schema.columns[base_idx + j].ret_type.as_deref()
+                            {
+                                fr.base.ret_type = ft.clone();
+                            }
+                        }
+                        descriptors.extend(first_rows);
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                if current.schema().is_empty() {
+                    for d in &mut descriptors {
+                        if d.base.name.eq_ignore_ascii_case("count")
+                            && !d.has_distinct
+                            && d.base.args.len() <= 1
+                        {
+                            let can_rewrite = match d.base.args.as_slice() {
+                                [] => true,
+                                [Expression::Constant(c)] => {
+                                    c.deferred_expr.is_none()
+                                        && c.param_marker.is_none()
+                                        && !c.value.is_null()
+                                }
+                                [Expression::Column(col)] => {
+                                    (col.id == 0 && col.orig_name.is_empty())
+                                        || col.ret_type.as_deref().is_some_and(|ft| {
+                                            ft.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+                                        })
+                                }
+                                _ => false,
+                            };
+                            if can_rewrite {
+                                d.base.args = vec![Expression::Constant(
+                                    tidb_expr::constant::Constant::new_one(),
+                                )]
+                                .into();
+                            }
+                        }
+                    }
+                }
+                let built: Box<dyn Executor> = if is_stream {
+                    let Some(builder) = build_stream_agg_from_child_exec(
+                        plan,
+                        &descriptors,
+                        group_by,
+                        &current,
+                        ctx,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    Box::new(builder(current))
+                } else {
+                    let Some(builder) = build_unparallel_hash_agg_from_child_exec(
+                        plan,
+                        &descriptors,
+                        group_by,
+                        &current,
+                        ctx,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    Box::new(builder(current))
+                };
+                current = checked_executor(built, memory.clone());
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(current))
+}
+
 /// Go `executorBuilder.buildWindow`: `windows.Build(sctx, v, childExec,
 /// false)` over the window plan, its expressions resolved against the
 /// child's schema (Go `PhysicalWindow.ResolveIndices`).

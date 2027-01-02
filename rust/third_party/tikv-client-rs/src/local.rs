@@ -157,6 +157,129 @@ pub enum LocalDirectPrewriteOutcome {
 
 pub type LocalBoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
+/// Mode for zero-protobuf direct synchronous multi-range MVCC scan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalScanMode {
+    CountOnly,
+    KeysOnly,
+    KeysAndValues,
+    ValuesOnly,
+}
+
+/// Zero-protobuf direct synchronous multi-range MVCC scan request.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalDirectScanReq<'a> {
+    pub region: &'a LocalRegionMeta,
+    pub cluster_id: u64,
+    pub ranges: &'a [(&'a [u8], &'a [u8])],
+    pub start_ts: u64,
+    pub desc: bool,
+    pub mode: LocalScanMode,
+    pub max_rows: usize,
+    pub priority: i32,
+    pub isolation_level: i32,
+    pub api_version: i32,
+    pub keyspace_id: u32,
+    pub has_keyspace_id: bool,
+    pub not_fill_cache: bool,
+    pub task_id: u64,
+    pub max_execution_duration_ms: u64,
+    pub request_source: &'a str,
+    pub resource_group_name: &'a str,
+}
+
+/// Zero-protobuf direct synchronous multi-range MVCC scan response.
+#[derive(Debug)]
+pub struct LocalDirectScanResp {
+    pub count: u64,
+    pub keys: Vec<Vec<u8>>,
+    pub pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    pub flat_buf: Vec<u8>,
+    pub flat_spans: Vec<(u32, u32, u32)>,
+    pub total_rpc_wall_time_ns: u64,
+    pub process_wall_time_ns: u64,
+    pub wait_wall_time_ns: u64,
+    pub get_snapshot_nanos: u64,
+    pub total_versions: u64,
+    pub processed_versions: u64,
+    pub processed_versions_size: u64,
+}
+
+/// Zero-protobuf direct synchronous schema-agnostic single-region secondary-scan + primary-get request.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalDirectScanAndGetReq<'a> {
+    pub region: &'a LocalRegionMeta,
+    pub cluster_id: u64,
+    pub scan_ranges: &'a [(&'a [u8], &'a [u8])],
+    pub scan_mode: LocalScanMode,
+    pub lock_check_start: &'a [u8],
+    pub lock_check_end: &'a [u8],
+    pub region_start: &'a [u8],
+    pub region_end: &'a [u8],
+    pub start_ts: u64,
+    pub desc: bool,
+    pub keep_order: bool,
+    pub max_rows: usize,
+    pub priority: i32,
+    pub isolation_level: i32,
+    pub api_version: i32,
+    pub keyspace_id: u32,
+    pub has_keyspace_id: bool,
+    pub not_fill_cache: bool,
+    pub task_id: u64,
+    pub max_execution_duration_ms: u64,
+    pub request_source: &'a str,
+    pub resource_group_name: &'a str,
+}
+
+/// Zero-protobuf direct synchronous schema-agnostic single-region secondary-scan + primary-get response.
+#[derive(Debug)]
+pub struct LocalDirectScanAndGetResp {
+    pub flat_buf: Vec<u8>,
+    pub flat_spans: Vec<(u32, u32, u32)>,
+    pub total_rpc_wall_time_ns: u64,
+    pub process_wall_time_ns: u64,
+    pub wait_wall_time_ns: u64,
+    pub get_snapshot_nanos: u64,
+    pub total_versions: u64,
+    pub processed_versions: u64,
+    pub processed_versions_size: u64,
+}
+
+/// Zero-protobuf direct synchronous `BatchGet` request.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalDirectBatchGetReq<'a> {
+    pub region: &'a LocalRegionMeta,
+    pub cluster_id: u64,
+    pub keys: &'a [&'a [u8]],
+    pub version: u64,
+    pub need_commit_ts: bool,
+    pub priority: i32,
+    pub isolation_level: i32,
+    pub api_version: i32,
+    pub keyspace_id: u32,
+    pub has_keyspace_id: bool,
+    pub not_fill_cache: bool,
+    pub task_id: u64,
+    pub max_execution_duration_ms: u64,
+    pub request_source: &'a str,
+    pub resource_group_name: &'a str,
+}
+
+/// Zero-protobuf direct synchronous `BatchGet` response.
+#[derive(Debug)]
+pub struct LocalDirectBatchGetResp {
+    pub pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    pub missed_keys: Vec<Vec<u8>>,
+    pub total_rpc_wall_time_ns: u64,
+    pub process_wall_time_ns: u64,
+    pub wait_wall_time_ns: u64,
+    pub get_snapshot_nanos: u64,
+    pub total_versions: u64,
+    pub processed_versions: u64,
+    pub processed_versions_size: u64,
+}
+
 /// In-process local KV store backend implemented by `tidb-one-localkv`.
 pub trait LocalBackend: Send + Sync + 'static {
     /// Local store ID, or `0` if not ready.
@@ -193,6 +316,31 @@ pub trait LocalBackend: Send + Sync + 'static {
         &self,
         _req: LocalDirectGetReq<'_>,
     ) -> LocalCallOutcome<Result<LocalDirectGetResp>> {
+        LocalCallOutcome::Fallback
+    }
+
+    /// Zero-protobuf direct synchronous multi-range MVCC scan.
+    fn try_direct_scan_fast(
+        &self,
+        _req: LocalDirectScanReq<'_>,
+    ) -> LocalCallOutcome<Result<LocalDirectScanResp>> {
+        LocalCallOutcome::Fallback
+    }
+
+    /// Zero-protobuf direct synchronous schema-agnostic single-region secondary-scan + primary-get.
+    fn try_direct_scan_and_get_fast(
+        &self,
+        _req: LocalDirectScanAndGetReq<'_>,
+        _map_entry: &mut dyn FnMut(&[u8], &[u8], &mut Vec<u8>) -> bool,
+    ) -> LocalCallOutcome<Result<LocalDirectScanAndGetResp>> {
+        LocalCallOutcome::Fallback
+    }
+
+    /// Zero-protobuf direct synchronous `BatchGet` without protobuf request/response.
+    fn try_direct_batch_get_fast(
+        &self,
+        _req: LocalDirectBatchGetReq<'_>,
+    ) -> LocalCallOutcome<Result<LocalDirectBatchGetResp>> {
         LocalCallOutcome::Fallback
     }
 
@@ -376,4 +524,79 @@ pub fn has_local_backend() -> bool {
         .load()
         .as_deref()
         .is_some_and(|reg| reg.backend().is_ready())
+}
+
+/// Execution stats accumulated across direct local read calls (`Scan`,
+/// `IndexLookUp`, `BatchGet`) for `ExecDetails` / slow-log / RU reporting.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LocalDirectExecStats {
+    pub total_keys: u64,
+    pub processed_keys: u64,
+    pub processed_keys_size: u64,
+    pub process_wall_time_ns: u64,
+    pub wait_wall_time_ns: u64,
+    pub get_snapshot_nanos: u64,
+    pub total_rpc_wall_time_ns: u64,
+}
+
+impl LocalDirectExecStats {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add(
+        &mut self,
+        total_rpc_wall_time_ns: u64,
+        process_wall_time_ns: u64,
+        wait_wall_time_ns: u64,
+        get_snapshot_nanos: u64,
+        total_versions: u64,
+        processed_versions: u64,
+        processed_versions_size: u64,
+    ) {
+        self.total_rpc_wall_time_ns = self
+            .total_rpc_wall_time_ns
+            .saturating_add(total_rpc_wall_time_ns);
+        self.process_wall_time_ns = self
+            .process_wall_time_ns
+            .saturating_add(process_wall_time_ns);
+        self.wait_wall_time_ns = self.wait_wall_time_ns.saturating_add(wait_wall_time_ns);
+        self.get_snapshot_nanos = self.get_snapshot_nanos.saturating_add(get_snapshot_nanos);
+        self.total_keys = self.total_keys.saturating_add(total_versions);
+        self.processed_keys = self.processed_keys.saturating_add(processed_versions);
+        self.processed_keys_size = self
+            .processed_keys_size
+            .saturating_add(processed_versions_size);
+    }
+
+    #[inline]
+    pub fn add_from_pb(
+        &mut self,
+        details: Option<&kvrpcpb::ExecDetailsV2>,
+        fallback_rpc_wall_time_ns: u64,
+    ) {
+        let (rpc_ns, proc_ns, wait_ns) = match details.and_then(|d| d.time_detail_v2.as_ref()) {
+            Some(t) => (
+                if t.total_rpc_wall_time_ns > 0 {
+                    t.total_rpc_wall_time_ns
+                } else {
+                    fallback_rpc_wall_time_ns
+                },
+                t.process_wall_time_ns,
+                t.wait_wall_time_ns,
+            ),
+            None => (fallback_rpc_wall_time_ns, 0, 0),
+        };
+        let (snap_ns, total_ver, proc_ver, proc_size) =
+            match details.and_then(|d| d.scan_detail_v2.as_ref()) {
+                Some(s) => (
+                    s.get_snapshot_nanos,
+                    s.total_versions,
+                    s.processed_versions,
+                    s.processed_versions_size,
+                ),
+                None => (0, 0, 0, 0),
+            };
+        self.add(
+            rpc_ns, proc_ns, wait_ns, snap_ns, total_ver, proc_ver, proc_size,
+        );
+    }
 }

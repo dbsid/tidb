@@ -76,6 +76,140 @@ impl RealTiKvSessionTransportFactory for ProductionReadSessionFactory {
     ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         tidb_copr::batch_coprocessor::send_batch(&self.tikv_store, request)
     }
+
+    fn try_scan_local_fast(
+        &self,
+        ranges: &[(&[u8], &[u8])],
+        start_ts: u64,
+        desc: bool,
+        mode: tidb_kv::LocalFastScanMode,
+        max_rows: usize,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<tidb_kv::LocalFastScanResult> {
+        let client_mode = match mode {
+            tidb_kv::LocalFastScanMode::CountOnly => tikv_client::local::LocalScanMode::CountOnly,
+            tidb_kv::LocalFastScanMode::KeysOnly => tikv_client::local::LocalScanMode::KeysOnly,
+            tidb_kv::LocalFastScanMode::KeysAndValues => {
+                tikv_client::local::LocalScanMode::KeysAndValues
+            }
+            tidb_kv::LocalFastScanMode::ValuesOnly => {
+                tikv_client::local::LocalScanMode::ValuesOnly
+            }
+        };
+        let (count, keys, pairs, flat_buf, flat_spans, stats) =
+            self.tikv_store.store().try_direct_local_scan(
+                ranges,
+                start_ts,
+                desc,
+                client_mode,
+                max_rows,
+                max_execution_duration_ms,
+                resource_group_name,
+                request_source,
+            )?;
+        Some(tidb_kv::LocalFastScanResult {
+            count,
+            keys,
+            pairs,
+            flat_buf,
+            flat_spans,
+            exec_stats: tidb_kv::LocalFastExecStats {
+                total_versions: stats.total_keys,
+                processed_versions: stats.processed_keys,
+                processed_versions_size: stats.processed_keys_size,
+                process_wall_time_ns: stats.process_wall_time_ns,
+                wait_wall_time_ns: stats.wait_wall_time_ns,
+                get_snapshot_nanos: stats.get_snapshot_nanos,
+                total_rpc_wall_time_ns: stats.total_rpc_wall_time_ns,
+            },
+        })
+    }
+
+    fn try_batch_get_local_fast(
+        &self,
+        keys: &[Vec<u8>],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+        cancel_signal: Option<&std::sync::atomic::AtomicU32>,
+    ) -> Option<tidb_kv::LocalFastBatchGetResult> {
+        let (pairs, stats) = self.tikv_store.store().try_direct_local_batch_get(
+            keys,
+            start_ts,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+            cancel_signal,
+        )?;
+        Some(tidb_kv::LocalFastBatchGetResult {
+            pairs,
+            exec_stats: tidb_kv::LocalFastExecStats {
+                total_versions: stats.total_keys,
+                processed_versions: stats.processed_keys,
+                processed_versions_size: stats.processed_keys_size,
+                process_wall_time_ns: stats.process_wall_time_ns,
+                wait_wall_time_ns: stats.wait_wall_time_ns,
+                get_snapshot_nanos: stats.get_snapshot_nanos,
+                total_rpc_wall_time_ns: stats.total_rpc_wall_time_ns,
+            },
+        })
+    }
+
+    fn try_scan_and_get_local_fast(
+        &self,
+        scan_ranges: &[(&[u8], &[u8])],
+        scan_mode: tidb_kv::LocalFastScanMode,
+        lock_check_start: &[u8],
+        lock_check_end: &[u8],
+        start_ts: u64,
+        desc: bool,
+        keep_order: bool,
+        max_rows: usize,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+        map_entry: &mut dyn FnMut(&[u8], &[u8], &mut Vec<u8>) -> bool,
+    ) -> Option<tidb_kv::LocalFastLookupResult> {
+        let client_mode = match scan_mode {
+            tidb_kv::LocalFastScanMode::KeysOnly => tikv_client::local::LocalScanMode::KeysOnly,
+            tidb_kv::LocalFastScanMode::KeysAndValues => {
+                tikv_client::local::LocalScanMode::KeysAndValues
+            }
+            tidb_kv::LocalFastScanMode::CountOnly | tidb_kv::LocalFastScanMode::ValuesOnly => {
+                return None;
+            }
+        };
+        let (flat_buf, flat_spans, stats) = self.tikv_store.store().try_direct_local_scan_and_get(
+            scan_ranges,
+            client_mode,
+            lock_check_start,
+            lock_check_end,
+            start_ts,
+            desc,
+            keep_order,
+            max_rows,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+            map_entry,
+        )?;
+        Some(tidb_kv::LocalFastLookupResult {
+            flat_buf,
+            flat_spans,
+            exec_stats: tidb_kv::LocalFastExecStats {
+                total_versions: stats.total_keys,
+                processed_versions: stats.processed_keys,
+                processed_versions_size: stats.processed_keys_size,
+                process_wall_time_ns: stats.process_wall_time_ns,
+                wait_wall_time_ns: stats.wait_wall_time_ns,
+                get_snapshot_nanos: stats.get_snapshot_nanos,
+                total_rpc_wall_time_ns: stats.total_rpc_wall_time_ns,
+            },
+        })
+    }
 }
 
 /// Write capability re-exported so the server never depends on `tidb-kv`

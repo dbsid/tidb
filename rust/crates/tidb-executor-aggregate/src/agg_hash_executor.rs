@@ -428,6 +428,11 @@ pub struct HashAggExec<C: Columns + Send + Sync + 'static> {
     /// structures, when runtime stats are collected.
     hash_state_stats: Option<Arc<tidb_execdetails::runtime_stats::HashStateRuntimeStats>>,
     runtime_stats: Option<(Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64)>,
+    /// When true (e.g. pushed-down partial `HashAgg` executed inside a local
+    /// subplan without a root final agg), unparallel execution mirrors
+    /// `parallel_exec` and TiKV Coprocessor by emitting 0 rows on 0 input rows
+    /// whenever `default_val` is `None`.
+    suppress_empty_group_when_no_default: bool,
 }
 
 impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
@@ -482,7 +487,17 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             stats: None,
             hash_state_stats: None,
             runtime_stats: None,
+            suppress_empty_group_when_no_default: false,
         }
+    }
+
+    /// Suppresses inserting an empty group on 0 input rows in unparallel mode
+    /// when `default_val` is `None` (required for pushed-down `Partial1` /
+    /// `FIRST_ROW`-only subplans so empty regions emit 0 partial rows).
+    #[must_use]
+    pub fn with_suppress_empty_group_when_no_default(mut self, suppress: bool) -> Self {
+        self.suppress_empty_group_when_no_default = suppress;
+        self
     }
 
     /// Go `StmtCtx.RuntimeStatsColl` and the plan `Close` registers
@@ -842,6 +857,17 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             }
             self.execute()?;
             if self.group_set.is_empty() && self.group_by_items.is_empty() {
+                if self.suppress_empty_group_when_no_default && self.num_of_spilled_chks == 0 {
+                    // Mirror `parallel_exec` and TiKV Coprocessor: emit a
+                    // default row on empty input ONLY when `default_val` is
+                    // set; pushed `Partial1` / `all_first_row` aggs
+                    // (`default_val == None`) must emit 0 rows on 0 input rows.
+                    if let Some(default_val) = &self.default_val {
+                        chk.append_row(default_val.get_row(0));
+                    }
+                    self.executed = true;
+                    return Ok(());
+                }
                 // No group by and no data: one empty group (`select
                 // count(c) from t` answers [0]).
                 self.mem_tracker.consume(self.group_set.insert(GoString::default()))?;

@@ -69,6 +69,55 @@ pub trait RealTiKvSessionTransportFactory: Send + Sync {
     ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         Err("batch coprocessor is not supported by this store".to_owned())
     }
+
+    /// Optional zero-protobuf synchronous multi-range local MVCC scan.
+    #[allow(clippy::too_many_arguments)]
+    fn try_scan_local_fast(
+        &self,
+        _ranges: &[(&[u8], &[u8])],
+        _start_ts: u64,
+        _desc: bool,
+        _mode: tidb_kv::LocalFastScanMode,
+        _max_rows: usize,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<tidb_kv::LocalFastScanResult> {
+        None
+    }
+
+    /// Optional zero-protobuf synchronous local `BatchGet`.
+    fn try_batch_get_local_fast(
+        &self,
+        _keys: &[Vec<u8>],
+        _start_ts: u64,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+        _cancel_signal: Option<&std::sync::atomic::AtomicU32>,
+    ) -> Option<tidb_kv::LocalFastBatchGetResult> {
+        None
+    }
+
+    /// Optional zero-protobuf synchronous schema-agnostic single-region secondary-scan + primary-get.
+    #[allow(clippy::too_many_arguments)]
+    fn try_scan_and_get_local_fast(
+        &self,
+        _scan_ranges: &[(&[u8], &[u8])],
+        _scan_mode: tidb_kv::LocalFastScanMode,
+        _lock_check_start: &[u8],
+        _lock_check_end: &[u8],
+        _start_ts: u64,
+        _desc: bool,
+        _keep_order: bool,
+        _max_rows: usize,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+        _map_entry: &mut dyn FnMut(&[u8], &[u8], &mut Vec<u8>) -> bool,
+    ) -> Option<tidb_kv::LocalFastLookupResult> {
+        None
+    }
 }
 
 /// Go `copr.CopClient` over the node's transport factory.
@@ -124,6 +173,79 @@ where
 
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
         RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
+    }
+
+    fn try_scan_local_fast(
+        &self,
+        ranges: &[(&[u8], &[u8])],
+        start_ts: u64,
+        desc: bool,
+        mode: tidb_kv::LocalFastScanMode,
+        max_rows: usize,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<tidb_kv::LocalFastScanResult> {
+        self.factory.try_scan_local_fast(
+            ranges,
+            start_ts,
+            desc,
+            mode,
+            max_rows,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+        )
+    }
+
+    fn try_batch_get_local_fast(
+        &self,
+        keys: &[Vec<u8>],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+        cancel_signal: Option<&std::sync::atomic::AtomicU32>,
+    ) -> Option<tidb_kv::LocalFastBatchGetResult> {
+        self.factory.try_batch_get_local_fast(
+            keys,
+            start_ts,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+            cancel_signal,
+        )
+    }
+
+    fn try_scan_and_get_local_fast(
+        &self,
+        scan_ranges: &[(&[u8], &[u8])],
+        scan_mode: tidb_kv::LocalFastScanMode,
+        lock_check_start: &[u8],
+        lock_check_end: &[u8],
+        start_ts: u64,
+        desc: bool,
+        keep_order: bool,
+        max_rows: usize,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+        map_entry: &mut dyn FnMut(&[u8], &[u8], &mut Vec<u8>) -> bool,
+    ) -> Option<tidb_kv::LocalFastLookupResult> {
+        self.factory.try_scan_and_get_local_fast(
+            scan_ranges,
+            scan_mode,
+            lock_check_start,
+            lock_check_end,
+            start_ts,
+            desc,
+            keep_order,
+            max_rows,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+            map_entry,
+        )
     }
 }
 

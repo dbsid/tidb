@@ -310,6 +310,21 @@ pub struct IndexLookUpExecutor {
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's rows over (`setDummy`).
     dummy: bool,
+    /// Pre-validated zero-protobuf local lookup specification (schema-agnostic
+    /// single-snapshot scan_and_get + in-process vectorized table subplan).
+    direct_lookup: Option<DirectLocalLookup>,
+    /// True when direct local lookup handled open().
+    direct_active: bool,
+    /// Materialized chunk from direct local lookup.
+    direct_chunk: Option<crate::remote_scan::DirectChunk>,
+}
+
+struct DirectLocalLookup {
+    subplan: crate::local_subplan::LocalTableSubplan,
+    index_cols_len: usize,
+    index_is_unique: bool,
+    is_common_handle: bool,
+    physical_table_id: i64,
 }
 
 impl IndexLookUpExecutor {
@@ -571,6 +586,44 @@ impl IndexLookUpExecutor {
                 }
             }),
         };
+        let direct_local_lookup = if !dummy
+            && !partition_table_mode
+            && table_ids.len() == 1
+            && !index_info.global
+            && !index_info.mv_index
+            && index_info.condition_expr_string.is_empty()
+            && index_plans.len() == 1
+            && matches!(index_plans[0], PhysicalPlan::IndexScan(_))
+            && matches!(table_plans[0], PhysicalPlan::TableScan(_))
+            && scan.grouped_ranges.is_empty()
+            && scan.group_by_col_idxs.is_empty()
+            && v.pushed_limit.is_none()
+            && shared.check_index_value.is_none()
+            && !partition_handle_from_index
+            && !partition_handle_from_table
+            && table_info.temp_table_type == tidb_model::TempTableType::NONE
+            && table_info.table_cache_status_type == tidb_model::TableCacheStatusType::DISABLE
+            && table_info.partition.is_none()
+            && crate::mpp_gather::build_virtual_column_info(meta.schema(), &ts.columns)
+                .0
+                .is_empty()
+        {
+            crate::local_subplan::LocalTableSubplan::build_from_plans(
+                Arc::clone(&table),
+                is_common_handle,
+                &table_plans,
+                &meta,
+            )
+            .map(|subplan| DirectLocalLookup {
+                subplan,
+                index_cols_len: index_info.columns.len(),
+                index_is_unique: index_info.unique,
+                is_common_handle,
+                physical_table_id: ts.physical_table_id,
+            })
+        } else {
+            None
+        };
         Ok(Some(Self {
             index_root_plan_id: *index_plan_ids.last().unwrap_or(&(meta.id() as isize)),
             meta,
@@ -607,6 +660,9 @@ impl IndexLookUpExecutor {
             worker_cancel: None,
             workers: None,
             dummy,
+            direct_lookup: direct_local_lookup,
+            direct_active: false,
+            direct_chunk: None,
         }))
     }
 
@@ -685,6 +741,8 @@ impl IndexLookUpExecutor {
     /// Go `IndexLookUpExecutor.open`: `memTracker` reset and attached again,
     /// and a fresh `finished`.
     fn open_inner(&mut self) -> Result<(), ExecError> {
+        self.direct_active = false;
+        self.direct_chunk = None;
         self.shared.mem_tracker.reset();
         self.shared.mem_tracker.attach_to(&self.stmt_mem_tracker);
         // Go `open`'s `e.finished = make(chan struct{})`.
@@ -2094,10 +2152,15 @@ impl Executor for IndexLookUpExecutor {
     /// statement's, the key ranges built (charging it), then `open`'s reset
     /// and attach again; the workers start at the first `Next`.
     fn open(&mut self) -> Result<(), ExecError> {
+        self.direct_active = false;
+        self.direct_chunk = None;
         self.shared.mem_tracker.reset();
         self.shared.mem_tracker.attach_to(&self.stmt_mem_tracker);
         self.kv_ranges = self.build_table_key_ranges()?;
         if self.dummy {
+            return Ok(());
+        }
+        if self.try_open_direct_local_lookup()? {
             return Ok(());
         }
         self.open_inner()
@@ -2107,6 +2170,15 @@ impl Executor for IndexLookUpExecutor {
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         if self.dummy {
             req.reset();
+            return Ok(());
+        }
+        if self.direct_active {
+            req.reset();
+            if let Some(pending) = self.direct_chunk.as_mut() {
+                if pending.deliver_next(req) {
+                    self.direct_chunk = None;
+                }
+            }
             return Ok(());
         }
         if self.workers.is_none() {
@@ -2134,6 +2206,8 @@ impl Executor for IndexLookUpExecutor {
 
     /// Go `IndexLookUpExecutor.Close`.
     fn close(&mut self) -> Result<(), ExecError> {
+        self.direct_active = false;
+        self.direct_chunk = None;
         self.shared.finished.store(true, Ordering::Release);
         // Go `e.cancelFunc()`: wakes an index worker waiting for adaptive
         // admission.
@@ -2185,3 +2259,359 @@ impl Executor for IndexLookUpExecutor {
 #[cfg(test)]
 #[path = "index_lookup_adaptive_tests.rs"]
 mod adaptive_tests;
+
+impl IndexLookUpExecutor {
+    fn try_open_direct_local_lookup(&mut self) -> Result<bool, ExecError> {
+        let Some(direct) = self.direct_lookup.as_ref() else {
+            return Ok(false);
+        };
+        if self.adaptive_limit_controller.is_some()
+            || self.partition_range_map.is_some()
+            || self.range_rebuild.is_some()
+            || !self.grouped_ranges.is_empty()
+            || !self.group_by_col_idxs.is_empty()
+            || self.kv_ranges.len() != 1
+            || self.shared.check_index_value.is_some()
+            || self.meta.max_chunk_size() == 0
+            || !crate::remote_scan::direct_local_read_eligible(&self.shared.ctx)
+        {
+            return Ok(false);
+        }
+        let table_plan_refs: Vec<&PhysicalPlan> = self.shared.table_plans.iter().collect();
+        let ranges = &self.kv_ranges[0];
+        if ranges.is_empty() {
+            if table_plan_refs.len() > 1 {
+                let Some(out) = direct.subplan.execute_from_scan(
+                    &self.shared.ctx,
+                    &table_plan_refs,
+                    self.meta.ret_field_types(),
+                    0,
+                    &[],
+                    &[],
+                )?
+                else {
+                    return Ok(false);
+                };
+                if out.num_rows() > 0 {
+                    self.direct_chunk = Some(crate::remote_scan::DirectChunk::new(
+                        out,
+                        &self.shared.mem_tracker,
+                    )?);
+                }
+            }
+            self.direct_active = true;
+            return Ok(true);
+        }
+        let mut sorted: Vec<(&[u8], &[u8])> = ranges
+            .iter()
+            .map(|r| (r.start_key.as_slice(), r.end_key.as_slice()))
+            .collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        let src = self.shared.ctx.request_source();
+        let req_src = tikv_client::util::build_request_source(
+            src.internal,
+            &src.source_type,
+            &src.explicit_source_type,
+        );
+        let req_src: &str = &req_src;
+        let rg_name = self.shared.ctx.resource_group_name();
+        let max_exec_ms = self.shared.ctx.max_execution_time_ms();
+        let max_rows = crate::local_subplan::MAX_LOCAL_SUBPLAN_ROWS;
+        let start_ts = self.shared.start_ts;
+        if matches!(start_ts, 0 | u64::MAX) {
+            return Ok(false);
+        }
+        let scan_mode = if direct.index_is_unique {
+            tidb_kv::LocalFastScanMode::KeysAndValues
+        } else {
+            tidb_kv::LocalFastScanMode::KeysOnly
+        };
+        let physical_table_id = direct.physical_table_id;
+        let index_cols_len = direct.index_cols_len;
+        let is_common_handle = direct.is_common_handle;
+        let zone = self.shared.ctx.session_zone();
+
+        let encode_lookup_key = |raw_key: &[u8], raw_val: &[u8], out_key: &mut Vec<u8>| -> bool {
+            match tidb_tablecodec::decode_index_handle(raw_key, raw_val, index_cols_len) {
+                Ok(Some(tidb_kv::Handle::Int(h))) => {
+                    if is_common_handle {
+                        // TiDB #41827: single-column YEAR clustered CommonHandle decodes as
+                        // Handle::Int from index key suffix; re-encode as CommonHandle row key.
+                        let Ok(ch_bytes) = tidb_codec::encode_key_in_timezone(
+                            &zone,
+                            &[tidb_datatype::Datum::Int(h.value())],
+                        ) else {
+                            return false;
+                        };
+                        let encoded =
+                            tidb_tablecodec::table_key::encode_row_key_with_common_handle(
+                                physical_table_id,
+                                &ch_bytes,
+                            );
+                        out_key.extend_from_slice(&encoded);
+                        true
+                    } else {
+                        let encoded = tidb_tablecodec::table_key::encode_int_row_key(
+                            physical_table_id,
+                            h.value(),
+                        );
+                        out_key.extend_from_slice(&encoded);
+                        true
+                    }
+                }
+                Ok(Some(tidb_kv::Handle::Common(ch))) => {
+                    let encoded = tidb_tablecodec::table_key::encode_row_key_with_common_handle(
+                        physical_table_id,
+                        ch.encoded(),
+                    );
+                    out_key.extend_from_slice(&encoded);
+                    true
+                }
+                _ => false,
+            }
+        };
+
+        // Schema-agnostic single-region unified snapshot fast path:
+        // 1 MVCC snapshot for BOTH secondary index scan AND primary record get,
+        // supporting unique & non-unique indexes, IntHandle & CommonHandle,
+        // keep_order (ASC & DESC), and pushed-down vectorized table_plans!
+        if physical_table_id > 0 && physical_table_id < i64::MAX {
+            let mut table_start = [0u8; 9];
+            let mut table_end = [0u8; 9];
+            table_start[0] = b't';
+            table_start[1..9]
+                .copy_from_slice(&((physical_table_id as u64) ^ (1u64 << 63)).to_be_bytes());
+            table_end[0] = b't';
+            table_end[1..9]
+                .copy_from_slice(&(((physical_table_id + 1) as u64) ^ (1u64 << 63)).to_be_bytes());
+            let mut map_entry = |raw_key: &[u8], raw_val: &[u8], out_key: &mut Vec<u8>| -> bool {
+                encode_lookup_key(raw_key, raw_val, out_key)
+            };
+            if let Some(lookup_res) = self.shared.client.try_scan_and_get_local_fast(
+                &sorted,
+                scan_mode,
+                &table_start,
+                &table_end,
+                start_ts,
+                self.desc,
+                self.shared.keep_order,
+                max_rows,
+                max_exec_ms,
+                rg_name,
+                req_src,
+                &mut map_entry,
+            ) {
+                let Some(out) = direct.subplan.execute_from_scan(
+                    &self.shared.ctx,
+                    &table_plan_refs,
+                    self.meta.ret_field_types(),
+                    lookup_res.flat_spans.len() as u64,
+                    &lookup_res.flat_buf,
+                    &lookup_res.flat_spans,
+                )?
+                else {
+                    return Ok(false);
+                };
+                if out.num_rows() > 0 {
+                    self.direct_chunk = Some(crate::remote_scan::DirectChunk::new(
+                        out,
+                        &self.shared.mem_tracker,
+                    )?);
+                }
+                let mut all_ids: Vec<isize> =
+                    Vec::with_capacity(self.index_plan_ids.len() + self.shared.table_plan_ids.len());
+                all_ids.extend_from_slice(&self.index_plan_ids);
+                all_ids.extend_from_slice(&self.shared.table_plan_ids);
+                crate::remote_scan::record_direct_local_cop_stats(
+                    &self.shared.ctx,
+                    all_ids.into(),
+                    self.meta.id() as isize,
+                    self.meta.ret_field_types().len(),
+                    &lookup_res.exec_stats,
+                );
+                self.direct_active = true;
+                tidb_kv::storage::note_storage_op(|ops| ops.cop_scans += 1);
+                return Ok(true);
+            }
+        }
+
+        // Multi-region unordered fallback: local secondary scan + local batch-get at the same `start_ts`.
+        if self.shared.keep_order || self.desc {
+            return Ok(false);
+        }
+        let Some(scan_res) = self.shared.client.try_scan_local_fast(
+            &sorted,
+            start_ts,
+            false,
+            scan_mode,
+            max_rows,
+            max_exec_ms,
+            rg_name,
+            req_src,
+        ) else {
+            return Ok(false);
+        };
+
+        let n_entries = match scan_mode {
+            tidb_kv::LocalFastScanMode::KeysOnly => scan_res.keys.len(),
+            _ => scan_res.flat_spans.len(),
+        };
+        if n_entries == 0 {
+            if table_plan_refs.len() > 1 {
+                let Some(out) = direct.subplan.execute_from_scan(
+                    &self.shared.ctx,
+                    &table_plan_refs,
+                    self.meta.ret_field_types(),
+                    0,
+                    &[],
+                    &[],
+                )?
+                else {
+                    return Ok(false);
+                };
+                if out.num_rows() > 0 {
+                    self.direct_chunk = Some(crate::remote_scan::DirectChunk::new(
+                        out,
+                        &self.shared.mem_tracker,
+                    )?);
+                }
+            }
+            crate::remote_scan::record_direct_local_cop_stats(
+                &self.shared.ctx,
+                self.index_plan_ids.clone(),
+                self.meta.id() as isize,
+                self.meta.ret_field_types().len(),
+                &scan_res.exec_stats,
+            );
+            self.direct_active = true;
+            tidb_kv::storage::note_storage_op(|ops| ops.cop_scans += 1);
+            return Ok(true);
+        }
+
+        let mut record_keys: Vec<Vec<u8>> = Vec::with_capacity(n_entries);
+        if scan_mode == tidb_kv::LocalFastScanMode::KeysOnly {
+            for key in &scan_res.keys {
+                let mut pk = Vec::with_capacity(24);
+                if !encode_lookup_key(key, &[], &mut pk) {
+                    return Ok(false);
+                }
+                record_keys.push(pk);
+            }
+        } else {
+            for &(k_off, v_off, v_end) in &scan_res.flat_spans {
+                let raw_key = &scan_res.flat_buf[k_off as usize..v_off as usize];
+                let raw_val = &scan_res.flat_buf[v_off as usize..v_end as usize];
+                let mut pk = Vec::with_capacity(24);
+                if !encode_lookup_key(raw_key, raw_val, &mut pk) {
+                    return Ok(false);
+                }
+                record_keys.push(pk);
+            }
+        }
+        record_keys.sort_unstable();
+        if record_keys.windows(2).any(|w| w[0] == w[1]) {
+            return Ok(false);
+        }
+
+        let mem = self.shared.ctx.statement_memory();
+        let Some(bg_res) = self.shared.client.try_batch_get_local_fast(
+            &record_keys,
+            start_ts,
+            max_exec_ms,
+            rg_name,
+            req_src,
+            Some(&mem.sql_killer().signal),
+        ) else {
+            return Ok(false);
+        };
+
+        // A dangling index entry must reach report_lookup_inconsistent.
+        // The local client restores key order after partial reloads.
+        if !complete_lookup(&record_keys, &bg_res.pairs) {
+            return Ok(false);
+        }
+        let total_bytes: usize = bg_res.pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let Ok(_cap_u32) = u32::try_from(total_bytes) else {
+            return Ok(false);
+        };
+        let mut flat_buf = Vec::with_capacity(total_bytes);
+        let mut flat_spans = Vec::with_capacity(bg_res.pairs.len());
+        for (raw_key, val) in &bg_res.pairs {
+            let k_off = flat_buf.len() as u32;
+            flat_buf.extend_from_slice(raw_key);
+            let v_off = flat_buf.len() as u32;
+            flat_buf.extend_from_slice(val);
+            let v_end = flat_buf.len() as u32;
+            flat_spans.push((k_off, v_off, v_end));
+        }
+        let Some(out) = direct.subplan.execute_from_scan(
+            &self.shared.ctx,
+            &table_plan_refs,
+            self.meta.ret_field_types(),
+            flat_spans.len() as u64,
+            &flat_buf,
+            &flat_spans,
+        )?
+        else {
+            return Ok(false);
+        };
+        if out.num_rows() > 0 {
+            self.direct_chunk = Some(crate::remote_scan::DirectChunk::new(
+                out,
+                &self.shared.mem_tracker,
+            )?);
+        }
+        let mut combined_stats = scan_res.exec_stats;
+        combined_stats.total_versions = combined_stats
+            .total_versions
+            .saturating_add(bg_res.exec_stats.total_versions);
+        combined_stats.processed_versions = combined_stats
+            .processed_versions
+            .saturating_add(bg_res.exec_stats.processed_versions);
+        combined_stats.processed_versions_size = combined_stats
+            .processed_versions_size
+            .saturating_add(bg_res.exec_stats.processed_versions_size);
+        combined_stats.process_wall_time_ns = combined_stats
+            .process_wall_time_ns
+            .saturating_add(bg_res.exec_stats.process_wall_time_ns);
+        combined_stats.wait_wall_time_ns = combined_stats
+            .wait_wall_time_ns
+            .saturating_add(bg_res.exec_stats.wait_wall_time_ns);
+        combined_stats.get_snapshot_nanos = combined_stats
+            .get_snapshot_nanos
+            .saturating_add(bg_res.exec_stats.get_snapshot_nanos);
+        combined_stats.total_rpc_wall_time_ns = combined_stats
+            .total_rpc_wall_time_ns
+            .saturating_add(bg_res.exec_stats.total_rpc_wall_time_ns);
+        let mut all_ids: Vec<isize> =
+            Vec::with_capacity(self.index_plan_ids.len() + self.shared.table_plan_ids.len());
+        all_ids.extend_from_slice(&self.index_plan_ids);
+        all_ids.extend_from_slice(&self.shared.table_plan_ids);
+        crate::remote_scan::record_direct_local_cop_stats(
+            &self.shared.ctx,
+            all_ids.into(),
+            self.meta.id() as isize,
+            self.meta.ret_field_types().len(),
+            &combined_stats,
+        );
+        self.direct_active = true;
+        tidb_kv::storage::note_storage_op(|ops| ops.cop_scans += 1);
+        Ok(true)
+    }
+}
+
+fn complete_lookup(keys: &[Vec<u8>], rows: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    keys.iter().eq(rows.iter().map(|(key, _)| key))
+}
+
+#[test]
+fn direct_lookup_requires_one_record_per_index_entry() {
+    let keys = vec![vec![1], vec![2]];
+    let mut rows = vec![(vec![1], vec![])];
+    assert!(!complete_lookup(&keys, &rows));
+    rows.push((vec![1], vec![]));
+    assert!(!complete_lookup(&keys, &rows));
+    rows[1].0[0] = 2;
+    assert!(complete_lookup(&keys, &rows));
+}
