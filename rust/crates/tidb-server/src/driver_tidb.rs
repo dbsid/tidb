@@ -339,6 +339,14 @@ impl QuerySession for Session {
             .map_err(|error| tidb_executor::ddl_exec::map_error(error.into()))?;
         Ok(prepared)
     }
+    fn try_execute_fast_prepared_update_non_index(
+        &mut self,
+        statement: &PreparedGeneral,
+        values: &[tidb_param::PreparedValue],
+    ) -> Result<Option<tidb_executor::ddl_exec::WriteOutcome>, SqlQueryError> {
+        self.node_conn()
+            .try_execute_fast_prepared_update_non_index(statement, values)
+    }
     fn try_execute_fast_prepared_point_get(
         &mut self,
         statement: &PreparedGeneral,

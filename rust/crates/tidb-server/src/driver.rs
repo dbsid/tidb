@@ -330,6 +330,15 @@ pub trait QuerySession {
         false
     }
 
+    /// Fast path for prepared single-row autocommit non-index `UPDATE`.
+    fn try_execute_fast_prepared_update_non_index(
+        &mut self,
+        _statement: &PreparedGeneral,
+        _values: &[tidb_param::PreparedValue],
+    ) -> Result<Option<tidb_executor::ddl_exec::WriteOutcome>, SqlQueryError> {
+        Ok(None)
+    }
+
     /// Fast path for prepared single-key primary-key `PointGet` queries.
     fn try_execute_fast_prepared_point_get(
         &mut self,

@@ -3715,6 +3715,35 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     } else {
                         false
                     };
+                    if fast_pg_allowed
+                        && !retried
+                        && values.len() == 2
+                        && !events.extensions.has_stmt_event_listeners()
+                    {
+                        match engine.try_execute_fast_prepared_update_non_index(general, &values) {
+                            Ok(Some(outcome)) => {
+                                let info = engine.statement_info();
+                                write_affected_rows_ok_with_info(
+                                    output,
+                                    1,
+                                    outcome.affected_rows,
+                                    outcome.last_insert_id,
+                                    engine.wire_status(),
+                                    engine.warning_count(),
+                                    protocol_41,
+                                    &info,
+                                )?;
+                                *queries += 1;
+                                commands.stmt_execute_successes += 1;
+                                fast_pg_handled = true;
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                unanswered = Some((error, true, true));
+                                fast_pg_handled = true;
+                            }
+                        }
+                    }
                     if !fast_pg_handled
                         && fast_pg_allowed
                         && !retried

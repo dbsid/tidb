@@ -2576,7 +2576,218 @@ impl<'s> ClusterServerSession<'s> {
 
 
     /// Go `QueryCtx.ExecuteStmt` of a prepared statement with its parameter
-    /// `values`.    /// Direct local KV fast path for prepared primary-key `PointGet` queries.
+    /// `values`.
+    /// Direct local 1PC fast path for prepared single-row autocommit non-index
+    /// `UPDATE <table> SET <str_col> = ? WHERE <pk_col> = ?`.
+    /// Overlaps `Get(u64::MAX, need_commit_ts = true)` behind real PD TSO fetch and
+    /// verifies strict MVCC linearizability via `expected_prev_commit_ts`.
+    pub fn try_execute_fast_prepared_update_non_index(
+        &mut self,
+        statement: &PreparedGeneral,
+        values: &[tidb_param::PreparedValue],
+    ) -> Result<Option<WriteOutcome>, SqlQueryError> {
+        use crate::fast_update_non_index::{patch_v2_small_row_col, PatchV2RowResult};
+
+        if values.len() != 2 || !tikv_client::local::has_local_backend() {
+            return Ok(None);
+        }
+        if self.node.txn.explicit().is_some()
+            || self.session.in_transaction()
+            || !self.session.is_autocommit()
+            || self.session.is_restricted_by_read_only_mode()
+            || self.session.staleness_requires_read_only()
+            || self.session.vars().restricted_sql
+            || self.session.vars().in_multi_stmts
+            || tidb_sem_v2::is_enabled()
+            || self.session.vars().snapshot_ts() != 0
+            || self.session.vars().read_staleness() != 0
+            || self.session.in_sandbox_mode()
+            || self.session.vars().replica_read() != tidb_kv::ReplicaReadType::Leader
+            || self.session.vars().enable_row_level_checksum
+        {
+            return Ok(None);
+        }
+
+        static IDX_1PC: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE1_PC);
+        static IDX_ROW_FMT: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ROW_FORMAT_VERSION);
+
+        let vars = self.session.vars();
+        if !vars
+            .system_value_at(IDX_1PC.get())
+            .is_ok_and(|v| tidb_vardef::option_values::tidb_opt_on(&v))
+        {
+            return Ok(None);
+        }
+        if vars
+            .system_value_at(IDX_ROW_FMT.get())
+            .is_ok_and(|v| v.as_ref() == "1")
+        {
+            return Ok(None);
+        }
+        let killer_arc = self.session.sql_killer();
+        if killer_arc.signal.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            return Ok(None);
+        }
+
+        let schema_version = self.node.follower.schema_version();
+        let (db_name, table_name, table_id, pk_min, pk_max, target_col_id, max_chars, is_char, val_idx, pk_idx) = {
+            let node_ref = &self.node;
+            let Some(cached) = self.session.fast_update_cache.lookup_or_build(
+                schema_version,
+                &self.session.vars.current_db,
+                statement,
+                || node_ref.latest_info_schema(),
+            ) else {
+                return Ok(None);
+            };
+            (
+                std::sync::Arc::clone(&cached.db_name),
+                std::sync::Arc::clone(&cached.table_name),
+                cached.table_id,
+                cached.pk_min,
+                cached.pk_max,
+                cached.target_col_id,
+                cached.max_chars,
+                cached.is_char,
+                cached.val_param_idx,
+                cached.pk_param_idx,
+            )
+        };
+
+        let new_bytes: &[u8] = match &values[val_idx] {
+            tidb_param::PreparedValue::String(b) => b.as_slice(),
+            _ => return Ok(None),
+        };
+        if !new_bytes.is_ascii()
+            || new_bytes.len() > max_chars
+            || (is_char && new_bytes.ends_with(b" "))
+        {
+            return Ok(None);
+        }
+        let handle = match values[pk_idx] {
+            tidb_param::PreparedValue::SignedLongLong(v) => v,
+            tidb_param::PreparedValue::UnsignedLongLong(u) => match i64::try_from(u) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if handle < pk_min || handle > pk_max {
+            return Ok(None);
+        }
+
+        // Enforce live UpdatePriv + SelectPriv on every execution.
+        if !self.session.privilege_bypassed
+            && (!self.session.has_any_scoped_privilege(
+                &db_name,
+                &table_name,
+                tidb_mysql::privilege::UpdatePriv.0,
+            ) || !self.session.has_any_scoped_privilege(
+                &db_name,
+                &table_name,
+                tidb_mysql::privilege::SelectPriv.0,
+            ))
+        {
+            return Ok(None);
+        }
+
+        let key = tidb_tablecodec::table_key::encode_int_row_key(table_id, handle);
+        let max_exec_ms = self.session.vars().dml_max_execution_time();
+        let resource_group = self.session.vars().resource_group.clone();
+
+        // 1. Dispatch real PD TSO immediately so local row read overlaps PD RTT.
+        let tso_fut = self.node.transactions.timestamp_future();
+
+        // 2. Read current row + prev_commit_ts at u64::MAX while TSO is in flight.
+        let Some(Some((old_row, prev_commit_ts))) = self
+            .node
+            .transactions
+            .try_direct_local_point_get_with_commit_ts(
+                &key,
+                u64::MAX,
+                max_exec_ms,
+                &resource_group,
+                "external",
+            )
+        else {
+            return Ok(None);
+        };
+        if prev_commit_ts == 0 {
+            return Ok(None);
+        }
+
+        // 3. Patch only target column in v2 row while TSO is still finishing.
+        let new_row = match patch_v2_small_row_col(old_row, target_col_id, new_bytes) {
+            PatchV2RowResult::Updated(r) => r,
+            PatchV2RowResult::Unchanged | PatchV2RowResult::Fallback => return Ok(None),
+        };
+
+        // 4. Await real PD TSO and strictly verify prev_commit_ts < start_ts.
+        let Ok(start_ts) = tso_fut() else {
+            return Ok(None);
+        };
+        if prev_commit_ts >= start_ts {
+            return Ok(None);
+        }
+
+        // 5. Atomic 1PC Prewrite with expected_prev_commit_ts verification under latches.
+        let mutation = [tikv_client::proto::kvrpcpb::Mutation {
+            op: tikv_client::proto::kvrpcpb::Op::Put as i32,
+            key: key.to_vec(),
+            value: new_row,
+            assertion: tikv_client::proto::kvrpcpb::Assertion::Exist as i32,
+        }];
+        let outcome = self.node.transactions.try_direct_local_one_pc_prewrite(
+            start_ts,
+            prev_commit_ts,
+            &key,
+            &mutation,
+            3_000,
+            max_exec_ms,
+            &resource_group,
+            "external",
+            Some(&killer_arc.signal),
+        );
+
+        match outcome {
+            Ok(tikv_client::local::LocalDirectPrewriteOutcome::Committed { .. }) => {
+                self.session.drop_previous_statement_warnings();
+                self.session.set_statement_message("Rows matched: 1  Changed: 1  Warnings: 0".to_owned());
+                self.session.clear_precompiled_statement();
+                self.session.vars.last_query_info.start_ts = start_ts;
+                self.session.vars.last_query_info.for_update_ts = start_ts;
+                self.session.vars.last_query_info.err_msg.clear();
+                self.node.ok_packet.affected_rows = 1;
+                self.node.ok_packet.last_insert_id = 0;
+                self.session.vars.prev_row_count = 1;
+                self.session.add_statement_read_keys(1);
+                self.session.count_executed_statement();
+                self.session.update_telemetry_metric();
+                Ok(Some(WriteOutcome {
+                    affected_rows: 1,
+                    last_insert_id: 0,
+                }))
+            }
+            Ok(tikv_client::local::LocalDirectPrewriteOutcome::WriteError(msg)) => {
+                self.session.drop_previous_statement_warnings();
+                self.session.clear_statement_message();
+                self.session.vars.last_query_info.start_ts = start_ts;
+                self.session.vars.last_query_info.for_update_ts = start_ts;
+                let err = SqlQueryError::from(tidb_terror::MysqlError::from_terror(
+                    &tidb_terror::ERR_RESULT_UNDETERMINED
+                        .gen_with_stack_by_args(&[msg.as_str().into()]),
+                ));
+                Err(self.record_statement_failure(err))
+            }
+            // Guaranteed-uncommitted rejection (WriteConflict / Fallback / AlreadyExist / Err):
+            // fall through transparently to standard execute_general without mutating session state.
+            Ok(_) | Err(_) => Ok(None),
+        }
+    }
+
+    /// Direct local KV fast path for prepared primary-key `PointGet` queries.
     /// Returns `Ok(Some(FastPointGetOutcome))` if handled directly; returns `Ok(None)`
     /// without mutating session state if ineligible (caller falls back to `execute_general`).
     pub fn try_execute_fast_prepared_point_get(

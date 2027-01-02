@@ -178,7 +178,6 @@ pub trait ClusterTransactions: Send + Sync {
     fn keyspace_id(&self) -> u32 { u32::MAX }
     /// Go `session.store`: the same transaction authority used by this owner.
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
-
     /// Lock-free check whether `[start_key, end_key)` is wholly contained in a
     /// single fresh cached region led by the embedded local store.
     fn is_single_region_cached(&self, _start_key: &[u8], _end_key: &[u8]) -> bool {
@@ -194,6 +193,18 @@ pub trait ClusterTransactions: Send + Sync {
         _resource_group_name: &str,
         _request_source: &str,
     ) -> Option<Option<Vec<u8>>> {
+        None
+    }
+
+    /// Zero-protobuf direct local point `Get` returning `(value, commit_ts)`.
+    fn try_direct_local_point_get_with_commit_ts(
+        &self,
+        _key: &[u8],
+        _start_ts: u64,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<Option<(Vec<u8>, u64)>> {
         None
     }
 
@@ -1085,6 +1096,26 @@ where
             resource_group_name,
             request_source,
         )
+    }
+
+    fn try_direct_local_point_get_with_commit_ts(
+        &self,
+        key: &[u8],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<Option<(Vec<u8>, u64)>> {
+        self.opener
+            .store()
+            .store()
+            .try_direct_local_point_get_with_commit_ts(
+                key,
+                start_ts,
+                max_execution_duration_ms,
+                resource_group_name,
+                request_source,
+            )
     }
 
     fn try_direct_local_one_pc_prewrite(

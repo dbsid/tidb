@@ -513,6 +513,7 @@ pub struct Session {
     /// Per-session cache for the zero-AST literal INSERT fast path.
     pub(crate) fast_insert_cache: crate::fast_literal_insert::FastInsertCache,
     pub(crate) fast_point_get_cache: crate::fast_point_get::FastPointGetCache,
+    pub(crate) fast_update_cache: crate::fast_update_non_index::FastUpdateCache,
     /// The statement its node compiled ahead of the executor that runs it
     /// ([`Session::compile_statement`]), which that executor's own compile
     /// takes instead of building and checking the plan again.
@@ -1206,6 +1207,7 @@ impl Session {
             account_sql: None,
             fast_insert_cache: crate::fast_literal_insert::FastInsertCache::default(),
             fast_point_get_cache: crate::fast_point_get::FastPointGetCache::default(),
+            fast_update_cache: crate::fast_update_non_index::FastUpdateCache::default(),
             precompiled: None,
             in_prepare: false,
             from_remote: false,
@@ -4325,6 +4327,7 @@ impl tidb_executor::sessionctx::PrivilegeManager for Session {
 mod extension;
 pub(crate) mod fast_literal_insert;
 mod fast_point_get;
+mod fast_update_non_index;
 pub use fast_point_get::FastPointGetOutcome;
 
 pub mod extensionimpl;

@@ -1334,6 +1334,73 @@ impl<PdC: PdClient> KvStore<PdC> {
         }
     }
 
+    /// Zero-protobuf direct synchronous local point `Get` returning `(value, commit_ts)`.
+    /// Used by single-row non-index UPDATE fast path to overlap row read behind PD TSO
+    /// while strictly verifying MVCC linearizability via `expected_prev_commit_ts`.
+    pub fn try_direct_local_point_get_with_commit_ts(
+        &self,
+        key: &[u8],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<Option<(Vec<u8>, u64)>> {
+        if self.keyspace_meta().is_some() || key.is_empty() {
+            return None;
+        }
+        let reg = crate::local::active_local_backend()?;
+        let store_id = reg.store_id();
+        if store_id == 0 {
+            return None;
+        }
+        let region = self
+            .runtime
+            .pd
+            .try_get_cached_local_leader_for_keys(&[key], store_id)?;
+        let charge = crate::resource_control::admit_direct(resource_group_name, request_source)?;
+        let started = std::time::Instant::now();
+        let direct_req = crate::local::LocalDirectGetReq {
+            region: &region,
+            cluster_id: 0,
+            key,
+            version: start_ts,
+            need_commit_ts: true,
+            priority: 0,
+            isolation_level: 0,
+            api_version: crate::proto::kvrpcpb::ApiVersion::V1 as i32,
+            keyspace_id: 0,
+            has_keyspace_id: false,
+            not_fill_cache: false,
+            task_id: 0,
+            max_execution_duration_ms,
+            resolved_locks: &[],
+            request_source,
+            resource_group_name,
+        };
+        match reg.backend().try_direct_get_fast(direct_req) {
+            crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
+                let elapsed = started.elapsed();
+                crate::stats::record_local_request_ok("Get", elapsed);
+                let req_info = || {
+                    crate::ResourceControlRequestInfo::new(None, region.peer_store_id, 0, false)
+                };
+                charge.settle(
+                    req_info,
+                    crate::ResourceControlResponseInfo {
+                        read_bytes: resp.processed_versions_size,
+                        kv_cpu: Duration::from_nanos(resp.process_wall_time_ns),
+                        response_size: 0,
+                    },
+                    None,
+                );
+                reg.maybe_poll_health_feedback(false, |fb| {
+                    self.runtime.pd.record_local_health_feedback(fb);
+                });
+                Some(resp.value.map(|v| (v, resp.commit_ts)))
+            }
+            _ => None,
+        }
+    }
 
     /// Zero-protobuf direct single-region local 1PC `Prewrite` for single-row autocommit writes.
     /// Guarantees full WAL durability (`sync_log = true`), strict resource control admission,
