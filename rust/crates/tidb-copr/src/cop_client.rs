@@ -99,22 +99,23 @@ pub trait RealTiKvSessionTransportFactory: Send + Sync {
         None
     }
 
-    /// Optional zero-protobuf synchronous single-region unordered index lookup.
+    /// Optional zero-protobuf synchronous schema-agnostic single-region secondary-scan + primary-get.
     #[allow(clippy::too_many_arguments)]
-    fn try_index_lookup_local_fast(
+    fn try_scan_and_get_local_fast(
         &self,
-        _index_ranges: &[(&[u8], &[u8])],
-        _table_id: i64,
-        _index_cols_len: usize,
-        _table_start: &[u8],
-        _table_end: &[u8],
+        _scan_ranges: &[(&[u8], &[u8])],
+        _scan_mode: tidb_kv::LocalFastScanMode,
+        _lock_check_start: &[u8],
+        _lock_check_end: &[u8],
         _start_ts: u64,
         _desc: bool,
+        _keep_order: bool,
         _max_rows: usize,
         _max_execution_duration_ms: u64,
         _resource_group_name: &str,
         _request_source: &str,
-    ) -> Option<tidb_kv::LocalFastIndexLookupResult> {
+        _map_entry: &mut dyn FnMut(&[u8], &[u8], &mut Vec<u8>) -> bool,
+    ) -> Option<tidb_kv::LocalFastLookupResult> {
         None
     }
 }
@@ -216,32 +217,34 @@ where
         )
     }
 
-    fn try_index_lookup_local_fast(
+    fn try_scan_and_get_local_fast(
         &self,
-        index_ranges: &[(&[u8], &[u8])],
-        table_id: i64,
-        index_cols_len: usize,
-        table_start: &[u8],
-        table_end: &[u8],
+        scan_ranges: &[(&[u8], &[u8])],
+        scan_mode: tidb_kv::LocalFastScanMode,
+        lock_check_start: &[u8],
+        lock_check_end: &[u8],
         start_ts: u64,
         desc: bool,
+        keep_order: bool,
         max_rows: usize,
         max_execution_duration_ms: u64,
         resource_group_name: &str,
         request_source: &str,
-    ) -> Option<tidb_kv::LocalFastIndexLookupResult> {
-        self.factory.try_index_lookup_local_fast(
-            index_ranges,
-            table_id,
-            index_cols_len,
-            table_start,
-            table_end,
+        map_entry: &mut dyn FnMut(&[u8], &[u8], &mut Vec<u8>) -> bool,
+    ) -> Option<tidb_kv::LocalFastLookupResult> {
+        self.factory.try_scan_and_get_local_fast(
+            scan_ranges,
+            scan_mode,
+            lock_check_start,
+            lock_check_end,
             start_ts,
             desc,
+            keep_order,
             max_rows,
             max_execution_duration_ms,
             resource_group_name,
             request_source,
+            map_entry,
         )
     }
 }

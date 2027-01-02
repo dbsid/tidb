@@ -114,10 +114,41 @@ pub const fn get_kv_priority(priority: tidb_ast::StatementPriority) -> tidb_mysq
 }
 
 
-/// A pending local result owns its charge until the parent takes the columns
-/// or the executor closes. Keep the original size across a column swap.
+static LOCAL_DIRECT_READ_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Runtime override for zero-protobuf local direct reads (`None` restores
+/// the `TIDB_ONE_LOCAL_DIRECT_READ` environment variable default).
+pub fn set_local_direct_read_enabled(enabled: Option<bool>) {
+    let flag = match enabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    LOCAL_DIRECT_READ_OVERRIDE.store(flag, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns whether zero-protobuf local direct reads are enabled.
+/// Controlled by `TIDB_ONE_LOCAL_DIRECT_READ` (`1`/`true` by default).
+#[inline]
+pub fn is_local_direct_read_enabled() -> bool {
+    static ENV_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match LOCAL_DIRECT_READ_OVERRIDE.load(std::sync::atomic::Ordering::Acquire) {
+        1 => false,
+        2 => true,
+        _ => *ENV_ENABLED.get_or_init(|| {
+            std::env::var("TIDB_ONE_LOCAL_DIRECT_READ")
+                .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
+                .unwrap_or(true)
+        }),
+    }
+}
+
+/// A pending local result owns its charge until the parent drains the rows
+/// or the executor closes. Keep the original size across column swaps.
 pub(crate) struct DirectChunk {
     chunk: tidb_chunk::chunk::Chunk,
+    cursor: usize,
     tracker: std::sync::Arc<tidb_memory::Tracker>,
     bytes: i64,
 }
@@ -130,6 +161,7 @@ impl DirectChunk {
         let pending = Self {
             bytes: chunk.memory_usage(),
             chunk,
+            cursor: 0,
             tracker: tracker.clone(),
         };
         // consume accounts the bytes before delivering a kill signal.
@@ -137,10 +169,40 @@ impl DirectChunk {
         Ok(pending)
     }
 
+    /// Delivers up to `req.required_rows()` rows into `req` (assumed reset).
+    /// Returns `true` once all rows have been drained so the caller can drop `Self`.
+    pub(crate) fn deliver_next(&mut self, req: &mut tidb_chunk::chunk::Chunk) -> bool {
+        let total = self.chunk.num_rows();
+        if self.cursor >= total {
+            return true;
+        }
+        let req_limit = req.required_rows();
+        let limit = if req_limit == 0 { total } else { req_limit };
+        if self.cursor == 0 && total <= limit {
+            self.cursor = total;
+            req.swap_columns(&mut self.chunk);
+            tidb_kv::storage::note_storage_op(|ops| ops.cop_rows += total as u64);
+            return true;
+        }
+        let end = (self.cursor + limit).min(total);
+        let take = end - self.cursor;
+        if self.chunk.num_cols() == 0 {
+            req.set_num_virtual_rows(take);
+        } else if self.chunk.sel().is_none() {
+            req.append_range_from(&self.chunk, self.cursor, end);
+        } else {
+            for row_idx in self.cursor..end {
+                req.append_row(self.chunk.get_row(row_idx));
+            }
+        }
+        self.cursor = end;
+        tidb_kv::storage::note_storage_op(|ops| ops.cop_rows += take as u64);
+        self.cursor >= total
+    }
+
+    #[cfg(test)]
     pub(crate) fn deliver(mut self, req: &mut tidb_chunk::chunk::Chunk) {
-        let rows = self.chunk.num_rows() as u64;
-        req.swap_columns(&mut self.chunk);
-        tidb_kv::storage::note_storage_op(|ops| ops.cop_rows += rows);
+        let _ = self.deliver_next(req);
     }
 }
 
@@ -152,7 +214,8 @@ impl Drop for DirectChunk {
 
 /// Whether the statement context permits zero-protobuf synchronous local scan/batch-get.
 pub(crate) fn direct_local_read_eligible(ctx: &crate::StmtContext) -> bool {
-    !ctx.in_explain_analyze_stmt()
+    is_local_direct_read_enabled()
+        && !ctx.in_explain_analyze_stmt()
         && !ctx.session_sql_mode().has_pad_char_to_full_length_mode()
         && !ctx.is_staleness()
         && ctx.replica_read() == crate::ReplicaReadType::Leader
@@ -175,7 +238,8 @@ pub(crate) fn direct_local_read_eligible(ctx: &crate::StmtContext) -> bool {
 /// reflect the scanned keys and processing time.
 pub(crate) fn record_direct_local_cop_stats(
     ctx: &crate::StmtContext,
-    plan_id: isize,
+    cop_plan_ids: std::sync::Arc<[isize]>,
+    root_plan_id: isize,
     row_len: usize,
     stats: &tidb_kv::LocalFastExecStats,
 ) {
@@ -191,8 +255,8 @@ pub(crate) fn record_direct_local_cop_stats(
         mem_tracker_bound: true,
         paging: false,
         dist_sql_concurrency: 1,
-        cop_plan_ids: std::sync::Arc::from([plan_id]),
-        root_plan_id: Some(plan_id),
+        cop_plan_ids,
+        root_plan_id: Some(root_plan_id),
     };
     let sample = tidb_kv::ResponseRuntimeStats {
         callee_address: "local".to_owned(),
@@ -214,7 +278,7 @@ pub(crate) fn record_direct_local_cop_stats(
     sink.record_cop_response(0, &metadata, &sample, fetch_duration, &[]);
 }
 
-fn is_direct_chunk_field_type_supported(ft: &tidb_datatype::FieldType) -> bool {
+pub(crate) fn is_direct_chunk_field_type_supported(ft: &tidb_datatype::FieldType) -> bool {
     use tidb_datatype::FieldTypeCode;
     match ft.code() {
         FieldTypeCode::Tiny
@@ -286,6 +350,24 @@ pub(crate) fn direct_table_output(
         output_cols.push(crate::access_path::HandleOutputColumn::Stored(pos));
     }
     Some(crate::point_get::PointOutput::new(table, output_cols))
+}
+
+/// Decodes a table record key's handle (`IntHandle` or `CommonHandle`) and
+/// verifies that its kind matches `is_common_handle`.
+#[inline]
+pub(crate) fn decode_table_handle(
+    raw_key: &[u8],
+    is_common_handle: bool,
+) -> Option<tidb_table::tables::TableHandle> {
+    match tidb_tablecodec::table_key::decode_row_key(raw_key).ok()? {
+        tidb_tablecodec::table_key::RecordHandle::Int(h) if !is_common_handle => {
+            Some(tidb_table::tables::TableHandle::Int(h))
+        }
+        tidb_tablecodec::table_key::RecordHandle::Common(bytes) if is_common_handle => {
+            Some(tidb_table::tables::TableHandle::Common(bytes))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

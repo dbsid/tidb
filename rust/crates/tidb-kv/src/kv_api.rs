@@ -214,22 +214,23 @@ pub trait Client: fmt::Debug + Send + Sync {
         None
     }
 
-    /// Zero-protobuf synchronous single-region atomic secondary-index lookup.
+    /// Zero-protobuf synchronous schema-agnostic single-region secondary-scan + primary-get.
     #[allow(clippy::too_many_arguments)]
-    fn try_index_lookup_local_fast(
+    fn try_scan_and_get_local_fast(
         &self,
-        _index_ranges: &[(&[u8], &[u8])],
-        _table_id: i64,
-        _index_cols_len: usize,
-        _table_start: &[u8],
-        _table_end: &[u8],
+        _scan_ranges: &[(&[u8], &[u8])],
+        _scan_mode: LocalFastScanMode,
+        _lock_check_start: &[u8],
+        _lock_check_end: &[u8],
         _start_ts: u64,
         _desc: bool,
+        _keep_order: bool,
         _max_rows: usize,
         _max_execution_duration_ms: u64,
         _resource_group_name: &str,
         _request_source: &str,
-    ) -> Option<LocalFastIndexLookupResult> {
+        _map_entry: &mut dyn FnMut(&[u8], &[u8], &mut Vec<u8>) -> bool,
+    ) -> Option<LocalFastLookupResult> {
         None
     }
 }
@@ -292,13 +293,13 @@ pub struct LocalFastBatchGetResult {
     pub exec_stats: LocalFastExecStats,
 }
 
-/// Result returned by [`Client::try_index_lookup_local_fast`].
+/// Result returned by [`Client::try_scan_and_get_local_fast`].
 #[derive(Debug)]
-pub struct LocalFastIndexLookupResult {
-    /// Flat contiguous buffer holding all fetched record values.
+pub struct LocalFastLookupResult {
+    /// Flat contiguous buffer holding all fetched `(raw_primary_key, raw_value)` records.
     pub flat_buf: Vec<u8>,
-    /// `(int_handle, val_off, val_end)` byte offsets into `flat_buf`.
-    pub flat_rows: Vec<(i64, u32, u32)>,
+    /// `(key_off, val_off, val_end)` byte offsets into `flat_buf`.
+    pub flat_spans: Vec<(u32, u32, u32)>,
     /// Storage execution telemetry for `CopResponseSink` / `ExecDetails`.
     pub exec_stats: LocalFastExecStats,
 }

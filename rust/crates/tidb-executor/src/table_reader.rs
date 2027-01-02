@@ -304,100 +304,12 @@ pub struct TableReaderExecutor {
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's rows over (`setDummy`).
     dummy: bool,
-    /// Pre-validated zero-protobuf local table scan plan.
-    direct_plan: Option<DirectTablePlan>,
+    /// Pre-validated zero-protobuf local table subplan specification.
+    direct_plan: Option<crate::local_subplan::LocalTableSubplan>,
     /// True when direct local scan handled open().
     direct_active: bool,
     /// Materialized chunk from direct local scan.
     direct_chunk: Option<crate::remote_scan::DirectChunk>,
-}
-
-#[derive(Clone, Copy)]
-enum FastSingleColKind {
-    RawBytes,
-    SignedInt,
-    UnsignedInt,
-}
-
-enum DirectTablePlan {
-    PlainScan {
-        table: Arc<tidb_table::tables::TableCommon>,
-        output: crate::point_get::PointOutput,
-        fast_single_col: Option<(i64, FastSingleColKind)>,
-    },
-    SumInt {
-        table: Arc<tidb_table::tables::TableCommon>,
-        output: crate::point_get::PointOutput,
-        col_type: FieldType,
-        unsigned: bool,
-        ret_is_decimal: bool,
-        fast_col_id: Option<i64>,
-    },
-    DistinctBinString {
-        table: Arc<tidb_table::tables::TableCommon>,
-        output: crate::point_get::PointOutput,
-        col_type: FieldType,
-        pad_space: bool,
-        fast_col_id: Option<i64>,
-    },
-}
-
-#[inline]
-fn fast_non_handle_col_id(
-    table: &tidb_table::tables::TableCommon,
-    col: &tidb_expr::expression::Column,
-) -> Option<i64> {
-    if col.id <= 0 || col.id == tidb_model::column::EXTRA_HANDLE_ID {
-        return None;
-    }
-    let meta = table.read_meta();
-    if meta.pk_is_handle
-        && meta
-            .get_pk_col_info()
-            .is_some_and(|pk| pk.read().id == col.id)
-    {
-        return None;
-    }
-    Some(col.id)
-}
-
-#[inline]
-fn fast_single_col_spec(
-    table: &tidb_table::tables::TableCommon,
-    cols: &[tidb_expr::expression::Column],
-    ret_types: &[FieldType],
-) -> Option<(i64, FastSingleColKind)> {
-    if cols.len() != 1 || ret_types.len() != 1 {
-        return None;
-    }
-    let col_id = fast_non_handle_col_id(table, &cols[0])?;
-    let col_ft = cols[0].ret_type.as_deref()?;
-    let ret_ft = &ret_types[0];
-    if col_ft.code() != ret_ft.code() || col_ft.is_unsigned() != ret_ft.is_unsigned() {
-        return None;
-    }
-    let kind = match col_ft.code() {
-        tidb_datatype::FieldTypeCode::String
-        | tidb_datatype::FieldTypeCode::VarString
-        | tidb_datatype::FieldTypeCode::Varchar
-        | tidb_datatype::FieldTypeCode::Blob
-        | tidb_datatype::FieldTypeCode::TinyBlob
-        | tidb_datatype::FieldTypeCode::MediumBlob
-        | tidb_datatype::FieldTypeCode::LongBlob => FastSingleColKind::RawBytes,
-        tidb_datatype::FieldTypeCode::Tiny
-        | tidb_datatype::FieldTypeCode::Short
-        | tidb_datatype::FieldTypeCode::Int24
-        | tidb_datatype::FieldTypeCode::Long
-        | tidb_datatype::FieldTypeCode::LongLong => {
-            if col_ft.is_unsigned() {
-                FastSingleColKind::UnsignedInt
-            } else {
-                FastSingleColKind::SignedInt
-            }
-        }
-        _ => return None,
-    };
-    Some((col_id, kind))
 }
 
 impl TableReaderExecutor {
@@ -711,8 +623,7 @@ impl TableReaderExecutor {
         };
         let (virtual_column_index, virtual_column_ret_field_types) =
             crate::mpp_gather::build_virtual_column_info(meta.schema(), &ts.columns);
-        let direct_plan = build_direct_table_plan(
-            ctx.new_collation_enabled(),
+        let direct_plan = crate::local_subplan::LocalTableSubplan::build(
             is,
             table_plan,
             ts.physical_table_id,
@@ -1276,8 +1187,10 @@ impl Executor for TableReaderExecutor {
             return Ok(());
         }
         if self.direct_active {
-            if let Some(chunk) = self.direct_chunk.take() {
-                chunk.deliver(req);
+            if let Some(pending) = self.direct_chunk.as_mut() {
+                if pending.deliver_next(req) {
+                    self.direct_chunk = None;
+                }
             }
             return Ok(());
         }
@@ -1431,159 +1344,6 @@ mod reader_plan_memo_tests {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_direct_table_plan(
-    new_collation: bool,
-    is: &tidb_infoschema::SessionExtendedInfoSchema,
-    table_plan: &PhysicalPlan,
-    physical_table_id: i64,
-    is_common_handle: bool,
-    temporary: bool,
-    store_type: tidb_kv::store_type::StoreType,
-    batch_cop: bool,
-    virtual_column_index: &[usize],
-    meta: &ExecutorMeta,
-) -> Option<DirectTablePlan> {
-    if temporary
-        || is_common_handle
-        || store_type != tidb_kv::store_type::StoreType::TiKv
-        || batch_cop
-        || !virtual_column_index.is_empty()
-    {
-        return None;
-    }
-    let table = is.physical_kv_table_by_id(physical_table_id)?;
-    {
-        let m = table.read_meta();
-        if m.temp_table_type != tidb_model::TempTableType::NONE
-            || m.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
-            || m.partition.is_some()
-        {
-            return None;
-        }
-    }
-    let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(table_plan);
-    match plans.as_slice() {
-        [PhysicalPlan::TableScan(_)] => {
-            let output = crate::remote_scan::direct_table_output(&table, &meta.schema().columns)?;
-            let fast_single_col =
-                fast_single_col_spec(&table, &meta.schema().columns, meta.ret_field_types());
-            Some(DirectTablePlan::PlainScan {
-                table,
-                output,
-                fast_single_col,
-            })
-        }
-        [PhysicalPlan::TableScan(_), PhysicalPlan::Projection(proj)] => {
-            if proj.exprs.len() != meta.ret_field_types().len() {
-                return None;
-            }
-            let mut cols = Vec::with_capacity(proj.exprs.len());
-            for expr in &proj.exprs {
-                match expr {
-                    tidb_expr::expression::Expression::Column(col) => cols.push(col.clone()),
-                    _ => return None,
-                }
-            }
-            let output = crate::remote_scan::direct_table_output(&table, &cols)?;
-            let fast_single_col = fast_single_col_spec(&table, &cols, meta.ret_field_types());
-            Some(DirectTablePlan::PlainScan {
-                table,
-                output,
-                fast_single_col,
-            })
-        }
-        [PhysicalPlan::TableScan(_), agg_plan] => {
-            let (agg_funcs, group_by_items) = match agg_plan {
-                PhysicalPlan::StreamAgg(agg) => (&agg.agg_funcs, &agg.group_by_items),
-                PhysicalPlan::HashAgg(agg) => (&agg.agg_funcs, &agg.group_by_items),
-                _ => return None,
-            };
-            if group_by_items.is_empty()
-                && agg_funcs.len() == 1
-                && meta.ret_field_types().len() == 1
-            {
-                let f = &agg_funcs[0];
-                if f.base.name.as_str() == "sum"
-                    && f.mode == tidb_expression_aggregation::AggFunctionMode::Partial1
-                    && !f.has_distinct
-                    && f.order_by_items.is_empty()
-                    && f.base.args.len() == 1
-                {
-                    if let Some((col, unsigned, ret_is_decimal)) =
-                        extract_direct_sum_int_col(&f.base.args[0], &meta.ret_field_types()[0])
-                    {
-                        let col_ft = col.ret_type.as_deref()?;
-                        let output = crate::remote_scan::direct_table_output(
-                            &table,
-                            std::slice::from_ref(col),
-                        )?;
-                        let fast_col_id = fast_non_handle_col_id(&table, col);
-                        return Some(DirectTablePlan::SumInt {
-                            table,
-                            output,
-                            col_type: col_ft.clone(),
-                            unsigned,
-                            ret_is_decimal,
-                            fast_col_id,
-                        });
-                    }
-                }
-            }
-            if group_by_items.len() == 1 && meta.ret_field_types().len() == 1 {
-                if let tidb_expr::expression::Expression::Column(col) = &group_by_items[0] {
-                    let funcs_ok = agg_funcs.is_empty()
-                        || (agg_funcs.len() == 1
-                            && agg_funcs[0].base.name.as_str() == "firstrow"
-                            && !agg_funcs[0].has_distinct
-                            && agg_funcs[0].order_by_items.is_empty()
-                            && matches!(
-                                agg_funcs[0].base.args.as_slice(),
-                                [tidb_expr::expression::Expression::Column(c2)]
-                                    if c2.unique_id == col.unique_id
-                            ));
-                    if !funcs_ok {
-                        return None;
-                    }
-                    let col_ft = col.ret_type.as_deref()?;
-                    let is_str = matches!(
-                        col_ft.code(),
-                        tidb_datatype::FieldTypeCode::String
-                            | tidb_datatype::FieldTypeCode::VarString
-                            | tidb_datatype::FieldTypeCode::Varchar
-                    );
-                    let is_bin_coll = matches!(
-                        col_ft.collation_name(),
-                        "utf8mb4_bin"
-                            | "utf8_bin"
-                            | "binary"
-                            | "ascii_bin"
-                            | "latin1_bin"
-                            | "utf8mb4_0900_bin"
-                    );
-                    if is_str && is_bin_coll {
-                        let pad_space = distinct_pad_space(new_collation, col_ft.collation_name());
-                        let output = crate::remote_scan::direct_table_output(
-                            &table,
-                            std::slice::from_ref(col),
-                        )?;
-                        let fast_col_id = fast_non_handle_col_id(&table, col);
-                        return Some(DirectTablePlan::DistinctBinString {
-                            table,
-                            output,
-                            col_type: meta.ret_field_types()[0].clone(),
-                            pad_space,
-                            fast_col_id,
-                        });
-                    }
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
 impl TableReaderExecutor {
     fn try_open_direct_local_scan(&mut self) -> Result<bool, ExecError> {
         let Some(tracker) = self.mem_tracker.as_ref() else {
@@ -1606,21 +1366,46 @@ impl TableReaderExecutor {
             self.ranges.as_slice(),
             self.keep_order,
             self.desc,
-            false,
+            self.is_common_handle,
         );
         if !unsigned_ranges.is_empty() {
             return Ok(false);
         }
-        if signed_ranges.is_empty() {
+        let plans =
+            tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan);
+        let zone = self.ctx.session_zone();
+        let mut kv_ranges = if signed_ranges.is_empty() {
+            Vec::new()
+        } else {
+            table_handle_ranges_to_kv_ranges(
+                &zone,
+                self.physical_table_id,
+                self.is_common_handle,
+                &signed_ranges,
+            )?
+        };
+        if kv_ranges.is_empty() {
+            if plans.len() > 1 {
+                let Some(out) = direct.execute_from_scan(
+                    &self.ctx,
+                    &plans,
+                    self.meta.ret_field_types(),
+                    0,
+                    &[],
+                    &[],
+                )?
+                else {
+                    return Ok(false);
+                };
+                if out.num_rows() > 0 {
+                    self.direct_chunk = Some(crate::remote_scan::DirectChunk::new(out, tracker)?);
+                }
+            }
             self.direct_active = true;
             return Ok(true);
         }
-        let zone = self.ctx.session_zone();
-        let mut kv_ranges =
-            table_handle_ranges_to_kv_ranges(&zone, self.physical_table_id, false, &signed_ranges)?;
-        if kv_ranges.is_empty() {
-            self.direct_active = true;
-            return Ok(true);
+        if self.meta.max_chunk_size() == 0 {
+            return Ok(false);
         }
         kv_ranges.sort_by(compare_range_start);
         let mut raw_ranges: Vec<(&[u8], &[u8])> = Vec::with_capacity(kv_ranges.len());
@@ -1631,35 +1416,13 @@ impl TableReaderExecutor {
         let req_src: &str = &src.source_type;
         let rg_name = self.ctx.resource_group_name();
         let max_exec_ms = self.ctx.max_execution_time_ms();
-        let chunk_cap = self.meta.max_chunk_size();
-        if chunk_cap == 0 {
-            return Ok(false);
-        }
-        let max_rows = match direct {
-            DirectTablePlan::SumInt { .. } => chunk_cap.clamp(64, 1024),
-            DirectTablePlan::PlainScan { .. } | DirectTablePlan::DistinctBinString { .. } => {
-                chunk_cap.min(1024)
-            }
-        };
-
-        let use_values_only = match direct {
-            DirectTablePlan::PlainScan {
-                fast_single_col, ..
-            } => fast_single_col.is_some(),
-            DirectTablePlan::SumInt { fast_col_id, .. } => fast_col_id.is_some(),
-            DirectTablePlan::DistinctBinString { fast_col_id, .. } => fast_col_id.is_some(),
-        };
-        let scan_mode = if use_values_only {
-            tidb_kv::LocalFastScanMode::ValuesOnly
-        } else {
-            tidb_kv::LocalFastScanMode::KeysAndValues
-        };
+        let scan_mode = direct.preferred_scan_mode();
         let Some(scan_res) = self.client.try_scan_local_fast(
             &raw_ranges,
             self.start_ts,
             self.desc,
             scan_mode,
-            max_rows,
+            crate::local_subplan::MAX_LOCAL_SUBPLAN_ROWS,
             max_exec_ms,
             rg_name,
             req_src,
@@ -1667,418 +1430,38 @@ impl TableReaderExecutor {
             return Ok(false);
         };
 
-        let n_rows = scan_res.flat_spans.len();
-        match direct {
-            DirectTablePlan::PlainScan {
-                table,
-                output,
-                fast_single_col,
-            } => {
-                let mut chunk = Chunk::new_chunk_with_capacity(self.meta.ret_field_types(), n_rows);
-                if let Some((col_id, kind)) = *fast_single_col {
-                    for &(_, v_off, v_end) in &scan_res.flat_spans {
-                        let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
-                        match direct_column(
-                            val,
-                            col_id,
-                            !matches!(kind, FastSingleColKind::RawBytes),
-                        ) {
-                            Some(tidb_rowcodec::RawRowValue::NotNull { bytes, .. }) => match kind {
-                                FastSingleColKind::RawBytes => chunk.append_bytes(0, bytes),
-                                FastSingleColKind::SignedInt => {
-                                    let Ok(v) = tidb_rowcodec::decode_raw_int(bytes) else {
-                                        return Ok(false);
-                                    };
-                                    chunk.append_int64(0, v);
-                                }
-                                FastSingleColKind::UnsignedInt => {
-                                    let Ok(v) = tidb_rowcodec::decode_raw_uint(bytes) else {
-                                        return Ok(false);
-                                    };
-                                    chunk.append_uint64(0, v);
-                                }
-                            },
-                            Some(tidb_rowcodec::RawRowValue::Null) => chunk.append_null(0),
-                            _ => return Ok(false),
-                        }
-                    }
-                } else {
-                    let decode_ctx = crate::RowDecodeContext::for_query(&self.ctx);
-                    let mut datums = None;
-                    for &(k_off, v_off, v_end) in &scan_res.flat_spans {
-                        let raw_key = &scan_res.flat_buf[k_off as usize..v_off as usize];
-                        let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
-                        let Ok(tidb_tablecodec::table_key::RecordHandle::Int(h)) =
-                            tidb_tablecodec::table_key::decode_row_key(raw_key)
-                        else {
-                            return Ok(false);
-                        };
-                        if output
-                            .append_row(
-                                &mut datums,
-                                table,
-                                None,
-                                &decode_ctx,
-                                &mut chunk,
-                                &tidb_table::tables::TableHandle::Int(h),
-                                val,
-                            )
-                            .is_err()
-                        {
-                            return Ok(false);
-                        }
-                    }
-                }
-                self.direct_chunk = Some(crate::remote_scan::DirectChunk::new(chunk, tracker)?);
-            }
-            DirectTablePlan::SumInt {
-                table,
-                output,
-                col_type,
-                unsigned,
-                ret_is_decimal,
-                fast_col_id,
-            } => {
-                if n_rows > 0 {
-                    let mut has_non_null = false;
-                    let mut sum_i128: i128 = 0;
-                    let mut sum_u128: u128 = 0;
-                    if let Some(col_id) = *fast_col_id {
-                        for &(_, v_off, v_end) in &scan_res.flat_spans {
-                            let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
-                            match direct_column(val, col_id, true) {
-                                Some(tidb_rowcodec::RawRowValue::NotNull { bytes, .. }) => {
-                                    has_non_null = true;
-                                    if *unsigned {
-                                        let Ok(v) = tidb_rowcodec::decode_raw_uint(bytes) else {
-                                            return Ok(false);
-                                        };
-                                        sum_u128 = sum_u128.saturating_add(u128::from(v));
-                                    } else {
-                                        let Ok(v) = tidb_rowcodec::decode_raw_int(bytes) else {
-                                            return Ok(false);
-                                        };
-                                        sum_i128 += i128::from(v);
-                                    }
-                                }
-                                Some(tidb_rowcodec::RawRowValue::Null) => {}
-                                _ => return Ok(false),
-                            }
-                        }
-                    } else {
-                        let decode_ctx = crate::RowDecodeContext::for_query(&self.ctx);
-                        let mut datums = None;
-                        let mut tmp =
-                            Chunk::new_chunk_with_capacity(std::slice::from_ref(col_type), n_rows);
-                        for &(k_off, v_off, v_end) in &scan_res.flat_spans {
-                            let raw_key = &scan_res.flat_buf[k_off as usize..v_off as usize];
-                            let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
-                            let Ok(tidb_tablecodec::table_key::RecordHandle::Int(h)) =
-                                tidb_tablecodec::table_key::decode_row_key(raw_key)
-                            else {
-                                return Ok(false);
-                            };
-                            if output
-                                .append_row(
-                                    &mut datums,
-                                    table,
-                                    None,
-                                    &decode_ctx,
-                                    &mut tmp,
-                                    &tidb_table::tables::TableHandle::Int(h),
-                                    val,
-                                )
-                                .is_err()
-                            {
-                                return Ok(false);
-                            }
-                        }
-                        let col = tmp.column(0);
-                        for row_idx in 0..tmp.num_rows() {
-                            if col.is_null(row_idx) {
-                                continue;
-                            }
-                            has_non_null = true;
-                            if *unsigned {
-                                sum_u128 =
-                                    sum_u128.saturating_add(u128::from(col.get_uint64(row_idx)));
-                            } else {
-                                sum_i128 += i128::from(col.get_int64(row_idx));
-                            }
-                        }
-                    }
-                    if has_non_null {
-                        let mut out =
-                            Chunk::new_chunk_with_capacity(self.meta.ret_field_types(), 1);
-                        if *ret_is_decimal {
-                            let dec = if *unsigned {
-                                let Ok(v) = u64::try_from(sum_u128) else {
-                                    return Ok(false);
-                                };
-                                tidb_datatype::MyDecimal::from_uint(v)
-                            } else {
-                                let Ok(v) = i64::try_from(sum_i128) else {
-                                    return Ok(false);
-                                };
-                                tidb_datatype::MyDecimal::from_int(v)
-                            };
-                            out.append_my_decimal(0, &dec);
-                        } else if *unsigned {
-                            let Ok(v) = i64::try_from(sum_u128) else {
-                                return Ok(false);
-                            };
-                            out.append_int64(0, v);
-                        } else {
-                            let Ok(v) = i64::try_from(sum_i128) else {
-                                return Ok(false);
-                            };
-                            out.append_int64(0, v);
-                        }
-                        self.direct_chunk =
-                            Some(crate::remote_scan::DirectChunk::new(out, tracker)?);
-                    }
-                }
-            }
-            DirectTablePlan::DistinctBinString {
-                table,
-                output,
-                col_type,
-                pad_space,
-                fast_col_id,
-            } => {
-                if n_rows > 0 {
-                    if let Some(col_id) = *fast_col_id {
-                        let mut out =
-                            Chunk::new_chunk_with_capacity(self.meta.ret_field_types(), n_rows);
-                        let mut seen: std::collections::HashSet<&[u8]> =
-                            std::collections::HashSet::with_capacity(n_rows);
-                        let mut seen_null = false;
-                        for &(_, v_off, v_end) in &scan_res.flat_spans {
-                            let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
-                            match direct_column(val, col_id, false) {
-                                Some(tidb_rowcodec::RawRowValue::NotNull { bytes, .. }) => {
-                                    let key = if *pad_space {
-                                        trim_trailing_ascii_spaces(bytes)
-                                    } else {
-                                        bytes
-                                    };
-                                    if seen.insert(key) {
-                                        out.append_bytes(0, bytes);
-                                    }
-                                }
-                                Some(tidb_rowcodec::RawRowValue::Null) => {
-                                    if !seen_null {
-                                        seen_null = true;
-                                        out.append_null(0);
-                                    }
-                                }
-                                _ => return Ok(false),
-                            }
-                        }
-                        self.direct_chunk =
-                            Some(crate::remote_scan::DirectChunk::new(out, tracker)?);
-                    } else {
-                        let decode_ctx = crate::RowDecodeContext::for_query(&self.ctx);
-                        let mut datums = None;
-                        let mut tmp =
-                            Chunk::new_chunk_with_capacity(std::slice::from_ref(col_type), n_rows);
-                        for &(k_off, v_off, v_end) in &scan_res.flat_spans {
-                            let raw_key = &scan_res.flat_buf[k_off as usize..v_off as usize];
-                            let val = &scan_res.flat_buf[v_off as usize..v_end as usize];
-                            let Ok(tidb_tablecodec::table_key::RecordHandle::Int(h)) =
-                                tidb_tablecodec::table_key::decode_row_key(raw_key)
-                            else {
-                                return Ok(false);
-                            };
-                            if output
-                                .append_row(
-                                    &mut datums,
-                                    table,
-                                    None,
-                                    &decode_ctx,
-                                    &mut tmp,
-                                    &tidb_table::tables::TableHandle::Int(h),
-                                    val,
-                                )
-                                .is_err()
-                            {
-                                return Ok(false);
-                            }
-                        }
-                        let col = tmp.column(0);
-                        let mut out = Chunk::new_chunk_with_capacity(
-                            self.meta.ret_field_types(),
-                            tmp.num_rows(),
-                        );
-                        let mut seen: std::collections::HashSet<Vec<u8>> =
-                            std::collections::HashSet::with_capacity(tmp.num_rows());
-                        let mut seen_null = false;
-                        for row_idx in 0..tmp.num_rows() {
-                            if col.is_null(row_idx) {
-                                if !seen_null {
-                                    seen_null = true;
-                                    out.append_null(0);
-                                }
-                            } else {
-                                let b = col.get_bytes(row_idx);
-                                let slice: &[u8] = b.as_ref();
-                                let key = if *pad_space {
-                                    trim_trailing_ascii_spaces(slice)
-                                } else {
-                                    slice
-                                };
-                                if !seen.contains(key) {
-                                    seen.insert(key.to_vec());
-                                    out.append_bytes(0, slice);
-                                }
-                            }
-                        }
-                        self.direct_chunk =
-                            Some(crate::remote_scan::DirectChunk::new(out, tracker)?);
-                    }
-                }
-            }
+        let Some(out) = direct.execute_from_scan(
+            &self.ctx,
+            &plans,
+            self.meta.ret_field_types(),
+            scan_res.count,
+            &scan_res.flat_buf,
+            &scan_res.flat_spans,
+        )?
+        else {
+            return Ok(false);
+        };
+        if out.num_rows() > 0 {
+            self.direct_chunk = Some(crate::remote_scan::DirectChunk::new(out, tracker)?);
         }
         crate::remote_scan::record_direct_local_cop_stats(
             &self.ctx,
+            self.plan_ids.clone(),
             self.meta.id() as isize,
             self.meta.ret_field_types().len(),
             &scan_res.exec_stats,
         );
-        self.kv_ranges = Some(tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into());
+        self.kv_ranges =
+            Some(tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into());
         self.direct_active = true;
         tidb_kv::storage::note_storage_op(|ops| ops.cop_scans += 1);
         Ok(true)
     }
 }
 
-/// RowLayout assumes well-formed frames. Check lengths before parsing a
-/// direct projection, and leave checksummed rows to the ordinary reader.
-fn direct_column(
-    input: &[u8],
-    col_id: i64,
-    integer: bool,
-) -> Option<tidb_rowcodec::RawRowValue<'_>> {
-    use tidb_rowcodec::{
-        ColumnLookup, RawRowValue, RowHeader, RowLayout, ROW_FLAG_LARGE, ROW_HEADER_LEN,
-    };
-
-    input.get(..ROW_HEADER_LEN)?;
-    let (header, body) = RowHeader::parse(input).ok()?;
-    if header.flags() & !ROW_FLAG_LARGE != 0 {
-        return None;
-    }
-    let body = body.get(header.column_count() * header.column_id_width()..)?;
-    let width = header.offset_width();
-    let (offsets, data) = body.split_at_checked(usize::from(header.not_null_count()) * width)?;
-    let end = match offsets.last_chunk::<2>() {
-        None => 0,
-        Some(last) if !header.is_large() => usize::from(u16::from_le_bytes(*last)),
-        _ => u32::from_le_bytes(*offsets.last_chunk::<4>()?) as usize,
-    };
-    if end != data.len() {
-        return None;
-    }
-    let (row, _) = RowLayout::parse(input).ok()?;
-    match row.find_column(col_id) {
-        ColumnLookup::Null => Some(RawRowValue::Null),
-        ColumnLookup::Missing => None,
-        ColumnLookup::NotNull(index) => {
-            let bytes = row.data().get(row.value_range(index).ok()?)?;
-            if integer && !matches!(bytes.len(), 1 | 2 | 4 | 8) {
-                return None;
-            }
-            Some(RawRowValue::NotNull { index, bytes })
-        }
-    }
-}
-
-// Legacy collations use DerivedBinary, even for names like utf8mb4_bin.
-fn distinct_pad_space(new_collation: bool, name: &str) -> bool {
-    new_collation && !matches!(name, "binary" | "utf8mb4_0900_bin")
-}
-
-#[inline]
-fn trim_trailing_ascii_spaces(bytes: &[u8]) -> &[u8] {
-    let mut end = bytes.len();
-    while end > 0 && bytes[end - 1] == b' ' {
-        end -= 1;
-    }
-    &bytes[..end]
-}
-
-fn is_lossless_int_sum_cast(
-    col_ft: &FieldType,
-    cast_ft: Option<&FieldType>,
-    ret_ft: &FieldType,
-) -> Option<(bool, bool)> {
-    if ret_ft.decimal() != 0 {
-        return None;
-    }
-    let ret_code = ret_ft.code();
-    let ret_is_decimal = ret_code == tidb_datatype::FieldTypeCode::NewDecimal;
-    if !ret_is_decimal
-        && !(ret_code == tidb_datatype::FieldTypeCode::LongLong && !ret_ft.is_unsigned())
-    {
-        return None;
-    }
-    let min_digits = match col_ft.code() {
-        tidb_datatype::FieldTypeCode::Tiny => 3,
-        tidb_datatype::FieldTypeCode::Short => 5,
-        tidb_datatype::FieldTypeCode::Int24 => 8,
-        tidb_datatype::FieldTypeCode::Long => 10,
-        tidb_datatype::FieldTypeCode::LongLong => 20,
-        _ => return None,
-    };
-    if let Some(cast_ft) = cast_ft {
-        if cast_ft.decimal() != 0 {
-            return None;
-        }
-        match cast_ft.code() {
-            tidb_datatype::FieldTypeCode::NewDecimal => {
-                if cast_ft.is_unsigned() && !col_ft.is_unsigned() {
-                    return None;
-                }
-                if cast_ft.flen() >= 0 && cast_ft.flen() < min_digits {
-                    return None;
-                }
-            }
-            tidb_datatype::FieldTypeCode::LongLong => {
-                if cast_ft.is_unsigned() != col_ft.is_unsigned() {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some((col_ft.is_unsigned(), ret_is_decimal))
-}
-
-fn extract_direct_sum_int_col<'a>(
-    arg: &'a tidb_expr::expression::Expression,
-    ret_ft: &FieldType,
-) -> Option<(&'a tidb_expr::expression::Column, bool, bool)> {
-    let (col, cast_ft) = match arg {
-        tidb_expr::expression::Expression::Column(col) => (col, None),
-        tidb_expr::expression::Expression::ScalarFunction(sf)
-            if sf.func_name.lowercase() == "cast" && sf.args.len() == 1 =>
-        {
-            let cast_ft = sf.ret_type.as_deref()?;
-            match &sf.args[0] {
-                tidb_expr::expression::Expression::Column(col) => (col, Some(cast_ft)),
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    let col_ft = col.ret_type.as_deref()?;
-    let (unsigned, ret_is_decimal) = is_lossless_int_sum_cast(col_ft, cast_ft, ret_ft)?;
-    Some((col, unsigned, ret_is_decimal))
-}
-
 #[cfg(test)]
 mod direct_table_plan_guard_tests {
-    use super::{is_lossless_int_sum_cast, trim_trailing_ascii_spaces};
+    use crate::local_subplan::direct_column;
     use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 
     fn int_ft(code: FieldTypeCode, unsigned: bool) -> FieldType {
@@ -2091,7 +1474,6 @@ mod direct_table_plan_guard_tests {
 
     #[test]
     fn direct_column_rejects_truncated_or_unsupported_row_frames() {
-        use super::direct_column;
         let row = [128, 0, 1, 0, 0, 0, 7, 1, 0, 42];
         for len in 0..row.len() {
             assert!(direct_column(&row[..len], 7, true).is_none());
@@ -2112,97 +1494,41 @@ mod direct_table_plan_guard_tests {
     }
 
     #[test]
-    fn distinct_agrees_with_the_statement_collator() {
-        for mode in [false, true] {
-            for name in [
-                "binary",
-                "utf8mb4_bin",
-                "utf8_bin",
-                "ascii_bin",
-                "latin1_bin",
-                "utf8mb4_0900_bin",
-            ] {
-                let c = tidb_datatype::get_collator_with_mode(mode, name);
-                assert_eq!(
-                    super::distinct_pad_space(mode, name),
-                    c.compare(b"a", b"a ").is_eq()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn direct_chunk_refunds_on_transfer_or_close() {
+    fn direct_chunk_refunds_on_transfer_or_close_and_chunks_required_rows() {
         let tracker = tidb_memory::Tracker::new(1, -1);
         let fields = [int_ft(FieldTypeCode::LongLong, false)];
-        let make = || super::Chunk::new_chunk_with_capacity(&fields, 32);
+        let make = || {
+            let mut c = super::Chunk::new_chunk_with_capacity(&fields, 32);
+            for i in 0..10 {
+                c.append_int64(0, i);
+            }
+            c
+        };
         for transfer in [true, false] {
             let pending = crate::remote_scan::DirectChunk::new(make(), &tracker).unwrap();
             assert!(tracker.bytes_consumed() > 0);
             if transfer {
-                pending.deliver(&mut super::Chunk::new_chunk_with_capacity(&fields, 1));
+                pending.deliver(&mut super::Chunk::new_chunk_with_capacity(&fields, 32));
             } else {
                 drop(pending);
             }
             assert_eq!(tracker.bytes_consumed(), 0);
         }
-    }
-
-    #[test]
-    fn pad_space_trims_only_trailing_ascii_spaces() {
-        assert_eq!(trim_trailing_ascii_spaces(b"a"), b"a");
-        assert_eq!(trim_trailing_ascii_spaces(b"a   "), b"a");
-        assert_eq!(trim_trailing_ascii_spaces(b" a "), b" a");
-        assert_eq!(trim_trailing_ascii_spaces(b"a\0"), b"a\0");
-        assert_eq!(trim_trailing_ascii_spaces(b"   "), b"");
-    }
-
-    #[test]
-    fn sum_int_cast_accepts_lossless_widening_and_rejects_semantic_casts() {
-        let mut dec_ret = FieldType::new(FieldTypeCode::NewDecimal);
-        dec_ret.set_flen(32);
-        dec_ret.set_decimal(0);
-        let signed_int = int_ft(FieldTypeCode::Long, false);
-
-        // Direct column without cast accepted.
-        assert_eq!(
-            is_lossless_int_sum_cast(&signed_int, None, &dec_ret),
-            Some((false, true))
-        );
-
-        // Lossless implicit widening: INT -> DECIMAL(10, 0) accepted.
-        let mut widen_dec = FieldType::new(FieldTypeCode::NewDecimal);
-        widen_dec.set_flen(10);
-        widen_dec.set_decimal(0);
-        assert!(is_lossless_int_sum_cast(&signed_int, Some(&widen_dec), &dec_ret).is_some());
-
-        // Signed -> UNSIGNED BIGINT cast rejected.
-        let u_longlong = int_ft(FieldTypeCode::LongLong, true);
-        assert!(is_lossless_int_sum_cast(&signed_int, Some(&u_longlong), &dec_ret).is_none());
-
-        // Signed -> DECIMAL UNSIGNED rejected.
-        let mut u_dec = FieldType::new(FieldTypeCode::NewDecimal);
-        u_dec.add_flags(FieldTypeFlags::UNSIGNED);
-        u_dec.set_flen(20);
-        u_dec.set_decimal(0);
-        assert!(is_lossless_int_sum_cast(&signed_int, Some(&u_dec), &dec_ret).is_none());
-
-        // Fractional scale DECIMAL(10, 2) rejected.
-        let mut frac_dec = FieldType::new(FieldTypeCode::NewDecimal);
-        frac_dec.set_flen(10);
-        frac_dec.set_decimal(2);
-        assert!(is_lossless_int_sum_cast(&signed_int, Some(&frac_dec), &dec_ret).is_none());
-
-        // Narrowing DECIMAL(5, 0) for INT (needs >=10 digits) rejected.
-        let mut narrow_dec = FieldType::new(FieldTypeCode::NewDecimal);
-        narrow_dec.set_flen(5);
-        narrow_dec.set_decimal(0);
-        assert!(is_lossless_int_sum_cast(&signed_int, Some(&narrow_dec), &dec_ret).is_none());
-
-        // Non-zero return scale rejected.
-        let mut frac_ret = FieldType::new(FieldTypeCode::NewDecimal);
-        frac_ret.set_flen(32);
-        frac_ret.set_decimal(2);
-        assert!(is_lossless_int_sum_cast(&signed_int, None, &frac_ret).is_none());
+        // Multi-batch delivery when parent sets required_rows < total.
+        let mut pending = crate::remote_scan::DirectChunk::new(make(), &tracker).unwrap();
+        let mut req = super::Chunk::new_chunk_with_capacity(&fields, 4);
+        req.set_required_rows(4, 32);
+        assert!(!pending.deliver_next(&mut req));
+        assert_eq!(req.num_rows(), 4);
+        req.reset();
+        req.set_required_rows(4, 32);
+        assert!(!pending.deliver_next(&mut req));
+        assert_eq!(req.num_rows(), 4);
+        req.reset();
+        req.set_required_rows(4, 32);
+        assert!(pending.deliver_next(&mut req));
+        assert_eq!(req.num_rows(), 2);
+        drop(pending);
+        assert_eq!(tracker.bytes_consumed(), 0);
     }
 }
