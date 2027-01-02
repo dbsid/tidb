@@ -1334,6 +1334,169 @@ impl<PdC: PdClient> KvStore<PdC> {
         }
     }
 
+
+    /// Zero-protobuf direct single-region local 1PC `Prewrite` for single-row autocommit writes.
+    /// Guarantees full WAL durability (`sync_log = true`), strict resource control admission,
+    /// `KILL`/timeout undetermined-error handling, and clean `Fallback` on any non-local,
+    /// multi-region, uncached, locked, or epoch-mismatch condition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_direct_local_one_pc_prewrite(
+        &self,
+        start_ts: u64,
+        expected_prev_commit_ts: u64,
+        primary_key: &[u8],
+        mutations: &[crate::proto::kvrpcpb::Mutation],
+        lock_ttl: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+        killed: Option<&std::sync::atomic::AtomicU32>,
+    ) -> crate::Result<crate::local::LocalDirectPrewriteOutcome> {
+        use crate::local::LocalDirectPrewriteOutcome;
+        if self.keyspace_meta().is_some()
+            || start_ts == 0
+            || primary_key.is_empty()
+            || mutations.is_empty()
+            || mutations.len() > 16
+        {
+            return Ok(LocalDirectPrewriteOutcome::Fallback);
+        }
+        let Some(reg) = crate::local::active_local_backend() else {
+            return Ok(LocalDirectPrewriteOutcome::Fallback);
+        };
+        let store_id = reg.store_id();
+        if store_id == 0 {
+            return Ok(LocalDirectPrewriteOutcome::Fallback);
+        }
+        let mut key_slices: [&[u8]; 16] = [&[]; 16];
+        for (i, m) in mutations.iter().enumerate() {
+            key_slices[i] = m.key.as_slice();
+        }
+        let Some(region) = self
+            .runtime
+            .pd
+            .try_get_cached_local_leader_for_keys(&key_slices[..mutations.len()], store_id)
+        else {
+            return Ok(LocalDirectPrewriteOutcome::Fallback);
+        };
+        if killed.is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) != 0) {
+            return Ok(LocalDirectPrewriteOutcome::Fallback);
+        }
+        let Some(charge) = crate::resource_control::admit_direct(resource_group_name, request_source)
+        else {
+            return Ok(LocalDirectPrewriteOutcome::Fallback);
+        };
+        let safe_window_ms = crate::config::get_global_config()
+            .tikv_client
+            .async_commit
+            .safe_window
+            .as_millis() as i64;
+        let min_commit_ts = start_ts.saturating_add(1);
+        let max_commit_ts = start_ts.saturating_add(crate::oracle::compose_ts(safe_window_ms, 0));
+        let started = std::time::Instant::now();
+        let direct_req = crate::local::LocalDirectPrewriteReq {
+            region: &region,
+            cluster_id: 0,
+            mutations,
+            primary_lock: primary_key,
+            start_version: start_ts,
+            lock_ttl,
+            txn_size: mutations.len() as u64,
+            min_commit_ts,
+            max_commit_ts,
+            expected_prev_commit_ts,
+            assertion_level: crate::proto::kvrpcpb::AssertionLevel::Fast as i32,
+            skip_constraint_check: false,
+            for_update_ts: 0,
+            pessimistic_actions: &[],
+            priority: 0,
+            api_version: crate::proto::kvrpcpb::ApiVersion::V1 as i32,
+            keyspace_id: 0,
+            has_keyspace_id: false,
+            sync_log: true,
+            max_execution_duration_ms: if max_execution_duration_ms > 0 {
+                max_execution_duration_ms
+            } else {
+                40_000
+            },
+            request_source,
+            resource_group_name,
+        };
+        let mut answer = reg.backend().try_direct_prewrite_one_pc(direct_req);
+        let timeout = if max_execution_duration_ms > 0 {
+            Duration::from_millis(max_execution_duration_ms).min(Duration::from_secs(20))
+        } else {
+            Duration::from_secs(20)
+        };
+        let outcome = crate::go::block_on(async {
+            let wait_started = crate::util::monotonic::Instant::now();
+            let ctx = crate::context::Context::from_scopes();
+            let rpc_deadline = crate::go::rpc_deadline();
+            let mut tick_rx = crate::local::subscribe_direct_prewrite_tick();
+            // Check ctx.err() atomically before parking and on every 25ms tick
+            // instead of registering/unregistering on the single global store
+            // CancellationToken Notify Mutex 275k+/sec across all 40 workers.
+            let mut pre_cancelled = ctx.err().is_some();
+            loop {
+                let answered = if pre_cancelled {
+                    pre_cancelled = false;
+                    None
+                } else {
+                    tokio::select! {
+                        biased;
+                        res = &mut answer => Some(res),
+                        _ = tick_rx.changed() => None,
+                    }
+                };
+                if let Some(res) = answered {
+                    return res;
+                }
+                let reason = if wait_started.elapsed() >= timeout {
+                    "timed out"
+                } else if rpc_deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+                    "exceeded the caller's deadline"
+                } else if ctx.err().is_some() {
+                    "was cancelled"
+                } else if killed.is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) != 0)
+                {
+                    "was killed"
+                } else {
+                    continue;
+                };
+                return Ok(LocalDirectPrewriteOutcome::WriteError(format!(
+                    "the wait for the local 1PC prewrite {reason} after it was submitted"
+                )));
+            }
+        });
+        if !matches!(outcome, Ok(LocalDirectPrewriteOutcome::Fallback) | Err(_)) {
+            let write_bytes: u64 = mutations
+                .iter()
+                .map(|m| (m.key.len() + m.value.len()) as u64)
+                .sum();
+            let req_info = || {
+                crate::ResourceControlRequestInfo::new(
+                    Some(write_bytes),
+                    region.peer_store_id,
+                    0,
+                    false,
+                )
+            };
+            charge.settle(req_info, Default::default(), None);
+        }
+        if matches!(
+            outcome,
+            Ok(LocalDirectPrewriteOutcome::Committed { .. }
+                | LocalDirectPrewriteOutcome::AlreadyExist { .. }
+                | LocalDirectPrewriteOutcome::WriteConflict { .. })
+        ) {
+            let elapsed = started.elapsed();
+            crate::stats::record_local_request_ok("Prewrite", elapsed);
+            reg.maybe_poll_health_feedback(false, |fb| {
+                self.runtime.pd.record_local_health_feedback(fb);
+            });
+        }
+        outcome
+    }
 }
 
 impl KvStore {

@@ -510,6 +510,8 @@ pub struct Session {
     /// The system session an account statement's executor runs its
     /// `mysql.*` SQL on while the statement runs (Go `GetSysSession`).
     account_sql: Option<Box<dyn crate::user_table::AccountSqlSession>>,
+    /// Per-session cache for the zero-AST literal INSERT fast path.
+    pub(crate) fast_insert_cache: crate::fast_literal_insert::FastInsertCache,
     pub(crate) fast_point_get_cache: crate::fast_point_get::FastPointGetCache,
     /// The statement its node compiled ahead of the executor that runs it
     /// ([`Session::compile_statement`]), which that executor's own compile
@@ -1202,6 +1204,7 @@ impl Session {
             mem_db_footprint: Arc::default(),
             catalog,
             account_sql: None,
+            fast_insert_cache: crate::fast_literal_insert::FastInsertCache::default(),
             fast_point_get_cache: crate::fast_point_get::FastPointGetCache::default(),
             precompiled: None,
             in_prepare: false,
@@ -4320,6 +4323,7 @@ impl tidb_executor::sessionctx::PrivilegeManager for Session {
 
 
 mod extension;
+pub(crate) mod fast_literal_insert;
 mod fast_point_get;
 pub use fast_point_get::FastPointGetOutcome;
 

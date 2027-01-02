@@ -197,6 +197,15 @@ pub trait QuerySession {
     /// `CLIENT_MULTI_STATEMENTS` bit, else by the session's
     /// `@@tidb_multi_statement_mode`. Sessions without a parser keep the
     /// default: the text is one statement, exactly as before.
+    /// Optional zero-AST fast path for single-row autocommit literal `INSERT`.
+    /// Returning `Ok(None)` falls through to `split_statements` + `parse_statement`.
+    fn try_execute_fast_literal_insert(
+        &mut self,
+        _sql: &str,
+    ) -> Result<Option<(u64, u64)>, SqlQueryError> {
+        Ok(None)
+    }
+
     fn split_statements(
         &mut self,
         sql: &str,

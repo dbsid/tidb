@@ -983,6 +983,289 @@ impl<'s> ClusterServerSession<'s> {
             .with_bound_statement(shape, resource_group, false, false, run)
     }
 
+    /// Zero-AST fast path for single-row autocommit literal `INSERT INTO tbl (cols) VALUES (...)`.
+    /// Returns `Ok(None)` without mutating session state if the SQL or session
+    /// state is not eligible, letting the full SQL parser/planner/executor run.
+    pub fn try_execute_fast_literal_insert(
+        &mut self,
+        sql: &str,
+    ) -> Result<Option<(u64, u64)>, SqlQueryError> {
+        use crate::fast_literal_insert::{parse_simple_literal_insert, FastColSpec, FastLit};
+
+        let Some(parsed) = parse_simple_literal_insert(sql) else {
+            return Ok(None);
+        };
+        if self.node.txn.explicit().is_some()
+            || self.session.in_transaction()
+            || !self.session.is_autocommit()
+            || self.session.is_restricted_by_read_only_mode()
+            || self.session.staleness_requires_read_only()
+            || self.session.vars().restricted_sql
+            || tidb_sem_v2::is_enabled()
+            || self.session.vars().snapshot_ts() != 0
+            || self.session.vars().read_staleness() != 0
+            || self.session.in_sandbox_mode()
+        {
+            return Ok(None);
+        }
+        if self.session.vars().current_db.is_empty() {
+            return Ok(None);
+        }
+        // Enforce live privilege check on every execution (no stale grant/revoke).
+        if !self.session.privilege_bypassed {
+            let has_priv = {
+                let db = self.session.vars.current_db.as_str();
+                self.session.has_any_scoped_privilege(
+                    db,
+                    parsed.table,
+                    tidb_mysql::privilege::InsertPriv.0,
+                )
+            };
+            if !has_priv {
+                return Ok(None);
+            }
+        }
+        let schema_version = self.node.follower.schema_version();
+        let node_ref = &self.node;
+        let Some(cache_idx) = self.session.fast_insert_cache.lookup_or_build_idx(
+            schema_version,
+            self.session.vars.current_db.as_str(),
+            &parsed,
+            || node_ref.latest_info_schema(),
+        ) else {
+            return Ok(None);
+        };
+
+        // Direct local single-region 1PC fast commit: zero heap allocations, zero
+        // Arc clones, zero StatementContext setup, overlapping real PD TSO fetch
+        // with inline v2 row + secondary-index encoding.
+        static IDX_1PC: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE1_PC);
+        static IDX_ROW_FMT: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ROW_FORMAT_VERSION);
+        let can_direct_1pc = {
+            let vars = self.session.vars();
+            tikv_client::local::has_local_backend()
+                && !vars.enable_row_level_checksum
+                && vars
+                    .system_value_at(IDX_1PC.get())
+                    .is_ok_and(|v| tidb_vardef::option_values::tidb_opt_on(&v))
+                && vars
+                    .system_value_at(IDX_ROW_FMT.get())
+                    .map_or(true, |v| v.as_ref() != "1")
+        };
+        if can_direct_1pc {
+            let killer_arc = self.session.sql_killer();
+            if killer_arc.signal.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                // 1. Dispatch real PD TSO immediately so validation & encoding overlap PD RTT.
+                let tso_fut = self.node.transactions.timestamp_future();
+
+                // 2. Validate values & encode row + secondary index mutations in place (0 allocs).
+                let Some(encoded_handle) = self
+                    .session
+                    .fast_insert_cache
+                    .try_validate_and_encode_direct_1pc(cache_idx, &parsed)
+                else {
+                    return Ok(None);
+                };
+
+                if let Some(handle) = encoded_handle {
+                    if let Ok(start_ts) = tso_fut() {
+                        let max_exec_ms = self.session.vars().dml_max_execution_time();
+                        let mutations_slice = self.session.fast_insert_cache.mutations_buf.as_slice();
+                        let primary_key = mutations_slice[0].key.as_slice();
+                        let outcome = self.node.transactions.try_direct_local_one_pc_prewrite(
+                            start_ts,
+                            0,
+                            primary_key,
+                            mutations_slice,
+                            3_000,
+                            max_exec_ms,
+                            self.session.vars.resource_group.as_str(),
+                            "external",
+                            Some(&killer_arc.signal),
+                        );
+                        match outcome {
+                            Ok(tikv_client::local::LocalDirectPrewriteOutcome::Committed { .. }) => {
+                                self.session.vars.in_multi_stmts = false;
+                                self.session.drop_previous_statement_warnings();
+                                self.session.clear_statement_message();
+                                self.session.clear_precompiled_statement();
+                                self.session.last_result_output_names = tidb_datatype::OutputNames::default();
+                                self.session.vars.last_query_info.start_ts = start_ts;
+                                self.session.vars.last_query_info.for_update_ts = start_ts;
+                                self.session.vars.last_query_info.err_msg.clear();
+                                self.node.ok_packet.affected_rows = 1;
+                                self.node.ok_packet.last_insert_id = 0;
+                                self.session.vars.prev_row_count = 1;
+                                self.session.add_statement_read_keys(1);
+                                self.session.count_executed_statement();
+                                self.session.update_telemetry_metric();
+                                return Ok(Some((1, 0)));
+                            }
+                            Ok(tikv_client::local::LocalDirectPrewriteOutcome::AlreadyExist { .. }) => {
+                                self.session.vars.in_multi_stmts = false;
+                                self.session.drop_previous_statement_warnings();
+                                self.session.clear_statement_message();
+                                self.session.clear_precompiled_statement();
+                                self.session.vars.last_query_info.start_ts = start_ts;
+                                self.session.vars.last_query_info.for_update_ts = start_ts;
+                                let handle_s = handle.to_string();
+                                let key_name = format!(
+                                    "{}.PRIMARY",
+                                    self.session.fast_insert_cache.entry(cache_idx).table_name_orig
+                                );
+                                let terror = tidb_kv::kv_errors::ERR_KEY_EXISTS
+                                    .fast_gen_by_args(&[handle_s.as_str().into(), key_name.as_str().into()]);
+                                let err = SqlQueryError::from(tidb_terror::MysqlError::from_terror(&terror));
+                                return Err(self.record_statement_failure(err));
+                            }
+                            Ok(tikv_client::local::LocalDirectPrewriteOutcome::WriteError(msg)) => {
+                                self.session.vars.in_multi_stmts = false;
+                                self.session.drop_previous_statement_warnings();
+                                self.session.clear_statement_message();
+                                self.session.clear_precompiled_statement();
+                                self.session.vars.last_query_info.start_ts = start_ts;
+                                self.session.vars.last_query_info.for_update_ts = start_ts;
+                                let err = SqlQueryError::from(tidb_terror::MysqlError::from_terror(
+                                    &tidb_terror::ERR_RESULT_UNDETERMINED
+                                        .gen_with_stack_by_args(&[msg.as_str().into()]),
+                                ));
+                                return Err(self.record_statement_failure(err));
+                            }
+                            Ok(
+                                tikv_client::local::LocalDirectPrewriteOutcome::Fallback
+                                | tikv_client::local::LocalDirectPrewriteOutcome::WriteConflict { .. },
+                            )
+                            | Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Legacy fallback path (non-direct tables / non-1PC / WriteConflict fallback):
+        let resource_group = self.session.vars().resource_group.clone();
+        self.prepare_statement_context(&resource_group, false)?;
+        let (table, num_cols, specs_len, specs_arr) = {
+            let cached = self.session.fast_insert_cache.entry(cache_idx);
+            let specs_len = cached.specs.len();
+            let mut specs_arr = [FastColSpec::Int {
+                col_pos: 0,
+                min: 0,
+                max: 0,
+                auto_inc: false,
+            }; 32];
+            for i in 0..specs_len {
+                let spec = cached.specs[i];
+                let valid = match (spec, parsed.vals[i]) {
+                    (
+                        FastColSpec::Int {
+                            min, max, auto_inc, ..
+                        },
+                        FastLit::Int(v),
+                    ) => v >= min && v <= max && !(auto_inc && v == 0),
+                    (
+                        FastColSpec::Str {
+                            max_chars, is_char, ..
+                        },
+                        FastLit::Str(s),
+                    ) => s.len() <= max_chars && !(is_char && s.ends_with(' ')),
+                    _ => false,
+                };
+                if !valid {
+                    return Ok(None);
+                }
+                specs_arr[i] = spec;
+            }
+            (
+                std::sync::Arc::clone(&cached.table),
+                cached.num_table_cols,
+                specs_len,
+                specs_arr,
+            )
+        };
+
+        self.session.vars.in_multi_stmts = false;
+        self.session.start_statement_transaction_scope();
+        self.session.drop_previous_statement_warnings();
+        self.session.clear_statement_message();
+        self.session.clear_precompiled_statement();
+        self.session.last_result_output_names = tidb_datatype::OutputNames::default();
+
+        let mut row = std::mem::take(&mut self.session.fast_insert_cache.row_buf);
+        let attempt = self.with_bound_statement(
+            StatementReadShape::Write,
+            &resource_group,
+            true,
+            true,
+            |session| {
+                // Start PD TSO warm-up immediately so statement-context reset
+                // and Datum construction overlap behind the PD round-trip.
+                if let Some(advisor) = session.txn_plan_advisor() {
+                    advisor.advise_warmup();
+                }
+                session.reset_for_retry();
+                if let Some(shared) = std::sync::Arc::get_mut(&mut session.stmt_ctx_shared) {
+                    shared.reset_in_place();
+                } else {
+                    session.stmt_ctx_shared = std::sync::Arc::default();
+                }
+                let ctx = tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_context(
+                    session, true,
+                )
+                .with_statement_class(tidb_sessionctx::StatementClass::Insert);
+                row.clear();
+                row.resize(num_cols, tidb_datatype::Datum::Null);
+                for i in 0..specs_len {
+                    match (specs_arr[i], parsed.vals[i]) {
+                        (FastColSpec::Int { col_pos, .. }, FastLit::Int(v)) => {
+                            row[col_pos] = tidb_datatype::Datum::new_int(v);
+                        }
+                        (
+                            FastColSpec::Str {
+                                col_pos, collation, ..
+                            },
+                            FastLit::Str(s),
+                        ) => {
+                            row[col_pos] = tidb_datatype::Datum::new_collation_string_datum(
+                                s.as_bytes().to_vec(),
+                                collation,
+                            );
+                        }
+                        _ => unreachable!("pre-validated fast literal insert"),
+                    }
+                }
+                // Go `executorBuilder.updateForUpdateTS`: activate the lazy
+                // statement transaction and bind its MutationBuffer before
+                // staging any writes.
+                let store = tidb_executor::statement_store_ref(&ctx);
+                store
+                    .stmt_for_update_ts()
+                    .map_err(|e| sql_query_error(crate::DriverError::from(e)))?;
+                let lazy_dup_check =
+                    !ctx.constraint_check_in_place() || ctx.pessimistic_lazy_dup_check();
+                table
+                    .insert_row_with_row_id_checked(store, &row, None, 0, &ctx, lazy_dup_check)
+                    .map_err(|e| sql_query_error(tidb_executor::driver::kv_write_error(e)))?;
+                ctx.add_affected_rows(1);
+                Ok(1u64)
+            },
+        );
+        self.session.fast_insert_cache.row_buf = row;
+        let affected_rows = match attempt {
+            Ok(rows) => rows,
+            Err(error) => return Err(self.record_statement_failure(error)),
+        };
+        self.node.ok_packet.affected_rows = affected_rows;
+        self.node.ok_packet.last_insert_id = 0;
+        self.session.vars.prev_row_count = affected_rows as i64;
+        self.session.add_statement_read_keys(affected_rows);
+        self.session.count_executed_statement();
+        self.session.update_telemetry_metric();
+        Ok(Some((affected_rows, 0)))
+    }
+
     /// Runs an ordinary write statement (INSERT, UPDATE, DELETE and the like)
     /// through the statement lifecycle and answers its affected-row count and
     /// last insert id.

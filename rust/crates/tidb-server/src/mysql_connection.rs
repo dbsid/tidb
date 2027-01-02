@@ -2963,6 +2963,43 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     let input_charset = engine.input_charset();
                     let sql = decode_client_sql(&bytes, input_charset.as_ref());
                     let sql = sql.as_str();
+                    if !events.extensions.has_stmt_event_listeners()
+                        && !engine.migration_session().is_some_and(|session| {
+                            session.in_transaction() || session.vars().tidb_one_txn_start_ts != 0
+                        })
+                    {
+                        let _connection_alive =
+                            set_sql_killer_connection_alive(engine, &connection_alive);
+                        match engine.try_execute_fast_literal_insert(sql) {
+                            Ok(Some((affected_rows, last_insert_id))) => {
+                                drop(_connection_alive);
+                                command_metrics.multi_statement = false;
+                                command_metrics.sql_type = "Insert";
+                                write_affected_rows_ok_with_info(
+                                    output,
+                                    1,
+                                    affected_rows,
+                                    last_insert_id,
+                                    engine.wire_status(),
+                                    engine.warning_count(),
+                                    protocol_41,
+                                    &[],
+                                )?;
+                                record_client_warnings(&*output, &*engine);
+                                *queries += 1;
+                                return Ok(None);
+                            }
+                            Err(error) => {
+                                drop(_connection_alive);
+                                command_metrics.multi_statement = false;
+                                command_metrics.sql_type = "Insert";
+                                write_query_error_at(output, 1, &error, protocol_41)?;
+                                record_client_warnings(&*output, &*engine);
+                                return Ok(None);
+                            }
+                            Ok(None) => {}
+                        }
+                    }
                     // Go `handleQuery` (`conn.go:1861`): the text parses as a
                     // whole, and each admitted statement runs in order. Every
                     // response but the LAST carries SERVER_MORE_RESULTS_EXISTS

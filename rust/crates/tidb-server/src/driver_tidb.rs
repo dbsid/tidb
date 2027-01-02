@@ -226,6 +226,13 @@ impl QuerySession for Session {
         Session::connection_id(self)
     }
 
+    fn try_execute_fast_literal_insert(
+        &mut self,
+        sql: &str,
+    ) -> Result<Option<(u64, u64)>, SqlQueryError> {
+        self.node_conn().try_execute_fast_literal_insert(sql)
+    }
+
     fn split_statements(
         &mut self,
         sql: &str,
