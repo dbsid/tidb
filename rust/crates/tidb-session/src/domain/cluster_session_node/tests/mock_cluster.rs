@@ -113,6 +113,11 @@ pub(super) struct MockCluster {
     /// Publications that actually carried mutations.
     pub(super) publications: AtomicUsize,
     pub(super) fail_commit: AtomicBool,
+    /// Enables `try_direct_local_point_get` on `MockTransactions` for direct
+    /// prepared `PointGet` fast-path tests.
+    pub(super) direct_local_point_get_enabled: AtomicBool,
+    /// Counts `try_direct_local_point_get` calls served by `MockTransactions`.
+    pub(super) direct_local_point_gets: AtomicUsize,
     /// One-shot: the next publication loses its commit response, an
     /// undetermined verdict.
     pub(super) fail_next_commit_undetermined: AtomicBool,
@@ -457,6 +462,23 @@ impl MockTransactions {
 
 impl ClusterTransactions for MockTransactions {
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected mock Store call")}
+
+    fn try_direct_local_point_get(
+        &self,
+        key: &[u8],
+        _start_ts: u64,
+        _max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<Option<Vec<u8>>> {
+        if !self.0.direct_local_point_get_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        self.0.record_resource_group(resource_group_name);
+        self.0.direct_local_point_gets.fetch_add(1, Ordering::AcqRel);
+        Some(self.0.committed.lock().unwrap().get(key).cloned())
+    }
+
     /// A current read is at a fresh timestamp.
     fn fresh_timestamp(&self) -> Result<u64, String> {
         Ok(self.0.timestamp())

@@ -4321,7 +4321,9 @@ impl tidb_executor::sessionctx::PrivilegeManager for Session {
 
 mod extension;
 mod fast_point_get;
-pub use fast_point_get::FastPointGetOutcome;
+pub use fast_point_get::{
+    FastPointGetOutcome, is_fast_point_get_enabled, set_fast_point_get_enabled,
+};
 
 pub mod extensionimpl;
 

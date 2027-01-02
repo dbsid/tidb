@@ -3669,10 +3669,11 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         }
                     } else {
                     let mut fast_pg_handled = false;
-                    let fast_pg_allowed = prepared
-                        .statements
-                        .get(&statement_id)
-                        .is_some_and(|s| s.fast_pg_warmed);
+                    let fast_pg_allowed = tidb_session::is_fast_point_get_enabled()
+                        && prepared
+                            .statements
+                            .get(&statement_id)
+                            .is_some_and(|s| s.fast_pg_warmed);
                     if !fast_pg_handled
                         && fast_pg_allowed
                         && !retried

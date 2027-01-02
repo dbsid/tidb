@@ -13,6 +13,7 @@ mod autocommit_transactions;
 mod cached_table;
 mod catalog_load;
 mod compile_path;
+mod fast_point_get_plan_cache;
 mod global_variables;
 mod point_get_max_ts;
 mod prefetch;

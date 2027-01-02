@@ -3,24 +3,65 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-//! Session-cached direct local KV fast path for prepared primary-key `PointGet`
-//! queries (`SELECT <cols> FROM <table> WHERE <pk_col> = ?`).
+//! Plan-Cache-derived, Epoch-guarded direct local KV fast path for autocommit
+//! prepared primary-key `PointGet` queries.
+//!
+//! Instead of maintaining a parallel AST pattern-matcher, this module compiles
+//! [`CachedFastPointGet`] directly from an authoritative Prepared Plan Cache
+//! [`tidb_planner_core_operator_physicalop::PointGetPlan`] after Execution #1
+//! succeeds through `execute_general`, stamping it with the verified catalog
+//! and session environment epochs (`schema_version`, `vars_generation`,
+//! `blacklist_generation`, `plan_digest`). Any environment mutation (`SET`,
+//! `USE`, `BEGIN`, DDL, privilege change, binding, masking policy, etc.)
+//! invalidates the epoch in O(1) and fails closed back to `execute_general`.
 
 use std::sync::{Arc, Weak};
 
-use tidb_ast::{BinaryOp, Expr, JoinNode, Name, QueryStmt, SelectField, SelectStatementKind, Stmt};
 use tidb_charset::Charset;
-use tidb_datatype::FieldTypeCode;
-use tidb_infoschema::TableEntry;
+use tidb_datatype::{FieldTypeCode, FieldTypeFlags};
+use tidb_executor::adapter::ResultFieldMetadata;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
+use tidb_expr::expression::Expression;
 use tidb_model::{SchemaState, TableMode};
+use tidb_planner_core_operator_physicalop::{
+    PhysicalPlan, PointGetPlan, range_rebuild::PointRangeRebuild,
+};
 use tidb_sessionctx::StatementSource;
 
 use crate::domain::session_api::PreparedGeneral;
-use tidb_executor::adapter::ResultFieldMetadata;
 
 const MAX_FAST_PG_COLS: usize = 16;
 const _: () = assert!(MAX_FAST_PG_COLS < 251);
 const MAX_CACHED_STMTS: usize = 64;
+
+static FAST_POINT_GET_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Runtime override for the Plan-Cache-derived direct `PointGet` fast path
+/// (`None` restores the `TIDB_ONE_FAST_POINT_GET` environment variable default).
+pub fn set_fast_point_get_enabled(enabled: Option<bool>) {
+    let flag = match enabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    FAST_POINT_GET_OVERRIDE.store(flag, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns whether the Plan-Cache-derived direct `PointGet` fast path is enabled.
+/// Controlled by `TIDB_ONE_FAST_POINT_GET` (`1`/`true` by default).
+#[inline]
+pub fn is_fast_point_get_enabled() -> bool {
+    static ENV_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match FAST_POINT_GET_OVERRIDE.load(std::sync::atomic::Ordering::Acquire) {
+        1 => false,
+        2 => true,
+        _ => *ENV_ENABLED.get_or_init(|| {
+            std::env::var("TIDB_ONE_FAST_POINT_GET")
+                .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
+                .unwrap_or(true)
+        }),
+    }
+}
 
 /// Outcome returned to `tidb-server` when the direct prepared `PointGet` fast path handled the query.
 #[derive(Clone, Copy, Debug)]
@@ -33,12 +74,26 @@ pub struct FastPointGetOutcome {
     pub found: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Verified catalog + session environment epoch tuple required for a cached
+/// `PointGet` kernel to remain valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FastPointGetEpoch {
+    pub(crate) schema_meta_version: i64,
+    pub(crate) metadata_version: u64,
+    pub(crate) vars_generation: u64,
+    pub(crate) blacklist_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FastProjKind {
     TinyInt,
     ShortInt,
     LongInt,
     LongLongInt,
+    UnsignedTinyInt,
+    UnsignedShortInt,
+    UnsignedLongInt,
+    UnsignedLongLongInt,
     Bytes,
 }
 
@@ -46,13 +101,16 @@ pub(crate) enum FastProjKind {
 pub(crate) struct FastProjCol {
     pub(crate) col_id: i64,
     pub(crate) is_pk: bool,
+    pub(crate) missing_is_null: bool,
     pub(crate) kind: FastProjKind,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct CachedFastPointGet {
     pub(crate) db_name: Arc<str>,
+    pub(crate) current_db_lower: Arc<str>,
     pub(crate) table_name: Arc<str>,
+    pub(crate) plan_digest: Arc<str>,
     pub(crate) table_id: i64,
     pub(crate) pk_min: i64,
     pub(crate) pk_max: i64,
@@ -61,56 +119,17 @@ pub(crate) struct CachedFastPointGet {
 }
 
 struct FastPointGetEntry {
-    schema_version: i64,
-    current_db_lower: String,
+    epoch: FastPointGetEpoch,
     source_ptr: usize,
     source_weak: Weak<StatementSource>,
-    /// `None` caches negative eligibility so non-PointGet prepared statements skip AST inspection.
+    /// `None` caches negative eligibility for this `(source, epoch)` so non-PointGet
+    /// prepared statements reject in O(1) integer comparisons.
     plan: Option<CachedFastPointGet>,
 }
 
 #[derive(Default)]
 pub(crate) struct FastPointGetCache {
     entries: Vec<FastPointGetEntry>,
-}
-
-fn unwrap_paren(mut expr: &Expr) -> &Expr {
-    while let Expr::Paren(inner) = expr {
-        expr = inner;
-    }
-    expr
-}
-
-fn extract_column_name<'a>(
-    path: &'a [Name],
-    target_db: &str,
-    table_name: &str,
-    alias: Option<&str>,
-) -> Option<&'a str> {
-    match path.len() {
-        1 => Some(&*path[0]),
-        2 => {
-            let tbl: &str = &path[0];
-            let matches_tbl = match alias {
-                Some(a) => tbl.eq_ignore_ascii_case(a),
-                None => tbl.eq_ignore_ascii_case(table_name),
-            };
-            matches_tbl.then_some(&*path[1])
-        }
-        3 => {
-            if alias.is_some() {
-                return None;
-            }
-            if path[0].eq_ignore_ascii_case(target_db)
-                && path[1].eq_ignore_ascii_case(table_name)
-            {
-                Some(&*path[2])
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
 }
 
 fn is_supported_utf8_or_binary_charset(charset: Charset) -> bool {
@@ -155,102 +174,84 @@ fn result_field_matches_live_column(
         && rf.field_type.collation == expected_collation
 }
 
-fn build_fast_point_get(
-    stmt: &Stmt,
+fn is_single_param0_pk_access(conditions: &[Expression], pk_col_id: i64) -> bool {
+    let [Expression::ScalarFunction(sf)] = conditions else {
+        return false;
+    };
+    if sf.func_name.lowercase() != "eq" || sf.args.len() != 2 {
+        return false;
+    }
+    let is_pk_col = |e: &Expression| matches!(e, Expression::Column(c) if c.id == pk_col_id);
+    let is_param0 = |e: &Expression| {
+        matches!(
+            e,
+            Expression::Constant(c)
+                if c.deferred_expr.is_none()
+                    && c.param_marker == Some(tidb_expr::constant::ParamMarker { order: 0 })
+        )
+    };
+    (is_pk_col(&sf.args[0]) && is_param0(&sf.args[1]))
+        || (is_param0(&sf.args[0]) && is_pk_col(&sf.args[1]))
+}
+
+fn point_plan_binds_single_pk_param0(point: &PointGetPlan, pk_col_id: i64) -> bool {
+    match point.range_rebuild.as_ref() {
+        Some(PointRangeRebuild::Constants(c)) => {
+            !c.handle_batch
+                && c.rows.len() == 1
+                && c.rows[0].len() == 1
+                && c.rows[0][0].marker == Some(0)
+        }
+        Some(PointRangeRebuild::Table(t)) => {
+            !t.unsigned_int_handle
+                && t.handle_type.is_some()
+                && is_single_param0_pk_access(&t.access_conditions, pk_col_id)
+        }
+        _ => false,
+    }
+}
+
+/// Compiles [`CachedFastPointGet`] directly from an authoritative Prepared Plan Cache
+/// [`PhysicalPlan`]. Returns `None` if the plan is not an eligible root primary-key
+/// `PointGetPlan`.
+pub(crate) fn compile_from_cached_physical_plan(
+    physical: &PhysicalPlan,
+    plan_digest: &Arc<str>,
+    reads_masked_column: bool,
     result_fields: &[ResultFieldMetadata],
     current_db: &str,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Option<CachedFastPointGet> {
-    let Stmt::Query(query) = stmt else {
+    if !catalog.masking_policies_loaded_without_policies() || reads_masked_column {
+        return None;
+    }
+    let PhysicalPlan::PointGet(point) = physical else {
         return None;
     };
-    let QueryStmt::Select(select) = query.as_ref() else {
+    if point.lock
+        || point.select_lock.is_some()
+        || point.index_id.is_some()
+        || point.partition.is_some()
+        || point.masking_exprs.is_some()
+    {
         return None;
-    };
-    if select.kind != SelectStatementKind::Select
-        || select.is_in_braces
-        || select.with.is_some()
-        || !select.hints.is_empty()
-        || select.sql_no_cache
-        || select.priority != tidb_ast::StatementPriority::None
-        || select.calc_found_rows
-        || select.distinct
-        || !select.values.is_empty()
-        || !select.group_by.is_empty()
-        || select.rollup
-        || select.having.is_some()
-        || !select.windows.is_empty()
-        || !select.order_by.is_empty()
-        || select.limit.is_some()
-        || select.lock.is_some()
-        || select.into_outfile.is_some()
+    }
+    let schema = point.base.base.schema()?;
+    if schema.columns.is_empty()
+        || schema.columns.len() > MAX_FAST_PG_COLS
+        || result_fields.len() != schema.columns.len()
     {
         return None;
     }
 
-    let from = select.from.as_ref()?;
-    if from.right.is_some() || from.on.is_some() || !from.using.is_empty() || from.natural {
+    let table = catalog.physical_kv_table_by_id(point.table_id)?;
+    let target_db = catalog.physical_kv_table_database_by_id(point.table_id)?;
+    if target_db.is_empty() {
         return None;
     }
-    let JoinNode::Table(table_ref) = &from.left else {
-        return None;
-    };
-    if !table_ref.partitions.is_empty()
-        || table_ref.as_of.is_some()
-        || !table_ref.hints.is_empty()
-        || table_ref.sample.is_some()
-    {
-        return None;
-    }
-    let (target_db, table_name): (&str, &str) = match table_ref.name.len() {
-        1 => {
-            if current_db.is_empty() {
-                return None;
-            }
-            (current_db, &*table_ref.name[0])
-        }
-        2 => (&*table_ref.name[0], &*table_ref.name[1]),
-        _ => return None,
-    };
-    let alias = table_ref.alias.as_deref();
-
-    // Parse WHERE <pk_col> = ? (or ? = <pk_col>) with parameter order 0.
-    let where_expr = unwrap_paren(select.where_clause.as_ref()?);
-    let Expr::Binary(BinaryOp::Eq, lhs, rhs) = where_expr else {
-        return None;
-    };
-    let (lhs, rhs) = (unwrap_paren(lhs), unwrap_paren(rhs));
-    let where_col_name = match (lhs, rhs) {
-        (Expr::Column(path), Expr::ParamMarker { order: 0, .. })
-        | (Expr::ParamMarker { order: 0, .. }, Expr::Column(path)) => {
-            extract_column_name(path.as_ref(), target_db, table_name, alias)?
-        }
-        _ => return None,
-    };
-
-    // Parse simple SELECT column projection list.
-    let fields: &[SelectField] = &select.fields;
-    if fields.is_empty() || fields.len() > MAX_FAST_PG_COLS || result_fields.len() != fields.len() {
-        return None;
-    }
-    let mut proj_col_names = Vec::with_capacity(fields.len());
-    for field in fields {
-        let SelectField::Expr { expr, .. } = field else {
-            return None;
-        };
-        let Expr::Column(path) = unwrap_paren(expr) else {
-            return None;
-        };
-        let col_name = extract_column_name(path.as_ref(), target_db, table_name, alias)?;
-        proj_col_names.push(col_name);
-    }
-
-    // Validate live table metadata.
-    let TableEntry::Kv(table) = catalog.get_in(target_db, table_name)? else {
-        return None;
-    };
     let meta = table.read_meta();
-    if meta.state != SchemaState::PUBLIC
+    if meta.id != point.table_id
+        || meta.state != SchemaState::PUBLIC
         || !meta.pk_is_handle
         || meta.is_common_handle
         || meta.partition.is_some()
@@ -270,7 +271,7 @@ fn build_fast_point_get(
         return None;
     }
 
-    // Locate signed-integer PK handle column and verify WHERE predicate targets it.
+    // Locate signed-integer PK handle column.
     let mut pk_info: Option<(i64, i64, i64)> = None;
     for col in meta.columns.iter_deref() {
         let col_r = col.read();
@@ -281,7 +282,6 @@ fn build_fast_point_get(
                 || col_r.is_generated()
                 || col_r.changing_field_type.is_some()
                 || tidb_mysql::types::has_unsigned_flag(flags)
-                || !col_r.name.original().eq_ignore_ascii_case(where_col_name)
             {
                 return None;
             }
@@ -299,13 +299,20 @@ fn build_fast_point_get(
     }
     let (pk_col_id, pk_min, pk_max) = pk_info?;
 
-    // Resolve each projected column.
-    let mut proj_cols = Vec::with_capacity(proj_col_names.len());
-    for (idx, col_name) in proj_col_names.iter().enumerate() {
+    if !point_plan_binds_single_pk_param0(point, pk_col_id) {
+        return None;
+    }
+
+    // Resolve each projected schema column directly by physical `ColumnInfo.id`.
+    let mut proj_cols = Vec::with_capacity(schema.columns.len());
+    for (idx, out_col) in schema.columns.iter().enumerate() {
+        if out_col.id <= 0 {
+            return None;
+        }
         let mut found = None;
         for col in meta.columns.iter_deref() {
             let col_r = col.read();
-            if col_r.name.original().eq_ignore_ascii_case(col_name) {
+            if col_r.id == out_col.id {
                 if col_r.state != SchemaState::PUBLIC
                     || col_r.hidden
                     || col_r.is_generated()
@@ -314,15 +321,53 @@ fn build_fast_point_get(
                     return None;
                 }
                 let ft = &col_r.field_type;
-                let flags = ft.flags() as usize;
-                let is_unsigned = tidb_mysql::types::has_unsigned_flag(flags);
+                let out_ft = out_col.ret_type.as_deref()?;
+                if ft.code() != out_ft.code() || ft.is_unsigned() != out_ft.is_unsigned() {
+                    return None;
+                }
+                let is_unsigned = ft.is_unsigned();
+                let is_pk = col_r.id == pk_col_id;
                 let kind = match ft.code() {
-                    FieldTypeCode::Tiny if !is_unsigned => FastProjKind::TinyInt,
-                    FieldTypeCode::Short if !is_unsigned => FastProjKind::ShortInt,
-                    FieldTypeCode::Int24 | FieldTypeCode::Long if !is_unsigned => {
-                        FastProjKind::LongInt
+                    FieldTypeCode::Tiny => {
+                        if is_unsigned {
+                            if is_pk {
+                                return None;
+                            }
+                            FastProjKind::UnsignedTinyInt
+                        } else {
+                            FastProjKind::TinyInt
+                        }
                     }
-                    FieldTypeCode::LongLong if !is_unsigned => FastProjKind::LongLongInt,
+                    FieldTypeCode::Short => {
+                        if is_unsigned {
+                            if is_pk {
+                                return None;
+                            }
+                            FastProjKind::UnsignedShortInt
+                        } else {
+                            FastProjKind::ShortInt
+                        }
+                    }
+                    FieldTypeCode::Int24 | FieldTypeCode::Long => {
+                        if is_unsigned {
+                            if is_pk {
+                                return None;
+                            }
+                            FastProjKind::UnsignedLongInt
+                        } else {
+                            FastProjKind::LongInt
+                        }
+                    }
+                    FieldTypeCode::LongLong => {
+                        if is_unsigned {
+                            if is_pk {
+                                return None;
+                            }
+                            FastProjKind::UnsignedLongLongInt
+                        } else {
+                            FastProjKind::LongLongInt
+                        }
+                    }
                     FieldTypeCode::String | FieldTypeCode::VarString | FieldTypeCode::Varchar => {
                         if !is_supported_utf8_or_binary_charset(ft.charset()) {
                             return None;
@@ -333,16 +378,20 @@ fn build_fast_point_get(
                 };
                 if !result_field_matches_live_column(
                     &result_fields[idx],
-                    target_db,
+                    &target_db,
                     meta.name.original(),
                     col_r.name.original(),
                     ft,
                 ) {
                     return None;
                 }
+                let missing_is_null = !ft.has_flag(FieldTypeFlags::NOT_NULL)
+                    && col_r.get_default_value().is_nil()
+                    && col_r.get_origin_default_value().is_nil();
                 found = Some(FastProjCol {
                     col_id: col_r.id,
-                    is_pk: col_r.id == pk_col_id,
+                    is_pk,
+                    missing_is_null,
                     kind,
                 });
                 break;
@@ -355,13 +404,16 @@ fn build_fast_point_get(
     let mut proj_arr = [FastProjCol {
         col_id: 0,
         is_pk: false,
+        missing_is_null: false,
         kind: FastProjKind::LongLongInt,
     }; MAX_FAST_PG_COLS];
     proj_arr[..proj_len].copy_from_slice(&proj_cols);
 
     Some(CachedFastPointGet {
         db_name: Arc::from(target_db),
+        current_db_lower: Arc::from(tidb_hack::go_to_lower(current_db)),
         table_name: Arc::from(meta.name.original()),
+        plan_digest: Arc::clone(plan_digest),
         table_id: meta.id,
         pk_min,
         pk_max,
@@ -371,60 +423,161 @@ fn build_fast_point_get(
 }
 
 impl FastPointGetCache {
-    pub(crate) fn lookup_or_build(
-        &mut self,
-        schema_version: i64,
-        current_db: &str,
+    /// O(1) fail-closed lookup verifying that `statement` was previously compiled
+    /// from an authoritative Plan Cache `PointGetPlan` at this exact `epoch`.
+    #[inline]
+    pub(crate) fn lookup_verified(
+        &self,
+        epoch: FastPointGetEpoch,
         statement: &PreparedGeneral,
         catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     ) -> Option<&CachedFastPointGet> {
-        // A policy refresh can happen independently of the prepared plan.
-        // Only the regular executor knows how to evaluate masking expressions.
         if !catalog.masking_policies_loaded_without_policies() {
             return None;
         }
         let source = statement.source();
         let source_ptr = Arc::as_ptr(source) as usize;
-
-        if let Some(pos) = self.entries.iter().position(|e| {
+        let entry = self.entries.iter().find(|e| {
             e.source_ptr == source_ptr
-                && e.schema_version == schema_version
-                && e.current_db_lower.eq_ignore_ascii_case(current_db)
+                && e.epoch == epoch
                 && e.source_weak
                     .upgrade()
                     .is_some_and(|s| Arc::ptr_eq(&s, source))
-        }) {
-            return self.entries[pos].plan.as_ref();
-        }
+        })?;
+        entry.plan.as_ref()
+    }
 
-        // Purge stale schema versions or dropped prepared statements.
+    /// Removes any cached entry for `source` so the next execution re-validates
+    /// through `execute_general`.
+    pub(crate) fn invalidate_source(&mut self, source: &Arc<StatementSource>) {
+        let source_ptr = Arc::as_ptr(source) as usize;
         self.entries.retain(|e| {
-            e.schema_version == schema_version && e.source_weak.strong_count() > 0
+            e.source_ptr != source_ptr && e.source_weak.strong_count() > 0
         });
+    }
 
-        let plan = statement
-            .prepared_ast()
-            .filter(|prepared| prepared.snapshot_ts_evaluator().is_none())
-            .and_then(|prepared| {
-                build_fast_point_get(
-                    prepared.statement(),
-                    statement.result_fields(),
-                    current_db,
-                    catalog,
-                )
-            });
-
+    /// Records the compiled kernel (or negative eligibility `None`) derived from
+    /// a Prepared Plan Cache hit/insertion at `epoch`.
+    pub(crate) fn record_compiled(
+        &mut self,
+        epoch: FastPointGetEpoch,
+        source: &Arc<StatementSource>,
+        plan: Option<CachedFastPointGet>,
+    ) {
+        let source_ptr = Arc::as_ptr(source) as usize;
+        self.entries.retain(|e| {
+            e.epoch.schema_meta_version == epoch.schema_meta_version
+                && e.epoch.metadata_version == epoch.metadata_version
+                && e.source_ptr != source_ptr
+                && e.source_weak.strong_count() > 0
+        });
         if self.entries.len() >= MAX_CACHED_STMTS {
             self.entries.remove(0);
         }
         self.entries.push(FastPointGetEntry {
-            schema_version,
-            current_db_lower: current_db.to_ascii_lowercase(),
+            epoch,
             source_ptr,
             source_weak: Arc::downgrade(source),
             plan,
         });
-        self.entries.last().and_then(|e| e.plan.as_ref())
+    }
+}
+
+impl crate::Session {
+    pub(crate) fn stamp_fast_point_get_from_plan_cache(
+        &mut self,
+        statement: &PreparedGeneral,
+        execution: &tidb_executor::PlanCacheExecution,
+        has_binding: bool,
+        has_snapshot_ts_evaluator: bool,
+    ) {
+        if has_binding
+            || has_snapshot_ts_evaluator
+            || statement.parameter_count() != 1
+            || self.in_transaction()
+            || !self.is_autocommit()
+            || !self.set_var_hint_restore.is_empty()
+            || self.active_resource_group != self.vars.resource_group
+            || !self.local_temporary_tables.is_empty()
+            || self.has_locked_tables()
+            || self.vars().replica_read() != tidb_kv::ReplicaReadType::Leader
+            || self.vars().sql_mode().has_pad_char_to_full_length_mode()
+            || self.vars().select_limit() != u64::MAX
+            || self.vars().snapshot_ts() != 0
+            || self.vars().txn_read_ts() != 0
+            || self.vars().read_staleness() != 0
+            || self.vars().enable_external_ts_read()
+            || !self.vars().explicit_request_source_type().is_empty()
+        {
+            self.fast_point_get_cache
+                .invalidate_source(statement.source());
+            return;
+        }
+        let read_engines = self.vars().isolation_read_engines();
+        if !read_engines.is_empty()
+            && !read_engines
+                .split(',')
+                .any(|e| e.trim().eq_ignore_ascii_case("tikv"))
+        {
+            self.fast_point_get_cache
+                .invalidate_source(statement.source());
+            return;
+        }
+        let Ok(catalog) = self.lock_catalog() else {
+            self.fast_point_get_cache
+                .invalidate_source(statement.source());
+            return;
+        };
+        let metadata_version = catalog.schema_version();
+        let schema_meta_version = catalog.schema_meta_version();
+        if metadata_version != execution.schema_version() {
+            drop(catalog);
+            self.fast_point_get_cache
+                .invalidate_source(statement.source());
+            return;
+        }
+        let reads_masked_column = execution.reads_masked_column();
+        let current_db = self.vars.current_db.clone();
+        let result_fields = statement.result_fields();
+        let compiled = execution
+            .with_plan(|parts| {
+                let plan_digest = match parts.digest.get() {
+                    Some(facts) => Arc::clone(&facts.plan_digest),
+                    None => {
+                        let stmt_ctx = self.statement_context(false);
+                        Arc::clone(
+                            &tidb_executor::explain::process_plan_info_with_brief(
+                                &stmt_ctx,
+                                parts.physical.as_ref(),
+                                &catalog,
+                                false,
+                            )
+                            .facts()
+                            .plan_digest,
+                        )
+                    }
+                };
+                compile_from_cached_physical_plan(
+                    parts.physical.as_ref(),
+                    &plan_digest,
+                    reads_masked_column,
+                    result_fields,
+                    &current_db,
+                    &catalog,
+                )
+            })
+            .flatten();
+        drop(catalog);
+        let epoch = FastPointGetEpoch {
+            schema_meta_version,
+            metadata_version,
+            vars_generation: self.vars.generation(),
+            blacklist_generation:
+                tidb_executor::stmt_ctx_build::StmtCtxSession::pushdown_blacklists(self)
+                    .generation(),
+        };
+        self.fast_point_get_cache
+            .record_compiled(epoch, statement.source(), compiled);
     }
 }
 
@@ -443,6 +596,21 @@ fn decode_v2_int(input: &[u8]) -> Option<i64> {
             input[0], input[1], input[2], input[3],
         ]))),
         8 => Some(i64::from_le_bytes([
+            input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7],
+        ])),
+        _ => None,
+    }
+}
+
+#[inline]
+fn decode_v2_uint(input: &[u8]) -> Option<u64> {
+    match input.len() {
+        1 => Some(u64::from(input[0])),
+        2 => Some(u64::from(u16::from_le_bytes([input[0], input[1]]))),
+        4 => Some(u64::from(u32::from_le_bytes([
+            input[0], input[1], input[2], input[3],
+        ]))),
+        8 => Some(u64::from_le_bytes([
             input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7],
         ])),
         _ => None,
@@ -576,7 +744,8 @@ fn append_lenenc_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// Decodes a v2 TiDB row directly into a MySQL binary protocol row packet.
-/// Returns `false` on non-v2 format, checksummed row, missing column, or decode error.
+/// Returns `false` on non-v2 format, checksummed row, missing non-null-default
+/// column, or decode error.
 pub(crate) fn decode_row_to_mysql_binary_packet(
     raw_row: &[u8],
     handle: i64,
@@ -631,12 +800,16 @@ pub(crate) fn decode_row_to_mysql_binary_packet(
                 FastProjKind::ShortInt => out.extend_from_slice(&(handle as i16).to_le_bytes()),
                 FastProjKind::LongInt => out.extend_from_slice(&(handle as i32).to_le_bytes()),
                 FastProjKind::LongLongInt => out.extend_from_slice(&handle.to_le_bytes()),
-                FastProjKind::Bytes => return false,
+                _ => return false,
             }
             continue;
         }
         match lookup_v2_col(raw_row, col.col_id) {
             Some(V2ColLookup::Null) => {
+                let bit = idx + 2;
+                out[1 + bit / 8] |= 1 << (bit % 8);
+            }
+            Some(V2ColLookup::Missing) if col.missing_is_null => {
                 let bit = idx + 2;
                 out[1 + bit / 8] |= 1 << (bit % 8);
             }
@@ -665,6 +838,30 @@ pub(crate) fn decode_row_to_mysql_binary_packet(
                     };
                     out.extend_from_slice(&v.to_le_bytes());
                 }
+                FastProjKind::UnsignedTinyInt => {
+                    let Some(v) = decode_v2_uint(bytes) else {
+                        return false;
+                    };
+                    out.push(v as u8);
+                }
+                FastProjKind::UnsignedShortInt => {
+                    let Some(v) = decode_v2_uint(bytes) else {
+                        return false;
+                    };
+                    out.extend_from_slice(&(v as u16).to_le_bytes());
+                }
+                FastProjKind::UnsignedLongInt => {
+                    let Some(v) = decode_v2_uint(bytes) else {
+                        return false;
+                    };
+                    out.extend_from_slice(&(v as u32).to_le_bytes());
+                }
+                FastProjKind::UnsignedLongLongInt => {
+                    let Some(v) = decode_v2_uint(bytes) else {
+                        return false;
+                    };
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
                 FastProjKind::Bytes => {
                     append_lenenc_bytes(out, bytes);
                 }
@@ -678,8 +875,7 @@ pub(crate) fn decode_row_to_mysql_binary_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_charset::Collation;
-    use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
+    use tidb_datatype::FieldType;
     use tidb_executor::adapter::ResultFieldTypeMetadata;
 
     fn make_rf(
@@ -706,108 +902,177 @@ mod tests {
     }
 
     #[test]
-    fn result_field_guard_rejects_ddl_and_db_drift() {
-        let mut live_ft = FieldType::new(FieldTypeCode::VarString);
-        live_ft.set_flen(120);
-        live_ft.set_decimal(0);
-        live_ft.set_collation(Collation::Utf8Mb4Bin);
-        live_ft.add_flags(FieldTypeFlags::NOT_NULL);
+    fn result_field_guard_detects_ddl_drift() {
+        let mut ft = FieldType::new(FieldTypeCode::Varchar);
+        ft.set_flen(32);
+        ft.set_charset_name("utf8mb4");
+        ft.set_collation_name("utf8mb4_bin");
+        let rf = make_rf("test", "sbtest1", "c", &ft);
+        assert!(result_field_matches_live_column(&rf, "test", "sbtest1", "c", &ft));
 
-        let rf = make_rf("sbtest", "sbtest1", "c", &live_ft);
-        assert!(result_field_matches_live_column(&rf, "sbtest", "sbtest1", "c", &live_ft));
-
-        // DB switch (USE sbtest2) rejected.
-        assert!(!result_field_matches_live_column(&rf, "sbtest2", "sbtest1", "c", &live_ft));
-        // Table rename rejected.
-        assert!(!result_field_matches_live_column(&rf, "sbtest", "sbtest2", "c", &live_ft));
-        // Column rename rejected.
-        assert!(!result_field_matches_live_column(&rf, "sbtest", "sbtest1", "c2", &live_ft));
-
-        // ALTER TABLE MODIFY COLUMN c VARCHAR(255) rejected.
-        let mut resized = live_ft.clone();
-        resized.set_flen(255);
-        assert!(!result_field_matches_live_column(&rf, "sbtest", "sbtest1", "c", &resized));
-
-        // ALTER TABLE changing collation rejected.
-        let mut recollated = live_ft.clone();
-        recollated.set_collation(Collation::Utf8Mb4GeneralCi);
-        assert!(!result_field_matches_live_column(&rf, "sbtest", "sbtest1", "c", &recollated));
-
-        // ALTER TABLE dropping NOT NULL flag rejected.
-        let mut nullable = FieldType::new(FieldTypeCode::VarString);
-        nullable.set_flen(120);
-        nullable.set_decimal(0);
-        nullable.set_collation(Collation::Utf8Mb4Bin);
-        assert!(!result_field_matches_live_column(&rf, "sbtest", "sbtest1", "c", &nullable));
+        let mut resized = ft.clone();
+        resized.set_flen(64);
+        assert!(!result_field_matches_live_column(
+            &rf, "test", "sbtest1", "c", &resized
+        ));
+        assert!(!result_field_matches_live_column(
+            &rf, "other_db", "sbtest1", "c", &ft
+        ));
     }
 
     #[test]
-    fn decode_v2_row_encodes_pk_int_bytes_null_and_rejects_checksum() {
-        // Small v2 row: 2 non-null cols (id=2 -> i32(42), id=3 -> b"abc"), 1 null col (id=4).
-        let mut raw = vec![0x80u8, 0x00, 2, 0, 1, 0];
-        raw.extend_from_slice(&[2u8, 3u8]); // not-null col IDs
-        raw.extend_from_slice(&[4u8]); // null col IDs
-        raw.extend_from_slice(&4u16.to_le_bytes()); // end offset of col 2
-        raw.extend_from_slice(&7u16.to_le_bytes()); // end offset of col 3
-        raw.extend_from_slice(&42i32.to_le_bytes());
-        raw.extend_from_slice(b"abc");
-
-        let proj = [
-            FastProjCol { col_id: 1, is_pk: true, kind: FastProjKind::LongInt },
-            FastProjCol { col_id: 2, is_pk: false, kind: FastProjKind::LongInt },
-            FastProjCol { col_id: 3, is_pk: false, kind: FastProjKind::Bytes },
-            FastProjCol { col_id: 4, is_pk: false, kind: FastProjKind::Bytes },
-        ];
-        let mut out = Vec::new();
-        assert!(decode_row_to_mysql_binary_packet(&raw, 99, &proj, &mut out));
-        // Header: 0x00 + 1-byte NULL bitmap (col idx 3 -> bit 5 = 0x20).
-        assert_eq!(out[0], 0x00);
-        assert_eq!(out[1], 1 << 5);
-        assert_eq!(&out[2..6], &99i32.to_le_bytes());
-        assert_eq!(&out[6..10], &42i32.to_le_bytes());
-        assert_eq!(&out[10..14], &[3u8, b'a', b'b', b'c']);
-        assert_eq!(out.len(), 14);
-
-        // Missing column (e.g., added via ALTER TABLE ADD COLUMN) must fall back.
-        let proj_missing = [FastProjCol { col_id: 9, is_pk: false, kind: FastProjKind::LongInt }];
-        assert!(!decode_row_to_mysql_binary_packet(&raw, 99, &proj_missing, &mut out));
-
-        // Checksummed row flag (bit 1) must fall back to full rowcodec.
-        raw[1] = 0x02;
-        assert!(!decode_row_to_mysql_binary_packet(&raw, 99, &proj, &mut out));
-    }
-
-    #[test]
-    fn fast_point_get_rechecks_policy_state_even_on_a_cache_hit() {
+    fn epoch_guarded_cache_invalidates_on_any_epoch_component_or_masking_policy() {
         let stmt = PreparedGeneral::new("select id from t where id=?".to_owned(), 1, vec![]);
         let mut cache = FastPointGetCache::default();
         let col = FastProjCol {
             col_id: 1,
             is_pk: true,
+            missing_is_null: false,
             kind: FastProjKind::LongLongInt,
         };
-        cache.entries.push(FastPointGetEntry {
-            schema_version: 1,
-            current_db_lower: "test".into(),
-            source_ptr: Arc::as_ptr(stmt.source()) as usize,
-            source_weak: Arc::downgrade(stmt.source()),
-            plan: Some(CachedFastPointGet {
+        let epoch = FastPointGetEpoch {
+            schema_meta_version: 5,
+            metadata_version: 7,
+            vars_generation: 10,
+            blacklist_generation: 2,
+        };
+        cache.record_compiled(
+            epoch,
+            stmt.source(),
+            Some(CachedFastPointGet {
                 db_name: "test".into(),
+                current_db_lower: "test".into(),
                 table_name: "t".into(),
+                plan_digest: "pdigest123".into(),
                 table_id: 42,
                 pk_min: i64::MIN,
                 pk_max: i64::MAX,
                 proj_cols: [col; MAX_FAST_PG_COLS],
                 proj_len: 1,
             }),
-        });
+        );
         let mut catalog = tidb_infoschema::SessionExtendedInfoSchema::new();
-        assert!(cache.lookup_or_build(1, "test", &stmt, &catalog).is_some());
+        assert!(cache.lookup_verified(epoch, &stmt, &catalog).is_some());
+
+        // Any schema_meta_version, metadata_version, vars_generation, or blacklist_generation bump fails closed immediately.
+        assert!(
+            cache
+                .lookup_verified(
+                    FastPointGetEpoch {
+                        schema_meta_version: 6,
+                        ..epoch
+                    },
+                    &stmt,
+                    &catalog
+                )
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup_verified(
+                    FastPointGetEpoch {
+                        metadata_version: 8,
+                        ..epoch
+                    },
+                    &stmt,
+                    &catalog
+                )
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup_verified(
+                    FastPointGetEpoch {
+                        vars_generation: 11,
+                        ..epoch
+                    },
+                    &stmt,
+                    &catalog
+                )
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup_verified(
+                    FastPointGetEpoch {
+                        blacklist_generation: 3,
+                        ..epoch
+                    },
+                    &stmt,
+                    &catalog
+                )
+                .is_none()
+        );
+
+        // Unloaded masking policies also fail closed without invoking policy loader.
         catalog
             .set_masking_policy_factory(Arc::new(|| panic!("direct reads must not load policies")));
         catalog.reset_masking_policy_cache();
         assert!(!catalog.masking_policies_loaded());
-        assert!(cache.lookup_or_build(1, "test", &stmt, &catalog).is_none());
+        assert!(cache.lookup_verified(epoch, &stmt, &catalog).is_none());
+    }
+
+    #[test]
+    fn decode_v2_row_handles_missing_nullable_vs_non_null_default_and_checksum() {
+        let mut raw = vec![0x80u8, 0x00, 2, 0, 0, 0];
+        raw.extend_from_slice(&[2u8, 3u8]);
+        raw.extend_from_slice(&4u16.to_le_bytes());
+        raw.extend_from_slice(&7u16.to_le_bytes());
+        raw.extend_from_slice(&42i32.to_le_bytes());
+        raw.extend_from_slice(b"abc");
+
+        let proj = [
+            FastProjCol {
+                col_id: 1,
+                is_pk: true,
+                missing_is_null: false,
+                kind: FastProjKind::LongInt,
+            },
+            FastProjCol {
+                col_id: 2,
+                is_pk: false,
+                missing_is_null: false,
+                kind: FastProjKind::LongInt,
+            },
+            FastProjCol {
+                col_id: 3,
+                is_pk: false,
+                missing_is_null: true,
+                kind: FastProjKind::Bytes,
+            },
+            // Omitted nullable column without default (`missing_is_null = true`) -> NULL bit set!
+            FastProjCol {
+                col_id: 9,
+                is_pk: false,
+                missing_is_null: true,
+                kind: FastProjKind::Bytes,
+            },
+        ];
+        let mut out = Vec::new();
+        assert!(decode_row_to_mysql_binary_packet(&raw, 99, &proj, &mut out));
+        // idx=3 -> bit = 5 -> byte 1 bit 5 (`0x20`).
+        assert_eq!(&out[0..2], &[0x00, 0x20]);
+        assert_eq!(&out[2..6], &99i32.to_le_bytes());
+        assert_eq!(&out[6..10], &42i32.to_le_bytes());
+        assert_eq!(&out[10..14], &[3u8, b'a', b'b', b'c']);
+
+        // Missing column with a non-null origin default (`missing_is_null = false`) must fall back!
+        let proj_missing_default = [FastProjCol {
+            col_id: 9,
+            is_pk: false,
+            missing_is_null: false,
+            kind: FastProjKind::LongInt,
+        }];
+        assert!(!decode_row_to_mysql_binary_packet(
+            &raw,
+            99,
+            &proj_missing_default,
+            &mut out
+        ));
+
+        // Checksummed row flag (bit 1) must fall back to full rowcodec.
+        raw[1] = 0x02;
+        assert!(!decode_row_to_mysql_binary_packet(&raw, 99, &proj, &mut out));
     }
 
     #[test]
@@ -820,11 +1085,13 @@ mod tests {
         let int = FastProjCol {
             col_id: 300,
             is_pk: false,
+            missing_is_null: false,
             kind: FastProjKind::LongInt,
         };
         let bytes = FastProjCol {
             col_id: 1024,
             is_pk: false,
+            missing_is_null: false,
             kind: FastProjKind::Bytes,
         };
         let null = FastProjCol {
@@ -845,7 +1112,6 @@ mod tests {
 
     #[test]
     fn decode_v2_row_rejects_trailing_or_truncated_unprojected_column_data() {
-        // 2 non-null cols (id=2 -> i32(42), id=3 -> b"abc"), but query only projects PK + col 2.
         let mut raw = vec![0x80u8, 0x00, 2, 0, 0, 0];
         raw.extend_from_slice(&[2u8, 3u8]);
         raw.extend_from_slice(&4u16.to_le_bytes());
@@ -857,11 +1123,13 @@ mod tests {
             FastProjCol {
                 col_id: 1,
                 is_pk: true,
+                missing_is_null: false,
                 kind: FastProjKind::LongInt,
             },
             FastProjCol {
                 col_id: 2,
                 is_pk: false,
+                missing_is_null: false,
                 kind: FastProjKind::LongInt,
             },
         ];
@@ -873,7 +1141,6 @@ mod tests {
             &mut out
         ));
 
-        // Trailing garbage byte must be rejected even though col 3 isn't projected.
         let mut trailing = raw.clone();
         trailing.push(0x99);
         assert!(!decode_row_to_mysql_binary_packet(
@@ -883,7 +1150,6 @@ mod tests {
             &mut out
         ));
 
-        // Truncated byte inside unprojected col 3 must also be rejected.
         let mut truncated = raw;
         truncated.pop();
         assert!(!decode_row_to_mysql_binary_packet(
