@@ -647,12 +647,36 @@ fn rebuild_table_scan(
             detail: "table scan has no table",
         })?
         .read();
-    bind_conditions(&mut scan.access_condition, context)?;
     let schema_columns = scan
         .base
         .base
         .schema()
         .map_or(&[][..], |schema| &schema.columns[..]);
+    if !table.is_common_handle && scan.group_by_col_idxs.is_empty() {
+        if let Some(pk_col) = table
+            .pk_is_handle
+            .then(|| table.get_pk_col_info())
+            .flatten()
+            .and_then(|pk_col_info| {
+                tidb_expr::column::column_by_id(schema_columns, pk_col_info.read().id)
+            })
+        {
+            if let Some(pk_type) = pk_col.ret_type.as_deref() {
+                if let Some(fast_ranges) = try_fast_rebuild_single_int_ranges(
+                    &scan.access_condition,
+                    pk_col.unique_id,
+                    pk_type,
+                    &scan.ranges,
+                    context,
+                ) {
+                    scan.ranges = fast_ranges.into();
+                    scan.grouped_ranges = Vec::new();
+                    return Ok(());
+                }
+            }
+        }
+    }
+    bind_conditions(&mut scan.access_condition, context)?;
     if table.is_common_handle {
         let pk = tidb_table::tables::scan_from_infos::find_primary_index(&table).ok_or(
             PlanCacheRebuildError::InvalidMetadata {
@@ -774,6 +798,331 @@ fn rebuild_table_scan(
     Ok(())
 }
 
+/// Exact integer column value bounds for signed integer types without lossy casts.
+#[inline]
+fn signed_int_col_bounds(ft: &tidb_datatype::FieldType) -> Option<(i64, i64)> {
+    use tidb_datatype::FieldTypeCode;
+    if ft.is_unsigned() {
+        return None;
+    }
+    match ft.code() {
+        FieldTypeCode::Tiny => Some((i8::MIN as i64, i8::MAX as i64)),
+        FieldTypeCode::Short => Some((i16::MIN as i64, i16::MAX as i64)),
+        FieldTypeCode::Int24 => Some((-8_388_608, 8_388_607)),
+        FieldTypeCode::Long => Some((i32::MIN as i64, i32::MAX as i64)),
+        FieldTypeCode::LongLong => Some((i64::MIN, i64::MAX)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CompiledIntVal {
+    Param(usize),
+    Const(i64),
+}
+
+#[derive(Clone, Copy)]
+enum CompiledIntTerm {
+    Point(CompiledIntVal),
+    Range {
+        lo: CompiledIntVal,
+        lo_delta: i64,
+        hi: CompiledIntVal,
+        hi_delta: i64,
+    },
+}
+
+struct CompiledIntRangeTemplate {
+    col_id: i64,
+    min_val: i64,
+    max_val: i64,
+    terms: Option<smallvec::SmallVec<[CompiledIntTerm; 16]>>,
+}
+
+#[inline]
+fn compile_int_val(expr: &Expression) -> Option<CompiledIntVal> {
+    let Expression::Constant(constant) = expr else {
+        return None;
+    };
+    if constant.deferred_expr.is_some() {
+        return None;
+    }
+    if let Some(marker) = constant.param_marker {
+        let order = usize::try_from(marker.order).ok()?;
+        Some(CompiledIntVal::Param(order))
+    } else {
+        let Datum::Int(v) = constant.value else {
+            return None;
+        };
+        Some(CompiledIntVal::Const(v))
+    }
+}
+
+#[inline]
+fn is_target_col(expr: &Expression, col_id: i64) -> bool {
+    matches!(expr, Expression::Column(c) if c.unique_id == col_id)
+}
+
+#[inline]
+fn compile_int_cmp_bound(expr: &Expression, col_id: i64) -> Option<(bool, CompiledIntVal, i64)> {
+    let Expression::ScalarFunction(func) = expr else {
+        return None;
+    };
+    if func.args.len() != 2 {
+        return None;
+    }
+    let col_left = if is_target_col(&func.args[0], col_id) {
+        true
+    } else if is_target_col(&func.args[1], col_id) {
+        false
+    } else {
+        return None;
+    };
+    let (is_lo, delta): (bool, i64) = match (col_left, func.func_name.lowercase()) {
+        (true, "ge") | (false, "le") => (true, 0),
+        (true, "gt") | (false, "lt") => (true, 1),
+        (true, "le") | (false, "ge") => (false, 0),
+        (true, "lt") | (false, "gt") => (false, -1),
+        _ => return None,
+    };
+    let param_idx = usize::from(col_left);
+    let val = compile_int_val(&func.args[param_idx])?;
+    Some((is_lo, val, delta))
+}
+
+fn compile_signed_int_terms(
+    expr: &Expression,
+    col_id: i64,
+    out: &mut smallvec::SmallVec<[CompiledIntTerm; 16]>,
+) -> bool {
+    let Expression::ScalarFunction(func) = expr else {
+        return false;
+    };
+    let kind: u8 = match func.func_name.lowercase() {
+        "or" => 1,
+        "and" => 2,
+        "eq" => 3,
+        "in" => 4,
+        _ => return false,
+    };
+    match kind {
+        1 => {
+            if func.args.is_empty() {
+                return false;
+            }
+            for arg in &func.args {
+                if !compile_signed_int_terms(arg, col_id, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        2 => {
+            if func.args.len() != 2 {
+                return false;
+            }
+            let Some((is_lo_0, v0, d0)) = compile_int_cmp_bound(&func.args[0], col_id) else {
+                return false;
+            };
+            let Some((is_lo_1, v1, d1)) = compile_int_cmp_bound(&func.args[1], col_id) else {
+                return false;
+            };
+            if is_lo_0 == is_lo_1 {
+                return false;
+            }
+            let (lo, lo_delta, hi, hi_delta) = if is_lo_0 {
+                (v0, d0, v1, d1)
+            } else {
+                (v1, d1, v0, d0)
+            };
+            out.push(CompiledIntTerm::Range {
+                lo,
+                lo_delta,
+                hi,
+                hi_delta,
+            });
+            true
+        }
+        3 => {
+            if func.args.len() != 2 {
+                return false;
+            }
+            let param_idx = if is_target_col(&func.args[0], col_id) {
+                1
+            } else if is_target_col(&func.args[1], col_id) {
+                0
+            } else {
+                return false;
+            };
+            let Some(v) = compile_int_val(&func.args[param_idx]) else {
+                return false;
+            };
+            out.push(CompiledIntTerm::Point(v));
+            true
+        }
+        4 => {
+            if func.args.len() < 2 || !is_target_col(&func.args[0], col_id) {
+                return false;
+            }
+            for arg in &func.args[1..] {
+                let Some(v) = compile_int_val(arg) else {
+                    return false;
+                };
+                out.push(CompiledIntTerm::Point(v));
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn compile_int_range_template(
+    access_condition: &[Expression],
+    col_id: i64,
+    min_val: i64,
+    max_val: i64,
+) -> CompiledIntRangeTemplate {
+    let mut terms: smallvec::SmallVec<[CompiledIntTerm; 16]> = smallvec::SmallVec::new();
+    let ok = if access_condition.len() == 1 {
+        compile_signed_int_terms(&access_condition[0], col_id, &mut terms)
+    } else if access_condition.len() == 2 {
+        match (
+            compile_int_cmp_bound(&access_condition[0], col_id),
+            compile_int_cmp_bound(&access_condition[1], col_id),
+        ) {
+            (Some((is_lo_0, v0, d0)), Some((is_lo_1, v1, d1))) if is_lo_0 != is_lo_1 => {
+                let (lo, lo_delta, hi, hi_delta) = if is_lo_0 {
+                    (v0, d0, v1, d1)
+                } else {
+                    (v1, d1, v0, d0)
+                };
+                terms.push(CompiledIntTerm::Range {
+                    lo,
+                    lo_delta,
+                    hi,
+                    hi_delta,
+                });
+                true
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+    CompiledIntRangeTemplate {
+        col_id,
+        min_val,
+        max_val,
+        terms: (ok && !terms.is_empty()).then_some(terms),
+    }
+}
+
+#[inline]
+fn eval_compiled_int_val(
+    val: CompiledIntVal,
+    params: &[Datum],
+    min_val: i64,
+    max_val: i64,
+) -> Option<i64> {
+    let v = match val {
+        CompiledIntVal::Param(order) => match *params.get(order)? {
+            Datum::Int(v) => v,
+            _ => return None,
+        },
+        CompiledIntVal::Const(v) => v,
+    };
+    (v >= min_val && v <= max_val).then_some(v)
+}
+
+/// Fast-path range rebuild for single-column signed integer equality/range
+/// predicates cached via `SharedConditions::get_or_init_cached_aux`.
+///
+/// Safety of skipping `bind_conditions(&mut scan.access_condition)` when this
+/// returns `Some`: a valid `CompiledIntRangeTemplate` contains only the target
+/// column and non-deferred `Constant`/`ParamMarker` nodes (zero correlated
+/// columns), and every downstream reader of `scan.access_condition`
+/// (`flat_plan::correlated_access_conditions` and
+/// `physical_builder::correlated_{table,index}_range_rebuilder`) is gated on
+/// correlated columns; non-correlated `EXPLAIN` and execution consume
+/// `scan.ranges` directly.
+fn try_fast_rebuild_single_int_ranges(
+    access_condition: &tidb_expr::expression::SharedConditions,
+    col_id: i64,
+    col_type: &tidb_datatype::FieldType,
+    existing_ranges: &Ranges,
+    context: &CachedPlanRebuildContext<'_>,
+) -> Option<Ranges> {
+    if existing_ranges.is_empty() || access_condition.is_empty() {
+        return None;
+    }
+    let (min_val, max_val) = signed_int_col_bounds(col_type)?;
+    let template = access_condition.get_or_init_cached_aux(|| {
+        compile_int_range_template(access_condition.as_slice(), col_id, min_val, max_val)
+    })?;
+    if template.col_id != col_id || template.min_val != min_val || template.max_val != max_val {
+        return None;
+    }
+    let terms = template.terms.as_ref()?;
+    // A valid compiled template contains only target Column + Constant/ParamMarker
+    // nodes and zero correlated columns, so cache `cached_tag = 1` once.
+    if access_condition.cached_tag() == 0 {
+        access_condition.set_cached_tag(1);
+    }
+    let params = context.parameters;
+    let mut intervals: smallvec::SmallVec<[(i64, i64); 16]> =
+        smallvec::SmallVec::with_capacity(terms.len());
+    for &term in terms {
+        match term {
+            CompiledIntTerm::Point(val) => {
+                let v = eval_compiled_int_val(val, params, min_val, max_val)?;
+                intervals.push((v, v));
+            }
+            CompiledIntTerm::Range {
+                lo,
+                lo_delta,
+                hi,
+                hi_delta,
+            } => {
+                let lo_v = eval_compiled_int_val(lo, params, min_val, max_val)?
+                    .checked_add(lo_delta)?;
+                let hi_v = eval_compiled_int_val(hi, params, min_val, max_val)?
+                    .checked_add(hi_delta)?;
+                if lo_v < min_val || lo_v > max_val || hi_v < min_val || hi_v > max_val || lo_v > hi_v {
+                    return None;
+                }
+                intervals.push((lo_v, hi_v));
+            }
+        }
+    }
+    if intervals.len() > 1 {
+        intervals.sort_unstable();
+        let mut write = 0usize;
+        for read in 1..intervals.len() {
+            let (lo, hi) = intervals[read];
+            if lo <= intervals[write].1 {
+                if hi > intervals[write].1 {
+                    intervals[write].1 = hi;
+                }
+            } else {
+                write += 1;
+                intervals[write] = (lo, hi);
+            }
+        }
+        intervals.truncate(write + 1);
+    }
+    let mut ranges = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        ranges.push(tidb_ranger::types::Range {
+            low_val: tidb_ranger::types::RangeBound::one(Datum::Int(lo)),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::Int(hi)),
+            collators: smallvec::smallvec![tidb_charset::Collation::Binary],
+            low_exclude: false,
+            high_exclude: false,
+        });
+    }
+    Some(ranges)
+}
+
 /// Go `buildRangeForIndexScan`.
 fn rebuild_index_scan(
     scan: &mut tidb_planner_core_operator_physicalop::PhysicalIndexScan,
@@ -788,6 +1137,24 @@ fn rebuild_index_scan(
         return Err(PlanCacheRebuildError::RangeBuild(
             "unexpected range for PhysicalIndexScan".to_owned(),
         ));
+    }
+    if scan.idx_cols.len() == 1
+        && scan.idx_col_lens.first().copied() == Some(tidb_datatype::UNSPECIFIED_LENGTH)
+        && scan.group_by_col_idxs.is_empty()
+    {
+        if let Some(col_type) = scan.idx_cols[0].ret_type.as_deref() {
+            if let Some(fast_ranges) = try_fast_rebuild_single_int_ranges(
+                &scan.access_condition,
+                scan.idx_cols[0].unique_id,
+                col_type,
+                &scan.ranges,
+                context,
+            ) {
+                scan.ranges = fast_ranges.into();
+                scan.grouped_ranges = Vec::new();
+                return Ok(());
+            }
+        }
     }
     bind_conditions(&mut scan.access_condition, context)?;
     let result = tidb_ranger::detacher::rebuild_range_for_index(
@@ -1449,4 +1816,129 @@ pub fn deferred_rebuild_context(
         ctx.clone()
             .with_prepared_params(std::sync::Arc::from(values))
     })
+}
+
+#[cfg(test)]
+mod compiled_int_range_tests {
+    use super::*;
+    use tidb_datatype::{FieldType, FieldTypeCode};
+    use tidb_expr::column::Column;
+    use tidb_expr::constant::{Constant, ParamMarker};
+    use tidb_expr::expression::SharedConditions;
+
+    fn make_col(unique_id: i64, ft: FieldType) -> Column {
+        Column::new(unique_id, ft)
+    }
+
+    fn param_expr(order: i64) -> Expression {
+        let mut c = Constant::new(Datum::Int(0), FieldType::new(FieldTypeCode::LongLong));
+        c.param_marker = Some(ParamMarker { order });
+        Expression::Constant(c)
+    }
+
+    fn cmp_expr(name: &str, col: Column, order: i64) -> Expression {
+        let params: [Datum; 4] = [Datum::Int(1), Datum::Int(2), Datum::Int(3), Datum::Int(4)];
+        tidb_expr::new_function_base(
+            &tidb_exprctx::PlanCacheParams(&params),
+            name,
+            FieldType::new(FieldTypeCode::Tiny),
+            vec![Expression::Column(col), param_expr(order)],
+        )
+        .unwrap()
+    }
+
+    fn dummy_existing() -> Ranges {
+        vec![tidb_ranger::types::Range {
+            low_val: tidb_ranger::types::RangeBound::one(Datum::Int(1)),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::Int(1)),
+            collators: smallvec::smallvec![tidb_charset::Collation::Binary],
+            low_exclude: false,
+            high_exclude: false,
+        }]
+    }
+
+    #[test]
+    fn fast_rebuild_reuses_template_across_param_changes_and_guards_edge_cases() {
+        let int_ft = FieldType::new(FieldTypeCode::Long);
+        let col = make_col(42, int_ft.clone());
+        let conds: SharedConditions = vec![
+            cmp_expr("ge", col.clone(), 0),
+            cmp_expr("lt", col.clone(), 1),
+        ]
+        .into();
+        let existing = dummy_existing();
+
+        // First execute: [10, 20) -> [10, 19]
+        let p1 = [Datum::Int(10), Datum::Int(20)];
+        let r1 = try_fast_rebuild_single_int_ranges(
+            &conds,
+            42,
+            &int_ft,
+            &existing,
+            &CachedPlanRebuildContext::new(&p1),
+        )
+        .expect("fast rebuild should succeed");
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].low_val.as_slice(), &[Datum::Int(10)]);
+        assert_eq!(r1[0].high_val.as_slice(), &[Datum::Int(19)]);
+        assert_eq!(conds.cached_tag(), 1);
+
+        // Second execute with different params reuses compiled template: [100, 105) -> [100, 104]
+        let p2 = [Datum::Int(100), Datum::Int(105)];
+        let r2 = try_fast_rebuild_single_int_ranges(
+            &conds,
+            42,
+            &int_ft,
+            &existing,
+            &CachedPlanRebuildContext::new(&p2),
+        )
+        .expect("second fast rebuild should succeed");
+        assert_eq!(r2[0].low_val.as_slice(), &[Datum::Int(100)]);
+        assert_eq!(r2[0].high_val.as_slice(), &[Datum::Int(104)]);
+
+        // Empty range (lo > hi) falls back cleanly to standard ranger
+        let p_empty = [Datum::Int(20), Datum::Int(20)];
+        assert!(try_fast_rebuild_single_int_ranges(
+            &conds,
+            42,
+            &int_ft,
+            &existing,
+            &CachedPlanRebuildContext::new(&p_empty),
+        )
+        .is_none());
+
+        // NULL param falls back cleanly
+        let p_null = [Datum::Null, Datum::Int(20)];
+        assert!(try_fast_rebuild_single_int_ranges(
+            &conds,
+            42,
+            &int_ft,
+            &existing,
+            &CachedPlanRebuildContext::new(&p_null),
+        )
+        .is_none());
+
+        // Out-of-bounds for INT32 falls back cleanly
+        let p_overflow = [Datum::Int(10), Datum::Int(i64::from(i32::MAX) + 10)];
+        assert!(try_fast_rebuild_single_int_ranges(
+            &conds,
+            42,
+            &int_ft,
+            &existing,
+            &CachedPlanRebuildContext::new(&p_overflow),
+        )
+        .is_none());
+
+        // UNSIGNED column falls back cleanly
+        let mut uint_ft = FieldType::new(FieldTypeCode::Long);
+        uint_ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
+        assert!(try_fast_rebuild_single_int_ranges(
+            &conds,
+            42,
+            &uint_ft,
+            &existing,
+            &CachedPlanRebuildContext::new(&p1),
+        )
+        .is_none());
+    }
 }

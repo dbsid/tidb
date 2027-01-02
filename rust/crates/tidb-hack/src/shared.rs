@@ -176,10 +176,49 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
 /// The items of a [`SharedList`]: one lies in the list's own allocation.
 pub type ListItems<T> = smallvec::SmallVec<[T; 1]>;
 
+struct SharedListInner<T> {
+    items: ListItems<T>,
+    /// Lazy cached property tag (0 = uncomputed), automatically cleared on any mutation.
+    cached_tag: std::sync::atomic::AtomicU8,
+    /// Lazy cached sidecar artifact (e.g. compiled range template), cleared on mutation/clone.
+    cached_aux: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl<T> Default for SharedListInner<T> {
+    fn default() -> Self {
+        Self {
+            items: ListItems::new(),
+            cached_tag: std::sync::atomic::AtomicU8::new(0),
+            cached_aux: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl<T: Clone> Clone for SharedListInner<T> {
+    fn clone(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            cached_tag: std::sync::atomic::AtomicU8::new(0),
+            cached_aux: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl<T> SharedListInner<T> {
+    #[inline]
+    fn new(items: ListItems<T>) -> Self {
+        Self {
+            items,
+            cached_tag: std::sync::atomic::AtomicU8::new(0),
+            cached_aux: std::sync::OnceLock::new(),
+        }
+    }
+}
+
 /// [`Shared`] for a list: an empty list holds no allocation, so the many
 /// plan fields that are usually empty cost nothing to build, clone or drop,
 /// and a list of one item holds one.
-pub struct SharedList<T>(Option<Arc<ListItems<T>>>);
+pub struct SharedList<T>(Option<Arc<SharedListInner<T>>>);
 
 impl<T> SharedList<T> {
     /// The empty list.
@@ -208,13 +247,46 @@ impl<T> SharedList<T> {
             _ => false,
         }
     }
+
+    /// Returns the cached property tag (`0` if uncomputed or empty).
+    #[inline]
+    #[must_use]
+    pub fn cached_tag(&self) -> u8 {
+        self.0
+            .as_deref()
+            .map_or(0, |inner| inner.cached_tag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Stores a cached property tag for this immutable list snapshot.
+    #[inline]
+    pub fn set_cached_tag(&self, tag: u8) {
+        if let Some(inner) = self.0.as_deref() {
+            inner
+                .cached_tag
+                .store(tag, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Gets or lazily initializes a typed immutable sidecar cache on this list snapshot.
+    #[inline]
+    pub fn get_or_init_cached_aux<V: std::any::Any + Send + Sync + 'static>(
+        &self,
+        init: impl FnOnce() -> V,
+    ) -> Option<&V> {
+        let inner = self.0.as_deref()?;
+        let boxed = inner.cached_aux.get_or_init(|| Box::new(init()));
+        boxed.downcast_ref::<V>()
+    }
 }
 
 impl<T: Clone> SharedList<T> {
     /// The list for a change of its length, copied first when another holder
     /// shares it.
     pub fn items_mut(&mut self) -> &mut ListItems<T> {
-        make_mut(self.0.get_or_insert_default())
+        let inner = make_mut(self.0.get_or_insert_default());
+        inner.cached_tag.store(0, std::sync::atomic::Ordering::Relaxed);
+        inner.cached_aux = std::sync::OnceLock::new();
+        &mut inner.items
     }
 
     /// Appends `item`.
@@ -225,7 +297,8 @@ impl<T: Clone> SharedList<T> {
     /// Takes the list out, copying it only when another holder shares it.
     #[must_use]
     pub fn into_inner(self) -> Vec<T> {
-        self.0.map_or_else(Vec::new, |list| Arc::unwrap_or_clone(list).into_vec())
+        self.0
+            .map_or_else(Vec::new, |list| Arc::unwrap_or_clone(list).items.into_vec())
     }
 }
 
@@ -245,13 +318,18 @@ impl<T> Deref for SharedList<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
-        self.0.as_deref().map_or(&[], ListItems::as_slice)
+        self.0.as_deref().map_or(&[], |inner| inner.items.as_slice())
     }
 }
 
 impl<T: Clone> DerefMut for SharedList<T> {
     fn deref_mut(&mut self) -> &mut [T] {
-        self.0.as_mut().map_or(&mut [], |list| make_mut(list).as_mut_slice())
+        self.0.as_mut().map_or(&mut [], |list| {
+            let inner = make_mut(list);
+            inner.cached_tag.store(0, std::sync::atomic::Ordering::Relaxed);
+            inner.cached_aux = std::sync::OnceLock::new();
+            inner.items.as_mut_slice()
+        })
     }
 }
 
@@ -259,15 +337,18 @@ impl<T> From<Vec<T>> for SharedList<T> {
     fn from(mut list: Vec<T>) -> Self {
         match list.len() {
             0 => Self(None),
-            1 => Self(list.pop().map(|item| Arc::new(ListItems::from_buf([item])))),
-            _ => Self(Some(Arc::new(list.into()))),
+            1 => Self(
+                list.pop()
+                    .map(|item| Arc::new(SharedListInner::new(ListItems::from_buf([item])))),
+            ),
+            _ => Self(Some(Arc::new(SharedListInner::new(list.into())))),
         }
     }
 }
 
 impl<T> From<ListItems<T>> for SharedList<T> {
     fn from(list: ListItems<T>) -> Self {
-        Self((!list.is_empty()).then(|| Arc::new(list)))
+        Self((!list.is_empty()).then(|| Arc::new(SharedListInner::new(list))))
     }
 }
 
@@ -304,7 +385,12 @@ impl<'a, T: Clone> IntoIterator for &'a mut SharedList<T> {
 
     fn into_iter(self) -> Self::IntoIter {
         // An empty list stays unallocated.
-        self.0.as_mut().map_or_else(Default::default, |list| make_mut(list).iter_mut())
+        self.0.as_mut().map_or_else(Default::default, |list| {
+            let inner = make_mut(list);
+            inner.cached_tag.store(0, std::sync::atomic::Ordering::Relaxed);
+            inner.cached_aux = std::sync::OnceLock::new();
+            inner.items.iter_mut()
+        })
     }
 }
 
@@ -313,7 +399,9 @@ impl<T: Clone> IntoIterator for SharedList<T> {
     type IntoIter = smallvec::IntoIter<[T; 1]>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.0.map_or_else(ListItems::new, Arc::unwrap_or_clone).into_iter()
+        self.0
+            .map_or_else(ListItems::new, |list| Arc::unwrap_or_clone(list).items)
+            .into_iter()
     }
 }
 

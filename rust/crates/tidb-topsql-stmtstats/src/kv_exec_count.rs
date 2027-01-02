@@ -45,6 +45,16 @@ impl KvExecCounterHandle {
             .get_or_init(|| stats.create_kv_exec_counter(sql, plan));
     }
 
+    /// Returns an RPC interceptor only when TopSQL is currently enabled,
+    /// avoiding per-statement interceptor closure allocation when TopSQL is OFF.
+    #[must_use]
+    pub fn rpc_interceptor_if_enabled(&self) -> Option<tikv_client::RpcInterceptorHandle> {
+        if !top_sql_enabled() {
+            return None;
+        }
+        Some(self.rpc_interceptor())
+    }
+
     /// Go `KvExecCounter.RPCInterceptor`: the client-go interceptor, bound to
     /// a transaction, snapshot or request ctx, that marks each RPC's target
     /// before the RPC is sent.
@@ -161,12 +171,18 @@ mod tests {
         let _guard = global_test_guard();
         reset_topsql_state();
         let counter = super::KvExecCounterHandle::default();
+        assert!(counter.rpc_interceptor_if_enabled().is_none());
         let interceptor = counter.rpc_interceptor();
         assert!(interceptor.is_passthrough());
         enable_top_sql();
         assert!(!interceptor.is_passthrough());
+        let enabled_interceptor = counter
+            .rpc_interceptor_if_enabled()
+            .expect("TopSQL enabled must return an RPC interceptor");
+        assert!(!enabled_interceptor.is_passthrough());
         tidb_topsql_state::disable_top_sql();
         assert!(interceptor.is_passthrough());
+        assert!(counter.rpc_interceptor_if_enabled().is_none());
         reset_topsql_state();
     }
 }
