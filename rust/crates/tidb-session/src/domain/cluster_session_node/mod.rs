@@ -2292,8 +2292,172 @@ impl<'s> ClusterServerSession<'s> {
     }
 
 
+    /// Direct local KV fast path for autocommit prepared primary-key `PointGet` queries.
+    /// Returns `Ok(Some(FastPointGetOutcome))` if handled directly; returns `Ok(None)`
+    /// without mutating session state if ineligible (caller falls back to `execute_general`).
+    pub fn try_execute_fast_prepared_point_get(
+        &mut self,
+        statement: &PreparedGeneral,
+        values: &[tidb_param::PreparedValue],
+        row_buf: &mut Vec<u8>,
+    ) -> Result<Option<crate::FastPointGetOutcome>, SqlQueryError> {
+        if values.len() != 1 || !tikv_client::local::has_local_backend() {
+            return Ok(None);
+        }
+        // Strictly autocommit single-key reads only: explicit transactions
+        // (including READ COMMITTED, MDL metadata pinning, and read-your-own-writes)
+        // always run through `execute_general`.
+        if self.node.txn.explicit().is_some()
+            || self.session.in_transaction()
+            || !self.session.is_autocommit()
+            || !self.node.buffer.is_empty()
+        {
+            return Ok(None);
+        }
+        let handle = match values[0] {
+            tidb_param::PreparedValue::SignedLongLong(v) => v,
+            tidb_param::PreparedValue::UnsignedLongLong(u) => match i64::try_from(u) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if self.session.in_sandbox_mode()
+            || tidb_sem_v2::is_enabled()
+            || self.session.vars().restricted_sql
+            || self.session.vars().in_multi_stmts
+            || self.session.vars().snapshot_ts() != 0
+            || self.session.vars().txn_read_ts() != 0
+            || self.session.vars().read_staleness() != 0
+            || self.session.vars().replica_read() != tidb_kv::ReplicaReadType::Leader
+            || self.session.vars().sql_mode().has_pad_char_to_full_length_mode()
+            || self.session.vars().select_limit() != u64::MAX
+            || !self.session.local_temporary_tables.is_empty()
+            || self.session.has_locked_tables()
+            || self.session.vars.has_pending_txn_isolation_one_shot()
+            || self.session.sql_killer().signal.load(std::sync::atomic::Ordering::Acquire) != 0
+            || tidb_vardef::PROCESS_GENERAL_LOG.load(std::sync::atomic::Ordering::Relaxed)
+            || self.session.vars.slow_log_threshold() == 0
+            || !self.session.vars.slow_log_rules().is_empty()
+            || tidb_variable::slow_log_rules::has_global_slow_log_rules()
+            || (self.session.vars.use_plan_baselines()
+                && (!self.session.session_bindings.is_empty()
+                    || <crate::Session as tidb_bindinfo::binding::BindingMatchContext>::global_bindings_empty(
+                        self.session,
+                    ) != Some(true)))
+        {
+            return Ok(None);
+        }
+        if tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::Relaxed)
+            && self.node.domain.as_ref().and_then(|d| d.runaway_manager()).is_some_and(|m| {
+                m.get_active_watch_count(&self.session.vars.resource_group) > 0
+                    || tidb_kv::RunawayCheckerDeriver::derive_checker(
+                        &*m,
+                        &self.session.vars.resource_group,
+                        "",
+                        "",
+                        "_",
+                        std::time::SystemTime::UNIX_EPOCH,
+                    )
+                    .is_some()
+            })
+        {
+            return Ok(None);
+        }
+
+        // Single-key autocommit read at `u64::MAX` is strictly linearizable.
+        let read_ts = u64::MAX;
+
+        // Always read the live InfoSchema version so cross-connection DDL
+        // immediately invalidates cached PointGet metadata.
+        let catalog = self.node.latest_info_schema();
+        let schema_version = catalog.schema_meta_version();
+        let (db_name, table_name, table_id, pk_min, pk_max, proj_cols, proj_len) = {
+            let Some(cached) = self.session.fast_point_get_cache.lookup_or_build(
+                schema_version,
+                &self.session.vars.current_db,
+                statement,
+                catalog.as_ref(),
+            ) else {
+                return Ok(None);
+            };
+            (
+                std::sync::Arc::clone(&cached.db_name),
+                std::sync::Arc::clone(&cached.table_name),
+                cached.table_id,
+                cached.pk_min,
+                cached.pk_max,
+                cached.proj_cols,
+                cached.proj_len,
+            )
+        };
+        if handle < pk_min || handle > pk_max {
+            return Ok(None);
+        }
+        // Live table-level privilege check on every execution (column-only
+        // grants fall back to `execute_general` for per-column verification).
+        if !self.session.privilege_bypassed
+            && !self.session.has_table_privilege(
+                &db_name,
+                &table_name,
+                tidb_mysql::privilege::SelectPriv,
+            )
+        {
+            return Ok(None);
+        }
+
+        let key = tidb_tablecodec::table_key::encode_int_row_key(table_id, handle);
+        let max_exec_ms = self.session.vars().max_execution_time();
+        let Some(maybe_row) = self.node.transactions.try_direct_local_point_get(
+            &key,
+            read_ts,
+            max_exec_ms,
+            &self.session.vars.resource_group,
+            "external",
+        ) else {
+            return Ok(None);
+        };
+
+        let found = match maybe_row {
+            None => {
+                row_buf.clear();
+                false
+            }
+            Some(raw_row) => {
+                if !crate::fast_point_get::decode_row_to_mysql_binary_packet(
+                    &raw_row,
+                    handle,
+                    &proj_cols[..proj_len],
+                    row_buf,
+                ) {
+                    return Ok(None);
+                }
+                true
+            }
+        };
+
+        self.session.clear_tidb_one_state_changed();
+        self.session.drop_previous_statement_warnings();
+        self.session.clear_statement_message();
+        self.session.vars.prev_row_count = -1;
+        self.session.vars.last_found_rows = u64::from(found);
+        self.session.vars.last_query_info.start_ts = read_ts;
+        self.session.vars.last_query_info.for_update_ts = 0;
+        self.session.vars.last_query_info.err_msg.clear();
+        self.node.ok_packet = WriteOutcome::default();
+        self.session.count_executed_statement();
+        self.session.update_telemetry_metric();
+
+        Ok(Some(crate::FastPointGetOutcome {
+            schema_version,
+            table_id,
+            found,
+        }))
+    }
+
     /// Go `QueryCtx.ExecuteStmt` of a prepared statement with its parameter
     /// `values`.
+
     pub fn execute_general(
         mut self,
         statement: &PreparedGeneral,
