@@ -620,7 +620,7 @@ pub fn index_value_version(value: &[u8]) -> u8 {
 
 /// Splits any supported index-value layout into its semantic segments.
 pub fn split_index_value(value: &[u8]) -> Result<IndexValueSegments, TableIndexError> {
-    let segments = split_index_value_ref(value);
+    let segments = split_index_value_ref(value)?;
     Ok(IndexValueSegments {
         common_handle: segments.common_handle.map(<[u8]>::to_vec),
         partition_id: segments.partition_id.map(<[u8]>::to_vec),
@@ -629,40 +629,62 @@ pub fn split_index_value(value: &[u8]) -> Result<IndexValueSegments, TableIndexE
     })
 }
 
-fn split_index_value_ref(value: &[u8]) -> IndexValueSegmentsRef<'_> {
+fn split_index_value_ref(value: &[u8]) -> Result<IndexValueSegmentsRef<'_>, TableIndexError> {
     if value.len() <= MAX_OLD_ENCODE_VALUE_LEN {
-        return IndexValueSegmentsRef {
+        return Ok(IndexValueSegmentsRef {
             int_handle: Some(value),
             ..IndexValueSegmentsRef::default()
-        };
+        });
     }
 
     let header_len = if index_value_version(value) == 0 { 1 } else { 3 };
     split_extensible_index_value(value, header_len)
 }
 
-fn split_extensible_index_value(value: &[u8], header_len: usize) -> IndexValueSegmentsRef<'_> {
-    let tail_len = usize::from(value[0]);
-    let tail = &value[value.len() - tail_len..];
-    let mut options = &value[header_len..value.len() - tail_len];
+fn split_extensible_index_value(
+    value: &[u8],
+    header_len: usize,
+) -> Result<IndexValueSegmentsRef<'_>, TableIndexError> {
+    let tail_len = usize::from(*value.first().ok_or(TableIndexError::Invalid("empty index value"))?);
+    let options_end = value
+        .len()
+        .checked_sub(tail_len)
+        .filter(|&end| end >= header_len)
+        .ok_or(TableIndexError::Invalid("truncated extensible index value"))?;
+    let tail = &value[options_end..];
+    let mut options = &value[header_len..options_end];
     let mut segments = IndexValueSegmentsRef::default();
     if tail.len() >= ID_LEN {
         segments.int_handle = Some(&tail[..ID_LEN]);
     }
     if options.first() == Some(&COMMON_HANDLE_FLAG) {
-        let length = usize::from(u16::from_be_bytes(options[1..3].try_into().unwrap()));
-        let end = 3 + length;
-        segments.common_handle = Some(&options[3..end]);
+        let len_bytes: [u8; 2] = options
+            .get(1..3)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(TableIndexError::Invalid(
+                "truncated common handle length in index value",
+            ))?;
+        let length = usize::from(u16::from_be_bytes(len_bytes));
+        let end = 3usize
+            .checked_add(length)
+            .ok_or(TableIndexError::Invalid(
+                "common handle length overflow in index value",
+            ))?;
+        segments.common_handle = Some(options.get(3..end).ok_or(TableIndexError::Invalid(
+            "truncated common handle in index value",
+        ))?);
         options = &options[end..];
     }
     if options.first() == Some(&PARTITION_ID_FLAG) {
-        segments.partition_id = Some(&options[1..9]);
+        segments.partition_id = Some(options.get(1..9).ok_or(TableIndexError::Invalid(
+            "truncated partition id in index value",
+        ))?);
         options = &options[9..];
     }
     if options.first() == Some(&RESTORE_DATA_FLAG) {
         segments.restored_values = Some(options);
     }
-    segments
+    Ok(segments)
 }
 
 /// Decodes a unique-index value handle, including partition wrapping.
@@ -670,7 +692,7 @@ pub fn decode_handle_in_index_value(value: &[u8]) -> Result<Option<Handle>, Tabl
     if value.len() <= MAX_OLD_ENCODE_VALUE_LEN {
         return decode_int_handle_in_index_value(value).map(Some);
     }
-    let segments = split_index_value_ref(value);
+    let segments = split_index_value_ref(value)?;
     let mut handle = segments
         .int_handle
         .map(decode_int_handle_in_index_value)
@@ -698,7 +720,7 @@ pub fn decode_index_handle(
     if !suffix.is_empty() {
         let mut handle = decode_handle_in_index_key(suffix)?;
         if value.len() > MAX_OLD_ENCODE_VALUE_LEN {
-            if let Some(encoded) = split_index_value_ref(value).partition_id {
+            if let Some(encoded) = split_index_value_ref(value)?.partition_id {
                 let (_, partition_id) = decode_int(encoded)?;
                 handle = partition_handle(partition_id, inner_handle(&handle).clone());
             }
@@ -718,10 +740,11 @@ pub fn index_kv_is_unique(value: &[u8]) -> bool {
     }
     let version = index_value_version(value);
     if version == 1 {
-        split_extensible_index_value(value, 3).common_handle.is_some()
+        split_extensible_index_value(value, 3)
+            .is_ok_and(|segments| segments.common_handle.is_some())
     } else {
-        let segments = split_extensible_index_value(value, 1);
-        segments.int_handle.is_some() || segments.common_handle.is_some()
+        split_extensible_index_value(value, 1)
+            .is_ok_and(|segments| segments.int_handle.is_some() || segments.common_handle.is_some())
     }
 }
 
@@ -1499,7 +1522,7 @@ pub fn decode_index_kv_refs<'a>(
     }
 
     let version_one = index_value_version(value) == 1;
-    let segments = split_index_value_ref(value);
+    let segments = split_index_value_ref(value)?;
     if let Some(restored) = segments.restored_values {
         if version_one {
             decode_restored_values_v5(
@@ -2413,5 +2436,29 @@ mod source_tests {
         let (_, handle_value) = decode_one(&decoded[1]).unwrap();
         assert_eq!(indexed.as_raw_bytes().unwrap(), padded);
         assert_eq!(handle_value, Datum::Int(42));
+    }
+
+    #[test]
+    fn split_extensible_index_value_rejects_truncated_inputs_without_panicking() {
+        // Malformed extensible values (> MAX_OLD_ENCODE_VALUE_LEN = 9 bytes) that previously
+        // panicked with out-of-bounds slicing or `.unwrap()`.
+        let cases: &[&[u8]] = &[
+            // tail_len (0xff) exceeds value.len()
+            &[0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            // COMMON_HANDLE_FLAG with truncated 2-byte length (`options` = 2 bytes < 3)
+            &[7, COMMON_HANDLE_FLAG, 0, 0, 0, 0, 0, 0, 0, 0],
+            // COMMON_HANDLE_FLAG declaring length 100 exceeding options slice
+            &[0, COMMON_HANDLE_FLAG, 0, 100, 1, 2, 3, 4, 5, 6],
+            // PARTITION_ID_FLAG with fewer than 9 bytes remaining (`options` = 4 bytes < 9)
+            &[5, PARTITION_ID_FLAG, 1, 2, 3, 4, 5, 6, 7, 8],
+        ];
+        for &raw in cases {
+            assert!(
+                split_index_value(raw).is_err(),
+                "malformed extensible value {raw:?} must return Err, not panic"
+            );
+            assert!(decode_handle_in_index_value(raw).is_err());
+            assert!(!index_kv_is_unique(raw));
+        }
     }
 }

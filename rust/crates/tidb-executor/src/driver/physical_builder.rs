@@ -1889,6 +1889,7 @@ fn build_unparallel_hash_agg_from_child_exec(
                 enable_parallel_hashagg_spill: false,
             },
         )
+        .with_suppress_empty_group_when_no_default(true)
     })))
 }
 
@@ -1919,8 +1920,15 @@ pub(crate) fn can_build_local_pushed_subplan(plans: &[&PhysicalPlan]) -> bool {
                     return false;
                 }
             }
-            PhysicalPlan::Limit(_) => {}
+            PhysicalPlan::Limit(limit) => {
+                if !limit.partition_by.is_empty() || limit.prefix_col.is_some() {
+                    return false;
+                }
+            }
             PhysicalPlan::TopN(topn) => {
+                if !topn.partition_by.is_empty() {
+                    return false;
+                }
                 for item in &topn.by_items {
                     if !subplan_exprs_admissible(std::slice::from_ref(&item.expr)) {
                         return false;
@@ -2013,10 +2021,14 @@ pub(crate) fn build_local_pushed_subplan(
                     proj.avoid_column_evaluator,
                 )
                 .with_workers(0)
+                .in_coprocessor(true)
                 .with_mem_tracker(memory.operator_tracker(i64::from(plan.id())));
                 current = checked_executor(Box::new(exec), memory.clone());
             }
             PhysicalPlan::Limit(limit) => {
+                if !limit.partition_by.is_empty() || limit.prefix_col.is_some() {
+                    return Ok(None);
+                }
                 let schema = unary_schema(plan, current.as_ref());
                 if current.schema().columns_indices(&schema.columns).is_none() {
                     return Ok(None);
@@ -2038,6 +2050,9 @@ pub(crate) fn build_local_pushed_subplan(
                 current = checked_executor(Box::new(exec), memory.clone());
             }
             PhysicalPlan::TopN(topn) => {
+                if !topn.partition_by.is_empty() {
+                    return Ok(None);
+                }
                 let mut by_items = Vec::with_capacity(topn.by_items.len());
                 for item in &topn.by_items {
                     let expr = resolve_expression(item.expr.clone(), current.schema())?;
@@ -2121,7 +2136,9 @@ pub(crate) fn build_local_pushed_subplan(
                             let can_rewrite = match d.base.args.as_slice() {
                                 [] => true,
                                 [Expression::Constant(c)] => {
-                                    c.deferred_expr.is_none() && !c.value.is_null()
+                                    c.deferred_expr.is_none()
+                                        && c.param_marker.is_none()
+                                        && !c.value.is_null()
                                 }
                                 [Expression::Column(col)] => {
                                     (col.id == 0 && col.orig_name.is_empty())

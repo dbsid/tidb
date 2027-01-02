@@ -1489,7 +1489,17 @@ impl KvStore {
         let mut exec_stats = crate::local::LocalDirectExecStats::default();
         let mut remaining_rows = max_rows;
         let mut remaining_bytes = DIRECT_READ_BYTES;
+        let loop_start = std::time::Instant::now();
         for (region, sub_ranges) in &groups {
+            let remaining_exec_ms = if max_execution_duration_ms > 0 {
+                let elapsed_ms = loop_start.elapsed().as_millis() as u64;
+                if elapsed_ms >= max_execution_duration_ms {
+                    return None;
+                }
+                max_execution_duration_ms - elapsed_ms
+            } else {
+                0
+            };
             let charge = crate::resource_control::admit_direct(resource_group_name, request_source)?;
             let mut slice_buf: Vec<(&[u8], &[u8])> = Vec::with_capacity(sub_ranges.len());
             for (s, e) in sub_ranges {
@@ -1511,7 +1521,7 @@ impl KvStore {
                 has_keyspace_id: false,
                 not_fill_cache: false,
                 task_id: 0,
-                max_execution_duration_ms,
+                max_execution_duration_ms: remaining_exec_ms,
                 request_source,
                 resource_group_name,
             };
@@ -1573,6 +1583,17 @@ impl KvStore {
                         }
                     }
                     if !resp.pairs.is_empty() {
+                        // Normalize pair payloads into flat_buf/flat_spans so callers
+                        // reading flat spans never silently lose pair results.
+                        all_flat_spans.reserve(resp.pairs.len());
+                        for (k, v) in &resp.pairs {
+                            let k_off = u32::try_from(all_flat_buf.len()).ok()?;
+                            all_flat_buf.extend_from_slice(k);
+                            let v_off = u32::try_from(all_flat_buf.len()).ok()?;
+                            all_flat_buf.extend_from_slice(v);
+                            let v_end = u32::try_from(all_flat_buf.len()).ok()?;
+                            all_flat_spans.push((k_off, v_off, v_end));
+                        }
                         if all_pairs.is_empty() {
                             all_pairs = resp.pairs;
                         } else {
@@ -1866,10 +1887,11 @@ impl KvStore {
                             let scoped = async {
                                 match rpc_deadline {
                                     Some(at) => {
-                                        crate::go::transport::sleep_until(
-                                            tokio::time::Instant::from_std(at),
-                                        )
-                                        .await
+                                        let now_std = std::time::Instant::now();
+                                        let remaining = at.saturating_duration_since(now_std);
+                                        let mono_at =
+                                            crate::util::monotonic::Instant::now() + remaining;
+                                        crate::go::timer::sleep_until(mono_at).await
                                     }
                                     None => std::future::pending().await,
                                 }
@@ -1880,10 +1902,9 @@ impl KvStore {
                                         if sig.load(std::sync::atomic::Ordering::Acquire) != 0 {
                                             break;
                                         }
-                                        crate::go::transport::sleep_until(
-                                            tokio::time::Instant::now() + Duration::from_millis(10),
-                                        )
-                                        .await;
+                                        let wake = crate::util::monotonic::Instant::now()
+                                            + Duration::from_millis(10);
+                                        crate::go::timer::sleep_until(wake).await;
                                     },
                                     None => std::future::pending().await,
                                 }

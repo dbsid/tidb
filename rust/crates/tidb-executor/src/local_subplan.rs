@@ -259,7 +259,9 @@ fn is_pure_not_null_count_subplan(plans: &[&PhysicalPlan]) -> bool {
             && func.order_by_items.is_empty()
             && match func.base.args.as_slice() {
                 [] => true,
-                [Expression::Constant(c)] => c.deferred_expr.is_none() && !c.value.is_null(),
+                [Expression::Constant(c)] => {
+                    c.deferred_expr.is_none() && c.param_marker.is_none() && !c.value.is_null()
+                }
                 [Expression::Column(col)] => {
                     (col.id == 0 && col.orig_name.is_empty())
                         || col
@@ -518,6 +520,9 @@ impl LocalTableSubplan {
         if !crate::driver::physical_builder::can_build_local_pushed_subplan(plans) {
             return None;
         }
+        if plans.len() > 1 && plans.last()?.schema()?.len() != meta.ret_field_types().len() {
+            return None;
+        }
         if plans.len() == 1 {
             let leaf = TableLeafDecodeSpec::build(
                 table,
@@ -672,6 +677,7 @@ impl IndexLeafDecodeSpec {
             .map(|ic| tbl_cols[ic.read().offset as usize].read().id)
             .collect();
         let primary = tidb_table::tables::scan_from_infos::find_primary_index(table_info);
+        let mut pk_cols: Vec<tidb_model::GoShared<tidb_model::IndexColumn>> = Vec::new();
         if table_info.pk_is_handle {
             if let Some(pk) = tbl_cols
                 .iter()
@@ -683,6 +689,7 @@ impl IndexLeafDecodeSpec {
             if let Some(pk) = &primary {
                 for ic in pk.read().columns.iter_deref() {
                     entry_col_ids.push(tbl_cols[ic.read().offset as usize].read().id);
+                    pk_cols.push(ic);
                 }
             }
         } else {
@@ -699,13 +706,19 @@ impl IndexLeafDecodeSpec {
                 return None;
             }
             // Prefer a non-prefix entry position matching `col.id` (e.g. if a prefix-indexed
-            // column is also part of the handle, or verify the index column is full-length).
+            // column is also part of a full-length handle, while rejecting prefix-indexed
+            // clustered CommonHandle PK columns as well).
             let pos = entry_col_ids.iter().enumerate().find_map(|(pos, &id)| {
                 if id != col.id {
                     return None;
                 }
-                if pos < idx_cols.len()
-                    && idx_cols[pos].read().length != tidb_datatype::UNSPECIFIED_LENGTH
+                if pos < idx_cols.len() {
+                    if idx_cols[pos].read().length != tidb_datatype::UNSPECIFIED_LENGTH {
+                        return None;
+                    }
+                } else if pk_cols
+                    .get(pos - idx_cols.len())
+                    .is_some_and(|ic| ic.read().length != tidb_datatype::UNSPECIFIED_LENGTH)
                 {
                     return None;
                 }
@@ -737,6 +750,10 @@ impl IndexLeafDecodeSpec {
         let n_rows = flat_spans.len();
         let mut chunk = Chunk::new_chunk_with_capacity(&self.leaf_types, n_rows);
         if n_rows == 0 {
+            return Some(chunk);
+        }
+        if self.leaf_types.is_empty() {
+            chunk.set_num_virtual_rows(n_rows);
             return Some(chunk);
         }
         let handle_status = if !self.decode_meta.common_handle
@@ -826,7 +843,10 @@ impl LocalIndexSubplan {
             return None;
         }
         let scan_schema = plans[0].schema_shared()?.clone();
-        if scan_schema.is_empty() || is_pure_not_null_count_subplan(&plans) {
+        if scan_schema.is_empty()
+            || (plans.len() == 1 && output_offsets.is_empty())
+            || is_pure_not_null_count_subplan(&plans)
+        {
             return Some(Self {
                 kind: IndexSubplanKind::CountOnlySubplan,
             });
@@ -943,8 +963,14 @@ impl LocalIndexSubplan {
             {
                 return Ok(None);
             }
-            let idxs: Vec<usize> = output_offsets.iter().map(|&o| o as usize).collect();
-            out = out.prune(&idxs);
+            if output_offsets.is_empty() {
+                let rows = out.num_rows();
+                out = Chunk::new_chunk_with_capacity(&[], 0);
+                out.set_num_virtual_rows(rows);
+            } else {
+                let idxs: Vec<usize> = output_offsets.iter().map(|&o| o as usize).collect();
+                out = out.prune(&idxs);
+            }
         }
         if out.num_cols() != out_types.len() {
             return Ok(None);
@@ -1303,6 +1329,27 @@ mod sql_subplan_tests {
         )
         .expect("create clustered table tc");
 
+        crate::run_create_table_on(
+            "CREATE TABLE tw (p INT, o INT, v INT, PRIMARY KEY (p, o) CLUSTERED)",
+            &mut catalog,
+        )
+        .expect("create tw");
+        crate::run_create_table_on(
+            "CREATE TABLE tp (id INT PRIMARY KEY, a VARCHAR(20), KEY idx_a (a(3)))",
+            &mut catalog,
+        )
+        .expect("create tp");
+        crate::run_create_table_on(
+            "CREATE TABLE ty (y YEAR PRIMARY KEY CLUSTERED, k INT, v INT, KEY idx_k (k))",
+            &mut catalog,
+        )
+        .expect("create ty");
+        crate::run_create_table_on(
+            "CREATE TABLE tpk_prefix (p VARCHAR(32) NOT NULL, k INT NOT NULL, PRIMARY KEY (p(5)) CLUSTERED, KEY idx_kp (k, p(3)))",
+            &mut catalog,
+        )
+        .expect("create tpk_prefix");
+
         let mut kv_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         {
             let (mut stage_store, _, stage_buf) =
@@ -1403,6 +1450,55 @@ mod sql_subplan_tests {
                     .expect("insert into tc");
             }
 
+            let TableEntry::Kv(tbl_tw) = catalog.get_in("test", "tw").unwrap() else {
+                panic!("expected kv table tw");
+            };
+            for row in [
+                [Datum::Int(1), Datum::Int(1), Datum::Int(10)],
+                [Datum::Int(1), Datum::Int(2), Datum::Int(20)],
+                [Datum::Int(2), Datum::Int(1), Datum::Int(30)],
+                [Datum::Int(2), Datum::Int(2), Datum::Int(40)],
+            ] {
+                tbl_tw
+                    .insert_row_with_row_id_checked(&mut stage_store, &row, None, 0, &dml_ctx, false)
+                    .expect("insert into tw");
+            }
+
+            let TableEntry::Kv(tbl_tp) = catalog.get_in("test", "tp").unwrap() else {
+                panic!("expected kv table tp");
+            };
+            for row in [
+                [Datum::Int(1), s_bin("aaaz")],
+                [Datum::Int(2), s_bin("aaay")],
+                [Datum::Int(3), s_bin("aaaa")],
+            ] {
+                tbl_tp
+                    .insert_row_with_row_id_checked(&mut stage_store, &row, None, 0, &dml_ctx, false)
+                    .expect("insert into tp");
+            }
+
+            let TableEntry::Kv(tbl_ty) = catalog.get_in("test", "ty").unwrap() else {
+                panic!("expected kv table ty");
+            };
+            for row in [
+                [Datum::Int(2026), Datum::Int(10), Datum::Int(99)],
+                [Datum::Int(2027), Datum::Int(20), Datum::Int(88)],
+            ] {
+                tbl_ty
+                    .insert_row_with_row_id_checked(&mut stage_store, &row, None, 0, &dml_ctx, false)
+                    .expect("insert into ty");
+            }
+
+            let TableEntry::Kv(tbl_tpk_prefix) = catalog.get_in("test", "tpk_prefix").unwrap()
+            else {
+                panic!("expected kv table tpk_prefix");
+            };
+            for row in [[s_bin("abcdef"), Datum::Int(1)], [s_bin("abcxyz"), Datum::Int(1)]] {
+                tbl_tpk_prefix
+                    .insert_row_with_row_id_checked(&mut stage_store, &row, None, 0, &dml_ctx, false)
+                    .expect("insert into tpk_prefix");
+            }
+
             for (key, maybe_val) in stage_buf.snapshot() {
                 if let Some(val) = maybe_val {
                     kv_map.insert(key.as_bytes().to_vec(), val);
@@ -1465,6 +1561,16 @@ mod sql_subplan_tests {
             "SELECT p1, p2, v + 10 FROM tc WHERE p1 = 'alpha' ORDER BY p2 DESC",
             // 13. Clustered CommonHandle PK IndexLookUp via schema-agnostic scan_and_get (DESC)
             "SELECT p1, p2, v FROM tc USE INDEX (idx_ck) WHERE k >= 100 ORDER BY k DESC",
+            // 14. P0-2: Empty-input pushed Partial1 HashAgg must emit 0 rows, not fabricate a spurious row
+            "SELECT /*+ HASH_AGG() */ COUNT(*) FROM t WHERE id > 1000",
+            "SELECT /*+ HASH_AGG() */ ANY_VALUE(k) FROM t WHERE id > 1000",
+            "SELECT /*+ HASH_AGG() */ DISTINCT 1 FROM t WHERE id > 1000",
+            // 15. P0-4: 0-column covering index reads (`output_offsets = []`, `scan_schema` non-empty)
+            "SELECT 1 FROM t USE INDEX (idx_k) WHERE k >= 10",
+            "SELECT 1 FROM t USE INDEX (idx_k) WHERE k >= 10 LIMIT 2",
+            "SELECT 1 FROM t USE INDEX (idx_k) GROUP BY k",
+            // 16. P1-4: TiDB #41827 YEAR single-column clustered CommonHandle IndexLookUp
+            "SELECT y, v FROM ty USE INDEX (idx_k) WHERE k = 10",
         ];
 
         for sql in queries {
@@ -1522,5 +1628,55 @@ mod sql_subplan_tests {
                 "cache-miss fallback mismatch for `{sql}`"
             );
         }
+
+        // P0-3 & P1-5: Partitioned TopN, prefix-order Limit, and clustered prefix-PK index reads
+        // must match the Coprocessor oracle identically (falling back safely when unsupported locally).
+        let guarded_fallback_queries = [
+            "SELECT p, o, v FROM (SELECT p, o, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC) AS rn FROM tw) s WHERE rn <= 1 ORDER BY p",
+            "SELECT a FROM tp ORDER BY a LIMIT 2",
+            "SELECT p, k FROM tpk_prefix USE INDEX (idx_kp) WHERE k = 1 ORDER BY p",
+        ];
+        for sql in guarded_fallback_queries {
+            crate::remote_scan::set_local_direct_read_enabled(Some(true));
+            spy.force_miss.store(false, Ordering::Relaxed);
+            let direct_rows =
+                crate::driver::run_select_on(sql, &catalog, &ctx).unwrap_or_else(|e| {
+                    panic!("direct-enabled execution failed for `{sql}`: {e:?}");
+                });
+            crate::remote_scan::set_local_direct_read_enabled(Some(false));
+            let cop_rows =
+                crate::driver::run_select_on(sql, &catalog, &ctx).unwrap_or_else(|e| {
+                    panic!("coprocessor oracle failed for `{sql}`: {e:?}");
+                });
+            assert_eq!(
+                direct_rows, cop_rows,
+                "guarded fallback oracle mismatch for `{sql}`"
+            );
+        }
+    }
+
+    #[test]
+    fn param_marker_count_is_not_rewritten_to_count_star() {
+        let mut param_const = tidb_expr::constant::Constant::new_one();
+        param_const.param_marker = Some(tidb_expr::constant::ParamMarker { order: 0 });
+        let mut func = tidb_expression_aggregation::AggFuncDesc::new(
+            &crate::StmtContext::default(),
+            "count",
+            vec![tidb_expr::expression::Expression::Constant(param_const)],
+            false,
+        )
+        .expect("count agg desc");
+        func.mode = tidb_expression_aggregation::AggFunctionMode::Partial1;
+
+        let ts = tidb_planner_core_operator_physicalop::PhysicalPlan::TableScan(Default::default());
+        let mut agg = tidb_planner_core_operator_physicalop::PhysicalStreamAgg::default();
+        agg.agg_funcs = vec![func].into();
+        let agg_plan = tidb_planner_core_operator_physicalop::PhysicalPlan::StreamAgg(
+            tidb_planner_core_operator_physicalop::PlanBox::new(agg),
+        );
+        assert!(
+            !super::is_pure_not_null_count_subplan(&[&ts, &agg_plan]),
+            "COUNT(?) with param_marker must never be treated as COUNT(*)"
+        );
     }
 }
