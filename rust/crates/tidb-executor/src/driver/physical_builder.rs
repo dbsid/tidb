@@ -1012,10 +1012,21 @@ pub(crate) fn resolve_expressions(
 }
 
 /// Whether any access condition reads a correlated column.
-fn has_correlated_access(conditions: &[Expression]) -> bool {
-    conditions
-        .iter()
-        .any(|condition| !tidb_expr::simple_expr::extract_cor_columns(condition).is_empty())
+fn has_correlated_access(conditions: &tidb_expr::expression::SharedConditions) -> bool {
+    if conditions.is_empty() {
+        return false;
+    }
+    match conditions.cached_tag() {
+        1 => false,
+        2 => true,
+        _ => {
+            let has = conditions
+                .iter()
+                .any(tidb_expr::simple_expr::has_cor_column);
+            conditions.set_cached_tag(if has { 2 } else { 1 });
+            has
+        }
+    }
 }
 
 /// Go `SubstituteCorCol2Constant` over each access condition, with the

@@ -42,6 +42,7 @@ pub struct PushedScanFilter {
     /// context (Go `ExprsToPBList` succeeding): only then may a request carry
     /// the Selection and the operators above it.
     pushable: bool,
+    has_cor_col: bool,
 }
 
 /// A pushed predicate whose per-row work can be reduced without changing the
@@ -88,10 +89,12 @@ impl PushedScanFilter {
             .iter()
             .map(FastScanFilter::from_expression)
             .collect();
+        let has_cor_col = filters.iter().any(tidb_expr::simple_expr::has_cor_column);
         Self {
             filters,
             fast_paths,
             pushable,
+            has_cor_col,
         }
     }
 
@@ -116,9 +119,7 @@ impl PushedScanFilter {
     /// correlated column, whose value changes with every Apply iteration.
     #[must_use]
     pub fn cor_col_in_dist_plan(&self) -> bool {
-        self.filters
-            .iter()
-            .any(|filter| !tidb_expr::simple_expr::extract_cor_columns(filter).is_empty())
+        self.has_cor_col
     }
 
     /// Go `corColInFilter`: a reader converts its conditions on every `Open`
@@ -166,6 +167,7 @@ impl PushedScanFilter {
             }
             self.fast_paths
                 .push(FastScanFilter::from_expression(&filter));
+            self.has_cor_col |= tidb_expr::simple_expr::has_cor_column(&filter);
             self.filters.push(filter);
         }
         // The later offer was judged under its own statement context, where
@@ -219,6 +221,7 @@ impl PushedScanFilter {
                 .collect(),
             filters,
             pushable: self.pushable,
+            has_cor_col: self.has_cor_col,
         })
     }
 }
