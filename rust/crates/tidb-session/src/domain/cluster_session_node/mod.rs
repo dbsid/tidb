@@ -2349,18 +2349,12 @@ impl<'s> ClusterServerSession<'s> {
             return Ok(None);
         }
         if tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::Relaxed)
-            && self.node.domain.as_ref().and_then(|d| d.runaway_manager()).is_some_and(|m| {
-                m.get_active_watch_count(&self.session.vars.resource_group) > 0
-                    || tidb_kv::RunawayCheckerDeriver::derive_checker(
-                        &*m,
-                        &self.session.vars.resource_group,
-                        "",
-                        "",
-                        "_",
-                        std::time::SystemTime::UNIX_EPOCH,
-                    )
-                    .is_some()
-            })
+            && self
+                .node
+                .domain
+                .as_ref()
+                .and_then(|d| d.runaway_manager())
+                .is_some_and(|m| !m.can_skip_runaway_check(&self.session.vars.resource_group))
         {
             return Ok(None);
         }
@@ -2436,7 +2430,14 @@ impl<'s> ClusterServerSession<'s> {
             }
         };
 
-        self.session.clear_tidb_one_state_changed();
+        // Commit statement-local state only once fallback is no longer possible.
+        // This execution used neither the SQL plan cache nor a binding.
+        self.session.tidb_one_begin_stmt(statement.template());
+        self.session.reset_telemetry_info();
+        self.session.vars.prev_found_in_plan_cache =
+            std::mem::take(&mut self.session.vars.found_in_plan_cache);
+        self.session.vars.prev_found_in_binding =
+            std::mem::take(&mut self.session.vars.found_in_binding);
         self.session.drop_previous_statement_warnings();
         self.session.clear_statement_message();
         self.session.vars.prev_row_count = -1;

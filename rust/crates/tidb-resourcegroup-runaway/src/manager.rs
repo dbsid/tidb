@@ -518,6 +518,17 @@ impl Manager {
         self.active_group.get_active_watch_count(name)
     }
 
+    /// A direct read can skip deriving a checker only for a known group
+    /// with no settings or active watches. Leave logging and hit counters
+    /// to the regular path when the lookup fails or a checker is required.
+    #[must_use]
+    pub fn can_skip_runaway_check(&self, name: &str) -> bool {
+        matches!(
+            self.resource_group_ctl.runaway_settings(name),
+            Ok(Some(None))
+        ) && self.get_active_watch_count(name) == 0
+    }
+
     /// Go `Stop`: stops the watch list's cleaner.
     pub fn stop(&self) {
         self.watch_list.stop();

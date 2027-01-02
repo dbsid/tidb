@@ -271,6 +271,10 @@ fn watch_list_actions_apply_before_the_executor() {
     groups.put("rg1", None);
     groups.put("rg2", None);
     let (manager, _) = manager(Arc::clone(&groups));
+    groups.put("limited", Some(settings(rmpb::RunawayAction::Kill, 100)));
+    assert!(manager.can_skip_runaway_check("rg1"));
+    assert!(!manager.can_skip_runaway_check("missing"));
+    assert!(!manager.can_skip_runaway_check("limited"));
     let watch = |text: &str, action, switch: &str| QuarantineRecord {
         id: 1,
         resource_group_name: "rg1".to_owned(),
@@ -284,6 +288,7 @@ fn watch_list_actions_apply_before_the_executor() {
     };
     manager.add_watch(watch("select 1", rmpb::RunawayAction::Kill, ""));
     assert_eq!(manager.get_active_watch_count("rg1"), 1);
+    assert!(!manager.can_skip_runaway_check("rg1"));
     let checker = manager.derive_checker("rg1", "select 1", "sd", "pd", Local::now()).expect("an active watch");
     let error = checker.before_executor().unwrap_err();
     assert_eq!(

@@ -369,6 +369,11 @@ impl FastPointGetCache {
         statement: &PreparedGeneral,
         catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     ) -> Option<&CachedFastPointGet> {
+        // A policy refresh can happen independently of the prepared plan.
+        // Only the regular executor knows how to evaluate masking expressions.
+        if !catalog.masking_policies_loaded_without_policies() {
+            return None;
+        }
         let source = statement.source();
         let source_ptr = Arc::as_ptr(source) as usize;
 
@@ -723,5 +728,71 @@ mod tests {
         // Checksummed row flag (bit 1) must fall back to full rowcodec.
         raw[1] = 0x02;
         assert!(!decode_row_to_mysql_binary_packet(&raw, 99, &proj, &mut out));
+    }
+
+    #[test]
+    fn fast_point_get_rechecks_policy_state_even_on_a_cache_hit() {
+        let stmt = PreparedGeneral::new("select id from t where id=?".to_owned(), 1, vec![]);
+        let mut cache = FastPointGetCache::default();
+        let col = FastProjCol {
+            col_id: 1,
+            is_pk: true,
+            kind: FastProjKind::LongLongInt,
+        };
+        cache.entries.push(FastPointGetEntry {
+            schema_version: 1,
+            current_db_lower: "test".into(),
+            source_ptr: Arc::as_ptr(stmt.source()) as usize,
+            source_weak: Arc::downgrade(stmt.source()),
+            plan: Some(CachedFastPointGet {
+                db_name: "test".into(),
+                table_name: "t".into(),
+                table_id: 42,
+                pk_min: i64::MIN,
+                pk_max: i64::MAX,
+                proj_cols: [col; MAX_FAST_PG_COLS],
+                proj_len: 1,
+            }),
+        });
+        let mut catalog = tidb_infoschema::SessionExtendedInfoSchema::new();
+        assert!(cache.lookup_or_build(1, "test", &stmt, &catalog).is_some());
+        catalog
+            .set_masking_policy_factory(Arc::new(|| panic!("direct reads must not load policies")));
+        catalog.reset_masking_policy_cache();
+        assert!(!catalog.masking_policies_loaded());
+        assert!(cache.lookup_or_build(1, "test", &stmt, &catalog).is_none());
+    }
+
+    #[test]
+    fn fast_point_get_large_row_repeated_columns_and_bitmap() {
+        let mut raw = vec![0x80u8, 1, 2, 0, 1, 0];
+        for field in [300u32, 1024, 8192, 1, 5] {
+            raw.extend_from_slice(&field.to_le_bytes());
+        }
+        raw.extend_from_slice(&[0x80, b'a', 0, 0, 0]);
+        let int = FastProjCol {
+            col_id: 300,
+            is_pk: false,
+            kind: FastProjKind::LongInt,
+        };
+        let bytes = FastProjCol {
+            col_id: 1024,
+            is_pk: false,
+            kind: FastProjKind::Bytes,
+        };
+        let null = FastProjCol {
+            col_id: 8192,
+            ..bytes
+        };
+        let mut out = Vec::new();
+        let cols = [int, bytes, int, bytes, int, null, null, null];
+        assert!(decode_row_to_mysql_binary_packet(&raw, 1, &cols, &mut out));
+        assert_eq!(&out[..3], &[0, 0x80, 3]);
+        assert_eq!(&out[3..7], &(-128i32).to_le_bytes());
+        assert_eq!(&out[7..12], &[4, b'a', 0, 0, 0]);
+        assert_eq!(&out[3..12], &out[12..21]);
+        assert_eq!(out.len(), 25);
+        raw.pop();
+        assert!(!decode_row_to_mysql_binary_packet(&raw, 1, &cols, &mut out));
     }
 }
