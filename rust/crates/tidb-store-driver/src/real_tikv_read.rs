@@ -158,36 +158,47 @@ impl RealTiKvSessionTransportFactory for ProductionReadSessionFactory {
         })
     }
 
-    fn try_index_lookup_local_fast(
+    fn try_scan_and_get_local_fast(
         &self,
-        index_ranges: &[(&[u8], &[u8])],
-        table_id: i64,
-        index_cols_len: usize,
-        table_start: &[u8],
-        table_end: &[u8],
+        scan_ranges: &[(&[u8], &[u8])],
+        scan_mode: tidb_kv::LocalFastScanMode,
+        lock_check_start: &[u8],
+        lock_check_end: &[u8],
         start_ts: u64,
         desc: bool,
+        keep_order: bool,
         max_rows: usize,
         max_execution_duration_ms: u64,
         resource_group_name: &str,
         request_source: &str,
-    ) -> Option<tidb_kv::LocalFastIndexLookupResult> {
-        let (flat_buf, flat_rows, stats) = self.tikv_store.store().try_direct_local_index_lookup(
-            index_ranges,
-            table_id,
-            index_cols_len,
-            table_start,
-            table_end,
+        map_entry: &mut dyn FnMut(&[u8], &[u8], &mut Vec<u8>) -> bool,
+    ) -> Option<tidb_kv::LocalFastLookupResult> {
+        let client_mode = match scan_mode {
+            tidb_kv::LocalFastScanMode::KeysOnly => tikv_client::local::LocalScanMode::KeysOnly,
+            tidb_kv::LocalFastScanMode::KeysAndValues => {
+                tikv_client::local::LocalScanMode::KeysAndValues
+            }
+            tidb_kv::LocalFastScanMode::CountOnly | tidb_kv::LocalFastScanMode::ValuesOnly => {
+                return None;
+            }
+        };
+        let (flat_buf, flat_spans, stats) = self.tikv_store.store().try_direct_local_scan_and_get(
+            scan_ranges,
+            client_mode,
+            lock_check_start,
+            lock_check_end,
             start_ts,
             desc,
+            keep_order,
             max_rows,
             max_execution_duration_ms,
             resource_group_name,
             request_source,
+            map_entry,
         )?;
-        Some(tidb_kv::LocalFastIndexLookupResult {
+        Some(tidb_kv::LocalFastLookupResult {
             flat_buf,
-            flat_rows,
+            flat_spans,
             exec_stats: tidb_kv::LocalFastExecStats {
                 total_versions: stats.total_keys,
                 processed_versions: stats.processed_keys,

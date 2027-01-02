@@ -1607,27 +1607,31 @@ impl KvStore {
         ))
     }
 
-    /// Zero-protobuf synchronous single-region unordered secondary-index lookup
-    /// (scans index ranges AND fetches table rows inside ONE MVCC snapshot at a real `start_ts`).
+    /// Zero-protobuf synchronous schema-agnostic single-region secondary-scan + primary-get
+    /// inside ONE MVCC snapshot at a real `start_ts < u64::MAX`.
     #[allow(clippy::too_many_arguments)]
-    pub fn try_direct_local_index_lookup(
+    pub fn try_direct_local_scan_and_get(
         &self,
-        index_ranges: &[(&[u8], &[u8])],
-        table_id: i64,
-        index_cols_len: usize,
-        table_start: &[u8],
-        table_end: &[u8],
+        scan_ranges: &[(&[u8], &[u8])],
+        scan_mode: crate::local::LocalScanMode,
+        lock_check_start: &[u8],
+        lock_check_end: &[u8],
         start_ts: u64,
         desc: bool,
+        keep_order: bool,
         max_rows: usize,
         max_execution_duration_ms: u64,
         resource_group_name: &str,
         request_source: &str,
-    ) -> Option<(Vec<u8>, Vec<(i64, u32, u32)>, crate::local::LocalDirectExecStats)> {
+        map_entry: &mut dyn FnMut(&[u8], &[u8], &mut Vec<u8>) -> bool,
+    ) -> Option<(Vec<u8>, Vec<(u32, u32, u32)>, crate::local::LocalDirectExecStats)> {
         if self.keyspace_meta().is_some()
-            || !disjoint_local_ranges(index_ranges)
+            || !disjoint_local_ranges(scan_ranges)
             || matches!(start_ts, 0 | u64::MAX)
-            || desc
+            || !matches!(
+                scan_mode,
+                crate::local::LocalScanMode::KeysOnly | crate::local::LocalScanMode::KeysAndValues
+            )
         {
             return None;
         }
@@ -1638,26 +1642,33 @@ impl KvStore {
         }
         let (region, region_start, region_end) = self
             .region_cache()
-            .try_locate_single_local_region(table_start, table_end, store_id)?;
-        for &(s, e) in index_ranges {
-            if s < table_start || e.is_empty() || e > table_end || s >= e {
+            .try_locate_single_local_region(lock_check_start, lock_check_end, store_id)?;
+        for &(s, e) in scan_ranges {
+            if s < lock_check_start || e.is_empty() || e > lock_check_end || s >= e {
                 return None;
             }
         }
+        let mut reversed: Vec<(&[u8], &[u8])> = Vec::new();
+        let effective_ranges: &[(&[u8], &[u8])] = if desc && scan_ranges.len() > 1 {
+            reversed.extend(scan_ranges.iter().rev().copied());
+            &reversed
+        } else {
+            scan_ranges
+        };
         let charge = crate::resource_control::admit_direct(resource_group_name, request_source)?;
         let started = std::time::Instant::now();
-        let req = crate::local::LocalDirectIndexLookupReq {
+        let req = crate::local::LocalDirectScanAndGetReq {
             region: &region,
             cluster_id: 0,
-            index_ranges,
-            table_id,
-            index_cols_len,
-            table_start,
-            table_end,
+            scan_ranges: effective_ranges,
+            scan_mode,
+            lock_check_start,
+            lock_check_end,
             region_start: &region_start,
             region_end: &region_end,
             start_ts,
-            desc: false,
+            desc,
+            keep_order,
             max_rows,
             priority: 0,
             isolation_level: 0,
@@ -1670,7 +1681,7 @@ impl KvStore {
             request_source,
             resource_group_name,
         };
-        match reg.backend().try_direct_index_lookup_fast(req) {
+        match reg.backend().try_direct_scan_and_get_fast(req, map_entry) {
             crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
                 let elapsed = started.elapsed();
                 crate::stats::record_local_request_ok("DirectIndexLookup", elapsed);
@@ -1697,11 +1708,11 @@ impl KvStore {
                     None,
                 );
                 if resp.flat_buf.len() > DIRECT_READ_BYTES
-                    || (max_rows != 0 && resp.flat_rows.len() > max_rows)
+                    || (max_rows != 0 && resp.flat_spans.len() > max_rows)
                 {
                     return None;
                 }
-                Some((resp.flat_buf, resp.flat_rows, exec_stats))
+                Some((resp.flat_buf, resp.flat_spans, exec_stats))
             }
             _ => None,
         }

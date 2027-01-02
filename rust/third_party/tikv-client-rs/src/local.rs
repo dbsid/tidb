@@ -205,20 +205,20 @@ pub struct LocalDirectScanResp {
     pub processed_versions_size: u64,
 }
 
-/// Zero-protobuf direct synchronous single-region atomic secondary-index lookup request.
+/// Zero-protobuf direct synchronous schema-agnostic single-region secondary-scan + primary-get request.
 #[derive(Clone, Copy, Debug)]
-pub struct LocalDirectIndexLookupReq<'a> {
+pub struct LocalDirectScanAndGetReq<'a> {
     pub region: &'a LocalRegionMeta,
     pub cluster_id: u64,
-    pub index_ranges: &'a [(&'a [u8], &'a [u8])],
-    pub table_id: i64,
-    pub index_cols_len: usize,
-    pub table_start: &'a [u8],
-    pub table_end: &'a [u8],
+    pub scan_ranges: &'a [(&'a [u8], &'a [u8])],
+    pub scan_mode: LocalScanMode,
+    pub lock_check_start: &'a [u8],
+    pub lock_check_end: &'a [u8],
     pub region_start: &'a [u8],
     pub region_end: &'a [u8],
     pub start_ts: u64,
     pub desc: bool,
+    pub keep_order: bool,
     pub max_rows: usize,
     pub priority: i32,
     pub isolation_level: i32,
@@ -232,11 +232,11 @@ pub struct LocalDirectIndexLookupReq<'a> {
     pub resource_group_name: &'a str,
 }
 
-/// Zero-protobuf direct synchronous single-region atomic secondary-index lookup response.
+/// Zero-protobuf direct synchronous schema-agnostic single-region secondary-scan + primary-get response.
 #[derive(Debug)]
-pub struct LocalDirectIndexLookupResp {
+pub struct LocalDirectScanAndGetResp {
     pub flat_buf: Vec<u8>,
-    pub flat_rows: Vec<(i64, u32, u32)>,
+    pub flat_spans: Vec<(u32, u32, u32)>,
     pub total_rpc_wall_time_ns: u64,
     pub process_wall_time_ns: u64,
     pub wait_wall_time_ns: u64,
@@ -327,11 +327,12 @@ pub trait LocalBackend: Send + Sync + 'static {
         LocalCallOutcome::Fallback
     }
 
-    /// Zero-protobuf direct synchronous single-region atomic secondary-index lookup.
-    fn try_direct_index_lookup_fast(
+    /// Zero-protobuf direct synchronous schema-agnostic single-region secondary-scan + primary-get.
+    fn try_direct_scan_and_get_fast(
         &self,
-        _req: LocalDirectIndexLookupReq<'_>,
-    ) -> LocalCallOutcome<Result<LocalDirectIndexLookupResp>> {
+        _req: LocalDirectScanAndGetReq<'_>,
+        _map_entry: &mut dyn FnMut(&[u8], &[u8], &mut Vec<u8>) -> bool,
+    ) -> LocalCallOutcome<Result<LocalDirectScanAndGetResp>> {
         LocalCallOutcome::Fallback
     }
 
