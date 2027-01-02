@@ -280,6 +280,19 @@ struct ConnectionPreparedStatement {
     /// EXECUTE and further SEND_LONG_DATA chunks remain silent.
     bound_params_mem_quota_exceeded: bool,
     bound_params_too_large: bool,
+    /// Cached MySQL wire header packets (column count + column definitions)
+    /// for the direct prepared `PointGet` fast path, keyed by
+    /// `(schema_version, result_encoder)` and populated only after execution #1
+    /// warms statement summary and plan cache.
+    fast_pg_warmed: bool,
+    fast_point_get_meta: Option<CachedPointGetMeta>,
+}
+
+struct CachedPointGetMeta {
+    schema_version: i64,
+    table_id: i64,
+    result_encoder: tidb_format_textrow::result_encoder::ResultEncoder,
+    header_packets: Vec<Vec<u8>>,
 }
 
 impl ConnectionPreparedStatement {
@@ -479,6 +492,8 @@ impl PreparedStatementRegistry {
                 parameter_types: None,
                 metrics_label,
                 cursor: None,
+                fast_pg_warmed: false,
+                fast_point_get_meta: None,
             },
         );
         Ok(statement_id)
@@ -3653,6 +3668,120 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                             commands.stmt_execute_successes += 1;
                         }
                     } else {
+                    let mut fast_pg_handled = false;
+                    let fast_pg_allowed = tidb_session::is_fast_point_get_enabled()
+                        && prepared
+                            .statements
+                            .get(&statement_id)
+                            .is_some_and(|s| s.fast_pg_warmed);
+                    if !fast_pg_handled
+                        && fast_pg_allowed
+                        && !retried
+                        && values.len() == 1
+                        && !events.extensions.has_stmt_event_listeners()
+                        && !tidb_topsql_state::top_profiling_enabled()
+                        && result_encoder.can_skip_data_encoding(crate::handshake::DEFAULT_COLLATION_ID as u16)
+                    {
+                        thread_local! {
+                            static FAST_PG_ROW_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                                std::cell::RefCell::new(Vec::with_capacity(256));
+                        }
+                        let mut fast_row_buf = FAST_PG_ROW_SCRATCH
+                            .try_with(|c| c.try_borrow_mut().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default())
+                            .unwrap_or_default();
+                        let pg_res = engine.try_execute_fast_prepared_point_get(
+                            general,
+                            &values,
+                            &mut fast_row_buf,
+                        );
+                        match pg_res {
+                            Ok(Some(hit)) => {
+                                if let Some(stmt_entry) = prepared.statements.get_mut(&statement_id) {
+                                    let needs_rebuild = match &stmt_entry.fast_point_get_meta {
+                                        Some(cached) => {
+                                            cached.schema_version != hit.schema_version
+                                                || cached.table_id != hit.table_id
+                                                || cached.result_encoder != result_encoder
+                                        }
+                                        None => true,
+                                    };
+                                    if needs_rebuild {
+                                        let cols = crate::column_convert::convert_column_infos(
+                                            general.result_fields(),
+                                        );
+                                        let mut pkts = Vec::with_capacity(cols.len() + 1);
+                                        pkts.push(vec![cols.len() as u8]);
+                                        for col in &cols {
+                                            let mut p = Vec::with_capacity(64);
+                                            col.dump(&mut p, &result_encoder);
+                                            pkts.push(p);
+                                        }
+                                        stmt_entry.fast_point_get_meta = Some(CachedPointGetMeta {
+                                            schema_version: hit.schema_version,
+                                            table_id: hit.table_id,
+                                            result_encoder,
+                                            header_packets: pkts,
+                                        });
+                                    }
+                                }
+                                if let Some(stmt_entry) = prepared.get(statement_id) {
+                                    if let Some(meta) = &stmt_entry.fast_point_get_meta {
+                                        let opts = framing.result_set_with_output(
+                                            engine.wire_status(),
+                                            engine.warning_count(),
+                                            0,
+                                            0,
+                                            Vec::new(),
+                                            result_encoder,
+                                        );
+                                        let mut sink = TcpResultSetSink::new(output, 1);
+                                        for pkt in &meta.header_packets {
+                                            sink.write_payload(pkt).map_err(|e| MysqlConnectionError::PartialResult(e.message))?;
+                                        }
+                                        if !opts.deprecate_eof {
+                                            let mut eof_arr = [0u8; 5];
+                                            eof_arr[0] = 0xfe;
+                                            let eof_slice = if opts.protocol_41 {
+                                                eof_arr[1..3].copy_from_slice(&opts.warnings.to_le_bytes());
+                                                eof_arr[3..5].copy_from_slice(&opts.status_flags.to_le_bytes());
+                                                &eof_arr[..5]
+                                            } else {
+                                                &eof_arr[..1]
+                                            };
+                                            sink.write_payload(eof_slice).map_err(|e| MysqlConnectionError::PartialResult(e.message))?;
+                                        }
+                                        if hit.found {
+                                            sink.write_payload(&fast_row_buf).map_err(|e| MysqlConnectionError::PartialResult(e.message))?;
+                                        }
+                                        fast_row_buf.clear();
+                                        crate::resultset::append_eof_packet_from_options(
+                                            &mut fast_row_buf,
+                                            &opts,
+                                        );
+                                        sink.write_payload(&fast_row_buf).map_err(|e| MysqlConnectionError::PartialResult(e.message))?;
+                                        sink.flush().map_err(|e| MysqlConnectionError::PartialResult(e.message))?;
+                                        *queries += 1;
+                                        commands.stmt_execute_successes += 1;
+                                        fast_pg_handled = true;
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                unanswered = Some((error, true, true));
+                                fast_pg_handled = true;
+                            }
+                        }
+                        fast_row_buf.clear();
+                        if fast_row_buf.capacity() <= 16384 {
+                            let _ = FAST_PG_ROW_SCRATCH.try_with(|c| {
+                                if let Ok(mut s) = c.try_borrow_mut() {
+                                    *s = fast_row_buf;
+                                }
+                            });
+                        }
+                    }
+                    if !fast_pg_handled {
                     let mut write_outcome = None;
                     match engine.execute_general(general, &values) {
                         Ok(GeneralExecuteOutcome::Rows(mut result)) => {
@@ -3676,6 +3805,9 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                             };
                             match write_result {
                                 Ok(_) => {
+                                    if let Some(s) = prepared.statements.get_mut(&statement_id) {
+                                        s.fast_pg_warmed = true;
+                                    }
                                     *queries += 1;
                                     commands.stmt_execute_successes += 1;
                                 }
@@ -3714,6 +3846,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         )?;
                         *queries += 1;
                         commands.stmt_execute_successes += 1;
+                    }
                     }
                     }
                     if let Some((error, executed, safe)) = unanswered {

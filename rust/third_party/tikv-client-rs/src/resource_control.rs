@@ -226,6 +226,17 @@ impl DirectCharge<'_> {
         response: ResponseInfo,
         ru_details: Option<&Arc<crate::RuDetails>>,
     ) {
+        self.settle_ref(request, response, ru_details.map(std::ops::Deref::deref));
+    }
+
+    /// Like [`Self::settle`], accepting a borrowed [`crate::RuDetails`] directly
+    /// without requiring an `Arc` allocation.
+    pub(crate) fn settle_ref(
+        self,
+        request: impl FnOnce() -> RequestInfo,
+        response: ResponseInfo,
+        ru_details: Option<&crate::RuDetails>,
+    ) {
         let Some(controller) = self.controller else {
             return;
         };

@@ -2292,8 +2292,438 @@ impl<'s> ClusterServerSession<'s> {
     }
 
 
+    /// Plan-Cache-derived, Epoch-guarded direct local KV fast path for autocommit
+    /// prepared primary-key `PointGet` queries.
+    /// Returns `Ok(Some(FastPointGetOutcome))` if handled directly; returns `Ok(None)`
+    /// without mutating session state if ineligible (caller falls back to `execute_general`).
+    pub fn try_execute_fast_prepared_point_get(
+        &mut self,
+        statement: &PreparedGeneral,
+        values: &[tidb_param::PreparedValue],
+        row_buf: &mut Vec<u8>,
+    ) -> Result<Option<crate::FastPointGetOutcome>, SqlQueryError> {
+        if !crate::is_fast_point_get_enabled()
+            || values.len() != 1
+            || !tikv_client::local::has_local_backend()
+        {
+            return Ok(None);
+        }
+        // Clear any lingering `/*+ SET_VAR(...) */` overlay from the preceding
+        // statement before inspecting session variables / generation (idempotent on fallback).
+        self.session.restore_statement_variables();
+        // Strictly autocommit single-key reads only: explicit transactions
+        // (including READ COMMITTED, MDL metadata pinning, and read-your-own-writes)
+        // always run through `execute_general`.
+        if self.node.txn.explicit().is_some()
+            || self.session.in_transaction()
+            || !self.session.is_autocommit()
+            || !self.node.buffer.is_empty()
+        {
+            return Ok(None);
+        }
+        let handle = match values[0] {
+            tidb_param::PreparedValue::SignedLongLong(v) => v,
+            tidb_param::PreparedValue::UnsignedLongLong(u) => match i64::try_from(u) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if self.session.in_sandbox_mode()
+            || tidb_sem_v2::is_enabled()
+            || self.session.session_extensions.has_stmt_event_listeners()
+            || !tidb_stmtsummary::v2::stmtsummary::supports_fast_update()
+            || tidb_logutil::get_level() <= tidb_log::Level::Debug
+            || self.session.vars().restricted_sql
+            || self.session.vars().in_multi_stmts
+            || self.session.vars().enable_external_ts_read()
+            || !self.session.local_temporary_tables.is_empty()
+            || self.session.has_locked_tables()
+            || self.session.vars.has_pending_txn_isolation_one_shot()
+            || self.session.sql_killer().signal.load(std::sync::atomic::Ordering::Acquire) != 0
+            || tidb_vardef::PROCESS_GENERAL_LOG.load(std::sync::atomic::Ordering::Relaxed)
+            || self.session.vars.slow_log_threshold() == 0
+            || !self.session.vars.slow_log_rules().is_empty()
+            || tidb_variable::slow_log_rules::has_global_slow_log_rules()
+            || (self.session.vars.use_plan_baselines()
+                && (!self.session.session_bindings.is_empty()
+                    || <crate::Session as tidb_bindinfo::binding::BindingMatchContext>::global_bindings_empty(
+                        self.session,
+                    ) != Some(true)))
+        {
+            return Ok(None);
+        }
+        if tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::Relaxed)
+            && self
+                .node
+                .domain
+                .as_ref()
+                .and_then(|d| d.runaway_manager())
+                .is_some_and(|m| !m.can_skip_runaway_check(&self.session.vars.resource_group))
+        {
+            return Ok(None);
+        }
+
+        // Always read the live InfoSchema version AND session variable/blacklist/plan-cache epochs
+        // so ANY cross-connection DDL, ADMIN FLUSH PLAN_CACHE, or session mutation fails closed in O(1).
+        let catalog = self.node.latest_info_schema();
+        let schema_version = catalog.schema_meta_version();
+        let epoch = crate::fast_point_get::FastPointGetEpoch {
+            schema_meta_version: schema_version,
+            metadata_version: catalog.schema_version(),
+            vars_generation: self.session.vars.generation(),
+            blacklist_generation: tidb_executor::stmt_ctx_build::StmtCtxSession::pushdown_blacklists(
+                self.session,
+            )
+            .generation(),
+            plan_cache_epoch: self.session.plan_cache_invalidation.epoch(),
+        };
+        let (
+            db_name,
+            current_db_lower,
+            table_name,
+            plan_digest,
+            table_id,
+            pk_min,
+            pk_max,
+            proj_cols,
+            proj_len,
+        ) = {
+            let Some(cached) = self.session.fast_point_get_cache.lookup_verified(
+                epoch,
+                statement,
+                catalog.as_ref(),
+            ) else {
+                return Ok(None);
+            };
+            (
+                std::sync::Arc::clone(&cached.db_name),
+                std::sync::Arc::clone(&cached.current_db_lower),
+                std::sync::Arc::clone(&cached.table_name),
+                std::sync::Arc::clone(&cached.plan_digest),
+                cached.table_id,
+                cached.pk_min,
+                cached.pk_max,
+                cached.proj_cols,
+                cached.proj_len,
+            )
+        };
+        if handle < pk_min || handle > pk_max {
+            return Ok(None);
+        }
+        // Live table-level privilege check on every execution (column-only
+        // grants fall back to `execute_general` for per-column verification).
+        if !self.session.privilege_bypassed
+            && !self.session.has_table_privilege(
+                &db_name,
+                &table_name,
+                tidb_mysql::privilege::SelectPriv,
+            )
+        {
+            return Ok(None);
+        }
+
+        // Single-key autocommit read at `u64::MAX` is strictly linearizable.
+        let read_ts = u64::MAX;
+        let started_mono = tidb_goruntime::time::Instant::now();
+        let key = tidb_tablecodec::table_key::encode_int_row_key(table_id, handle);
+        let max_exec_ms = self.session.vars().max_execution_time();
+        let Some(point_res) = self.node.transactions.try_direct_local_point_get(
+            &key,
+            read_ts,
+            max_exec_ms,
+            &self.session.vars.resource_group,
+            "external_Select",
+        ) else {
+            return Ok(None);
+        };
+
+        let found = match point_res.value {
+            None => {
+                row_buf.clear();
+                false
+            }
+            Some(raw_row) => {
+                if !crate::fast_point_get::decode_row_to_mysql_binary_packet(
+                    &raw_row,
+                    handle,
+                    &proj_cols[..proj_len],
+                    row_buf,
+                ) {
+                    return Ok(None);
+                }
+                true
+            }
+        };
+        let elapsed = started_mono.elapsed();
+
+        let mut exec_detail = tidb_execdetails::exec_details::ExecDetails {
+            request_count: 1,
+            ..tidb_execdetails::exec_details::ExecDetails::default()
+        };
+        exec_detail.cop_exec_details.time_detail.process_time =
+            std::time::Duration::from_nanos(point_res.process_wall_time_ns);
+        exec_detail.cop_exec_details.time_detail.wait_time =
+            std::time::Duration::from_nanos(point_res.wait_wall_time_ns);
+        exec_detail.cop_exec_details.time_detail.total_rpc_wall_time = point_res.kv_duration;
+        if point_res.total_versions > 0 || point_res.processed_versions > 0 {
+            exec_detail.cop_exec_details.scan_detail = Some(tidb_execdetails::exec_details::ScanDetail {
+                total_keys: point_res.total_versions as i64,
+                processed_keys: point_res.processed_versions as i64,
+                processed_keys_size: point_res.processed_versions_size as i64,
+                ..tidb_execdetails::exec_details::ScanDetail::default()
+            });
+        }
+        let kv_detail = tikv_client::util::ExecDetailsSnapshot {
+            wait_kv_response_duration_ns: i64::try_from(point_res.kv_duration.as_nanos())
+                .unwrap_or(i64::MAX),
+            ..tikv_client::util::ExecDetailsSnapshot::default()
+        };
+
+        // Update `information_schema.statements_summary` before committing session state.
+        // If the 30-minute summary window rotated, `update` returns `false` without
+        // mutating summary counters, and we fall back once to `execute_general` so
+        // `summary_new_digest` registers it.
+        if tidb_stmtsummary::v2::stmtsummary::enabled() {
+            let user = self
+                .session
+                .current_identity()
+                .map_or("", |(u, _)| u);
+            if !user.is_empty() || tidb_stmtsummary::v2::stmtsummary::enabled_internal() {
+                let fast_summary = tidb_stmtsummary::statement_summary::StmtExecFastUpdate {
+                    schema_name: &current_db_lower,
+                    digest: statement.source().digest.as_str(),
+                    prev_sql_digest: "",
+                    plan_digest: &plan_digest,
+                    resource_group_name: &self.session.vars.resource_group,
+                    user,
+                    is_internal: false,
+                    succeed: true,
+                    warning_count: 0,
+                    affected_rows: 0,
+                    total_latency: elapsed,
+                    parse_latency: std::time::Duration::ZERO,
+                    compile_latency: std::time::Duration::ZERO,
+                    plan_in_cache: true,
+                    plan_cache_unqualified: "",
+                    plan_in_binding: false,
+                    mem_max: 0,
+                    mem_arbitration: 0.0,
+                    disk_max: 0,
+                    start_time: std::time::SystemTime::now()
+                        .checked_sub(elapsed)
+                        .unwrap_or(std::time::UNIX_EPOCH)
+                        .into(),
+                    exec_retry_count: 0,
+                    exec_retry_time: std::time::Duration::ZERO,
+                    result_rows: i64::from(found),
+                    tikv_exec_details: Some(&kv_detail),
+                    write_sql_resp_duration: std::time::Duration::ZERO,
+                    ru_detail: Some(&point_res.ru_details),
+                    cpu_usages: tidb_ppcpuusage::CpuUsages::default(),
+                    storage_kv: true,
+                    storage_mpp: false,
+                    exec_detail: &exec_detail,
+                    cop_tasks: None,
+                };
+                if !tidb_stmtsummary::v2::stmtsummary::update(&fast_summary) {
+                    self.session
+                        .fast_point_get_cache
+                        .invalidate_source(statement.source());
+                    return Ok(None);
+                }
+            }
+        }
+
+        // Commit statement-local state only once fallback is no longer possible.
+        // Because this kernel is compiled directly from and epoch-synchronized with
+        // the Prepared Plan Cache entry, `@@last_plan_from_cache` accurately reports `1`.
+        self.session.tidb_one_begin_stmt(statement.template());
+        self.session
+            .active_resource_group
+            .clone_from(&self.session.vars.resource_group);
+        self.session.statement_retargets_txn_resource_group = false;
+        self.session.publish_statement_resource_group();
+        self.session.reset_telemetry_info();
+        self.session.vars.prev_found_in_plan_cache =
+            std::mem::take(&mut self.session.vars.found_in_plan_cache);
+        self.session.vars.found_in_plan_cache = true;
+        self.session.vars.prev_found_in_binding =
+            std::mem::take(&mut self.session.vars.found_in_binding);
+        self.session.begin_cached_prepared_query_boundary();
+        self.session.clear_statement_message();
+        self.session.vars.prev_row_count = -1;
+        self.session.vars.last_found_rows = u64::from(found);
+        if self.session.vars.last_query_info.txn_scope.is_empty() {
+            self.session.vars.last_query_info.txn_scope = "global".to_owned();
+        }
+        self.session.vars.last_query_info.start_ts = read_ts;
+        self.session.vars.last_query_info.for_update_ts = read_ts;
+        self.session.vars.last_query_info.ru_consumption =
+            point_res.ru_details.read_ru() + point_res.ru_details.write_ru();
+        self.session.vars.last_query_info.ru_v2_consumption = point_res.ru_details.tikv_ru_v2();
+        self.session.vars.last_query_info.err_msg.clear();
+        self.node.ok_packet = WriteOutcome::default();
+        self.session.count_executed_statement();
+        self.session.update_telemetry_metric();
+
+        // Maintain Prometheus QPS and prepared plan-cache hit parity.
+        tidb_planner_core_metrics::inc_plan_cache_hit(false);
+        if tidb_config::config_tree::config::get_global_config()
+            .status
+            .record_qps_by_db
+        {
+            tidb_metrics::local_series::with_series(
+                &tidb_metrics::executor::DB_STATEMENT_TOTAL,
+                &[db_name.as_ref(), "Select"],
+                |counter| counter.inc(),
+            );
+        } else {
+            tidb_metrics::local_series::with_series(
+                &tidb_metrics::executor::STATEMENT_TOTAL,
+                &[
+                    db_name.as_ref(),
+                    self.session.vars.resource_group.as_str(),
+                    "Select",
+                ],
+                |counter| counter.inc(),
+            );
+        }
+
+        let slow_threshold_ms = self.session.vars.slow_log_threshold();
+        if self.session.vars.enable_slow_log()
+            && slow_threshold_ms > 0
+            && (elapsed.as_millis() as u64) >= (slow_threshold_ms as u64)
+        {
+            Self::log_slow_fast_point_get(
+                self.session,
+                statement,
+                &plan_digest,
+                table_id,
+                read_ts,
+                found,
+                elapsed,
+                exec_detail,
+            );
+        }
+
+        Ok(Some(crate::FastPointGetOutcome {
+            schema_version,
+            table_id,
+            found,
+        }))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn log_slow_fast_point_get(
+        session: &mut crate::Session,
+        statement: &PreparedGeneral,
+        plan_digest: &str,
+        table_id: i64,
+        read_ts: u64,
+        found: bool,
+        elapsed: std::time::Duration,
+        exec_detail: tidb_execdetails::exec_details::ExecDetails,
+    ) {
+        let login = session
+            .vars
+            .login_user
+            .as_deref()
+            .and_then(|identity| identity.split_once('@'))
+            .map(|(user, host)| (user.to_owned(), host.to_owned()));
+        let conn_id = session.connection_id();
+        let session_alias = session.vars.session_alias().to_owned();
+        let sql_text = if session.vars.enable_redact_log().eq_ignore_ascii_case("OFF") {
+            statement.source().text.as_ref()
+        } else {
+            statement.source().normalized.as_ref()
+        };
+        let max_query_len = i64::from(session.vars.query_log_max_len())
+            .clamp(0, i64::from(i32::MAX)) as i32;
+        let formatted_sql = tidb_variable::slow_log::format_sql(sql_text, max_query_len);
+        let items = tidb_variable::slow_log::SlowQueryLogItems {
+            txn_ts: read_ts,
+            sql: formatted_sql,
+            digest: statement.source().digest.to_string(),
+            time_total: elapsed,
+            index_names: "[PRIMARY]".to_owned(),
+            succ: true,
+            is_explicit_txn: false,
+            prepared: true,
+            plan_from_cache: true,
+            plan_from_binding: false,
+            plan_digest: plan_digest.to_owned(),
+            storage_kv: true,
+            result_rows: i64::from(found),
+            resource_group_name: session.vars.resource_group.clone(),
+            exec_detail,
+            ..tidb_variable::slow_log::SlowQueryLogItems::default()
+        };
+        let vars = tidb_variable::slow_log::SlowLogSessionVars {
+            client_ip: login.as_ref().map(|(_, host)| host.clone()),
+            user: login,
+            connection_id: conn_id,
+            session_alias: session_alias.clone(),
+            current_db: session.vars.current_db.clone(),
+            in_restricted_sql: session.vars.restricted_sql,
+            current_db_changed: session.vars.current_db_changed,
+            ..tidb_variable::slow_log::SlowLogSessionVars::default()
+        };
+        let entry = tidb_variable::slow_log::slow_log_format(&vars, &items);
+        session.vars.current_db_changed = false;
+        tidb_logutil::slow_query_logger().warn(&entry, &[]);
+        {
+            use tidb_metrics::server as m;
+            let label = if session.vars.restricted_sql {
+                "internal"
+            } else {
+                "general"
+            };
+            let cop = &items.exec_detail.cop_exec_details;
+            m::SLOW_QUERY_PROCESS_DURATION
+                .with_label_values(&[label])
+                .observe(items.time_total.as_secs_f64());
+            m::SLOW_QUERY_COP_DURATION
+                .with_label_values(&[label])
+                .observe(cop.time_detail.process_time.as_secs_f64());
+            m::SLOW_QUERY_WAIT_DURATION
+                .with_label_values(&[label])
+                .observe(cop.time_detail.wait_time.as_secs_f64());
+            m::SLOW_QUERY_TOTAL.with_label_values(&[label]).inc();
+        }
+        tidb_domain::topn_slow_query::log_slow_query(tidb_domain::topn_slow_query::SlowQueryInfo {
+            sql: items.sql,
+            start: Some(
+                std::time::SystemTime::now()
+                    .checked_sub(elapsed)
+                    .unwrap_or(std::time::UNIX_EPOCH)
+                    .into(),
+            ),
+            duration: elapsed,
+            detail: items.exec_detail.to_string(),
+            succ: true,
+            conn_id,
+            sess_alias: session_alias,
+            txn_ts: read_ts,
+            user: session
+                .vars
+                .current_user
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned(),
+            db: session.vars.current_db.clone(),
+            table_ids: format!("[{table_id}]"),
+            index_names: items.index_names,
+            digest: items.digest,
+            internal: session.vars.restricted_sql,
+        });
+    }
+
     /// Go `QueryCtx.ExecuteStmt` of a prepared statement with its parameter
     /// `values`.
+
     pub fn execute_general(
         mut self,
         statement: &PreparedGeneral,
@@ -2589,12 +3019,24 @@ impl<'s> ClusterServerSession<'s> {
                     };
                     if let Some(cached) = &cached_select {
                         cached_select_served = true;
-                        session.open_prepared_record_set_for(
+                        let opened = session.open_prepared_record_set_for(
                             cached,
                             prepared_ast
                                 .expect("cached SELECT retains its definition"),
-                        )
+                        );
+                        if opened.is_ok() {
+                            session.stamp_fast_point_get_from_plan_cache(
+                                statement,
+                                cached,
+                                binding_sql.is_some(),
+                                snapshot_ts_evaluator.is_some(),
+                            );
+                        }
+                        opened
                     } else {
+                        session
+                            .fast_point_get_cache
+                            .invalidate_source(statement.source());
                         // A point-plan identity miss rebuilds the ordinary bound plan.
                         let bound = match &bound_template {
                             Some(bound) => bound.clone(),

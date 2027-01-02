@@ -1258,6 +1258,83 @@ impl<PdC: PdClient> KvStore<PdC> {
     pub fn is_key_cached_local_leader_for_write(&self, key: impl Into<crate::Key>) -> bool {
         self.inner.is_key_cached_local_leader_for_write(key)
     }
+
+    /// Zero-protobuf direct synchronous local point `Get` for single-key primary-key lookups.
+    /// Returns `None` on any cache miss, lock, non-local region, or resource-control fallback.
+    pub fn try_direct_local_point_get(
+        &self,
+        key: &[u8],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<crate::local::LocalDirectPointGetResult> {
+        if self.keyspace_meta().is_some() || key.is_empty() {
+            return None;
+        }
+        let reg = crate::local::active_local_backend()?;
+        let store_id = reg.store_id();
+        if store_id == 0 || !reg.backend().may_omit_dynamic_resource_tag() {
+            return None;
+        }
+        let region = self
+            .runtime
+            .pd
+            .try_get_cached_local_leader_for_keys(&[key], store_id)?;
+        let charge = crate::resource_control::admit_direct(resource_group_name, request_source)?;
+        let started = std::time::Instant::now();
+        let direct_req = crate::local::LocalDirectGetReq {
+            region: &region,
+            cluster_id: 0,
+            key,
+            version: start_ts,
+            need_commit_ts: false,
+            priority: 0,
+            isolation_level: 0,
+            api_version: crate::proto::kvrpcpb::ApiVersion::V1 as i32,
+            keyspace_id: 0,
+            has_keyspace_id: false,
+            not_fill_cache: false,
+            task_id: 0,
+            max_execution_duration_ms,
+            resolved_locks: &[],
+            request_source,
+            resource_group_name,
+        };
+        match reg.backend().try_direct_get_fast(direct_req) {
+            crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
+                let elapsed = started.elapsed();
+                crate::stats::record_local_request_ok("Get", elapsed);
+                let req_info = || {
+                    crate::ResourceControlRequestInfo::new(None, region.peer_store_id, 0, false)
+                };
+                let ru_details = crate::RuDetails::new();
+                charge.settle_ref(
+                    req_info,
+                    crate::ResourceControlResponseInfo {
+                        read_bytes: resp.processed_versions_size,
+                        kv_cpu: Duration::from_nanos(resp.process_wall_time_ns),
+                        response_size: 0,
+                    },
+                    Some(&ru_details),
+                );
+                reg.maybe_poll_health_feedback(false, |fb| {
+                    self.runtime.pd.record_local_health_feedback(fb);
+                });
+                Some(crate::local::LocalDirectPointGetResult {
+                    value: resp.value,
+                    ru_details,
+                    kv_duration: elapsed,
+                    process_wall_time_ns: resp.process_wall_time_ns,
+                    wait_wall_time_ns: resp.wait_wall_time_ns,
+                    total_versions: resp.total_versions,
+                    processed_versions: resp.processed_versions,
+                    processed_versions_size: resp.processed_versions_size,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 // Match the storage-side cap across regions and cache-miss reloads.
@@ -1407,7 +1484,7 @@ impl KvStore {
         }
         let reg = crate::local::active_local_backend()?;
         let store_id = reg.store_id();
-        if store_id == 0 {
+        if store_id == 0 || !reg.backend().may_omit_dynamic_resource_tag() {
             return None;
         }
         let groups = self
@@ -1590,7 +1667,7 @@ impl KvStore {
         }
         let reg = crate::local::active_local_backend()?;
         let store_id = reg.store_id();
-        if store_id == 0 {
+        if store_id == 0 || !reg.backend().may_omit_dynamic_resource_tag() {
             return None;
         }
         let (region, region_start, region_end) = self
@@ -1691,7 +1768,7 @@ impl KvStore {
         }
         let reg = crate::local::active_local_backend()?;
         let store_id = reg.store_id();
-        if store_id == 0 {
+        if store_id == 0 || !reg.backend().may_omit_dynamic_resource_tag() {
             return None;
         }
         let groups = self

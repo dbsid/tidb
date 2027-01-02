@@ -178,6 +178,19 @@ pub trait ClusterTransactions: Send + Sync {
     fn keyspace_id(&self) -> u32 { u32::MAX }
     /// Go `session.store`: the same transaction authority used by this owner.
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
+
+    /// Zero-protobuf direct local point `Get` for single-key primary-key lookups.
+    fn try_direct_local_point_get(
+        &self,
+        _key: &[u8],
+        _start_ts: u64,
+        _max_execution_duration_ms: u64,
+        _resource_group_name: &str,
+        _request_source: &str,
+    ) -> Option<tikv_client::local::LocalDirectPointGetResult> {
+        None
+    }
+
     /// A fresh TSO from the store's oracle (Go `GetOracle().GetTimestamp`):
     /// what `NewTxnInStmt` takes for the session transaction a DDL, account or
     /// ANALYZE statement runs under.
@@ -1021,6 +1034,24 @@ where
         self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
     }
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {self.opener.clone()}
+
+    fn try_direct_local_point_get(
+        &self,
+        key: &[u8],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<tikv_client::local::LocalDirectPointGetResult> {
+        self.opener.store().store().try_direct_local_point_get(
+            key,
+            start_ts,
+            max_execution_duration_ms,
+            resource_group_name,
+            request_source,
+        )
+    }
+
     fn fresh_timestamp(&self) -> Result<u64, String> {
         self.opener.store().get_timestamp_async().wait()
     }

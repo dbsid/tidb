@@ -1630,6 +1630,10 @@ pub struct PlanFromCache {
     pub generation: u64,
     /// Go `SessionVars.FoundInPlanCache`.
     pub cache_hit: bool,
+    /// Whether this execution was served from or admitted into the plan cache
+    /// (false when the plan was generated for one-shot execution and refused
+    /// cache admission).
+    pub admitted: bool,
     /// The schema version the entry is keyed by.
     pub schema_version: u64,
     /// The warnings a cache miss's planning raised.
@@ -1845,6 +1849,7 @@ impl PlanCacheStmt {
                 cached_plan,
                 generation,
                 cache_hit: true,
+                admitted: true,
                 schema_version,
                 planning_warnings: Vec::new(),
                 reads_masked_column: ctx.is_some_and(StmtContext::reads_masked_column),
@@ -1853,7 +1858,7 @@ impl PlanCacheStmt {
         let Some(ctx) = ctx else {
             return Ok(None);
         };
-        let Some((cached_plan, generation)) = new_plan_for_cache(
+        let Some((cached_plan, generation, admitted_to_cache)) = new_plan_for_cache(
             admitted.then_some((cache, &cache_key_ref, &parameter_types)),
             values,
             &parameters,
@@ -1869,6 +1874,7 @@ impl PlanCacheStmt {
             cached_plan,
             generation,
             cache_hit: false,
+            admitted: admitted_to_cache,
             schema_version,
             planning_warnings: ctx.take_warnings(),
             reads_masked_column: ctx.reads_masked_column(),
@@ -1892,7 +1898,7 @@ fn new_plan_for_cache(
     ctx: &StmtContext,
     statement: &Stmt,
     generate_new_plan: impl FnOnce(Stmt, &StmtContext) -> Result<Option<(CachedPlan, bool)>, DriverError>,
-) -> Result<Option<(Arc<Mutex<CachedPlan>>, u64)>, DriverError> {
+) -> Result<Option<(Arc<Mutex<CachedPlan>>, u64, bool)>, DriverError> {
     let ctx = ctx.clone().with_prepared_params(Arc::clone(parameters));
     let Ok(bound) = bind_prepared_statement(statement, values) else {
         return Ok(None);
@@ -1904,6 +1910,7 @@ fn new_plan_for_cache(
     // A rejected cache candidate still executes its plan once; a view
     // expanded while planning can fall back to the noop.
     let admit = admit.filter(|_| cacheable && !ctx.ignore_calc_found_rows());
+    let admitted_to_cache = admit.is_some();
     // Go `generateNewPlan` caches the tree it just optimized without
     // rebuilding it; a rebuild this tree cannot pass (a prefix column keeps
     // its filter) fails on the next hit instead, which then replans.
@@ -1915,7 +1922,7 @@ fn new_plan_for_cache(
     if let Some((cache, key, parameter_types)) = admit {
         cache.put(key.to_owned_key(), Arc::from(parameter_types), Arc::clone(&plan));
     }
-    Ok(Some((plan, generation)))
+    Ok(Some((plan, generation, admitted_to_cache)))
 }
 
 /// Go `generateNewPlan` for an INSERT, UPDATE or DELETE: its plan built
@@ -2036,6 +2043,7 @@ pub struct PlanCacheExecution {
     plan: Arc<PlanCacheStmt>,
     schema_version: u64,
     cache_hit: bool,
+    admitted: bool,
     cached_plan: Arc<tidb_goruntime::sync::Mutex<CachedPlan>>,
     generation: u64,
     planning_warnings: tidb_goruntime::sync::Mutex<Vec<tidb_context::SqlWarn>>,
@@ -2256,6 +2264,7 @@ impl PlanCacheStmt {
             plan: Arc::clone(self),
             schema_version: found.schema_version,
             cache_hit: found.cache_hit,
+            admitted: found.admitted,
             cached_plan: found.cached_plan,
             generation: found.generation,
             planning_warnings: tidb_goruntime::sync::Mutex::new(found.planning_warnings),
@@ -2298,6 +2307,14 @@ impl PlanCacheExecution {
     #[must_use]
     pub const fn cache_hit(&self) -> bool {
         self.cache_hit
+    }
+
+    /// Whether this execution was served from or admitted into the plan cache
+    /// (false when the plan was built for one-shot execution and refused cache
+    /// admission).
+    #[must_use]
+    pub const fn admitted(&self) -> bool {
+        self.admitted
     }
 
     /// The schema identity used when the retained physical tree was built.

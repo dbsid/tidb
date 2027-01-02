@@ -116,6 +116,7 @@ impl Session {
             ));
         }
         if !self.vars.enable_prepared_plan_cache() {
+            self.fast_point_get_cache.clear();
             self.append_routed_warning(
                 1105,
                 "The plan cache is disable. So there no need to flush the plan cache".to_owned(),
@@ -124,6 +125,7 @@ impl Session {
         }
         self.configure_session_plan_cache();
         self.plan_cache_rebuild.clear();
+        self.fast_point_get_cache.clear();
         if scope == AdminPlanCacheScope::Instance {
             self.plan_cache_invalidation.expire();
         }
