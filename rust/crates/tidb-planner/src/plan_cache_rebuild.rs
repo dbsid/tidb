@@ -1858,6 +1858,32 @@ mod compiled_int_range_tests {
     }
 
     #[test]
+    fn fast_rebuild_rejects_overflow_coercions_and_unknowns() {
+        let ft = FieldType::new(FieldTypeCode::LongLong);
+        let col = make_col(42, ft.clone());
+        let conds: SharedConditions =
+            vec![cmp_expr("gt", col.clone(), 0), cmp_expr("lt", col, 1)].into();
+        let existing = dummy_existing();
+        for params in [
+            [Datum::Int(i64::MAX), Datum::Int(i64::MAX)],
+            [Datum::Int(i64::MIN), Datum::Int(i64::MIN)],
+            [Datum::Int(5), Datum::Int(1)],
+            [Datum::UInt(u64::MAX), Datum::Int(1000)],
+            [Datum::Null, Datum::Int(1000)],
+            [Datum::Real(100.5), Datum::Int(1000)],
+            [
+                Datum::Decimal(tidb_datatype::Decimal::from_literal("100.5")),
+                Datum::Int(1000),
+            ],
+            [Datum::new_string_datum(b"100"), Datum::Int(1000)],
+            [Datum::Bytes(b"100".to_vec()), Datum::Int(1000)],
+        ] {
+            let ctx = CachedPlanRebuildContext::new(&params);
+            assert!(try_fast_rebuild_single_int_ranges(&conds, 42, &ft, &existing, &ctx).is_none());
+        }
+    }
+
+    #[test]
     fn fast_rebuild_reuses_template_across_param_changes_and_guards_edge_cases() {
         let int_ft = FieldType::new(FieldTypeCode::Long);
         let col = make_col(42, int_ft.clone());
