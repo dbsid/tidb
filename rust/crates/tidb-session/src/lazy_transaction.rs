@@ -273,6 +273,17 @@ impl TxnFuturePreparer for Shared {
         state.open.is_some() || state.opener.is_some()
     }
 
+    fn is_single_region_cached(&self, start_key: &[u8], end_key: &[u8]) -> bool {
+        if let Some((ref txns, _)) = self.speculative_source {
+            return txns.is_single_region_cached(start_key, end_key);
+        }
+        let state = self.state();
+        state
+            .constant_future
+            .as_ref()
+            .is_some_and(|c| c.transactions.is_single_region_cached(start_key, end_key))
+    }
+
     fn force_prepare_const_start_ts(&self, ts: u64) -> Result<(), String> {
         let mut state = self.state();
         if state.open.is_some() {

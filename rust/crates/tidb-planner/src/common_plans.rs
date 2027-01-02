@@ -498,6 +498,125 @@ pub fn is_point_get_with_pk_or_unique_key_by_auto_commit(auto_commit_txn: bool, 
     }
 }
 
+#[inline]
+fn encode_table_prefix_bytes(table_id: i64) -> [u8; 9] {
+    let mut out = [0u8; 9];
+    out[0] = b't';
+    out[1..9].copy_from_slice(&((table_id as u64) ^ (1u64 << 63)).to_be_bytes());
+    out
+}
+
+/// Returns the table key-range bounds `[table_start, table_end)` when an
+/// autocommit read plan can execute atomically against a single-region local
+/// MVCC snapshot at `u64::MAX` (with unconditional real-PD-TSO upgrade if the
+/// single-region atomic fast path misses):
+/// - `PhysicalIndexReader` (optionally under single-child `Projection`/`HashAgg`/`StreamAgg`)
+/// - `PhysicalIndexLookUpReader` (optionally under single-child `Projection`) for
+///   non-unique IntHandle secondary index + plain `TableScan` without `KeepOrder`/`Limit`.
+#[must_use]
+pub fn single_region_atomic_max_ts_bounds(
+    auto_commit_txn: bool,
+    plan: &PhysicalPlan,
+) -> Option<([u8; 9], [u8; 9])> {
+    if !auto_commit_txn {
+        return None;
+    }
+    let mut cur = plan;
+    let mut unwrapped_agg = false;
+    for _ in 0..2 {
+        match cur {
+            PhysicalPlan::Projection(_) => {
+                if cur.children().len() != 1 {
+                    return None;
+                }
+                cur = &cur.children()[0];
+            }
+            PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_) if !unwrapped_agg => {
+                if cur.children().len() != 1 {
+                    return None;
+                }
+                unwrapped_agg = true;
+                cur = &cur.children()[0];
+            }
+            _ => break,
+        }
+    }
+    match cur {
+        PhysicalPlan::IndexReader(reader) => {
+            let plans = reader.index_plans();
+            let valid_shape = match plans.as_slice() {
+                [PhysicalPlan::IndexScan(_)] => true,
+                [PhysicalPlan::IndexScan(_), PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_)] => {
+                    true
+                }
+                _ => false,
+            };
+            if !valid_shape {
+                return None;
+            }
+            let PhysicalPlan::IndexScan(scan) = plans[0] else {
+                return None;
+            };
+            if scan.is_partition || !scan.by_items.is_empty() || !scan.grouped_ranges.is_empty() {
+                return None;
+            }
+            let table_shared = scan.table.as_ref()?;
+            let table = table_shared.read();
+            if table.partition.is_some()
+                || table.temp_table_type != tidb_model::TempTableType::NONE
+                || table.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
+                || table.id <= 0
+                || table.id == i64::MAX
+            {
+                return None;
+            }
+            Some((
+                encode_table_prefix_bytes(table.id),
+                encode_table_prefix_bytes(table.id + 1),
+            ))
+        }
+        PhysicalPlan::IndexLookUpReader(lookup) if !unwrapped_agg => {
+            if lookup.keep_order || lookup.pushed_limit.is_some() {
+                return None;
+            }
+            let (index_plans, _) = lookup.index_plans();
+            let table_plans = lookup.table_plans();
+            if index_plans.len() != 1 || table_plans.len() != 1 {
+                return None;
+            }
+            let PhysicalPlan::IndexScan(scan) = index_plans[0] else {
+                return None;
+            };
+            let PhysicalPlan::TableScan(_) = table_plans[0] else {
+                return None;
+            };
+            if scan.is_partition || !scan.by_items.is_empty() || !scan.grouped_ranges.is_empty() {
+                return None;
+            }
+            let table_shared = scan.table.as_ref()?;
+            let index_shared = scan.index.as_ref()?;
+            let table = table_shared.read();
+            let index = index_shared.read();
+            if table.is_common_handle
+                || index.unique
+                || index.global
+                || table.partition.is_some()
+                || table.temp_table_type != tidb_model::TempTableType::NONE
+                || table.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
+                || table.id <= 0
+                || table.id == i64::MAX
+            {
+                return None;
+            }
+            Some((
+                encode_table_prefix_bytes(table.id),
+                encode_table_prefix_bytes(table.id + 1),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Go `ExplainRUOperatorResult`: the finalized RU projection for one
 /// flat-plan occurrence, aligned with the forest the statement-RU calculator
 /// walked (Go keeps the `*FlatOperator`; here the result sits at the

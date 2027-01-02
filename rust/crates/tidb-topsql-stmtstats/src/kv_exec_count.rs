@@ -49,6 +49,13 @@ impl KvExecCounterHandle {
     /// a transaction, snapshot or request ctx, that marks each RPC's target
     /// before the RPC is sent.
     #[must_use]
+    pub fn rpc_interceptor_if_enabled(&self) -> Option<tikv_client::RpcInterceptorHandle> {
+        if !top_sql_enabled() {
+            return None;
+        }
+        Some(self.rpc_interceptor())
+    }
+
     pub fn rpc_interceptor(&self) -> tikv_client::RpcInterceptorHandle {
         let counter = self.clone();
         tikv_client::new_rpc_interceptor_with_passthrough(

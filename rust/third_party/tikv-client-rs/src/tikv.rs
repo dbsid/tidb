@@ -1258,6 +1258,13 @@ impl<PdC: PdClient> KvStore<PdC> {
     pub fn is_key_cached_local_leader_for_write(&self, key: impl Into<crate::Key>) -> bool {
         self.inner.is_key_cached_local_leader_for_write(key)
     }
+
+    /// Lock-free check whether `[start_key, end_key)` is wholly contained in a
+    /// single fresh cached region led by the embedded local store.
+    #[inline]
+    pub fn is_single_region_cached(&self, start_key: &[u8], end_key: &[u8]) -> bool {
+        self.inner.is_single_region_cached(start_key, end_key)
+    }
 }
 
 impl KvStore {

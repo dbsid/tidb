@@ -178,6 +178,12 @@ pub trait ClusterTransactions: Send + Sync {
     fn keyspace_id(&self) -> u32 { u32::MAX }
     /// Go `session.store`: the same transaction authority used by this owner.
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
+
+    /// Lock-free check whether `[start_key, end_key)` is wholly contained in a
+    /// single fresh cached region led by the embedded local store.
+    fn is_single_region_cached(&self, _start_key: &[u8], _end_key: &[u8]) -> bool {
+        false
+    }
     /// A fresh TSO from the store's oracle (Go `GetOracle().GetTimestamp`):
     /// what `NewTxnInStmt` takes for the session transaction a DDL, account or
     /// ANALYZE statement runs under.
@@ -642,6 +648,12 @@ pub trait TxnFuturePreparer: Send + Sync {
     /// transaction is active).
     fn is_txn_prepared(&self) -> bool;
 
+    /// Checks whether `[start_key, end_key)` is wholly contained in one fresh
+    /// cached local-leader region without activating the transaction.
+    fn is_single_region_cached(&self, _start_key: &[u8], _end_key: &[u8]) -> bool {
+        false
+    }
+
     /// Go `prepareTxn` -> `sctx.PrepareTSFuture` as `ActivateTxn` runs it:
     /// requests the start timestamp of a transaction not yet prepared, its
     /// future pipelined as `pipelined` answers (Go `usePipelinedDmlOrWarn`,
@@ -1021,6 +1033,12 @@ where
         self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
     }
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {self.opener.clone()}
+    fn is_single_region_cached(&self, start_key: &[u8], end_key: &[u8]) -> bool {
+        self.opener
+            .store()
+            .store()
+            .is_single_region_cached(start_key, end_key)
+    }
     fn fresh_timestamp(&self) -> Result<u64, String> {
         self.opener.store().get_timestamp_async().wait()
     }

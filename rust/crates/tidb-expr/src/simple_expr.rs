@@ -804,6 +804,16 @@ pub fn extract_columns_from_expressions(
     clone_distinct(result)
 }
 
+/// Zero-allocation check for whether `expr` contains any [`Expression::CorrelatedColumn`].
+#[must_use]
+pub fn has_cor_column(expr: &Expression) -> bool {
+    match expr {
+        Expression::CorrelatedColumn(_) => true,
+        Expression::ScalarFunction(function) => function.get_args().iter().any(has_cor_column),
+        _ => false,
+    }
+}
+
 /// Go `ExtractCorColumns` (`util.go:140`): the correlated columns under
 /// `expr`, in walk order and WITHOUT deduplication -- Go appends, so a column
 /// referenced twice appears twice.
