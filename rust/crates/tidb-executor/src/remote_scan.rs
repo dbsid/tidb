@@ -113,3 +113,95 @@ pub const fn get_kv_priority(priority: tidb_ast::StatementPriority) -> tidb_mysq
     }
 }
 
+
+/// Whether the statement context permits zero-protobuf synchronous local scan/batch-get.
+pub(crate) fn direct_local_read_eligible(ctx: &crate::StmtContext) -> bool {
+    !ctx.in_explain_analyze_stmt()
+        && !ctx.is_staleness()
+        && ctx.replica_read() == crate::ReplicaReadType::Leader
+        && !ctx.weak_consistency()
+        && !ctx.rc_check_ts()
+        && !ctx.not_fill_cache()
+        && ctx.rpc_interceptor().handle().is_none_or(|i| i.is_passthrough())
+        && ctx.keys_read().max() == 0
+        && ctx.runaway_checker().is_none()
+        && ctx
+            .statement_memory()
+            .sql_killer()
+            .signal
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+}
+
+/// Forwards execution/scan stats from a direct local read into the statement's
+/// `CopResponseSink` so slow logs, `StmtCtx.ExecDetails`, and RU accounting
+/// reflect the scanned keys and processing time.
+pub(crate) fn record_direct_local_cop_stats(
+    ctx: &crate::StmtContext,
+    plan_id: isize,
+    row_len: usize,
+    stats: &tidb_kv::LocalFastExecStats,
+) {
+    let Some(sink) = ctx.cop_response_sink() else {
+        return;
+    };
+    let fetch_duration = std::time::Duration::from_nanos(stats.total_rpc_wall_time_ns);
+    let metadata = tidb_distsql::SelectResultMetadata {
+        label: "dag",
+        sql_type: None,
+        store_type: tidb_kv::StoreType::TiKv,
+        row_len,
+        mem_tracker_bound: true,
+        paging: false,
+        dist_sql_concurrency: 1,
+        cop_plan_ids: std::sync::Arc::from([plan_id]),
+        root_plan_id: Some(plan_id),
+    };
+    let sample = tidb_kv::ResponseRuntimeStats {
+        callee_address: "local".to_owned(),
+        scan_detail: Some(tikv_client::util::ScanDetail {
+            total_keys: stats.total_versions.min(i64::MAX as u64) as i64,
+            processed_keys: stats.processed_versions.min(i64::MAX as u64) as i64,
+            processed_keys_size: stats.processed_versions_size.min(i64::MAX as u64) as i64,
+            ..tikv_client::util::ScanDetail::default()
+        }),
+        time_detail: tikv_client::util::TimeDetail {
+            process_time: std::time::Duration::from_nanos(stats.process_wall_time_ns),
+            wait_time: std::time::Duration::from_nanos(stats.wait_wall_time_ns),
+            total_rpc_wall_time: fetch_duration,
+            ..tikv_client::util::TimeDetail::default()
+        },
+        resp_time: fetch_duration,
+        ..tidb_kv::ResponseRuntimeStats::default()
+    };
+    sink.record_cop_response(0, &metadata, &sample, fetch_duration, &[]);
+}
+
+/// Builds a [`crate::point_get::PointOutput`] mapping each output schema column of a
+/// plain non-virtual IntHandle table scan directly to stored table offsets.
+pub(crate) fn direct_table_output(
+    table: &tidb_table::tables::TableCommon,
+    schema_cols: &[tidb_expr::expression::Column],
+) -> Option<crate::point_get::PointOutput> {
+    if schema_cols.is_empty() {
+        return None;
+    }
+    let stored_cols = table.columns();
+    let mut output_cols = Vec::with_capacity(schema_cols.len());
+    for col in schema_cols {
+        if col.id == tidb_model::column::EXTRA_HANDLE_ID {
+            output_cols.push(crate::access_path::HandleOutputColumn::ExtraHandle);
+            continue;
+        }
+        let pos = stored_cols
+            .iter()
+            .position(|c| {
+                let c = c.read();
+                c.id == col.id
+                    && c.state == tidb_model::SchemaState::PUBLIC
+                    && !c.is_generated()
+            })?;
+        output_cols.push(crate::access_path::HandleOutputColumn::Stored(pos));
+    }
+    Some(crate::point_get::PointOutput::new(table, output_cols))
+}

@@ -2001,6 +2001,245 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         })
     }
 
+    /// Splits sorted raw key ranges across cached local-leader regions under one read lock.
+    /// Returns `None` if any portion of any range hits an uncached, stale, or non-local region.
+    /// Zero-allocation check whether `[start_key, end_key)` lies wholly within
+    /// a single fresh cached region whose leader is `local_store_id`.
+    #[inline]
+    pub fn is_single_local_region_cached(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        local_store_id: u64,
+    ) -> bool {
+        if local_store_id == 0 || start_key.is_empty() || end_key.is_empty() || start_key >= end_key {
+            return false;
+        }
+        let now = now_epoch_secs();
+        let guard = self.read_regions();
+        let lookup_key = Key::from(start_key.to_vec());
+        let Some(ver_id) = guard
+            .key_to_ver_id
+            .range::<Key, _>(..=&lookup_key)
+            .next_back()
+            .map(|(_, y)| y)
+        else {
+            return false;
+        };
+        let Some(cached) = guard.ver_id_to_region.get(ver_id) else {
+            return false;
+        };
+        if !cached.check_ttl(now)
+            || cached.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY)
+        {
+            return false;
+        }
+        let r_start = cached.region.region.start_key.as_slice();
+        let r_end = cached.region.region.end_key.as_slice();
+        if start_key < r_start || (!r_end.is_empty() && end_key > r_end) {
+            return false;
+        }
+        cached
+            .region
+            .leader
+            .as_ref()
+            .is_some_and(|l| l.store_id == local_store_id)
+    }
+
+    /// Locates the single fresh cached local-leader region covering `[start_key, end_key)`,
+    /// returning `(meta, region_start_key, region_end_key)`.
+    pub fn try_locate_single_local_region(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        local_store_id: u64,
+    ) -> Option<(crate::local::LocalRegionMeta, Vec<u8>, Vec<u8>)> {
+        if local_store_id == 0 || start_key.is_empty() || end_key.is_empty() || start_key >= end_key {
+            return None;
+        }
+        let now = now_epoch_secs();
+        let guard = self.read_regions();
+        let lookup_key = Key::from(start_key.to_vec());
+        let ver_id = guard
+            .key_to_ver_id
+            .range::<Key, _>(..=&lookup_key)
+            .next_back()
+            .map(|(_, y)| y)?;
+        let cached = guard.ver_id_to_region.get(ver_id)?;
+        if !cached.check_ttl(now)
+            || cached.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY)
+        {
+            return None;
+        }
+        let r_start = cached.region.region.start_key.as_slice();
+        let r_end = cached.region.region.end_key.as_slice();
+        if start_key < r_start || (!r_end.is_empty() && end_key > r_end) {
+            return None;
+        }
+        let leader = cached.region.leader.as_ref()?;
+        if leader.store_id != local_store_id {
+            return None;
+        }
+        let epoch = cached.region.region.region_epoch.as_ref();
+        let meta = crate::local::LocalRegionMeta {
+            region_id: cached.region.region.id,
+            epoch_conf_ver: epoch.map_or(0, |e| e.conf_ver),
+            epoch_version: epoch.map_or(0, |e| e.version),
+            peer_id: leader.id,
+            peer_store_id: leader.store_id,
+            peer_role: leader.role,
+        };
+        Some((meta, r_start.to_vec(), r_end.to_vec()))
+    }
+
+    pub fn try_split_ranges_by_local_leaders<'a>(
+        &self,
+        ranges: &'a [(&'a [u8], &'a [u8])],
+        local_store_id: u64,
+        desc: bool,
+    ) -> Option<Vec<(crate::local::LocalRegionMeta, Vec<(Vec<u8>, Vec<u8>)>)>> {
+        if local_store_id == 0 || ranges.is_empty() {
+            return None;
+        }
+        let now = now_epoch_secs();
+        let guard = self.read_regions();
+        let mut groups: Vec<(crate::local::LocalRegionMeta, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
+        for &(start, end) in ranges {
+            if end.is_empty() {
+                return None;
+            }
+            if start >= end {
+                continue;
+            }
+            let mut cur: Vec<u8> = start.to_vec();
+            while cur.as_slice() < end {
+                let lookup_key = Key::from(cur.clone());
+                let ver_id = guard
+                    .key_to_ver_id
+                    .range::<Key, _>(..=&lookup_key)
+                    .next_back()
+                    .map(|(_, y)| y)?;
+                let cached = guard.ver_id_to_region.get(ver_id)?;
+                if !cached.check_ttl(now)
+                    || cached.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY)
+                {
+                    return None;
+                }
+                let r_start = cached.region.region.start_key.as_slice();
+                let r_end = cached.region.region.end_key.as_slice();
+                if cur.as_slice() < r_start || (!r_end.is_empty() && cur.as_slice() >= r_end) {
+                    return None;
+                }
+                let leader = cached.region.leader.as_ref()?;
+                if leader.store_id != local_store_id {
+                    return None;
+                }
+                let epoch = cached.region.region.region_epoch.as_ref();
+                let meta = crate::local::LocalRegionMeta {
+                    region_id: cached.region.region.id,
+                    epoch_conf_ver: epoch.map_or(0, |e| e.conf_ver),
+                    epoch_version: epoch.map_or(0, |e| e.version),
+                    peer_id: leader.id,
+                    peer_store_id: leader.store_id,
+                    peer_role: leader.role,
+                };
+                let sub_end: Vec<u8> = if r_end.is_empty() || end <= r_end {
+                    end.to_vec()
+                } else {
+                    r_end.to_vec()
+                };
+                if sub_end <= cur {
+                    return None;
+                }
+                if let Some(last) = groups.last_mut() {
+                    if last.0.region_id == meta.region_id {
+                        last.1.push((cur, sub_end.clone()));
+                    } else {
+                        groups.push((meta, vec![(cur, sub_end.clone())]));
+                    }
+                } else {
+                    groups.push((meta, vec![(cur, sub_end.clone())]));
+                }
+                cur = sub_end;
+            }
+        }
+        if desc {
+            groups.reverse();
+            for (_, rs) in &mut groups {
+                rs.reverse();
+            }
+        }
+        Some(groups)
+    }
+
+    /// Groups sorted raw keys by cached local-leader region under one read lock.
+    /// Returns `None` if any key hits an uncached, stale, or non-local region.
+    pub fn try_group_keys_by_local_leaders(
+        &self,
+        keys: &[Vec<u8>],
+        local_store_id: u64,
+    ) -> Option<Vec<(crate::local::LocalRegionMeta, Vec<usize>)>> {
+        if local_store_id == 0 || keys.is_empty() {
+            return None;
+        }
+        let now = now_epoch_secs();
+        let guard = self.read_regions();
+        let mut groups: Vec<(crate::local::LocalRegionMeta, Vec<usize>)> = Vec::new();
+        let mut cur_start: &[u8] = &[];
+        let mut cur_end: &[u8] = &[];
+        let mut has_cur = false;
+        for (idx, k) in keys.iter().enumerate() {
+            let kb = k.as_slice();
+            if has_cur && kb >= cur_start && (cur_end.is_empty() || kb < cur_end) {
+                groups.last_mut().unwrap().1.push(idx);
+                continue;
+            }
+            let lookup_key = Key::from(k.clone());
+            let ver_id = guard
+                .key_to_ver_id
+                .range::<Key, _>(..=&lookup_key)
+                .next_back()
+                .map(|(_, y)| y)?;
+            let cached = guard.ver_id_to_region.get(ver_id)?;
+            if !cached.check_ttl(now)
+                || cached.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY)
+            {
+                return None;
+            }
+            let r_start = cached.region.region.start_key.as_slice();
+            let r_end = cached.region.region.end_key.as_slice();
+            if kb < r_start || (!r_end.is_empty() && kb >= r_end) {
+                return None;
+            }
+            let leader = cached.region.leader.as_ref()?;
+            if leader.store_id != local_store_id {
+                return None;
+            }
+            let epoch = cached.region.region.region_epoch.as_ref();
+            let meta = crate::local::LocalRegionMeta {
+                region_id: cached.region.region.id,
+                epoch_conf_ver: epoch.map_or(0, |e| e.conf_ver),
+                epoch_version: epoch.map_or(0, |e| e.version),
+                peer_id: leader.id,
+                peer_store_id: leader.store_id,
+                peer_role: leader.role,
+            };
+            cur_start = r_start;
+            cur_end = r_end;
+            has_cur = true;
+            if let Some(last) = groups.last_mut() {
+                if last.0.region_id == meta.region_id {
+                    last.1.push(idx);
+                } else {
+                    groups.push((meta, vec![idx]));
+                }
+            } else {
+                groups.push((meta, vec![idx]));
+            }
+        }
+        Some(groups)
+    }
+
     pub async fn get_region_by_key(&self, key: &Key) -> Result<RegionWithLeader> {
         self.get_region_by_key_inner(key, None).await
     }

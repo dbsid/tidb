@@ -1323,6 +1323,438 @@ impl KvStore {
         self.inner.pd_client().region_cache()
     }
 
+    /// Zero-protobuf synchronous multi-region local scan over cached local-leader regions.
+    /// Returns `None` on any cache miss, lock, non-local region, or resource-control fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_direct_local_scan(
+        &self,
+        ranges: &[(&[u8], &[u8])],
+        start_ts: u64,
+        desc: bool,
+        mode: crate::local::LocalScanMode,
+        max_rows: usize,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<(
+        u64,
+        Vec<Vec<u8>>,
+        Vec<(Vec<u8>, Vec<u8>)>,
+        Vec<u8>,
+        Vec<(u32, u32, u32)>,
+        crate::local::LocalDirectExecStats,
+    )> {
+        // Multi-key reads on `kvengine` must use a real snapshot `start_ts < u64::MAX`
+        // to preserve Snapshot Isolation against concurrent writes to live `mem_tbls[0]`.
+        if self.keyspace_meta().is_some() || ranges.is_empty() || start_ts == u64::MAX {
+            return None;
+        }
+        let reg = crate::local::active_local_backend()?;
+        let store_id = reg.store_id();
+        if store_id == 0 {
+            return None;
+        }
+        let groups = self
+            .region_cache()
+            .try_split_ranges_by_local_leaders(ranges, store_id, desc)?;
+        let mut total_count: u64 = 0;
+        let mut all_keys: Vec<Vec<u8>> = Vec::new();
+        let mut all_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut all_flat_buf: Vec<u8> = Vec::new();
+        let mut all_flat_spans: Vec<(u32, u32, u32)> = Vec::new();
+        let mut exec_stats = crate::local::LocalDirectExecStats::default();
+        let mut remaining_rows = max_rows;
+        for (region, sub_ranges) in &groups {
+            let charge = crate::resource_control::admit_direct(resource_group_name, request_source)?;
+            let mut slice_buf: Vec<(&[u8], &[u8])> = Vec::with_capacity(sub_ranges.len());
+            for (s, e) in sub_ranges {
+                slice_buf.push((s.as_slice(), e.as_slice()));
+            }
+            let started = std::time::Instant::now();
+            let req = crate::local::LocalDirectScanReq {
+                region,
+                cluster_id: 0,
+                ranges: &slice_buf,
+                start_ts,
+                desc,
+                mode,
+                max_rows: if max_rows > 0 { remaining_rows.max(1) } else { 0 },
+                priority: 0,
+                isolation_level: 0,
+                api_version: crate::proto::kvrpcpb::ApiVersion::V1 as i32,
+                keyspace_id: 0,
+                has_keyspace_id: false,
+                not_fill_cache: false,
+                task_id: 0,
+                max_execution_duration_ms,
+                request_source,
+                resource_group_name,
+            };
+            match reg.backend().try_direct_scan_fast(req) {
+                crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
+                    let elapsed = started.elapsed();
+                    crate::stats::record_local_request_ok("DirectScan", elapsed);
+                    exec_stats.add(
+                        resp.total_rpc_wall_time_ns,
+                        resp.process_wall_time_ns,
+                        resp.wait_wall_time_ns,
+                        resp.get_snapshot_nanos,
+                        resp.total_versions,
+                        resp.processed_versions,
+                        resp.processed_versions_size,
+                    );
+                    let req_info = || {
+                        crate::ResourceControlRequestInfo::new(None, region.peer_store_id, 0, false)
+                    };
+                    charge.settle(
+                        req_info,
+                        crate::ResourceControlResponseInfo {
+                            read_bytes: resp.processed_versions_size,
+                            kv_cpu: Duration::from_nanos(resp.process_wall_time_ns),
+                            response_size: 0,
+                        },
+                        None,
+                    );
+                    let got = match mode {
+                        crate::local::LocalScanMode::CountOnly => resp.count as usize,
+                        crate::local::LocalScanMode::KeysOnly => resp.keys.len(),
+                        crate::local::LocalScanMode::KeysAndValues
+                        | crate::local::LocalScanMode::ValuesOnly => {
+                            resp.flat_spans.len() + resp.pairs.len()
+                        }
+                    };
+                    if max_rows > 0 {
+                        if got > remaining_rows {
+                            return None;
+                        }
+                        remaining_rows -= got;
+                    }
+                    total_count += resp.count;
+                    if !resp.keys.is_empty() {
+                        if all_keys.is_empty() {
+                            all_keys = resp.keys;
+                        } else {
+                            all_keys.extend(resp.keys);
+                        }
+                    }
+                    if !resp.pairs.is_empty() {
+                        if all_pairs.is_empty() {
+                            all_pairs = resp.pairs;
+                        } else {
+                            all_pairs.extend(resp.pairs);
+                        }
+                    }
+                    if !resp.flat_spans.is_empty() {
+                        if all_flat_spans.is_empty() && all_flat_buf.is_empty() {
+                            all_flat_buf = resp.flat_buf;
+                            all_flat_spans = resp.flat_spans;
+                        } else {
+                            let base = u32::try_from(all_flat_buf.len()).ok()?;
+                            let _ = base.checked_add(u32::try_from(resp.flat_buf.len()).ok()?)?;
+                            all_flat_buf.extend_from_slice(&resp.flat_buf);
+                            all_flat_spans.reserve(resp.flat_spans.len());
+                            for (k, v, e) in resp.flat_spans {
+                                all_flat_spans.push((base + k, base + v, base + e));
+                            }
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some((
+            total_count,
+            all_keys,
+            all_pairs,
+            all_flat_buf,
+            all_flat_spans,
+            exec_stats,
+        ))
+    }
+
+    /// Zero-protobuf synchronous single-region unordered secondary-index lookup
+    /// (scans index ranges AND fetches table rows inside ONE MVCC snapshot at a real `start_ts`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_direct_local_index_lookup(
+        &self,
+        index_ranges: &[(&[u8], &[u8])],
+        table_id: i64,
+        index_cols_len: usize,
+        table_start: &[u8],
+        table_end: &[u8],
+        start_ts: u64,
+        desc: bool,
+        max_rows: usize,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<(Vec<u8>, Vec<(i64, u32, u32)>, crate::local::LocalDirectExecStats)> {
+        if self.keyspace_meta().is_some()
+            || index_ranges.is_empty()
+            || start_ts == u64::MAX
+            || desc
+        {
+            return None;
+        }
+        let reg = crate::local::active_local_backend()?;
+        let store_id = reg.store_id();
+        if store_id == 0 {
+            return None;
+        }
+        let (region, region_start, region_end) = self
+            .region_cache()
+            .try_locate_single_local_region(table_start, table_end, store_id)?;
+        for &(s, e) in index_ranges {
+            if s < table_start || e.is_empty() || e > table_end || s >= e {
+                return None;
+            }
+        }
+        let charge = crate::resource_control::admit_direct(resource_group_name, request_source)?;
+        let started = std::time::Instant::now();
+        let req = crate::local::LocalDirectIndexLookupReq {
+            region: &region,
+            cluster_id: 0,
+            index_ranges,
+            table_id,
+            index_cols_len,
+            table_start,
+            table_end,
+            region_start: &region_start,
+            region_end: &region_end,
+            start_ts,
+            desc: false,
+            max_rows,
+            priority: 0,
+            isolation_level: 0,
+            api_version: crate::proto::kvrpcpb::ApiVersion::V1 as i32,
+            keyspace_id: 0,
+            has_keyspace_id: false,
+            not_fill_cache: false,
+            task_id: 0,
+            max_execution_duration_ms,
+            request_source,
+            resource_group_name,
+        };
+        match reg.backend().try_direct_index_lookup_fast(req) {
+            crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
+                let elapsed = started.elapsed();
+                crate::stats::record_local_request_ok("DirectIndexLookup", elapsed);
+                let mut exec_stats = crate::local::LocalDirectExecStats::default();
+                exec_stats.add(
+                    resp.total_rpc_wall_time_ns,
+                    resp.process_wall_time_ns,
+                    resp.wait_wall_time_ns,
+                    resp.get_snapshot_nanos,
+                    resp.total_versions,
+                    resp.processed_versions,
+                    resp.processed_versions_size,
+                );
+                let req_info = || {
+                    crate::ResourceControlRequestInfo::new(None, region.peer_store_id, 0, false)
+                };
+                charge.settle(
+                    req_info,
+                    crate::ResourceControlResponseInfo {
+                        read_bytes: resp.processed_versions_size,
+                        kv_cpu: Duration::from_nanos(resp.process_wall_time_ns),
+                        response_size: 0,
+                    },
+                    None,
+                );
+                Some((resp.flat_buf, resp.flat_rows, exec_stats))
+            }
+            _ => None,
+        }
+    }
+
+    /// Zero-protobuf synchronous multi-region local `BatchGet` over sorted raw keys.
+    /// Requires a real `start_ts < u64::MAX` so partial cache-miss reloads remain on the
+    /// exact same MVCC snapshot. Returns `None` on lock, non-local region, or RC fallback.
+    pub fn try_direct_local_batch_get(
+        &self,
+        keys: &[Vec<u8>],
+        start_ts: u64,
+        max_execution_duration_ms: u64,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, crate::local::LocalDirectExecStats)> {
+        if self.keyspace_meta().is_some() || keys.is_empty() || start_ts == u64::MAX {
+            return None;
+        }
+        let reg = crate::local::active_local_backend()?;
+        let store_id = reg.store_id();
+        if store_id == 0 {
+            return None;
+        }
+        let groups = self
+            .region_cache()
+            .try_group_keys_by_local_leaders(keys, store_id)?;
+        let mut all_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(keys.len());
+        let mut exec_stats = crate::local::LocalDirectExecStats::default();
+        let mut any_missed = false;
+        for (region, idxs) in &groups {
+            let charge = crate::resource_control::admit_direct(resource_group_name, request_source)?;
+            let mut key_slices: Vec<&[u8]> = Vec::with_capacity(idxs.len());
+            for &i in idxs {
+                key_slices.push(keys[i].as_slice());
+            }
+            let started = std::time::Instant::now();
+            let req = crate::local::LocalDirectBatchGetReq {
+                region,
+                cluster_id: 0,
+                keys: &key_slices,
+                version: start_ts,
+                need_commit_ts: false,
+                priority: 0,
+                isolation_level: 0,
+                api_version: crate::proto::kvrpcpb::ApiVersion::V1 as i32,
+                keyspace_id: 0,
+                has_keyspace_id: false,
+                not_fill_cache: false,
+                task_id: 0,
+                max_execution_duration_ms,
+                request_source,
+                resource_group_name,
+            };
+            match reg.backend().try_direct_batch_get_fast(req) {
+                crate::local::LocalCallOutcome::Handled(Ok(resp)) => {
+                    let elapsed = started.elapsed();
+                    crate::stats::record_local_request_ok("DirectBatchGet", elapsed);
+                    exec_stats.add(
+                        resp.total_rpc_wall_time_ns,
+                        resp.process_wall_time_ns,
+                        resp.wait_wall_time_ns,
+                        resp.get_snapshot_nanos,
+                        resp.total_versions,
+                        resp.processed_versions,
+                        resp.processed_versions_size,
+                    );
+                    let req_info = || {
+                        crate::ResourceControlRequestInfo::new(None, region.peer_store_id, 0, false)
+                    };
+                    charge.settle(
+                        req_info,
+                        crate::ResourceControlResponseInfo {
+                            read_bytes: resp.processed_versions_size,
+                            kv_cpu: Duration::from_nanos(resp.process_wall_time_ns),
+                            response_size: 0,
+                        },
+                        None,
+                    );
+                    all_pairs.extend(resp.pairs);
+                    if !resp.missed_keys.is_empty() {
+                        any_missed = true;
+                        let bg_req = kvrpcpb::BatchGetRequest {
+                            context: Some(kvrpcpb::Context {
+                                region_id: region.region_id,
+                                region_epoch: Some(crate::proto::metapb::RegionEpoch {
+                                    conf_ver: region.epoch_conf_ver,
+                                    version: region.epoch_version,
+                                }),
+                                peer: Some(crate::proto::metapb::Peer {
+                                    id: region.peer_id,
+                                    store_id: region.peer_store_id,
+                                    role: region.peer_role,
+                                    ..Default::default()
+                                }),
+                                api_version: kvrpcpb::ApiVersion::V1 as i32,
+                                max_execution_duration_ms,
+                                request_source: request_source.to_string(),
+                                resource_control_context: if resource_group_name.is_empty() {
+                                    None
+                                } else {
+                                    Some(kvrpcpb::ResourceControlContext {
+                                        resource_group_name: resource_group_name.to_string(),
+                                        ..Default::default()
+                                    })
+                                },
+                                ..Default::default()
+                            }),
+                            keys: resp.missed_keys,
+                            version: start_ts,
+                            ..Default::default()
+                        };
+                        let cmd_req = crate::proto::tikvpb::batch_commands_request::Request {
+                            cmd: Some(
+                                crate::proto::tikvpb::batch_commands_request::request::Cmd::BatchGet(
+                                    bg_req,
+                                ),
+                            ),
+                        };
+                        let fut = reg.backend().call_batch_cmd_bytes(cmd_req.encode_to_vec())?;
+                        let rpc_deadline = crate::go::rpc_deadline();
+                        let exec_deadline = if max_execution_duration_ms > 0 {
+                            Some(
+                                crate::util::monotonic::Instant::now()
+                                    + Duration::from_millis(max_execution_duration_ms),
+                            )
+                        } else {
+                            None
+                        };
+                        let resp_bytes = crate::go::block_on(async {
+                            let scoped = async {
+                                match rpc_deadline {
+                                    Some(at) => {
+                                        crate::go::transport::sleep_until(
+                                            tokio::time::Instant::from_std(at),
+                                        )
+                                        .await
+                                    }
+                                    None => std::future::pending().await,
+                                }
+                            };
+                            let bounded = async {
+                                match exec_deadline {
+                                    Some(d) => match crate::go::timer::timeout_at(d, fut).await {
+                                        Some(r) => r.ok(),
+                                        None => None,
+                                    },
+                                    None => fut.await.ok(),
+                                }
+                            };
+                            tokio::select! {
+                                biased;
+                                r = bounded => r,
+                                () = scoped => None,
+                            }
+                        })?;
+                        let cmd_resp =
+                            crate::proto::tikvpb::batch_commands_response::Response::decode(
+                                resp_bytes.as_slice(),
+                            )
+                            .ok()?;
+                        let crate::proto::tikvpb::batch_commands_response::Response {
+                            cmd:
+                                Some(
+                                    crate::proto::tikvpb::batch_commands_response::response::Cmd::BatchGet(
+                                        bg_resp,
+                                    ),
+                                ),
+                        } = cmd_resp
+                        else {
+                            return None;
+                        };
+                        if bg_resp.region_error.is_some() || bg_resp.error.is_some() {
+                            return None;
+                        }
+                        for p in bg_resp.pairs {
+                            if p.error.is_some() {
+                                return None;
+                            }
+                            all_pairs.push((p.key, p.value));
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if any_missed {
+            all_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        Some((all_pairs, exec_stats))
+    }
+
+
     /// Modern PD GC sequence: advance transaction safe point, resolve locks,
     /// then advance the GC safe point to the actual transaction safe point.
     pub async fn gc(&self, expected_safe_point: u64) -> Result<u64> {

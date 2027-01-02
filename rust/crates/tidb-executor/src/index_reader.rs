@@ -119,6 +119,12 @@ pub struct IndexReaderExecutor {
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's entries over (`setDummy`).
     dummy: bool,
+    /// True when this reader pushes down a plain ungrouped `COUNT(*)` / `COUNT(NOT NULL)`.
+    direct_count_eligible: bool,
+    /// Direct local scan active for this open().
+    direct_active: bool,
+    /// Count result queued for next().
+    direct_count: Option<u64>,
 }
 
 impl IndexReaderExecutor {
@@ -246,6 +252,10 @@ impl IndexReaderExecutor {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let direct_count_eligible =
+            is_direct_count_index_plan(&plans, &output_offsets, meta.ret_field_types())
+                && table_info.temp_table_type == tidb_model::TempTableType::NONE
+                && table_info.table_cache_status_type == tidb_model::TableCacheStatusType::DISABLE;
         Ok(Some(Self {
             meta,
             ctx: ctx.clone(),
@@ -276,6 +286,9 @@ impl IndexReaderExecutor {
             // Go: a temporary table's reader is a dummy; its rows are the
             // union scan's.
             dummy: table_info.temp_table_type != tidb_model::TempTableType::NONE,
+            direct_count_eligible,
+            direct_active: false,
+            direct_count: None,
         }))
     }
 
@@ -459,8 +472,60 @@ impl Executor for IndexReaderExecutor {
 
     /// Go `IndexReaderExecutor.Open` / `open`.
     fn open(&mut self) -> Result<(), ExecError> {
-        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
+        self.direct_active = false;
+        self.direct_count = None;
         let (mut kv_ranges, open_ranges) = self.build_kv_ranges()?;
+        if !self.dummy
+            && self.direct_count_eligible
+            && self.table_ids.len() == 1
+            && self.by_items.is_empty()
+            && self.grouped_ranges.is_empty()
+            && self.part_range_map.as_ref().is_none_or(|m| m.is_empty())
+            && self.partition_id_map.is_empty()
+            && crate::remote_scan::direct_local_read_eligible(&self.ctx)
+        {
+            if kv_ranges.is_empty() {
+                self.result = None;
+                self.kv_ranges = kv_ranges;
+                self.direct_active = true;
+                self.direct_count = None;
+                return Ok(());
+            }
+            kv_ranges.sort_by(|a, b| a.start_key.cmp(&b.start_key));
+            let mut raw_ranges: Vec<(&[u8], &[u8])> = Vec::with_capacity(kv_ranges.len());
+            for r in &kv_ranges {
+                raw_ranges.push((r.start_key.as_slice(), r.end_key.as_slice()));
+            }
+            let src = self.ctx.request_source();
+            let req_src: &str = &src.source_type;
+            let rg_name = self.ctx.resource_group_name();
+            let max_exec_ms = self.ctx.max_execution_time_ms();
+            const MAX_DIRECT_COUNT_ROWS: usize = 8192;
+            if let Some(res) = self.client.try_scan_local_fast(
+                &raw_ranges,
+                self.start_ts,
+                false,
+                tidb_kv::LocalFastScanMode::CountOnly,
+                MAX_DIRECT_COUNT_ROWS,
+                max_exec_ms,
+                rg_name,
+                req_src,
+            ) {
+                crate::remote_scan::record_direct_local_cop_stats(
+                    &self.ctx,
+                    self.meta.id() as isize,
+                    self.meta.ret_field_types().len(),
+                    &res.exec_stats,
+                );
+                self.result = None;
+                self.kv_ranges = kv_ranges;
+                self.direct_active = true;
+                self.direct_count = (res.count > 0).then_some(res.count);
+                tidb_kv::storage::note_storage_op(|ops| ops.cop_scans += 1);
+                return Ok(());
+            }
+        }
+        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
         // Go `ConstructDAGReq(b.sctx, v.IndexPlans, kv.TiKV)`, rebuilt here,
         // so a correlated filter reads the outer row as `corColInFilter` does.
         let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
@@ -528,6 +593,13 @@ impl Executor for IndexReaderExecutor {
         if self.dummy {
             return Ok(());
         }
+        if self.direct_active {
+            if let Some(count) = self.direct_count.take() {
+                req.append_int64(0, count as i64);
+                tidb_kv::storage::note_storage_op(|ops| ops.cop_rows += 1);
+            }
+            return Ok(());
+        }
         let Some(result) = self.result.as_mut() else {
             return Ok(());
         };
@@ -538,6 +610,8 @@ impl Executor for IndexReaderExecutor {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
+        self.direct_active = false;
+        self.direct_count = None;
         self.kv_ranges.clear();
         match self.result.take() {
             Some(mut result) => result.close(),
@@ -563,5 +637,47 @@ impl Executor for IndexReaderExecutor {
 
     fn new_chunk(&self) -> Chunk {
         self.meta.new_chunk()
+    }
+}
+
+fn is_direct_count_index_plan(
+    plans: &[&PhysicalPlan],
+    output_offsets: &[u32],
+    ret_types: &[FieldType],
+) -> bool {
+    if plans.len() != 2 || output_offsets != [0] || ret_types.len() != 1 {
+        return false;
+    }
+    if ret_types[0].code() != tidb_datatype::FieldTypeCode::LongLong {
+        return false;
+    }
+    if !matches!(plans[0], PhysicalPlan::IndexScan(_)) {
+        return false;
+    }
+    let (agg_funcs, group_by_items) = match plans[1] {
+        PhysicalPlan::StreamAgg(agg) => (&agg.agg_funcs, &agg.group_by_items),
+        PhysicalPlan::HashAgg(agg) => (&agg.agg_funcs, &agg.group_by_items),
+        _ => return false,
+    };
+    if !group_by_items.is_empty() || agg_funcs.len() != 1 {
+        return false;
+    }
+    let func = &agg_funcs[0];
+    if func.base.name.as_str() != "count"
+        || func.has_distinct
+        || !func.order_by_items.is_empty()
+    {
+        return false;
+    }
+    match func.base.args.as_slice() {
+        [] => true,
+        [tidb_expr::expression::Expression::Constant(c)] => {
+            c.deferred_expr.is_none() && !c.value.is_null()
+        }
+        [tidb_expr::expression::Expression::Column(col)] => col
+            .ret_type
+            .as_deref()
+            .is_some_and(|ft| ft.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)),
+        _ => false,
     }
 }
