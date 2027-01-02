@@ -602,6 +602,12 @@ struct CachedStmtCtxPool {
 
 impl CachedStmtCtxPool {
     fn release(&self, data: Shared<StmtContextData>, handles: Option<Arc<StatementHandles>>) {
+        // Dropping a plan or hook can release another context into this pool.
+        // Clear only uniquely owned handles, before taking the non-reentrant lock.
+        let reusable = handles.and_then(|mut handles| {
+            *Arc::get_mut(&mut handles)? = StatementHandles::default();
+            Some(handles)
+        });
         let mut slots = self
             .slots
             .lock()
@@ -609,16 +615,8 @@ impl CachedStmtCtxPool {
         if slots.free.len() < FREE_STMT_CTXS {
             slots.free.push(data);
         }
-        if let Some(mut h) = handles {
-            if slots.free_handles.len() < FREE_STMT_CTXS {
-                if let Some(inner) = Arc::get_mut(&mut h) {
-                    inner.process_plan_info = None;
-                    inner.statement_hooks = None;
-                    inner.cop_response_sink = None;
-                    inner.session_txn_future = None;
-                    slots.free_handles.push(h);
-                }
-            }
+        if slots.free_handles.len() < FREE_STMT_CTXS {
+            slots.free_handles.extend(reusable);
         }
     }
 }
@@ -3748,10 +3746,9 @@ context_configuration! {
     /// Retains the statement counter through every execution context clone.
     #[must_use]
     pub fn with_kv_exec_counter(mut self, counter: tidb_topsql_stmtstats::KvExecCounterHandle) -> Self {
-        self.rpc_interceptor = match counter.rpc_interceptor_if_enabled() {
-            Some(handle) => tidb_kv::RpcInterceptorOption::new(handle),
-            None => tidb_kv::RpcInterceptorOption::default(),
-        };
+        // Requests can capture this handle before executor admission. A later
+        // TopSQL enable must still reach both ordinary and Cop requests.
+        self.rpc_interceptor = tidb_kv::RpcInterceptorOption::new(counter.rpc_interceptor());
         self.kv_exec_counter = counter;
         self
     }
@@ -10159,6 +10156,41 @@ mod tests {
         let with_strings = query.clone().with_string_type_flags(strings);
         assert_eq!(with_strings.type_flags().bits(), 30 | 64 | 128 | 256);
         assert_eq!(query.type_flags().bits(), 30);
+    }
+
+    #[test]
+    fn cached_handles_drop_outside_the_pool_lock() {
+        #[derive(Debug)]
+        struct Probe(std::sync::Weak<super::CachedStmtCtxPool>);
+
+        impl super::SessionTxnFuture for Probe {
+            fn bulk_dml_enabled(&self) -> bool {
+                false
+            }
+            fn use_pipelined_dml_or_warn(
+                &self,
+                _: &StmtContext,
+                _: &dyn std::any::Any,
+            ) -> Option<tikv_client::PipelinedTxnOptions> {
+                None
+            }
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                // A lazy plan can release another context from the same pool here.
+                assert!(self.0.upgrade().unwrap().slots.try_lock().is_ok());
+            }
+        }
+        let cache = CachedStmtCtx::new();
+        let mut ctx = cache.acquire_for_query(
+            StatementMemory::default(),
+            StmtContextSessionState::default(),
+        );
+        ctx.handles_mut().session_txn_future = Some(Arc::new(Probe(Arc::downgrade(&cache.pool))));
+        drop(ctx);
+        let slots = cache.pool.slots.lock().unwrap();
+        assert_eq!(slots.free_handles.len(), 1);
+        assert!(slots.free_handles[0].session_txn_future.is_none());
     }
 
     /// A reused context keeps the last statement's session handles only while
