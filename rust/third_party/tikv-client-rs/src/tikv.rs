@@ -1281,6 +1281,21 @@ fn local_range_order_and_overlap_guard() {
     assert!(!disjoint_local_ranges(&[(a, a)]));
 }
 
+fn sorted_non_empty_local_keys(keys: &[Vec<u8>]) -> bool {
+    !keys.is_empty()
+        && !keys.iter().any(Vec::is_empty)
+        && keys.windows(2).all(|w| w[0] < w[1])
+}
+
+#[test]
+fn local_batch_get_keys_must_be_sorted_and_non_empty() {
+    assert!(sorted_non_empty_local_keys(&[b"a".to_vec(), b"b".to_vec()]));
+    assert!(!sorted_non_empty_local_keys(&[]));
+    assert!(!sorted_non_empty_local_keys(&[Vec::new()]));
+    assert!(!sorted_non_empty_local_keys(&[b"b".to_vec(), b"a".to_vec()]));
+    assert!(!sorted_non_empty_local_keys(&[b"a".to_vec(), b"a".to_vec()]));
+}
+
 fn reserve_direct_bytes(remaining: &mut usize, bytes: usize) -> Option<()> {
     *remaining = remaining.checked_sub(bytes)?;
     Some(())
@@ -1634,8 +1649,12 @@ impl KvStore {
         max_execution_duration_ms: u64,
         resource_group_name: &str,
         request_source: &str,
+        cancel_signal: Option<&std::sync::atomic::AtomicU32>,
     ) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, crate::local::LocalDirectExecStats)> {
-        if self.keyspace_meta().is_some() || keys.is_empty() || matches!(start_ts, 0 | u64::MAX) {
+        if self.keyspace_meta().is_some()
+            || !sorted_non_empty_local_keys(keys)
+            || matches!(start_ts, 0 | u64::MAX)
+        {
             return None;
         }
         let reg = crate::local::active_local_backend()?;
@@ -1707,7 +1726,14 @@ impl KvStore {
                     }
                     all_pairs.extend(resp.pairs);
                     if !resp.missed_keys.is_empty() {
+                        if cancel_signal
+                            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire) != 0)
+                        {
+                            return None;
+                        }
                         any_missed = true;
+                        let reload_charge =
+                            crate::resource_control::admit_direct(resource_group_name, request_source)?;
                         let bg_req = kvrpcpb::BatchGetRequest {
                             context: Some(kvrpcpb::Context {
                                 region_id: region.region_id,
@@ -1723,6 +1749,8 @@ impl KvStore {
                                 }),
                                 api_version: kvrpcpb::ApiVersion::V1 as i32,
                                 max_execution_duration_ms,
+                                record_time_stat: true,
+                                record_scan_stat: true,
                                 request_source: request_source.to_string(),
                                 resource_control_context: if resource_group_name.is_empty() {
                                     None
@@ -1745,16 +1773,16 @@ impl KvStore {
                                 ),
                             ),
                         };
+                        let reload_started = std::time::Instant::now();
                         let fut = reg.backend().call_batch_cmd_bytes(cmd_req.encode_to_vec())?;
                         let rpc_deadline = crate::go::rpc_deadline();
-                        let exec_deadline = if max_execution_duration_ms > 0 {
-                            Some(
-                                crate::util::monotonic::Instant::now()
-                                    + Duration::from_millis(max_execution_duration_ms),
-                            )
+                        let timeout_ms = if max_execution_duration_ms > 0 {
+                            max_execution_duration_ms
                         } else {
-                            None
+                            20_000
                         };
+                        let exec_deadline =
+                            crate::util::monotonic::Instant::now() + Duration::from_millis(timeout_ms);
                         let resp_bytes = crate::go::block_on(async {
                             let scoped = async {
                                 match rpc_deadline {
@@ -1767,21 +1795,34 @@ impl KvStore {
                                     None => std::future::pending().await,
                                 }
                             };
-                            let bounded = async {
-                                match exec_deadline {
-                                    Some(d) => match crate::go::timer::timeout_at(d, fut).await {
-                                        Some(r) => r.ok(),
-                                        None => None,
+                            let cancelled = async {
+                                match cancel_signal {
+                                    Some(sig) => loop {
+                                        if sig.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                                            break;
+                                        }
+                                        crate::go::transport::sleep_until(
+                                            tokio::time::Instant::now() + Duration::from_millis(10),
+                                        )
+                                        .await;
                                     },
-                                    None => fut.await.ok(),
+                                    None => std::future::pending().await,
+                                }
+                            };
+                            let bounded = async {
+                                match crate::go::timer::timeout_at(exec_deadline, fut).await {
+                                    Some(r) => r.ok(),
+                                    None => None,
                                 }
                             };
                             tokio::select! {
                                 biased;
                                 r = bounded => r,
+                                () = cancelled => None,
                                 () = scoped => None,
                             }
                         })?;
+                        let reload_elapsed = reload_started.elapsed();
                         let cmd_resp =
                             crate::proto::tikvpb::batch_commands_response::Response::decode(
                                 resp_bytes.as_slice(),
@@ -1801,6 +1842,18 @@ impl KvStore {
                         if bg_resp.region_error.is_some() || bg_resp.error.is_some() {
                             return None;
                         }
+                        crate::stats::record_local_request_ok("DirectBatchGet", reload_elapsed);
+                        exec_stats.add_from_pb(
+                            bg_resp.exec_details_v2.as_deref(),
+                            reload_elapsed.as_nanos() as u64,
+                        );
+                        reload_charge.settle(
+                            req_info,
+                            crate::resource_control::ResponseInfo::from_response(
+                                crate::resource_control::Response::BatchGet(&bg_resp),
+                            ),
+                            None,
+                        );
                         for p in bg_resp.pairs {
                             if p.error.is_some() {
                                 return None;

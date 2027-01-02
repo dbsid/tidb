@@ -209,6 +209,7 @@ pub trait Client: fmt::Debug + Send + Sync {
         _max_execution_duration_ms: u64,
         _resource_group_name: &str,
         _request_source: &str,
+        _cancel_signal: Option<&std::sync::atomic::AtomicU32>,
     ) -> Option<LocalFastBatchGetResult> {
         None
     }

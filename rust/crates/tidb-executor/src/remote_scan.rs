@@ -214,6 +214,40 @@ pub(crate) fn record_direct_local_cop_stats(
     sink.record_cop_response(0, &metadata, &sample, fetch_duration, &[]);
 }
 
+fn is_direct_chunk_field_type_supported(ft: &tidb_datatype::FieldType) -> bool {
+    use tidb_datatype::FieldTypeCode;
+    match ft.code() {
+        FieldTypeCode::Tiny
+        | FieldTypeCode::Short
+        | FieldTypeCode::Long
+        | FieldTypeCode::LongLong
+        | FieldTypeCode::Int24
+        | FieldTypeCode::Year
+        | FieldTypeCode::Float
+        | FieldTypeCode::Double
+        | FieldTypeCode::VarString
+        | FieldTypeCode::Varchar
+        | FieldTypeCode::String
+        | FieldTypeCode::Blob
+        | FieldTypeCode::TinyBlob
+        | FieldTypeCode::MediumBlob
+        | FieldTypeCode::LongBlob
+        | FieldTypeCode::NewDecimal
+        | FieldTypeCode::Date
+        | FieldTypeCode::Datetime
+        | FieldTypeCode::Timestamp
+        | FieldTypeCode::Duration
+        | FieldTypeCode::Enum
+        | FieldTypeCode::Set
+        | FieldTypeCode::VectorFloat32 => true,
+        FieldTypeCode::Bit => {
+            let flen = ft.flen();
+            (1..=64).contains(&flen)
+        }
+        _ => false,
+    }
+}
+
 /// Builds a [`crate::point_get::PointOutput`] mapping each output schema column of a
 /// plain non-virtual IntHandle table scan directly to stored table offsets.
 pub(crate) fn direct_table_output(
@@ -227,8 +261,16 @@ pub(crate) fn direct_table_output(
     let mut output_cols = Vec::with_capacity(schema_cols.len());
     for col in schema_cols {
         if col.id == tidb_model::column::EXTRA_HANDLE_ID {
+            let col_ft = col.ret_type.as_deref()?;
+            if col_ft.code() != tidb_datatype::FieldTypeCode::LongLong {
+                return None;
+            }
             output_cols.push(crate::access_path::HandleOutputColumn::ExtraHandle);
             continue;
+        }
+        let col_ft = col.ret_type.as_deref()?;
+        if !is_direct_chunk_field_type_supported(col_ft) {
+            return None;
         }
         let pos = stored_cols
             .iter()
@@ -237,8 +279,48 @@ pub(crate) fn direct_table_output(
                 c.id == col.id
                     && c.state == tidb_model::SchemaState::PUBLIC
                     && !c.is_generated()
+                    && is_direct_chunk_field_type_supported(&c.field_type)
+                    && c.field_type.code() == col_ft.code()
+                    && c.field_type.is_unsigned() == col_ft.is_unsigned()
             })?;
         output_cols.push(crate::access_path::HandleOutputColumn::Stored(pos));
     }
     Some(crate::point_get::PointOutput::new(table, output_cols))
+}
+
+#[cfg(test)]
+mod direct_field_type_tests {
+    use super::is_direct_chunk_field_type_supported;
+    use tidb_datatype::{FieldType, FieldTypeCode};
+
+    #[test]
+    fn direct_field_type_filter_rejects_unimplemented_chunk_types() {
+        for ok in [
+            FieldTypeCode::Long,
+            FieldTypeCode::LongLong,
+            FieldTypeCode::Varchar,
+            FieldTypeCode::NewDecimal,
+            FieldTypeCode::Datetime,
+            FieldTypeCode::Timestamp,
+            FieldTypeCode::VectorFloat32,
+        ] {
+            assert!(is_direct_chunk_field_type_supported(&FieldType::new(ok)));
+        }
+        for bad in [
+            FieldTypeCode::Geometry,
+            FieldTypeCode::NewDate,
+            FieldTypeCode::Unspecified,
+            FieldTypeCode::Null,
+            FieldTypeCode::Json,
+        ] {
+            assert!(!is_direct_chunk_field_type_supported(&FieldType::new(bad)));
+        }
+        let mut bit = FieldType::new(FieldTypeCode::Bit);
+        bit.set_flen(0);
+        assert!(!is_direct_chunk_field_type_supported(&bit));
+        bit.set_flen(65);
+        assert!(!is_direct_chunk_field_type_supported(&bit));
+        bit.set_flen(8);
+        assert!(is_direct_chunk_field_type_supported(&bit));
+    }
 }
