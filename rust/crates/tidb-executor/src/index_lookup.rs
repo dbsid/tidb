@@ -323,6 +323,7 @@ struct DirectLocalLookup {
     subplan: crate::local_subplan::LocalTableSubplan,
     index_cols_len: usize,
     index_is_unique: bool,
+    is_common_handle: bool,
     physical_table_id: i64,
 }
 
@@ -617,6 +618,7 @@ impl IndexLookUpExecutor {
                 subplan,
                 index_cols_len: index_info.columns.len(),
                 index_is_unique: index_info.unique,
+                is_common_handle,
                 physical_table_id: ts.physical_table_id,
             })
         } else {
@@ -2307,7 +2309,12 @@ impl IndexLookUpExecutor {
         sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
         let src = self.shared.ctx.request_source();
-        let req_src: &str = &src.source_type;
+        let req_src = tikv_client::util::build_request_source(
+            src.internal,
+            &src.source_type,
+            &src.explicit_source_type,
+        );
+        let req_src: &str = &req_src;
         let rg_name = self.shared.ctx.resource_group_name();
         let max_exec_ms = self.shared.ctx.max_execution_time_ms();
         let max_rows = crate::local_subplan::MAX_LOCAL_SUBPLAN_ROWS;
@@ -2322,6 +2329,48 @@ impl IndexLookUpExecutor {
         };
         let physical_table_id = direct.physical_table_id;
         let index_cols_len = direct.index_cols_len;
+        let is_common_handle = direct.is_common_handle;
+        let zone = self.shared.ctx.session_zone();
+
+        let encode_lookup_key = |raw_key: &[u8], raw_val: &[u8], out_key: &mut Vec<u8>| -> bool {
+            match tidb_tablecodec::decode_index_handle(raw_key, raw_val, index_cols_len) {
+                Ok(Some(tidb_kv::Handle::Int(h))) => {
+                    if is_common_handle {
+                        // TiDB #41827: single-column YEAR clustered CommonHandle decodes as
+                        // Handle::Int from index key suffix; re-encode as CommonHandle row key.
+                        let Ok(ch_bytes) = tidb_codec::encode_key_in_timezone(
+                            &zone,
+                            &[tidb_datatype::Datum::Int(h.value())],
+                        ) else {
+                            return false;
+                        };
+                        let encoded =
+                            tidb_tablecodec::table_key::encode_row_key_with_common_handle(
+                                physical_table_id,
+                                &ch_bytes,
+                            );
+                        out_key.extend_from_slice(&encoded);
+                        true
+                    } else {
+                        let encoded = tidb_tablecodec::table_key::encode_int_row_key(
+                            physical_table_id,
+                            h.value(),
+                        );
+                        out_key.extend_from_slice(&encoded);
+                        true
+                    }
+                }
+                Ok(Some(tidb_kv::Handle::Common(ch))) => {
+                    let encoded = tidb_tablecodec::table_key::encode_row_key_with_common_handle(
+                        physical_table_id,
+                        ch.encoded(),
+                    );
+                    out_key.extend_from_slice(&encoded);
+                    true
+                }
+                _ => false,
+            }
+        };
 
         // Schema-agnostic single-region unified snapshot fast path:
         // 1 MVCC snapshot for BOTH secondary index scan AND primary record get,
@@ -2337,26 +2386,7 @@ impl IndexLookUpExecutor {
             table_end[1..9]
                 .copy_from_slice(&(((physical_table_id + 1) as u64) ^ (1u64 << 63)).to_be_bytes());
             let mut map_entry = |raw_key: &[u8], raw_val: &[u8], out_key: &mut Vec<u8>| -> bool {
-                match tidb_tablecodec::decode_index_handle(raw_key, raw_val, index_cols_len) {
-                    Ok(Some(tidb_kv::Handle::Int(h))) => {
-                        let encoded = tidb_tablecodec::table_key::encode_int_row_key(
-                            physical_table_id,
-                            h.value(),
-                        );
-                        out_key.extend_from_slice(&encoded);
-                        true
-                    }
-                    Ok(Some(tidb_kv::Handle::Common(ch))) => {
-                        let encoded =
-                            tidb_tablecodec::table_key::encode_row_key_with_common_handle(
-                                physical_table_id,
-                                ch.encoded(),
-                            );
-                        out_key.extend_from_slice(&encoded);
-                        true
-                    }
-                    _ => false,
-                }
+                encode_lookup_key(raw_key, raw_val, out_key)
             };
             if let Some(lookup_res) = self.shared.client.try_scan_and_get_local_fast(
                 &sorted,
@@ -2462,39 +2492,21 @@ impl IndexLookUpExecutor {
         let mut record_keys: Vec<Vec<u8>> = Vec::with_capacity(n_entries);
         if scan_mode == tidb_kv::LocalFastScanMode::KeysOnly {
             for key in &scan_res.keys {
-                match tidb_tablecodec::decode_index_handle(key, &[], index_cols_len) {
-                    Ok(Some(tidb_kv::Handle::Int(h))) => record_keys.push(
-                        tidb_tablecodec::table_key::encode_int_row_key(physical_table_id, h.value())
-                            .to_vec(),
-                    ),
-                    Ok(Some(tidb_kv::Handle::Common(ch))) => record_keys.push(
-                        tidb_tablecodec::table_key::encode_row_key_with_common_handle(
-                            physical_table_id,
-                            ch.encoded(),
-                        )
-                        .to_vec(),
-                    ),
-                    _ => return Ok(false),
+                let mut pk = Vec::with_capacity(24);
+                if !encode_lookup_key(key, &[], &mut pk) {
+                    return Ok(false);
                 }
+                record_keys.push(pk);
             }
         } else {
             for &(k_off, v_off, v_end) in &scan_res.flat_spans {
                 let raw_key = &scan_res.flat_buf[k_off as usize..v_off as usize];
                 let raw_val = &scan_res.flat_buf[v_off as usize..v_end as usize];
-                match tidb_tablecodec::decode_index_handle(raw_key, raw_val, index_cols_len) {
-                    Ok(Some(tidb_kv::Handle::Int(h))) => record_keys.push(
-                        tidb_tablecodec::table_key::encode_int_row_key(physical_table_id, h.value())
-                            .to_vec(),
-                    ),
-                    Ok(Some(tidb_kv::Handle::Common(ch))) => record_keys.push(
-                        tidb_tablecodec::table_key::encode_row_key_with_common_handle(
-                            physical_table_id,
-                            ch.encoded(),
-                        )
-                        .to_vec(),
-                    ),
-                    _ => return Ok(false),
+                let mut pk = Vec::with_capacity(24);
+                if !encode_lookup_key(raw_key, raw_val, &mut pk) {
+                    return Ok(false);
                 }
+                record_keys.push(pk);
             }
         }
         record_keys.sort_unstable();

@@ -1413,7 +1413,12 @@ impl TableReaderExecutor {
             raw_ranges.push((r.start_key.as_slice(), r.end_key.as_slice()));
         }
         let src = self.ctx.request_source();
-        let req_src: &str = &src.source_type;
+        let req_src = tikv_client::util::build_request_source(
+            src.internal,
+            &src.source_type,
+            &src.explicit_source_type,
+        );
+        let req_src: &str = &req_src;
         let rg_name = self.ctx.resource_group_name();
         let max_exec_ms = self.ctx.max_execution_time_ms();
         let scan_mode = direct.preferred_scan_mode();

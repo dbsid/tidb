@@ -2039,11 +2039,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         if start_key < r_start || (!r_end.is_empty() && end_key > r_end) {
             return false;
         }
-        cached
-            .region
-            .leader
-            .as_ref()
-            .is_some_and(|l| l.store_id == local_store_id)
+        cached.region.leader.as_ref().is_some_and(|l| {
+            l.store_id == local_store_id && l.role == metapb::PeerRole::Voter as i32
+        })
     }
 
     /// Locates the single fresh cached local-leader region covering `[start_key, end_key)`,
