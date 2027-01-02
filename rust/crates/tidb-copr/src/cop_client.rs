@@ -94,6 +94,7 @@ pub trait RealTiKvSessionTransportFactory: Send + Sync {
         _max_execution_duration_ms: u64,
         _resource_group_name: &str,
         _request_source: &str,
+        _cancel_signal: Option<&std::sync::atomic::AtomicU32>,
     ) -> Option<tidb_kv::LocalFastBatchGetResult> {
         None
     }
@@ -203,6 +204,7 @@ where
         max_execution_duration_ms: u64,
         resource_group_name: &str,
         request_source: &str,
+        cancel_signal: Option<&std::sync::atomic::AtomicU32>,
     ) -> Option<tidb_kv::LocalFastBatchGetResult> {
         self.factory.try_batch_get_local_fast(
             keys,
@@ -210,6 +212,7 @@ where
             max_execution_duration_ms,
             resource_group_name,
             request_source,
+            cancel_signal,
         )
     }
 

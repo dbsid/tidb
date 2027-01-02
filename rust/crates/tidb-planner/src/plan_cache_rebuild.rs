@@ -1150,6 +1150,18 @@ fn rebuild_index_scan(
                 &scan.ranges,
                 context,
             ) {
+                if !range_is_safe(
+                    &scan.ranges,
+                    &fast_ranges,
+                    scan.access_condition.len(),
+                    scan.access_condition.len(),
+                    0,
+                    false,
+                ) {
+                    return Err(PlanCacheRebuildError::UnsafeRange {
+                        plan_id: scan.base.base.id(),
+                    });
+                }
                 scan.ranges = fast_ranges.into();
                 scan.grouped_ranges = Vec::new();
                 return Ok(());
@@ -1966,5 +1978,36 @@ mod compiled_int_range_tests {
             &CachedPlanRebuildContext::new(&p1),
         )
         .is_none());
+    }
+
+    #[test]
+    fn fast_rebuild_index_scan_rejects_full_bigint_span_as_unsafe_range() {
+        let bigint_ft = FieldType::new(FieldTypeCode::LongLong);
+        let col = make_col(42, bigint_ft);
+        let conds: SharedConditions = vec![
+            cmp_expr("ge", col.clone(), 0),
+            cmp_expr("le", col.clone(), 1),
+        ]
+        .into();
+        let mut scan = tidb_planner_core_operator_physicalop::PhysicalIndexScan::default();
+        scan.idx_cols = vec![col];
+        scan.idx_col_lens = vec![tidb_datatype::UNSPECIFIED_LENGTH];
+        scan.access_condition = conds;
+        scan.ranges = dummy_existing().into();
+
+        // Narrow [10, 20] rebuilds via fast path and keeps range safe.
+        let narrow = [Datum::Int(10), Datum::Int(20)];
+        rebuild_index_scan(&mut scan, &CachedPlanRebuildContext::new(&narrow))
+            .expect("narrow range should rebuild safely");
+        assert_eq!(scan.ranges.len(), 1);
+        assert!(!has_full_range(&scan.ranges, false));
+
+        // Full BIGINT span [i64::MIN, i64::MAX] must fail with UnsafeRange and
+        // NOT overwrite `scan.ranges` with a full range.
+        let full = [Datum::Int(i64::MIN), Datum::Int(i64::MAX)];
+        let err = rebuild_index_scan(&mut scan, &CachedPlanRebuildContext::new(&full))
+            .expect_err("full BIGINT span on narrow cached index plan must fail range_is_safe");
+        assert!(matches!(err, PlanCacheRebuildError::UnsafeRange { .. }));
+        assert!(!has_full_range(&scan.ranges, false));
     }
 }

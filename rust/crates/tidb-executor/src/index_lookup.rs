@@ -732,6 +732,8 @@ impl IndexLookUpExecutor {
     /// Go `IndexLookUpExecutor.open`: `memTracker` reset and attached again,
     /// and a fresh `finished`.
     fn open_inner(&mut self) -> Result<(), ExecError> {
+        self.direct_active = false;
+        self.direct_chunk = None;
         self.shared.mem_tracker.reset();
         self.shared.mem_tracker.attach_to(&self.stmt_mem_tracker);
         // Go `open`'s `e.finished = make(chan struct{})`.
@@ -2276,7 +2278,10 @@ impl IndexLookUpExecutor {
         let req_src: &str = &src.source_type;
         let rg_name = self.shared.ctx.resource_group_name();
         let max_exec_ms = self.shared.ctx.max_execution_time_ms();
-        let max_rows = self.meta.max_chunk_size().clamp(64, 1024);
+        let max_rows = self.meta.max_chunk_size().min(1024);
+        if max_rows == 0 {
+            return Ok(false);
+        }
         let start_ts = self.shared.start_ts;
         if matches!(start_ts, 0 | u64::MAX) {
             return Ok(false);
@@ -2316,15 +2321,21 @@ impl IndexLookUpExecutor {
                     let mut datums = None;
                     for &(h, off, end) in &lookup_res.flat_rows {
                         let val = &lookup_res.flat_buf[off as usize..end as usize];
-                        direct.output.append_row(
-                            &mut datums,
-                            &direct.table,
-                            None,
-                            &decode_ctx,
-                            &mut chunk,
-                            &tidb_table::tables::TableHandle::Int(h),
-                            val,
-                        )?;
+                        if direct
+                            .output
+                            .append_row(
+                                &mut datums,
+                                &direct.table,
+                                None,
+                                &decode_ctx,
+                                &mut chunk,
+                                &tidb_table::tables::TableHandle::Int(h),
+                                val,
+                            )
+                            .is_err()
+                        {
+                            return Ok(false);
+                        }
                     }
                     self.direct_chunk = Some(crate::remote_scan::DirectChunk::new(
                         chunk,
@@ -2388,12 +2399,14 @@ impl IndexLookUpExecutor {
                 tidb_tablecodec::table_key::encode_int_row_key(direct.physical_table_id, h).to_vec(),
             );
         }
+        let mem = self.shared.ctx.statement_memory();
         let Some(bg_res) = self.shared.client.try_batch_get_local_fast(
             &record_keys,
             start_ts,
             max_exec_ms,
             rg_name,
             req_src,
+            Some(&mem.sql_killer().signal),
         ) else {
             return Ok(false);
         };
@@ -2411,15 +2424,21 @@ impl IndexLookUpExecutor {
             else {
                 return Ok(false);
             };
-            direct.output.append_row(
-                &mut datums,
-                &direct.table,
-                None,
-                &decode_ctx,
-                &mut chunk,
-                &tidb_table::tables::TableHandle::Int(h),
-                val,
-            )?;
+            if direct
+                .output
+                .append_row(
+                    &mut datums,
+                    &direct.table,
+                    None,
+                    &decode_ctx,
+                    &mut chunk,
+                    &tidb_table::tables::TableHandle::Int(h),
+                    val,
+                )
+                .is_err()
+            {
+                return Ok(false);
+            }
         }
         let chunk = crate::remote_scan::DirectChunk::new(chunk, &self.shared.mem_tracker)?;
         let mut combined_stats = scan_res.exec_stats;

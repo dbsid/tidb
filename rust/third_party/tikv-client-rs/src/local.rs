@@ -565,4 +565,37 @@ impl LocalDirectExecStats {
             .processed_keys_size
             .saturating_add(processed_versions_size);
     }
+
+    #[inline]
+    pub fn add_from_pb(
+        &mut self,
+        details: Option<&kvrpcpb::ExecDetailsV2>,
+        fallback_rpc_wall_time_ns: u64,
+    ) {
+        let (rpc_ns, proc_ns, wait_ns) = match details.and_then(|d| d.time_detail_v2.as_ref()) {
+            Some(t) => (
+                if t.total_rpc_wall_time_ns > 0 {
+                    t.total_rpc_wall_time_ns
+                } else {
+                    fallback_rpc_wall_time_ns
+                },
+                t.process_wall_time_ns,
+                t.wait_wall_time_ns,
+            ),
+            None => (fallback_rpc_wall_time_ns, 0, 0),
+        };
+        let (snap_ns, total_ver, proc_ver, proc_size) =
+            match details.and_then(|d| d.scan_detail_v2.as_ref()) {
+                Some(s) => (
+                    s.get_snapshot_nanos,
+                    s.total_versions,
+                    s.processed_versions,
+                    s.processed_versions_size,
+                ),
+                None => (0, 0, 0, 0),
+            };
+        self.add(
+            rpc_ns, proc_ns, wait_ns, snap_ns, total_ver, proc_ver, proc_size,
+        );
+    }
 }

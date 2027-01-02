@@ -200,11 +200,14 @@ impl IndexReaderExecutor {
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| ExecError::Internal("the index reader's table is absent from the catalog".into()))?;
         let table_info = table.read_meta();
-        let global = table_info
+        let (global, mv_index) = table_info
             .indices
             .iter_deref()
             .find(|index| index.read().id == scan.index_id)
-            .is_some_and(|index| index.read().global);
+            .map_or((false, false), |index| {
+                let idx = index.read();
+                (idx.global, idx.mv_index)
+            });
         let mut table_ids = vec![scan.physical_table_id];
         let mut partition_id_map = std::collections::BTreeSet::new();
         // Go `buildIndexReader`: a dynamically pruned partitioned table reads
@@ -252,10 +255,11 @@ impl IndexReaderExecutor {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let direct_count_eligible =
-            is_direct_count_index_plan(&plans, &output_offsets, meta.ret_field_types())
-                && table_info.temp_table_type == tidb_model::TempTableType::NONE
-                && table_info.table_cache_status_type == tidb_model::TableCacheStatusType::DISABLE;
+        let direct_count_eligible = !global
+            && !mv_index
+            && is_direct_count_index_plan(&plans, &output_offsets, meta.ret_field_types())
+            && table_info.temp_table_type == tidb_model::TempTableType::NONE
+            && table_info.table_cache_status_type == tidb_model::TableCacheStatusType::DISABLE;
         Ok(Some(Self {
             meta,
             ctx: ctx.clone(),
@@ -664,6 +668,7 @@ fn is_direct_count_index_plan(
     }
     let func = &agg_funcs[0];
     if func.base.name.as_str() != "count"
+        || func.mode != tidb_expression_aggregation::AggFunctionMode::Partial1
         || func.has_distinct
         || !func.order_by_items.is_empty()
     {

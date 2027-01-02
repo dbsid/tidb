@@ -134,6 +134,7 @@ impl RealTiKvSessionTransportFactory for ProductionReadSessionFactory {
         max_execution_duration_ms: u64,
         resource_group_name: &str,
         request_source: &str,
+        cancel_signal: Option<&std::sync::atomic::AtomicU32>,
     ) -> Option<tidb_kv::LocalFastBatchGetResult> {
         let (pairs, stats) = self.tikv_store.store().try_direct_local_batch_get(
             keys,
@@ -141,6 +142,7 @@ impl RealTiKvSessionTransportFactory for ProductionReadSessionFactory {
             max_execution_duration_ms,
             resource_group_name,
             request_source,
+            cancel_signal,
         )?;
         Some(tidb_kv::LocalFastBatchGetResult {
             pairs,

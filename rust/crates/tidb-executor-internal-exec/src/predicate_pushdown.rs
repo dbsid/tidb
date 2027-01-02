@@ -167,6 +167,7 @@ impl PushedScanFilter {
             }
             self.fast_paths
                 .push(FastScanFilter::from_expression(&filter));
+            self.has_cor_col |= tidb_expr::simple_expr::has_cor_column(&filter);
             self.filters.push(filter);
         }
         // The later offer was judged under its own statement context, where

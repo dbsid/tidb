@@ -1189,15 +1189,15 @@ impl Executor for TableReaderExecutor {
             None => mem.operator_tracker(self.meta.id()),
         };
         self.mem_tracker = Some(tracker);
+        self.kv_ranges = None;
+        self.results.clear();
+        self.cur = 0;
         if self.try_open_direct_local_scan()? {
             return Ok(());
         }
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
         let dag = self.reader_dag(&statement)?;
         self.dag_size = dag.encoded.len();
-        self.kv_ranges = None;
-        self.results.clear();
-        self.cur = 0;
         // Go `corColInAccess`: the ranges rebuilt over the outer row, and
         // `groupedRanges` with them when it was set.
         if let Some(rebuild) = &self.range_rebuild {
@@ -1505,6 +1505,7 @@ fn build_direct_table_plan(
             {
                 let f = &agg_funcs[0];
                 if f.base.name.as_str() == "sum"
+                    && f.mode == tidb_expression_aggregation::AggFunctionMode::Partial1
                     && !f.has_distinct
                     && f.order_by_items.is_empty()
                     && f.base.args.len() == 1
@@ -1630,7 +1631,16 @@ impl TableReaderExecutor {
         let req_src: &str = &src.source_type;
         let rg_name = self.ctx.resource_group_name();
         let max_exec_ms = self.ctx.max_execution_time_ms();
-        let max_rows = self.meta.max_chunk_size().clamp(64, 1024);
+        let chunk_cap = self.meta.max_chunk_size();
+        if chunk_cap == 0 {
+            return Ok(false);
+        }
+        let max_rows = match direct {
+            DirectTablePlan::SumInt { .. } => chunk_cap.clamp(64, 1024),
+            DirectTablePlan::PlainScan { .. } | DirectTablePlan::DistinctBinString { .. } => {
+                chunk_cap.min(1024)
+            }
+        };
 
         let use_values_only = match direct {
             DirectTablePlan::PlainScan {
@@ -1703,15 +1713,20 @@ impl TableReaderExecutor {
                         else {
                             return Ok(false);
                         };
-                        output.append_row(
-                            &mut datums,
-                            table,
-                            None,
-                            &decode_ctx,
-                            &mut chunk,
-                            &tidb_table::tables::TableHandle::Int(h),
-                            val,
-                        )?;
+                        if output
+                            .append_row(
+                                &mut datums,
+                                table,
+                                None,
+                                &decode_ctx,
+                                &mut chunk,
+                                &tidb_table::tables::TableHandle::Int(h),
+                                val,
+                            )
+                            .is_err()
+                        {
+                            return Ok(false);
+                        }
                     }
                 }
                 self.direct_chunk = Some(crate::remote_scan::DirectChunk::new(chunk, tracker)?);
@@ -1763,15 +1778,20 @@ impl TableReaderExecutor {
                             else {
                                 return Ok(false);
                             };
-                            output.append_row(
-                                &mut datums,
-                                table,
-                                None,
-                                &decode_ctx,
-                                &mut tmp,
-                                &tidb_table::tables::TableHandle::Int(h),
-                                val,
-                            )?;
+                            if output
+                                .append_row(
+                                    &mut datums,
+                                    table,
+                                    None,
+                                    &decode_ctx,
+                                    &mut tmp,
+                                    &tidb_table::tables::TableHandle::Int(h),
+                                    val,
+                                )
+                                .is_err()
+                            {
+                                return Ok(false);
+                            }
                         }
                         let col = tmp.column(0);
                         for row_idx in 0..tmp.num_rows() {
@@ -1870,15 +1890,20 @@ impl TableReaderExecutor {
                             else {
                                 return Ok(false);
                             };
-                            output.append_row(
-                                &mut datums,
-                                table,
-                                None,
-                                &decode_ctx,
-                                &mut tmp,
-                                &tidb_table::tables::TableHandle::Int(h),
-                                val,
-                            )?;
+                            if output
+                                .append_row(
+                                    &mut datums,
+                                    table,
+                                    None,
+                                    &decode_ctx,
+                                    &mut tmp,
+                                    &tidb_table::tables::TableHandle::Int(h),
+                                    val,
+                                )
+                                .is_err()
+                            {
+                                return Ok(false);
+                            }
                         }
                         let col = tmp.column(0);
                         let mut out = Chunk::new_chunk_with_capacity(
