@@ -85,6 +85,28 @@ pub struct LocalDirectGetResp {
     pub processed_versions_size: u64,
 }
 
+/// Outcome of [`crate::Tikv::try_direct_local_point_get`], returning both the
+/// row bytes and settled RU / storage execution details for SQL observability.
+#[derive(Debug, Default)]
+pub struct LocalDirectPointGetResult {
+    /// Row payload if the key exists (`None` if absent).
+    pub value: Option<Vec<u8>>,
+    /// Settled resource-control RU for this direct point get.
+    pub ru_details: crate::RuDetails,
+    /// Wall-clock duration of the direct local KV call.
+    pub kv_duration: std::time::Duration,
+    /// Storage-reported KV processing time in nanoseconds.
+    pub process_wall_time_ns: u64,
+    /// Storage-reported KV wait time in nanoseconds.
+    pub wait_wall_time_ns: u64,
+    /// Storage-reported total MVCC versions inspected.
+    pub total_versions: u64,
+    /// Storage-reported visible versions processed.
+    pub processed_versions: u64,
+    /// Storage-reported processed bytes.
+    pub processed_versions_size: u64,
+}
+
 impl LocalDirectGetResp {
     /// The execution details a `kvrpcpb::GetResponse` would carry.
     pub(crate) fn exec_details(&self) -> kvrpcpb::ExecDetailsV2 {

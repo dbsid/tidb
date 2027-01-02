@@ -1261,7 +1261,6 @@ impl<PdC: PdClient> KvStore<PdC> {
 
     /// Zero-protobuf direct synchronous local point `Get` for single-key primary-key lookups.
     /// Returns `None` on any cache miss, lock, non-local region, or resource-control fallback.
-    /// Returns `Some(None)` if the key does not exist, or `Some(Some(value))` if found.
     pub fn try_direct_local_point_get(
         &self,
         key: &[u8],
@@ -1269,7 +1268,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         max_execution_duration_ms: u64,
         resource_group_name: &str,
         request_source: &str,
-    ) -> Option<Option<Vec<u8>>> {
+    ) -> Option<crate::local::LocalDirectPointGetResult> {
         if self.keyspace_meta().is_some() || key.is_empty() {
             return None;
         }
@@ -1309,19 +1308,29 @@ impl<PdC: PdClient> KvStore<PdC> {
                 let req_info = || {
                     crate::ResourceControlRequestInfo::new(None, region.peer_store_id, 0, false)
                 };
-                charge.settle(
+                let ru_details = crate::RuDetails::new();
+                charge.settle_ref(
                     req_info,
                     crate::ResourceControlResponseInfo {
                         read_bytes: resp.processed_versions_size,
                         kv_cpu: Duration::from_nanos(resp.process_wall_time_ns),
                         response_size: 0,
                     },
-                    None,
+                    Some(&ru_details),
                 );
                 reg.maybe_poll_health_feedback(false, |fb| {
                     self.runtime.pd.record_local_health_feedback(fb);
                 });
-                Some(resp.value)
+                Some(crate::local::LocalDirectPointGetResult {
+                    value: resp.value,
+                    ru_details,
+                    kv_duration: elapsed,
+                    process_wall_time_ns: resp.process_wall_time_ns,
+                    wait_wall_time_ns: resp.wait_wall_time_ns,
+                    total_versions: resp.total_versions,
+                    processed_versions: resp.processed_versions,
+                    processed_versions_size: resp.processed_versions_size,
+                })
             }
             _ => None,
         }

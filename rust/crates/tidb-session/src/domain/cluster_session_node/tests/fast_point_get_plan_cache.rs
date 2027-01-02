@@ -401,4 +401,173 @@ fn plan_cache_derived_fast_point_get_end_to_end_observability_and_epoch_invalida
             .expect("fresh PREPARE after DDL probe")
             .is_some()
     );
+
+    // 8. P1-7: Autocommit `SELECT ... FOR UPDATE` must NEVER be stamped into fast_point_get_cache
+    // (otherwise SELECT-only users would bypass UPDATE privilege checks on Execution #2+).
+    let stmt_for_update = session
+        .node_conn()
+        .prepare_general("SELECT c FROM fp_cache_t WHERE id = ? FOR UPDATE")
+        .expect("prepare FOR UPDATE");
+    let _ = execute_binary(&mut session, &stmt_for_update, &[1]);
+    assert!(
+        session
+            .node_conn()
+            .try_execute_fast_prepared_point_get(
+                &stmt_for_update,
+                &[PreparedValue::SignedLongLong(1)],
+                &mut row_buf,
+            )
+            .expect("FOR UPDATE probe")
+            .is_none(),
+        "FOR UPDATE must never be admitted to fast_point_get_cache"
+    );
+
+    // 9. P1-8: Non-SET_VAR optimizer/execution hints must NEVER be stamped (otherwise hints like
+    // MAX_EXECUTION_TIME / READ_CONSISTENT_REPLICA are silently dropped on Execution #2+).
+    for hinted_sql in [
+        "SELECT /*+ MAX_EXECUTION_TIME(500) */ c FROM fp_cache_t WHERE id = ?",
+        "SELECT /*+ READ_CONSISTENT_REPLICA() */ c FROM fp_cache_t WHERE id = ?",
+    ] {
+        let stmt_hinted = session
+            .node_conn()
+            .prepare_general(hinted_sql)
+            .expect("prepare hinted query");
+        let _ = execute_binary(&mut session, &stmt_hinted, &[1]);
+        assert!(
+            session
+                .node_conn()
+                .try_execute_fast_prepared_point_get(
+                    &stmt_hinted,
+                    &[PreparedValue::SignedLongLong(1)],
+                    &mut row_buf,
+                )
+                .expect("hinted probe")
+                .is_none(),
+            "hinted query `{hinted_sql}` must never be admitted to fast_point_get_cache"
+        );
+    }
+
+    // 10. P1-9: `SQL_CALC_FOUND_ROWS` must NEVER be stamped into fast_point_get_cache.
+    let stmt_calc = session
+        .node_conn()
+        .prepare_general("SELECT SQL_CALC_FOUND_ROWS c FROM fp_cache_t WHERE id = ?")
+        .expect("prepare SQL_CALC_FOUND_ROWS");
+    let _ = execute_binary(&mut session, &stmt_calc, &[1]);
+    assert!(
+        session
+            .node_conn()
+            .try_execute_fast_prepared_point_get(
+                &stmt_calc,
+                &[PreparedValue::SignedLongLong(1)],
+                &mut row_buf,
+            )
+            .expect("SQL_CALC_FOUND_ROWS probe")
+            .is_none(),
+        "SQL_CALC_FOUND_ROWS must never be admitted to fast_point_get_cache"
+    );
+
+    // 11. P1-10: `ADMIN FLUSH SESSION PLAN_CACHE` and `ADMIN FLUSH INSTANCE PLAN_CACHE`
+    // must immediately invalidate fast_point_get_cache (same-session and epoch-wide).
+    assert!(
+        session
+            .node_conn()
+            .try_execute_fast_prepared_point_get(
+                &stmt_reprepared,
+                &[PreparedValue::SignedLongLong(1)],
+                &mut row_buf,
+            )
+            .expect("pre-flush probe")
+            .is_some()
+    );
+    rows(&mut session, "ADMIN FLUSH SESSION PLAN_CACHE");
+    assert!(
+        session
+            .node_conn()
+            .try_execute_fast_prepared_point_get(
+                &stmt_reprepared,
+                &[PreparedValue::SignedLongLong(1)],
+                &mut row_buf,
+            )
+            .expect("post-session-flush probe")
+            .is_none(),
+        "ADMIN FLUSH SESSION PLAN_CACHE must clear fast_point_get_cache"
+    );
+    let _ = execute_binary(&mut session, &stmt_reprepared, &[1]);
+    assert!(
+        session
+            .node_conn()
+            .try_execute_fast_prepared_point_get(
+                &stmt_reprepared,
+                &[PreparedValue::SignedLongLong(1)],
+                &mut row_buf,
+            )
+            .expect("re-stamped before instance flush")
+            .is_some()
+    );
+    rows(&mut session, "ADMIN FLUSH INSTANCE PLAN_CACHE");
+    assert!(
+        session
+            .node_conn()
+            .try_execute_fast_prepared_point_get(
+                &stmt_reprepared,
+                &[PreparedValue::SignedLongLong(1)],
+                &mut row_buf,
+            )
+            .expect("post-instance-flush probe")
+            .is_none(),
+        "ADMIN FLUSH INSTANCE PLAN_CACHE must bump plan_cache_epoch and invalidate fast_point_get_cache"
+    );
+
+    // 12. P2-6: Verify last_query_info (for_update_ts, txn_scope), active_resource_group,
+    // and Prometheus counters stay in sync on fast hit.
+    let _ = execute_binary(&mut session, &stmt_reprepared, &[1]);
+    let before_pc_hits = tidb_planner_core_metrics::get_plan_cache_hit_counter(false).get();
+    let hit = session
+        .node_conn()
+        .try_execute_fast_prepared_point_get(
+            &stmt_reprepared,
+            &[PreparedValue::SignedLongLong(1)],
+            &mut row_buf,
+        )
+        .expect("observability parity probe")
+        .expect("fast point get hit");
+    assert!(hit.found);
+    assert_eq!(session.vars.last_query_info.start_ts, u64::MAX);
+    assert_eq!(session.vars.last_query_info.for_update_ts, u64::MAX);
+    assert_eq!(session.vars.last_query_info.txn_scope, "global");
+    assert_eq!(session.active_resource_group(), session.vars.resource_group);
+    assert!(
+        tidb_planner_core_metrics::get_plan_cache_hit_counter(false).get() > before_pc_hits,
+        "fast point get must increment prepared plan cache hit counter"
+    );
+
+    // 13. P1-11: When persistent statement summary is active (`supports_fast_update() == false`),
+    // try_execute_fast_prepared_point_get must bail out BEFORE calling storage (zero wasted KV reads).
+    let prev_persistent = tidb_config::config_tree::config::get_global_config()
+        .instance
+        .stmt_summary_enable_persistent;
+    tidb_config::config_tree::config::update_global(|c| {
+        c.instance.stmt_summary_enable_persistent = true;
+    });
+    let kv_before = node.cluster.direct_local_point_gets.load(Ordering::Acquire);
+    let persistent_res = session
+        .node_conn()
+        .try_execute_fast_prepared_point_get(
+            &stmt_reprepared,
+            &[PreparedValue::SignedLongLong(1)],
+            &mut row_buf,
+        )
+        .expect("persistent stmtsummary probe");
+    let kv_after = node.cluster.direct_local_point_gets.load(Ordering::Acquire);
+    tidb_config::config_tree::config::update_global(|c| {
+        c.instance.stmt_summary_enable_persistent = prev_persistent;
+    });
+    assert!(
+        persistent_res.is_none(),
+        "persistent stmtsummary must bail out to execute_general"
+    );
+    assert_eq!(
+        kv_before, kv_after,
+        "persistent stmtsummary bailout must happen BEFORE calling try_direct_local_point_get"
+    );
 }

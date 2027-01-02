@@ -1540,6 +1540,17 @@ pub fn update(fast: &crate::statement_summary::StmtExecFastUpdate<'_>) -> bool {
     !enable_persistent() && STMT_SUMMARY_BY_DIGEST_MAP.update_statement(fast)
 }
 
+/// Reports whether fast borrowed statement-summary updates (`update`) are
+/// supported (true when persistent v2 is off, or when persistent v2 is
+/// initialized and explicitly disabled).
+#[must_use]
+pub fn supports_fast_update() -> bool {
+    if !enable_persistent() {
+        return true;
+    }
+    global_stmt_summary().is_some_and(|s| !s.enabled())
+}
+
 /// Go `Enabled`.
 pub fn enabled() -> bool {
     if enable_persistent() {

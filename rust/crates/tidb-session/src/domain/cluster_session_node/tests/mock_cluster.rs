@@ -470,13 +470,21 @@ impl ClusterTransactions for MockTransactions {
         _max_execution_duration_ms: u64,
         resource_group_name: &str,
         _request_source: &str,
-    ) -> Option<Option<Vec<u8>>> {
+    ) -> Option<tikv_client::local::LocalDirectPointGetResult> {
         if !self.0.direct_local_point_get_enabled.load(Ordering::Acquire) {
             return None;
         }
         self.0.record_resource_group(resource_group_name);
         self.0.direct_local_point_gets.fetch_add(1, Ordering::AcqRel);
-        Some(self.0.committed.lock().unwrap().get(key).cloned())
+        let value = self.0.committed.lock().unwrap().get(key).cloned();
+        let bytes = value.as_ref().map_or(0, |v| v.len() as u64);
+        Some(tikv_client::local::LocalDirectPointGetResult {
+            value,
+            total_versions: 1,
+            processed_versions: u64::from(bytes > 0),
+            processed_versions_size: bytes,
+            ..tikv_client::local::LocalDirectPointGetResult::default()
+        })
     }
 
     /// A current read is at a fresh timestamp.

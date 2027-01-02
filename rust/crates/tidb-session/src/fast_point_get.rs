@@ -82,6 +82,7 @@ pub(crate) struct FastPointGetEpoch {
     pub(crate) metadata_version: u64,
     pub(crate) vars_generation: u64,
     pub(crate) blacklist_generation: u64,
+    pub(crate) plan_cache_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,10 +134,7 @@ pub(crate) struct FastPointGetCache {
 }
 
 fn is_supported_utf8_or_binary_charset(charset: Charset) -> bool {
-    matches!(
-        charset,
-        Charset::Utf8Mb4 | Charset::Utf8 | Charset::Ascii | Charset::Binary
-    )
+    matches!(charset, Charset::Utf8Mb4 | Charset::Utf8 | Charset::Binary)
 }
 
 /// Verifies that the PREPARE-time wire column metadata still matches the live
@@ -153,9 +151,7 @@ fn result_field_matches_live_column(
     if !rf.schema.is_empty() && !rf.schema.eq_ignore_ascii_case(target_db) {
         return false;
     }
-    if !rf.org_table.eq_ignore_ascii_case(live_table_name)
-        || !rf.org_name.eq_ignore_ascii_case(live_col_name)
-    {
+    if rf.org_table.as_str() != live_table_name || rf.org_name.as_str() != live_col_name {
         return false;
     }
     let expected_flags = (ft.flags() & u32::from(u16::MAX)) as u16;
@@ -447,6 +443,11 @@ impl FastPointGetCache {
         entry.plan.as_ref()
     }
 
+    /// Clears all cached entries (called on `ADMIN FLUSH SESSION PLAN_CACHE`).
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     /// Removes any cached entry for `source` so the next execution re-validates
     /// through `execute_general`.
     pub(crate) fn invalidate_source(&mut self, source: &Arc<StatementSource>) {
@@ -491,8 +492,39 @@ impl crate::Session {
         has_binding: bool,
         has_snapshot_ts_evaluator: bool,
     ) {
+        // P1-7 / P1-8 / P1-9: Reject statements whose AST carries any locking
+        // clause (`FOR UPDATE` / `FOR SHARE`), optimizer/execution hints
+        // (`/*+ MAX_EXECUTION_TIME(...) */`, `READ_CONSISTENT_REPLICA`, etc.),
+        // `SQL_CALC_FOUND_ROWS`, or `INTO OUTFILE`, or whose PREPARE privilege
+        // requests require anything beyond `SELECT` (e.g. `UPDATE` on `FOR UPDATE`).
+        let ast_eligible = statement
+            .prepared_ast()
+            .map(crate::PreparedAst::statement)
+            .or_else(|| statement.template())
+            .is_some_and(|stmt| match stmt {
+                tidb_ast::Stmt::Query(q) => match q.as_ref() {
+                    tidb_ast::QueryStmt::Select(sel) => {
+                        sel.lock.is_none()
+                            && sel.hints.is_empty()
+                            && !sel.calc_found_rows
+                            && sel.into_outfile.is_none()
+                    }
+                    _ => false,
+                },
+                _ => false,
+            });
+        let privs_select_only = statement.prepared_ast().is_some_and(|prepared| {
+            prepared
+                .privilege_requests()
+                .iter()
+                .all(|req| req.privilege == tidb_mysql::privilege::SelectPriv)
+        });
         if has_binding
             || has_snapshot_ts_evaluator
+            || !execution.admitted()
+            || !tidb_stmtsummary::v2::stmtsummary::supports_fast_update()
+            || !ast_eligible
+            || !privs_select_only
             || statement.parameter_count() != 1
             || self.in_transaction()
             || !self.is_autocommit()
@@ -575,6 +607,7 @@ impl crate::Session {
             blacklist_generation:
                 tidb_executor::stmt_ctx_build::StmtCtxSession::pushdown_blacklists(self)
                     .generation(),
+            plan_cache_epoch: self.plan_cache_invalidation.epoch(),
         };
         self.fast_point_get_cache
             .record_compiled(epoch, statement.source(), compiled);
@@ -935,6 +968,7 @@ mod tests {
             metadata_version: 7,
             vars_generation: 10,
             blacklist_generation: 2,
+            plan_cache_epoch: 1,
         };
         cache.record_compiled(
             epoch,
@@ -996,6 +1030,18 @@ mod tests {
                 .lookup_verified(
                     FastPointGetEpoch {
                         blacklist_generation: 3,
+                        ..epoch
+                    },
+                    &stmt,
+                    &catalog
+                )
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup_verified(
+                    FastPointGetEpoch {
+                        plan_cache_epoch: 2,
                         ..epoch
                     },
                     &stmt,

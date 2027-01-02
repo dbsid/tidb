@@ -187,7 +187,7 @@ pub trait ClusterTransactions: Send + Sync {
         _max_execution_duration_ms: u64,
         _resource_group_name: &str,
         _request_source: &str,
-    ) -> Option<Option<Vec<u8>>> {
+    ) -> Option<tikv_client::local::LocalDirectPointGetResult> {
         None
     }
 
@@ -1042,7 +1042,7 @@ where
         max_execution_duration_ms: u64,
         resource_group_name: &str,
         request_source: &str,
-    ) -> Option<Option<Vec<u8>>> {
+    ) -> Option<tikv_client::local::LocalDirectPointGetResult> {
         self.opener.store().store().try_direct_local_point_get(
             key,
             start_ts,

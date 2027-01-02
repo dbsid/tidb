@@ -2331,6 +2331,9 @@ impl<'s> ClusterServerSession<'s> {
         };
         if self.session.in_sandbox_mode()
             || tidb_sem_v2::is_enabled()
+            || self.session.session_extensions.has_stmt_event_listeners()
+            || !tidb_stmtsummary::v2::stmtsummary::supports_fast_update()
+            || tidb_logutil::get_level() <= tidb_log::Level::Debug
             || self.session.vars().restricted_sql
             || self.session.vars().in_multi_stmts
             || self.session.vars().enable_external_ts_read()
@@ -2361,8 +2364,8 @@ impl<'s> ClusterServerSession<'s> {
             return Ok(None);
         }
 
-        // Always read the live InfoSchema version AND session variable/blacklist generations
-        // so ANY cross-connection DDL or session environment mutation fails closed in O(1).
+        // Always read the live InfoSchema version AND session variable/blacklist/plan-cache epochs
+        // so ANY cross-connection DDL, ADMIN FLUSH PLAN_CACHE, or session mutation fails closed in O(1).
         let catalog = self.node.latest_info_schema();
         let schema_version = catalog.schema_meta_version();
         let epoch = crate::fast_point_get::FastPointGetEpoch {
@@ -2373,6 +2376,7 @@ impl<'s> ClusterServerSession<'s> {
                 self.session,
             )
             .generation(),
+            plan_cache_epoch: self.session.plan_cache_invalidation.epoch(),
         };
         let (
             db_name,
@@ -2424,7 +2428,7 @@ impl<'s> ClusterServerSession<'s> {
         let started_mono = tidb_goruntime::time::Instant::now();
         let key = tidb_tablecodec::table_key::encode_int_row_key(table_id, handle);
         let max_exec_ms = self.session.vars().max_execution_time();
-        let Some(maybe_row) = self.node.transactions.try_direct_local_point_get(
+        let Some(point_res) = self.node.transactions.try_direct_local_point_get(
             &key,
             read_ts,
             max_exec_ms,
@@ -2434,7 +2438,7 @@ impl<'s> ClusterServerSession<'s> {
             return Ok(None);
         };
 
-        let found = match maybe_row {
+        let found = match point_res.value {
             None => {
                 row_buf.clear();
                 false
@@ -2453,19 +2457,39 @@ impl<'s> ClusterServerSession<'s> {
         };
         let elapsed = started_mono.elapsed();
 
+        let mut exec_detail = tidb_execdetails::exec_details::ExecDetails {
+            request_count: 1,
+            ..tidb_execdetails::exec_details::ExecDetails::default()
+        };
+        exec_detail.cop_exec_details.time_detail.process_time =
+            std::time::Duration::from_nanos(point_res.process_wall_time_ns);
+        exec_detail.cop_exec_details.time_detail.wait_time =
+            std::time::Duration::from_nanos(point_res.wait_wall_time_ns);
+        exec_detail.cop_exec_details.time_detail.total_rpc_wall_time = point_res.kv_duration;
+        if point_res.total_versions > 0 || point_res.processed_versions > 0 {
+            exec_detail.cop_exec_details.scan_detail = Some(tidb_execdetails::exec_details::ScanDetail {
+                total_keys: point_res.total_versions as i64,
+                processed_keys: point_res.processed_versions as i64,
+                processed_keys_size: point_res.processed_versions_size as i64,
+                ..tidb_execdetails::exec_details::ScanDetail::default()
+            });
+        }
+        let kv_detail = tikv_client::util::ExecDetailsSnapshot {
+            wait_kv_response_duration_ns: i64::try_from(point_res.kv_duration.as_nanos())
+                .unwrap_or(i64::MAX),
+            ..tikv_client::util::ExecDetailsSnapshot::default()
+        };
+
         // Update `information_schema.statements_summary` before committing session state.
-        // If the 30-minute summary window rotated (or persistent summary needs a full
-        // `StmtExecInfo`), `update` returns `false` without mutating summary counters,
-        // and we fall back once to `execute_general` so `summary_new_digest` registers it.
+        // If the 30-minute summary window rotated, `update` returns `false` without
+        // mutating summary counters, and we fall back once to `execute_general` so
+        // `summary_new_digest` registers it.
         if tidb_stmtsummary::v2::stmtsummary::enabled() {
             let user = self
                 .session
                 .current_identity()
                 .map_or("", |(u, _)| u);
             if !user.is_empty() || tidb_stmtsummary::v2::stmtsummary::enabled_internal() {
-                let no_exec_detail = tidb_execdetails::exec_details::ExecDetails::default();
-                let no_kv_detail = tikv_client::util::ExecDetailsSnapshot::default();
-                let no_ru = tikv_client::RuDetails::default();
                 let fast_summary = tidb_stmtsummary::statement_summary::StmtExecFastUpdate {
                     schema_name: &current_db_lower,
                     digest: statement.source().digest.as_str(),
@@ -2493,13 +2517,13 @@ impl<'s> ClusterServerSession<'s> {
                     exec_retry_count: 0,
                     exec_retry_time: std::time::Duration::ZERO,
                     result_rows: i64::from(found),
-                    tikv_exec_details: Some(&no_kv_detail),
+                    tikv_exec_details: Some(&kv_detail),
                     write_sql_resp_duration: std::time::Duration::ZERO,
-                    ru_detail: Some(&no_ru),
+                    ru_detail: Some(&point_res.ru_details),
                     cpu_usages: tidb_ppcpuusage::CpuUsages::default(),
                     storage_kv: true,
                     storage_mpp: false,
-                    exec_detail: &no_exec_detail,
+                    exec_detail: &exec_detail,
                     cop_tasks: None,
                 };
                 if !tidb_stmtsummary::v2::stmtsummary::update(&fast_summary) {
@@ -2515,6 +2539,11 @@ impl<'s> ClusterServerSession<'s> {
         // Because this kernel is compiled directly from and epoch-synchronized with
         // the Prepared Plan Cache entry, `@@last_plan_from_cache` accurately reports `1`.
         self.session.tidb_one_begin_stmt(statement.template());
+        self.session
+            .active_resource_group
+            .clone_from(&self.session.vars.resource_group);
+        self.session.statement_retargets_txn_resource_group = false;
+        self.session.publish_statement_resource_group();
         self.session.reset_telemetry_info();
         self.session.vars.prev_found_in_plan_cache =
             std::mem::take(&mut self.session.vars.found_in_plan_cache);
@@ -2525,17 +2554,47 @@ impl<'s> ClusterServerSession<'s> {
         self.session.clear_statement_message();
         self.session.vars.prev_row_count = -1;
         self.session.vars.last_found_rows = u64::from(found);
+        if self.session.vars.last_query_info.txn_scope.is_empty() {
+            self.session.vars.last_query_info.txn_scope = "global".to_owned();
+        }
         self.session.vars.last_query_info.start_ts = read_ts;
-        self.session.vars.last_query_info.for_update_ts = 0;
-        self.session.vars.last_query_info.ru_consumption = 0.0;
-        self.session.vars.last_query_info.ru_v2_consumption = 0.0;
+        self.session.vars.last_query_info.for_update_ts = read_ts;
+        self.session.vars.last_query_info.ru_consumption =
+            point_res.ru_details.read_ru() + point_res.ru_details.write_ru();
+        self.session.vars.last_query_info.ru_v2_consumption = point_res.ru_details.tikv_ru_v2();
         self.session.vars.last_query_info.err_msg.clear();
         self.node.ok_packet = WriteOutcome::default();
         self.session.count_executed_statement();
         self.session.update_telemetry_metric();
 
+        // Maintain Prometheus QPS and prepared plan-cache hit parity.
+        tidb_planner_core_metrics::inc_plan_cache_hit(false);
+        if tidb_config::config_tree::config::get_global_config()
+            .status
+            .record_qps_by_db
+        {
+            tidb_metrics::local_series::with_series(
+                &tidb_metrics::executor::DB_STATEMENT_TOTAL,
+                &[db_name.as_ref(), "Select"],
+                |counter| counter.inc(),
+            );
+        } else {
+            tidb_metrics::local_series::with_series(
+                &tidb_metrics::executor::STATEMENT_TOTAL,
+                &[
+                    db_name.as_ref(),
+                    self.session.vars.resource_group.as_str(),
+                    "Select",
+                ],
+                |counter| counter.inc(),
+            );
+        }
+
         let slow_threshold_ms = self.session.vars.slow_log_threshold();
-        if slow_threshold_ms > 0 && (elapsed.as_millis() as u64) >= (slow_threshold_ms as u64) {
+        if self.session.vars.enable_slow_log()
+            && slow_threshold_ms > 0
+            && (elapsed.as_millis() as u64) >= (slow_threshold_ms as u64)
+        {
             Self::log_slow_fast_point_get(
                 self.session,
                 statement,
@@ -2544,6 +2603,7 @@ impl<'s> ClusterServerSession<'s> {
                 read_ts,
                 found,
                 elapsed,
+                exec_detail,
             );
         }
 
@@ -2556,6 +2616,7 @@ impl<'s> ClusterServerSession<'s> {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn log_slow_fast_point_get(
         session: &mut crate::Session,
         statement: &PreparedGeneral,
@@ -2564,6 +2625,7 @@ impl<'s> ClusterServerSession<'s> {
         read_ts: u64,
         found: bool,
         elapsed: std::time::Duration,
+        exec_detail: tidb_execdetails::exec_details::ExecDetails,
     ) {
         let login = session
             .vars
@@ -2572,6 +2634,7 @@ impl<'s> ClusterServerSession<'s> {
             .and_then(|identity| identity.split_once('@'))
             .map(|(user, host)| (user.to_owned(), host.to_owned()));
         let conn_id = session.connection_id();
+        let session_alias = session.vars.session_alias().to_owned();
         let sql_text = if session.vars.enable_redact_log().eq_ignore_ascii_case("OFF") {
             statement.source().text.as_ref()
         } else {
@@ -2595,12 +2658,14 @@ impl<'s> ClusterServerSession<'s> {
             storage_kv: true,
             result_rows: i64::from(found),
             resource_group_name: session.vars.resource_group.clone(),
+            exec_detail,
             ..tidb_variable::slow_log::SlowQueryLogItems::default()
         };
         let vars = tidb_variable::slow_log::SlowLogSessionVars {
             client_ip: login.as_ref().map(|(_, host)| host.clone()),
             user: login,
             connection_id: conn_id,
+            session_alias: session_alias.clone(),
             current_db: session.vars.current_db.clone(),
             in_restricted_sql: session.vars.restricted_sql,
             current_db_changed: session.vars.current_db_changed,
@@ -2609,6 +2674,25 @@ impl<'s> ClusterServerSession<'s> {
         let entry = tidb_variable::slow_log::slow_log_format(&vars, &items);
         session.vars.current_db_changed = false;
         tidb_logutil::slow_query_logger().warn(&entry, &[]);
+        {
+            use tidb_metrics::server as m;
+            let label = if session.vars.restricted_sql {
+                "internal"
+            } else {
+                "general"
+            };
+            let cop = &items.exec_detail.cop_exec_details;
+            m::SLOW_QUERY_PROCESS_DURATION
+                .with_label_values(&[label])
+                .observe(items.time_total.as_secs_f64());
+            m::SLOW_QUERY_COP_DURATION
+                .with_label_values(&[label])
+                .observe(cop.time_detail.process_time.as_secs_f64());
+            m::SLOW_QUERY_WAIT_DURATION
+                .with_label_values(&[label])
+                .observe(cop.time_detail.wait_time.as_secs_f64());
+            m::SLOW_QUERY_TOTAL.with_label_values(&[label]).inc();
+        }
         tidb_domain::topn_slow_query::log_slow_query(tidb_domain::topn_slow_query::SlowQueryInfo {
             sql: items.sql,
             start: Some(
@@ -2621,7 +2705,7 @@ impl<'s> ClusterServerSession<'s> {
             detail: items.exec_detail.to_string(),
             succ: true,
             conn_id,
-            sess_alias: String::new(),
+            sess_alias: session_alias,
             txn_ts: read_ts,
             user: session
                 .vars
