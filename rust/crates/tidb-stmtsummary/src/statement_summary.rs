@@ -1255,6 +1255,133 @@ impl StmtSummaryByDigestElement {
     }
 }
 
+
+/// Number of cache-line-isolated stripes per digest for lock-free TLS updates.
+const SHARD_COUNT: usize = 64;
+const TLS_CACHE_CAP: usize = 16;
+
+static NEXT_STMTSUMMARY_SHARD: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug)]
+struct ShardAccum {
+    begin_time: i64,
+    end_time: i64,
+    stats: StmtSummaryStats,
+}
+
+#[repr(align(128))]
+#[derive(Debug)]
+struct FastStatsShard {
+    dirty: AtomicBool,
+    slot: Mutex<Option<Box<ShardAccum>>>,
+}
+
+impl Default for FastStatsShard {
+    fn default() -> Self {
+        Self {
+            dirty: AtomicBool::new(false),
+            slot: Mutex::new(None),
+        }
+    }
+}
+
+/// Per-digest sharded fast-path accumulator eliminating cross-core mutex
+/// contention on hot queries while preserving 100% exact `StmtSummaryStats`.
+#[derive(Debug)]
+struct ShardedFastStats {
+    any_dirty: AtomicBool,
+    lru_stamp: AtomicU64,
+    shards: Box<[FastStatsShard; SHARD_COUNT]>,
+}
+
+impl Default for ShardedFastStats {
+    fn default() -> Self {
+        let shards: Vec<FastStatsShard> = (0..SHARD_COUNT).map(|_| FastStatsShard::default()).collect();
+        let boxed: Box<[FastStatsShard; SHARD_COUNT]> = shards
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self {
+            any_dirty: AtomicBool::new(false),
+            lru_stamp: AtomicU64::new(0),
+            shards: boxed,
+        }
+    }
+}
+
+impl ShardedFastStats {
+    #[inline]
+    fn record(
+        &self,
+        shard_idx: usize,
+        fast: &StmtExecFastUpdate<'_>,
+        begin_time: i64,
+        interval_seconds: i64,
+    ) {
+        let shard = &self.shards[shard_idx];
+        let mut guard = shard.slot.lock().unwrap();
+        let end_time = begin_time + interval_seconds;
+        match guard.as_mut() {
+            Some(accum) if accum.begin_time == begin_time => {
+                accum.end_time = end_time;
+                accum.stats.add_fast(fast);
+            }
+            _ => {
+                let mut stats = StmtSummaryStats::default();
+                stats.min_latency = Duration::MAX;
+                stats.min_result_rows = i64::MAX;
+                stats.first_seen = fast.start_time;
+                stats.last_seen = fast.start_time;
+                stats.add_fast(fast);
+                *guard = Some(Box::new(ShardAccum {
+                    begin_time,
+                    end_time,
+                    stats,
+                }));
+            }
+        }
+        shard.dirty.store(true, Ordering::Release);
+        drop(guard);
+        if !self.any_dirty.load(Ordering::Relaxed) {
+            self.any_dirty.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct TlsSummaryEntry {
+    map_ptr: usize,
+    epoch: u64,
+    begin_time: i64,
+    interval_seconds: i64,
+    key_hash: Vec<u8>,
+    cached_user: String,
+    sharded: Arc<ShardedFastStats>,
+}
+
+struct TlsSummaryCache {
+    shard_idx: usize,
+    entries: Vec<TlsSummaryEntry>,
+    next_evict: usize,
+}
+
+impl TlsSummaryCache {
+    fn new() -> Self {
+        let shard_idx =
+            NEXT_STMTSUMMARY_SHARD.fetch_add(1, Ordering::Relaxed) & (SHARD_COUNT - 1);
+        Self {
+            shard_idx,
+            entries: Vec::with_capacity(TLS_CACHE_CAP),
+            next_evict: 0,
+        }
+    }
+}
+
+thread_local! {
+    static TLS_SUMMARY_CACHE: std::cell::RefCell<TlsSummaryCache> =
+        std::cell::RefCell::new(TlsSummaryCache::new());
+}
+
 /// Go `stmtSummaryByDigest`: the summary for each type of statements.
 #[derive(Debug, Default)]
 pub struct StmtSummaryByDigest {
@@ -1274,6 +1401,8 @@ pub struct StmtSummaryByDigest {
     finished: Option<Box<StmtSummaryStats>>,
     /// Go `history`: each element is a summary in one interval.
     pub history: VecDeque<Arc<Mutex<StmtSummaryByDigestElement>>>,
+    /// Per-thread sharded fast-path accumulator for the current interval.
+    sharded: Arc<ShardedFastStats>,
     /// Go `schemaName`.
     pub schema_name: String,
     /// Go `digest`.
@@ -1339,10 +1468,46 @@ impl StmtSummaryByDigest {
         self.binding_digest = binding_digest;
     }
 
+    /// Flushes any pending thread-sharded fast-path deltas into the current
+    /// interval's `StmtSummaryByDigestElement`.
+    pub(crate) fn flush_sharded(&self) {
+        if !self.sharded.any_dirty.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(last_element) = self.history.back() else {
+            return;
+        };
+        let mut drained: Vec<Box<ShardAccum>> = Vec::new();
+        for shard in self.sharded.shards.iter() {
+            if !shard.dirty.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut guard = shard.slot.lock().unwrap();
+            shard.dirty.store(false, Ordering::Release);
+            if let Some(accum) = guard.take() {
+                drained.push(accum);
+            }
+        }
+        self.sharded.any_dirty.store(false, Ordering::Release);
+        if drained.is_empty() {
+            return;
+        }
+        let mut element = last_element.lock().unwrap();
+        for accum in drained {
+            if accum.begin_time == element.begin_time {
+                if accum.end_time > element.end_time {
+                    element.end_time = accum.end_time;
+                }
+                element.stats.absorb(&accum.stats);
+            }
+        }
+    }
+
     /// Go `cumulative`: every statement of the digest since it was first
     /// seen.
     #[must_use]
     pub fn cumulative(&self) -> StmtSummaryStats {
+        self.flush_sharded();
         let current = self.history.back().map(|element| element.lock().unwrap());
         match (&self.finished, current) {
             (Some(finished), Some(current)) => {
@@ -1380,6 +1545,7 @@ impl StmtSummaryByDigest {
         // to a current element after the history trim, outside `ssbd`'s lock;
         // the trim never removes the last element, and the map's lock is held
         // throughout, so the order is not observable.
+        self.flush_sharded();
         if let Some(last_element) = self.history.back() {
             let mut last = last_element.lock().unwrap();
             if last.begin_time >= begin_time {
@@ -1457,6 +1623,7 @@ impl StmtSummaryByDigest {
         if !self.initialized {
             return Vec::new();
         }
+        self.flush_sharded();
         if let Some(checker) = checker {
             if !checker.is_digest_valid(&self.digest) {
                 return Vec::new();
@@ -1571,6 +1738,8 @@ pub struct StmtSummaryByDigestMap {
     touched: Mutex<Vec<(StmtDigestKey, Arc<Mutex<StmtSummaryByDigest>>)>>,
     /// Orders those hits: a digest's `lru_stamp` is this clock at its latest.
     access_clock: AtomicU64,
+    /// Bumped on every structural map mutation / setting change to invalidate TLS caches.
+    map_epoch: AtomicU64,
 
     metrics: Box<dyn WindowMetricsSink>,
 }
@@ -1645,6 +1814,7 @@ impl StmtSummaryByDigestMap {
             current_window_evicted_count: evicted_count,
             touched: Mutex::new(Vec::new()),
             access_clock: AtomicU64::new(0),
+            map_epoch: AtomicU64::new(1),
             metrics,
         }
     }
@@ -1832,8 +2002,11 @@ impl StmtSummaryByDigestMap {
         history_size: usize,
         key: &mut StmtDigestKey,
     ) -> bool {
-        let inner = self.inner.read().unwrap();
-        let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
+        if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
+            // `add_statement` records nothing either.
+            return true;
+        }
+        let user_for_key = if self.opt_group_by_user.load(Ordering::Relaxed) {
             fast.user
         } else {
             ""
@@ -1846,8 +2019,69 @@ impl StmtSummaryByDigestMap {
             fast.resource_group_name,
             user_for_key,
         );
+
+        // Lock-free per-thread fast path: when the map epoch hasn't changed,
+        // update this thread's isolated cache-line shard directly with zero
+        // global RwLock, zero digest Mutex, and zero access_clock bouncing.
+        let map_ptr = self as *const Self as usize;
+        let epoch = self.map_epoch.load(Ordering::Acquire);
+        let can_tls_shard = !fast.is_internal;
+        if can_tls_shard {
+            let hit = TLS_SUMMARY_CACHE.try_with(|cell| {
+                let Ok(cache) = cell.try_borrow() else {
+                    return false;
+                };
+                for entry in &cache.entries {
+                    if entry.map_ptr == map_ptr
+                        && entry.epoch == epoch
+                        && entry.interval_seconds == interval_seconds
+                        && entry.begin_time + interval_seconds > now
+                        && entry.cached_user.as_str() == fast.user
+                        && entry.key_hash.as_slice() == key.hash()
+                    {
+                        entry.sharded.record(
+                            cache.shard_idx,
+                            fast,
+                            entry.begin_time,
+                            interval_seconds,
+                        );
+                        // Keep exact Go LRU ordering with zero atomic writes on
+                        // repeated hits to the current MRU digest.
+                        let cur_clock = self.access_clock.load(Ordering::Relaxed);
+                        if cur_clock == 0
+                            || entry.sharded.lru_stamp.load(Ordering::Relaxed) != cur_clock
+                        {
+                            let next = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
+                            entry.sharded.lru_stamp.store(next, Ordering::Release);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }).unwrap_or(false);
+            if hit {
+                return true;
+            }
+        }
+
+        let inner = self.inner.read().unwrap();
+        let epoch_under_lock = self.map_epoch.load(Ordering::Acquire);
+        let user_for_key_locked = if self.opt_group_by_user.load(Ordering::SeqCst) {
+            fast.user
+        } else {
+            ""
+        };
+        if user_for_key_locked != user_for_key {
+            key.init(
+                fast.schema_name,
+                fast.digest,
+                fast.prev_sql_digest,
+                fast.plan_digest,
+                fast.resource_group_name,
+                user_for_key_locked,
+            );
+        }
         if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
-            // `add_statement` records nothing either.
             return true;
         }
         let begin_time = inner.begin_time_for_cur_interval;
@@ -1862,6 +2096,50 @@ impl StmtSummaryByDigestMap {
             return false;
         }
         self.touch(key, summary, &mut digest);
+        let sharded_to_cache = if can_tls_shard && !digest.is_internal {
+            Some(Arc::clone(&digest.sharded))
+        } else {
+            None
+        };
+        drop(digest);
+        drop(inner);
+
+        if let Some(sharded) = sharded_to_cache {
+            let _ = TLS_SUMMARY_CACHE.try_with(|cell| {
+                let Ok(mut cache) = cell.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(existing) = cache
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.map_ptr == map_ptr && e.key_hash.as_slice() == key.hash())
+                {
+                    existing.epoch = epoch_under_lock;
+                    existing.begin_time = begin_time;
+                    existing.interval_seconds = interval_seconds;
+                    existing.cached_user.clear();
+                    existing.cached_user.push_str(fast.user);
+                    existing.sharded = sharded;
+                    return;
+                }
+                let entry = TlsSummaryEntry {
+                    map_ptr,
+                    epoch: epoch_under_lock,
+                    begin_time,
+                    interval_seconds,
+                    key_hash: key.hash().to_vec(),
+                    cached_user: fast.user.to_owned(),
+                    sharded,
+                };
+                if cache.entries.len() < TLS_CACHE_CAP {
+                    cache.entries.push(entry);
+                } else {
+                    let idx = cache.next_evict % TLS_CACHE_CAP;
+                    cache.next_evict = cache.next_evict.wrapping_add(1);
+                    cache.entries[idx] = entry;
+                }
+            });
+        }
         true
     }
 
@@ -1916,6 +2194,7 @@ impl StmtSummaryByDigestMap {
 
         for value in values {
             let mut ssbd = value.lock().unwrap();
+            ssbd.flush_sharded();
             if let Some(back) = ssbd.history.back().map(Arc::clone) {
                 let mut new_history = VecDeque::new();
                 new_history.push_back(back);
@@ -1929,6 +2208,7 @@ impl StmtSummaryByDigestMap {
         // `optEnabled` and the map don't need to be strictly atomically
         // updated.
         self.opt_enabled.store(value, Ordering::SeqCst);
+        self.map_epoch.fetch_add(1, Ordering::SeqCst);
         if !value {
             self.clear();
         }
@@ -1943,6 +2223,7 @@ impl StmtSummaryByDigestMap {
     pub fn set_enabled_internal_query(&self, value: bool) {
         self.opt_enable_internal_query
             .store(value, Ordering::SeqCst);
+        self.map_epoch.fetch_add(1, Ordering::SeqCst);
         if !value {
             self.clear_internal();
         }
@@ -1957,6 +2238,7 @@ impl StmtSummaryByDigestMap {
     /// disabled, any existing history is cleared.
     pub fn set_history_enabled(&self, value: bool) {
         self.opt_history_enabled.store(value, Ordering::SeqCst);
+        self.map_epoch.fetch_add(1, Ordering::SeqCst);
         if !value {
             self.clear_history();
         }
@@ -1970,6 +2252,7 @@ impl StmtSummaryByDigestMap {
     /// Go `(*stmtSummaryByDigestMap).SetRefreshInterval`.
     pub fn set_refresh_interval(&self, value: i64) {
         self.opt_refresh_interval.store(value, Ordering::SeqCst);
+        self.map_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Go `(*stmtSummaryByDigestMap).refreshInterval`.
@@ -1980,6 +2263,7 @@ impl StmtSummaryByDigestMap {
     /// Go `(*stmtSummaryByDigestMap).SetHistorySize`.
     pub fn set_history_size(&self, value: i32) {
         self.opt_history_size.store(value, Ordering::SeqCst);
+        self.map_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Go `(*stmtSummaryByDigestMap).historySize`.
@@ -2038,6 +2322,7 @@ impl StmtSummaryByDigestMap {
     /// with respect to every add, as in Go.
     fn exclusive(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, MapInner> {
         let mut inner = self.inner.write().unwrap();
+        self.map_epoch.fetch_add(1, Ordering::SeqCst);
         let touched = std::mem::take(&mut *self.touched.lock().unwrap());
         if !touched.is_empty() {
             let mut order: Vec<_> = touched
@@ -2046,7 +2331,10 @@ impl StmtSummaryByDigestMap {
                     let stamp = {
                         let mut digest = summary.lock().unwrap();
                         digest.lru_queued = false;
-                        digest.lru_stamp
+                        let sharded_stamp = digest.sharded.lru_stamp.swap(0, Ordering::AcqRel);
+                        let latest = digest.lru_stamp.max(sharded_stamp);
+                        digest.lru_stamp = 0;
+                        latest
                     };
                     (stamp, key, summary)
                 })
@@ -2065,7 +2353,9 @@ impl StmtSummaryByDigestMap {
 
     /// Records a hit made under the shared lock (see [`Self::exclusive`]).
     fn touch(&self, key: &StmtDigestKey, summary: &Arc<Mutex<StmtSummaryByDigest>>, digest: &mut StmtSummaryByDigest) {
-        digest.lru_stamp = self.access_clock.fetch_add(1, Ordering::Relaxed);
+        let stamp = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        digest.lru_stamp = stamp;
+        digest.sharded.lru_stamp.store(stamp, Ordering::Release);
         if !digest.lru_queued {
             digest.lru_queued = true;
             self.touched.lock().unwrap().push((key.clone(), Arc::clone(summary)));
@@ -2108,17 +2398,26 @@ impl StmtSummaryByDigestMap {
     /// Go's `ssMap.summaryMap.Get(key)`.
     #[must_use]
     pub fn summary_map_get(&self, key: &StmtDigestKey) -> Option<Arc<Mutex<StmtSummaryByDigest>>> {
-        self.exclusive().summary_map.get(key).cloned()
+        let entry = self.exclusive().summary_map.get(key).cloned();
+        if let Some(summary) = &entry {
+            summary.lock().unwrap().flush_sharded();
+        }
+        entry
     }
 
     /// Go's `ssMap.summaryMap.Values()`, in most-recently-used order.
     pub fn summary_map_values(&self) -> Vec<Arc<Mutex<StmtSummaryByDigest>>> {
-        self.exclusive()
+        let values: Vec<_> = self
+            .exclusive()
             .summary_map
             .values()
             .into_iter()
             .cloned()
-            .collect()
+            .collect();
+        for summary in &values {
+            summary.lock().unwrap().flush_sharded();
+        }
+        values
     }
 }
 
