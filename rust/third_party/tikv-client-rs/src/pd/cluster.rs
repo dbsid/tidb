@@ -59,7 +59,7 @@ pub struct Cluster {
 }
 
 /// The current TSO client, shared with requests in flight.
-pub(crate) type TsoSlot = Arc<std::sync::RwLock<Option<Arc<TsoClient>>>>;
+pub(crate) type TsoSlot = Arc<arc_swap::ArcSwapOption<TsoClient>>;
 
 /// Go `ServiceDiscovery.ScheduleCheckMemberChanged` / `CheckMemberChanged`
 /// as the owning client implements them.
@@ -594,7 +594,7 @@ impl Cluster {
     /// pd-client `GetTSAsync(ctx).Wait()` over the current TSO client.
     pub fn get_timestamp(&self) -> impl Future<Output = Result<Timestamp>> + Send + 'static {
         let slot = self.tso.clone();
-        async move { super::tso::get_ts_async(move || slot.read().unwrap().clone()).await }
+        async move { super::tso::get_ts_async(move || slot.load_full()).await }
     }
 
     /// The slot holding the current TSO client (Go `getTSOClient()`).
@@ -1442,7 +1442,7 @@ impl Cluster {
         if self.client.is_none() {
             return Err(Error::ContextCanceled);
         }
-        let current = self.tso.read().unwrap().clone();
+        let current = self.tso.load_full();
         let mut setup = None;
         match provider {
             TsoProvider::Pd {
@@ -1457,7 +1457,7 @@ impl Cluster {
                 if reset {
                     let (client, view) = self.new_tso_client(&route, service_urls, timeout);
                     log::info!("[pd] tso provider changed to pd");
-                    *self.tso.write().unwrap() = Some(Arc::clone(&client));
+                    self.tso.store(Some(Arc::clone(&client)));
                     self.tso_view = view;
                     self.retired_tso.extend(current);
                     self.retired_tso_svc_discovery
@@ -1480,7 +1480,7 @@ impl Cluster {
                 let (svc_discovery, client) = pending.defuse();
                 log::info!("[pd] tso provider changed to tso server");
                 let keyspace_id = svc_discovery.get_keyspace_id();
-                *self.tso.write().unwrap() = Some(Arc::clone(&client));
+                self.tso.store(Some(Arc::clone(&client)));
                 self.retired_tso.extend(current);
                 self.retired_tso_svc_discovery
                     .extend(self.tso_svc_discovery.replace(svc_discovery));
@@ -1548,7 +1548,7 @@ impl Cluster {
         self.channels.close();
         self.client.take();
         self.keyspace_client.take();
-        let current = self.tso.write().unwrap().take();
+        let current = self.tso.swap(None);
         self.retired_tso.extend(current);
         self.retired_tso_svc_discovery
             .extend(self.tso_svc_discovery.take());
@@ -1562,7 +1562,7 @@ impl Cluster {
 
     #[cfg(test)]
     pub(crate) fn tso_for_test(&self) -> Arc<TsoClient> {
-        self.tso.read().unwrap().clone().unwrap()
+        self.tso.load_full().unwrap()
     }
 
     pub(crate) fn finish_retirement(&mut self) {
@@ -1574,7 +1574,7 @@ impl Cluster {
 impl Drop for Cluster {
     fn drop(&mut self) {
         self.channels.close();
-        if let Some(client) = self.tso.write().unwrap().take() {
+        if let Some(client) = self.tso.swap(None) {
             client.ctx().cancel();
         }
         for client in &self.retired_tso {
@@ -1941,7 +1941,7 @@ impl Connection {
             members,
             discovery,
             route,
-            tso: Arc::new(std::sync::RwLock::new(tso_client)),
+            tso: Arc::new(arc_swap::ArcSwapOption::new(tso_client)),
             tso_svc_discovery,
             tso_applied,
             tso_view,

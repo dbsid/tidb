@@ -5,6 +5,7 @@
 //! manager, starts the batch's deadline and hands it to the stream; the
 //! stream's receive loop finishes the batch.
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -41,7 +42,7 @@ pub(crate) struct TsoInfo {
     pub(crate) tso_server: Arc<str>,
     req_keyspace_group_id: u32,
     resp_keyspace_group_id: u32,
-    resp_received_at: SystemTime,
+    resp_received_at: Option<SystemTime>,
     pub(crate) physical: i64,
     pub(crate) logical: i64,
     source_stream_id: Arc<str>,
@@ -54,7 +55,7 @@ impl TsoInfo {
             tso_server: Arc::from("test"),
             req_keyspace_group_id: resp_keyspace_group_id,
             resp_keyspace_group_id,
-            resp_received_at: SystemTime::now(),
+            resp_received_at: Some(SystemTime::now()),
             physical,
             logical,
             source_stream_id: Arc::from("test-1"),
@@ -70,12 +71,132 @@ pub(super) const TOKEN_CH_CAPACITY: usize = 64;
 type BatchController = Controller<Request>;
 
 /// Go `tsoDispatcher`.
+struct FastDeadlineSlot {
+    epoch: Instant,
+    /// Monotonic deadline in nanoseconds since `epoch`, or 0 when disarmed.
+    deadline_ns: AtomicU64,
+    /// Number of pipelined in-flight TSO batches sharing this slot.
+    inflight: AtomicUsize,
+    /// Active connection to cancel on expiry; only updated when the connection changes.
+    target: Mutex<Option<Arc<crate::pd::connectionctx::ConnectionCtx<Arc<TsoStream>>>>>,
+}
+
+impl FastDeadlineSlot {
+    fn new(ctx: &Cancellation) -> Arc<Self> {
+        let slot = Arc::new(Self {
+            epoch: Instant::now(),
+            deadline_ns: AtomicU64::new(0),
+            inflight: AtomicUsize::new(0),
+            target: Mutex::new(None),
+        });
+        let w = Arc::clone(&slot);
+        let cancel = ctx.clone();
+        drop(crate::pd::home::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = crate::go::transport::sleep(Duration::from_millis(100)) => {
+                        let dl = w.deadline_ns.load(Ordering::Acquire);
+                        if dl != 0 {
+                            let now_ns = w.epoch.elapsed().as_nanos() as u64;
+                            if now_ns >= dl
+                                && w.deadline_ns
+                                    .compare_exchange(dl, 0, Ordering::AcqRel, Ordering::Relaxed)
+                                    .is_ok()
+                            {
+                                let target = w.target.lock().unwrap().clone();
+                                if let Some(conn) = target {
+                                    log::error!(source = "tso"; "[pd] the deadline is reached");
+                                    conn.cancel();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            *w.target.lock().unwrap() = None;
+        }));
+        slot
+    }
+
+    #[inline]
+    fn arm(
+        &self,
+        conn: &Arc<crate::pd::connectionctx::ConnectionCtx<Arc<TsoStream>>>,
+        timeout: Duration,
+        last_conn_ptr: &mut usize,
+    ) {
+        let ptr = Arc::as_ptr(conn) as usize;
+        if *last_conn_ptr != ptr {
+            *self.target.lock().unwrap() = Some(Arc::clone(conn));
+            *last_conn_ptr = ptr;
+        }
+        let prev = self.inflight.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            let dl = (self.epoch.elapsed() + timeout).as_nanos().max(1) as u64;
+            self.deadline_ns.store(dl, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn disarm(&self, timeout: Duration) {
+        let prev = self.inflight.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            self.deadline_ns.store(0, Ordering::Release);
+        } else {
+            let dl = (self.epoch.elapsed() + timeout).as_nanos().max(1) as u64;
+            self.deadline_ns.store(dl, Ordering::Release);
+        }
+    }
+}
+
+enum BatchDeadline {
+    Watcher(Option<DeadlineDone>),
+    Fast(Option<Arc<FastDeadlineSlot>>, Duration),
+}
+
+impl BatchDeadline {
+    #[inline]
+    fn complete(mut self) {
+        match &mut self {
+            Self::Watcher(done) => {
+                if let Some(d) = done.take() {
+                    d.complete();
+                }
+            }
+            Self::Fast(slot, timeout) => {
+                if let Some(s) = slot.take() {
+                    s.disarm(*timeout);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BatchDeadline {
+    fn drop(&mut self) {
+        match self {
+            Self::Watcher(done) => {
+                if let Some(d) = done.take() {
+                    d.complete();
+                }
+            }
+            Self::Fast(slot, timeout) => {
+                if let Some(s) = slot.take() {
+                    s.disarm(*timeout);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct TsoDispatcher {
     ctx: Cancellation,
     provider: Arc<dyn TsoServiceProvider>,
     request_tx: mpsc::Sender<Request>,
     request_rx: AsyncMutex<mpsc::Receiver<Request>>,
     deadline_watcher: Watcher,
+    fast_deadline: Arc<FastDeadlineSlot>,
     latest_tso_info: Mutex<Option<TsoInfo>>,
     /// Go `batchBufferPool`.
     batch_buffer_pool: Mutex<Vec<BatchController>>,
@@ -126,8 +247,10 @@ impl TsoDispatcher {
     pub(crate) fn new(ctx: &Cancellation, provider: Arc<dyn TsoServiceProvider>) -> Arc<Self> {
         let ctx = ctx.child();
         let (request_tx, request_rx) = mpsc::channel(DEFAULT_MAX_TSO_BATCH_SIZE * 2);
+        let fast_deadline = FastDeadlineSlot::new(&ctx);
         Arc::new(Self {
             deadline_watcher: Watcher::new(&ctx, TOKEN_CH_CAPACITY, "tso"),
+            fast_deadline,
             ctx,
             provider,
             request_tx,
@@ -194,6 +317,9 @@ impl TsoDispatcher {
             super::UPDATE_MEMBER_TIMEOUT.as_nanos() as i64,
         );
         let mut stream: Option<Arc<crate::pd::connectionctx::ConnectionCtx<Arc<TsoStream>>>> = None;
+        let mut local_last_concurrency_check: Option<Instant> = None;
+        let mut local_rpc_concurrency: isize = 0;
+        let mut last_deadline_conn_ptr: usize = 0;
 
         'tso_batch_loop: loop {
             if ctx.is_cancelled() {
@@ -203,16 +329,78 @@ impl TsoDispatcher {
                 tso_batch_controller.get_or_insert_with(|| self.get_batch_controller());
             let max_batch_wait_interval = option.get_max_tso_batch_wait_interval();
             let current_batch_start_time = Instant::now();
-            if self
-                .check_tso_rpc_concurrency(&ctx, max_batch_wait_interval, current_batch_start_time)
-                .await
-                .is_err()
+            let need_concurrency_check = (local_rpc_concurrency > 1
+                && !max_batch_wait_interval.is_zero())
+                || local_last_concurrency_check.is_none_or(|last| {
+                    current_batch_start_time.duration_since(last)
+                        >= DISPATCHER_CHECK_RPC_CONCURRENCY_INTERVAL
+                });
+            if need_concurrency_check {
+                if self
+                    .check_tso_rpc_concurrency(
+                        &ctx,
+                        max_batch_wait_interval,
+                        current_batch_start_time,
+                    )
+                    .await
+                    .is_err()
+                {
+                    log::info!(
+                        error = "context canceled";
+                        "[tso] stop checking tso rpc concurrency configurations due to context canceled"
+                    );
+                    break;
+                }
+                local_last_concurrency_check = Some(current_batch_start_time);
+                local_rpc_concurrency = self.concurrency.lock().await.rpc_concurrency;
+            }
+            if crate::pd::home::raw_h2_tso_enabled()
+                && local_rpc_concurrency <= 1
+                && max_batch_wait_interval.is_zero()
+                && !option.get_enable_tso_follower_proxy()
+                && provider.get_timeout() >= Duration::from_millis(500)
+                && controller.get_collected_request_count() == 0
             {
-                log::info!(
-                    error = "context canceled";
-                    "[tso] stop checking tso rpc concurrency configurations due to context canceled"
-                );
-                break;
+                if let Some(conn) = con_ctx_mgr.randomly_pick() {
+                    if !conn.ctx.is_cancelled() && conn.stream.get_recv_error().is_none() {
+                        if let Some((host, port, authority)) = conn.stream.raw_h2_target() {
+                            let host = host.to_owned();
+                            let authority = authority.to_owned();
+                            match self
+                                .run_raw_h2_fast_loop(
+                                    &ctx,
+                                    &mut *request_rx,
+                                    &conn,
+                                    &host,
+                                    port,
+                                    &authority,
+                                )
+                                .await
+                            {
+                                Ok(FastLoopExit::Shutdown) => break 'tso_batch_loop,
+                                Ok(FastLoopExit::ConfigChanged) => {
+                                    local_last_concurrency_check = None;
+                                    continue 'tso_batch_loop;
+                                }
+                                Err(error) => {
+                                    let exit = !self
+                                        .handle_process_request_error(
+                                            &ctx,
+                                            &mut bo,
+                                            &conn.stream_url,
+                                            &error,
+                                        )
+                                        .await;
+                                    stream = None;
+                                    if exit {
+                                        break 'tso_batch_loop;
+                                    }
+                                    continue 'tso_batch_loop;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let permit = match controller
                 .fetch_pending_requests(
@@ -292,7 +480,7 @@ impl TsoDispatcher {
 
             // With concurrent RPCs, each batch collects for estimated RPC
             // latency / concurrency, counted from the start of collection.
-            let rpc_concurrency = self.concurrency.lock().await.rpc_concurrency;
+            let rpc_concurrency = local_rpc_concurrency;
             if rpc_concurrency > 1 {
                 let estimated_latency = connection.stream.estimated_rpc_latency();
                 let goal_batch_time = estimated_latency / rpc_concurrency as u32;
@@ -315,16 +503,24 @@ impl TsoDispatcher {
                 }
             }
 
-            let deadline_target = Arc::clone(&connection);
-            let Some(done) = self
-                .deadline_watcher
-                .start(&ctx, provider.get_timeout(), move || {
-                    deadline_target.cancel()
-                })
-                .await
-            else {
-                self.cancel_collected_requests(controller, permit, Error::ContextCanceled);
-                break;
+            let timeout = provider.get_timeout();
+            let done = if local_rpc_concurrency <= 1 && timeout >= Duration::from_millis(500) {
+                self.fast_deadline
+                    .arm(&connection, timeout, &mut last_deadline_conn_ptr);
+                BatchDeadline::Fast(Some(Arc::clone(&self.fast_deadline)), timeout)
+            } else {
+                let deadline_target = Arc::clone(&connection);
+                let Some(done) = self
+                    .deadline_watcher
+                    .start(&ctx, timeout, move || {
+                        deadline_target.cancel()
+                    })
+                    .await
+                else {
+                    self.cancel_collected_requests(controller, permit, Error::ContextCanceled);
+                    break;
+                };
+                BatchDeadline::Watcher(Some(done))
             };
             let controller = tso_batch_controller
                 .take()
@@ -416,7 +612,7 @@ impl TsoDispatcher {
         stream: &Arc<TsoStream>,
         controller: BatchController,
         permit: Option<OwnedSemaphorePermit>,
-        done: DeadlineDone,
+        done: BatchDeadline,
     ) -> crate::Result<()> {
         // `pdclient.processRequests` spans under every traced request's ctx
         // span, finished when the batch has been handed over.
@@ -447,13 +643,13 @@ impl TsoDispatcher {
                 if let Some(error) = error {
                     dispatcher.cancel_collected_requests(&mut controller, permit, error);
                     dispatcher.put_batch_controller(controller);
-                    return;
+                    return None;
                 }
                 let cur_tso_info = TsoInfo {
                     tso_server: callback_stream.server_url_arc(),
                     req_keyspace_group_id,
                     resp_keyspace_group_id: result.resp_keyspace_group_id,
-                    resp_received_at: SystemTime::now(),
+                    resp_received_at: None,
                     physical: result.physical,
                     logical: result.logical,
                     source_stream_id: Arc::clone(&callback_stream.stream_id),
@@ -464,18 +660,31 @@ impl TsoDispatcher {
                     dispatcher.check_monotonicity(tso_info_before_req, cur_tso_info, first_logical)
                 });
                 match checked {
-                    Ok(()) => dispatcher.done_collected_requests(
-                        &mut controller,
-                        permit,
-                        result.physical,
-                        first_logical,
-                        result.suffix_bits,
-                    ),
+                    Ok(()) => {
+                        // Release the concurrency token BEFORE yielding so the
+                        // dispatcher submits the next batch onto the wire while
+                        // callers of this batch are being woken up.
+                        drop(permit);
+                        let physical = result.physical;
+                        let suffix_bits = result.suffix_bits;
+                        Some(Box::new(move || {
+                            controller.finish_collected_requests(
+                                Some(&mut tso_request_finisher(
+                                    physical,
+                                    first_logical,
+                                    Some(suffix_bits),
+                                )),
+                                None,
+                            );
+                            dispatcher.put_batch_controller(controller);
+                        }) as super::stream::FinishClientsCallback)
+                    }
                     Err(error) => {
-                        dispatcher.cancel_collected_requests(&mut controller, permit, error)
+                        dispatcher.cancel_collected_requests(&mut controller, permit, error);
+                        dispatcher.put_batch_controller(controller);
+                        None
                     }
                 }
-                dispatcher.put_batch_controller(controller);
             },
         );
         let result = stream.process_requests(
@@ -491,11 +700,13 @@ impl TsoDispatcher {
             Ok(()) => Ok(()),
             Err((error, callback)) => {
                 // Go closes `done` and cancels the batch synchronously.
-                callback(
+                if let Some(finish) = callback(
                     TsoRequestResult::default(),
                     req_keyspace_group_id,
                     Some(dup_error(&error)),
-                );
+                ) {
+                    finish();
+                }
                 Err(error)
             }
         }
@@ -514,6 +725,7 @@ impl TsoDispatcher {
     }
 
     /// Go `doneCollectedRequests`: return the token, then finish the batch.
+    #[allow(dead_code)]
     fn done_collected_requests(
         &self,
         controller: &mut BatchController,
@@ -568,8 +780,8 @@ impl TsoDispatcher {
                     "cur-keyspace-group-in-request" = cur_tso_info.req_keyspace_group_id,
                     "last-keyspace-group-in-response" = last.resp_keyspace_group_id,
                     "cur-keyspace-group-in-response" = cur_tso_info.resp_keyspace_group_id,
-                    "last-response-received-at":% = crate::logutil::zap_time(last.resp_received_at),
-                    "cur-response-received-at":% = crate::logutil::zap_time(cur_tso_info.resp_received_at),
+                    "last-response-received-at":% = crate::logutil::zap_time(last.resp_received_at.unwrap_or(SystemTime::UNIX_EPOCH)),
+                    "cur-response-received-at":% = crate::logutil::zap_time(cur_tso_info.resp_received_at.unwrap_or_else(SystemTime::now)),
                     "last-stream-id" = last.source_stream_id.as_ref(),
                     "cur-stream-id" = cur_tso_info.source_stream_id.as_ref();
                     "[tso] timestamp fallback"
@@ -696,6 +908,551 @@ impl TsoDispatcher {
     #[cfg(test)]
     pub(crate) fn available_tokens_for_test(&self) -> usize {
         self.tokens.available_permits()
+    }
+}
+
+
+enum FastLoopExit {
+    Shutdown,
+    ConfigChanged,
+}
+
+struct FastInFlightBatch {
+    reqs: Vec<Request>,
+    start_time: Instant,
+    req_kg_id: u32,
+}
+
+impl TsoDispatcher {
+    /// Unified single-loop raw HTTP/2 `pdpb.PD/Tso` dispatcher for `DEFAULT` mode
+    /// (`rpc_concurrency <= 1`, `max_batch_wait == 0`, no follower proxy).
+    /// Eliminates `yield_now()` `epoll_wait(0)` overhead, `TsoDispatcher` <->
+    /// `recv_loop` task switches, `Semaphore`, `BatchController` pool lock, and
+    /// per-batch `Box` allocations while keeping 0% CPU when idle and strict
+    /// real PD TSO monotonicity + timeout + eviction semantics.
+    async fn run_raw_h2_fast_loop(
+        self: &Arc<Self>,
+        ctx: &Cancellation,
+        request_rx: &mut mpsc::Receiver<Request>,
+        connection: &Arc<crate::pd::connectionctx::ConnectionCtx<Arc<TsoStream>>>,
+        host: &str,
+        port: u16,
+        authority: &str,
+    ) -> std::result::Result<FastLoopExit, Error> {
+        const FAST_PIPELINE_DEPTH: usize = 2;
+        const FAST_POLL_SPIN_DUR: Duration = Duration::from_micros(100);
+        const INLINE_WAKE_MAX_BATCH: usize = 16;
+
+        let mut raw =
+            super::raw_h2::RawH2Direct::connect(host, port, authority, ctx, &connection.ctx)
+                .await?;
+        let option = self.provider.get_option();
+        let svc_discovery = self.provider.get_service_discovery();
+        let cluster_id = svc_discovery.get_cluster_id();
+        let metrics = crate::pd::metrics::global_metrics();
+        let local_request_duration_tso = metrics.request_duration_tso.local();
+        let local_tso_batch_size = metrics.tso_batch_size.local();
+        let mut local_metric_ticks: u32 = 0;
+
+        let mut last_ts: Option<(i64, i64, u32)> = self
+            .latest_tso_info
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|i| (i.physical, i.logical, i.resp_keyspace_group_id));
+
+        let mut in_flight: std::collections::VecDeque<FastInFlightBatch> =
+            std::collections::VecDeque::with_capacity(FAST_PIPELINE_DEPTH + 1);
+        let mut free_vecs: Vec<Vec<Request>> = (0..4).map(|_| Vec::with_capacity(64)).collect();
+        let mut timeout = self.provider.get_timeout();
+        let mut last_config_check = Instant::now();
+        let mut config_changed = false;
+        let has_wake_workers = crate::pd::home::has_wake_workers();
+
+        let send_one_batch = |raw: &mut super::raw_h2::RawH2Direct,
+                              request_rx: &mut mpsc::Receiver<Request>,
+                              in_flight: &mut std::collections::VecDeque<FastInFlightBatch>,
+                              free_vecs: &mut Vec<Vec<Request>>,
+                              first_req: Option<Request>|
+         -> std::result::Result<bool, Error> {
+            let mut reqs = free_vecs.pop().unwrap_or_else(|| Vec::with_capacity(64));
+            reqs.clear();
+            if let Some(req) = first_req {
+                if !req.request_ctx.is_cancelled() {
+                    reqs.push(req);
+                }
+            }
+            while reqs.len() < DEFAULT_MAX_TSO_BATCH_SIZE {
+                match request_rx.try_recv() {
+                    Ok(req) => {
+                        if !req.request_ctx.is_cancelled() {
+                            reqs.push(req);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if reqs.is_empty() {
+                if free_vecs.len() < 4 {
+                    free_vecs.push(reqs);
+                }
+                return Ok(false);
+            }
+            let count = reqs.len() as u32;
+            let req_kg_id = svc_discovery.get_keyspace_group_id();
+            let start_time = Instant::now();
+            if let Err(_e) = raw.send_tso_request(cluster_id, count) {
+                let err: Error = errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into();
+                for mut req in reqs.drain(..) {
+                    req.try_done(Err(dup_error(&err)));
+                }
+                if free_vecs.len() < 4 {
+                    free_vecs.push(reqs);
+                }
+                return Err(err);
+            }
+            in_flight.push_back(FastInFlightBatch {
+                reqs,
+                start_time,
+                req_kg_id,
+            });
+            Ok(true)
+        };
+
+        let loop_res: std::result::Result<FastLoopExit, Error> = 'fast: loop {
+            if ctx.is_cancelled() {
+                break 'fast Ok(FastLoopExit::Shutdown);
+            }
+            if connection.ctx.is_cancelled() {
+                break 'fast Err(connection.stream.canceled_err());
+            }
+            if raw.has_pending_writes() {
+                if raw.flush_writes().is_err() {
+                    break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                }
+            }
+
+            // 1. Direct non-blocking OS read of any buffered socket data.
+            match raw.try_read_os() {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                }
+            }
+
+            // 2. Decode & complete every buffered TsoResponse.
+            loop {
+                let result = match raw.pop_next_response() {
+                    Ok(Some(r)) => r,
+                    Ok(None) => break,
+                    Err(e) => break 'fast Err(e),
+                };
+                let Some(mut batch) = in_flight.pop_front() else {
+                    break 'fast Err(Error::StringError(
+                        "tsoStream timing order broken".to_owned(),
+                    ));
+                };
+                let latency = batch.start_time.elapsed();
+                local_request_duration_tso.observe(latency.as_secs_f64());
+                local_tso_batch_size.observe(f64::from(result.count));
+                local_metric_ticks = local_metric_ticks.wrapping_add(1);
+                if (local_metric_ticks & 63) == 0 {
+                    local_request_duration_tso.flush();
+                    local_tso_batch_size.flush();
+                }
+
+                if result.count as usize != batch.reqs.len() {
+                    let err: Error = errs::ERR_TSO_LENGTH.error().with_stack().into();
+                    for mut req in batch.reqs.drain(..) {
+                        req.try_done(Err(dup_error(&err)));
+                    }
+                    break 'fast Err(err);
+                }
+                if let Err(err) = check_batch(&result) {
+                    for mut req in batch.reqs.drain(..) {
+                        req.try_done(Err(dup_error(&err)));
+                    }
+                    break 'fast Err(err);
+                }
+                let first_logical = result.logical - i64::from(result.count) + 1;
+                if let Some((prev_p, prev_l, prev_kg)) = last_ts {
+                    if prev_kg != result.resp_keyspace_group_id {
+                        log::info!(
+                            "old-group-id" = prev_kg,
+                            "new-group-id" = result.resp_keyspace_group_id;
+                            "[tso] keyspace group changed"
+                        );
+                    }
+                    if ts_less_equal(result.physical, first_logical, prev_p, prev_l) {
+                        log::error!(
+                            "last-ts":% = format!("({prev_p}, {prev_l})"),
+                            "cur-ts":% = format!("({}, {first_logical})", result.physical),
+                            "cur-tso-server" = connection.stream.server_url_arc().as_ref(),
+                            "cur-stream-id" = connection.stream.stream_id.as_ref();
+                            "[tso] timestamp fallback"
+                        );
+                        let err = Error::StringError(format!(
+                            "[tso] timestamp fallback: last-ts ({prev_p}, {prev_l}), cur-ts ({}, {first_logical})",
+                            result.physical
+                        ));
+                        for mut req in batch.reqs.drain(..) {
+                            req.try_done(Err(dup_error(&err)));
+                        }
+                        break 'fast Err(err);
+                    }
+                }
+                last_ts = Some((
+                    result.physical,
+                    result.logical,
+                    result.resp_keyspace_group_id,
+                ));
+
+                // Live runtime option check (3 relaxed atomic loads) plus periodic
+                // timeout refresh every 500ms.
+                if option.get_tso_client_rpc_concurrency() > 1
+                    || !option.get_max_tso_batch_wait_interval().is_zero()
+                    || option.get_enable_tso_follower_proxy()
+                {
+                    config_changed = true;
+                } else if (local_metric_ticks & 255) == 0
+                    && last_config_check.elapsed() >= Duration::from_millis(500)
+                {
+                    last_config_check = Instant::now();
+                    timeout = self.provider.get_timeout();
+                    if timeout < Duration::from_millis(500) {
+                        config_changed = true;
+                    }
+                }
+
+                // 2a. Pipeline NEXT batch onto the wire BEFORE waking callers of
+                //     this batch so PD runs in parallel with client wakeups!
+                if !config_changed && in_flight.len() < FAST_PIPELINE_DEPTH {
+                    if let Err(err) = send_one_batch(
+                        &mut raw,
+                        request_rx,
+                        &mut in_flight,
+                        &mut free_vecs,
+                        None,
+                    ) {
+                        // Still deliver this already-verified batch to its callers!
+                        for (idx, mut req) in batch.reqs.drain(..).enumerate() {
+                            req.try_done(Ok(pdpb::Timestamp {
+                                physical: result.physical,
+                                logical: first_logical + idx as i64,
+                                suffix_bits: result.suffix_bits,
+                            }));
+                        }
+                        break 'fast Err(err);
+                    }
+                }
+
+                // 2b. Wake callers: inline for small batches (<=16, zero cross-core
+                //     hop, zero alloc), zero-Box offload to tso-wake-0 for large
+                //     batches (>16, e.g. 560k QPS point_select).
+                if batch.reqs.len() <= INLINE_WAKE_MAX_BATCH || !has_wake_workers {
+                    let physical = result.physical;
+                    let suffix_bits = result.suffix_bits;
+                    for (idx, mut req) in batch.reqs.drain(..).enumerate() {
+                        req.try_done(Ok(pdpb::Timestamp {
+                            physical,
+                            logical: first_logical + idx as i64,
+                            suffix_bits,
+                        }));
+                    }
+                    if free_vecs.len() < 4 {
+                        free_vecs.push(batch.reqs);
+                    }
+                } else {
+                    crate::pd::home::dispatch_tso_wake_batch(
+                        batch.reqs,
+                        result.physical,
+                        first_logical,
+                        result.suffix_bits,
+                    );
+                }
+                let _ = batch.req_kg_id;
+            }
+
+            if config_changed && in_flight.is_empty() {
+                break 'fast Ok(FastLoopExit::ConfigChanged);
+            }
+
+            // 3. Fill pipeline if requests are queued.
+            if !config_changed && in_flight.len() < FAST_PIPELINE_DEPTH {
+                match send_one_batch(
+                    &mut raw,
+                    request_rx,
+                    &mut in_flight,
+                    &mut free_vecs,
+                    None,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {}
+                    Err(e) => break 'fast Err(e),
+                }
+            }
+
+            // 4. IDLE: zero spinning, arm EPOLLET cleanly and park in epoll (0.0000 cores!).
+            if in_flight.is_empty() {
+                match raw.prepare_park_read() {
+                    Ok(_) => continue 'fast,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => {
+                        break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                    }
+                }
+                if raw.has_pending_writes() {
+                    match raw.prepare_park_write() {
+                        Ok(_) => {}
+                        Err(_) => {
+                            break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                        }
+                    }
+                }
+                if raw.has_pending_writes() {
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancelled() => break 'fast Ok(FastLoopExit::Shutdown),
+                        _ = connection.ctx.cancelled() => break 'fast Err(connection.stream.canceled_err()),
+                        res = raw.sock().writable() => {
+                            if res.is_err() || raw.flush_writes().is_err() {
+                                break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                            }
+                        }
+                        req = request_rx.recv() => match req {
+                            Some(req) => {
+                                if !req.request_ctx.is_cancelled() {
+                                    if let Err(e) = send_one_batch(&mut raw, request_rx, &mut in_flight, &mut free_vecs, Some(req)) {
+                                        break 'fast Err(e);
+                                    }
+                                }
+                            }
+                            None => break 'fast Ok(FastLoopExit::Shutdown),
+                        },
+                        res = raw.sock().readable() => {
+                            if res.is_err() {
+                                break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancelled() => break 'fast Ok(FastLoopExit::Shutdown),
+                        _ = connection.ctx.cancelled() => break 'fast Err(connection.stream.canceled_err()),
+                        req = request_rx.recv() => match req {
+                            Some(req) => {
+                                if !req.request_ctx.is_cancelled() {
+                                    if let Err(e) = send_one_batch(&mut raw, request_rx, &mut in_flight, &mut free_vecs, Some(req)) {
+                                        break 'fast Err(e);
+                                    }
+                                }
+                            }
+                            None => break 'fast Ok(FastLoopExit::Shutdown),
+                        },
+                        res = raw.sock().readable() => {
+                            if res.is_err() {
+                                break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                            }
+                        }
+                    }
+                }
+                continue 'fast;
+            }
+
+            // 5. ACTIVE IN-FLIGHT RPC ON WIRE: enforce deadline, then brief 85us
+            //    zero-syscall dual-poll (checking both socket reply AND new TSO
+            //    requests when pipeline has a free slot) before parking in epoll.
+            let oldest_start = in_flight.front().unwrap().start_time;
+            if oldest_start.elapsed() >= timeout {
+                log::error!(source = "tso"; "[pd] the deadline is reached");
+                connection.cancel();
+                break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+            }
+
+            if !raw.has_pending_writes() {
+                let spin_deadline = Instant::now() + FAST_POLL_SPIN_DUR;
+                let mut got_socket = false;
+                let mut got_req: Option<Request> = None;
+                let mut read_err = false;
+                let mut rx_closed = false;
+                let can_send_more = !config_changed && in_flight.len() < FAST_PIPELINE_DEPTH;
+                let mut poll_iter: u32 = 0;
+                loop {
+                    if can_send_more {
+                        match request_rx.try_recv() {
+                            Ok(req) => {
+                                if !req.request_ctx.is_cancelled() {
+                                    got_req = Some(req);
+                                    break;
+                                }
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => {}
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                rx_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    // Probe direct OS read() every ~0.9us (8 x 2 pause on Cascade Lake)
+                    // to catch PD loopback replies within <1us without kernel sk_lock contention.
+                    if (poll_iter & 7) == 0 {
+                        match raw.try_read_os() {
+                            Ok(_) => {
+                                got_socket = true;
+                                break;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(_) => {
+                                read_err = true;
+                                break;
+                            }
+                        }
+                        if ctx.is_cancelled()
+                            || connection.ctx.is_cancelled()
+                            || Instant::now() >= spin_deadline
+                        {
+                            break;
+                        }
+                    }
+                    poll_iter = poll_iter.wrapping_add(1);
+                    for _ in 0..2 {
+                        std::hint::spin_loop();
+                    }
+                }
+                if read_err {
+                    break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                }
+                if rx_closed {
+                    break 'fast Ok(FastLoopExit::Shutdown);
+                }
+                if let Some(req) = got_req {
+                    if let Err(e) = send_one_batch(
+                        &mut raw,
+                        request_rx,
+                        &mut in_flight,
+                        &mut free_vecs,
+                        Some(req),
+                    ) {
+                        break 'fast Err(e);
+                    }
+                    continue 'fast;
+                }
+                if got_socket {
+                    continue 'fast;
+                }
+            }
+
+            // 6. RTT exceeded 100us (or pending writes): arm EPOLLET cleanly and
+            //    park in epoll with exact timeout enforcement.
+            match raw.prepare_park_read() {
+                Ok(_) => continue 'fast,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                }
+            }
+            if raw.has_pending_writes() {
+                if raw.prepare_park_write().is_err() {
+                    break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                }
+            }
+            let deadline_at =
+                tokio::time::Instant::now() + timeout.saturating_sub(oldest_start.elapsed());
+            let can_send_more = !config_changed && in_flight.len() < FAST_PIPELINE_DEPTH;
+            if raw.has_pending_writes() {
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancelled() => break 'fast Ok(FastLoopExit::Shutdown),
+                    _ = connection.ctx.cancelled() => break 'fast Err(connection.stream.canceled_err()),
+                    res = raw.sock().readable() => {
+                        if res.is_err() {
+                            break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                        }
+                    }
+                    res = raw.sock().writable() => {
+                        if res.is_err() || raw.flush_writes().is_err() {
+                            break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                        }
+                    }
+                    req = request_rx.recv(), if can_send_more => match req {
+                        Some(req) => {
+                            if !req.request_ctx.is_cancelled() {
+                                if let Err(e) = send_one_batch(&mut raw, request_rx, &mut in_flight, &mut free_vecs, Some(req)) {
+                                    break 'fast Err(e);
+                                }
+                            }
+                        }
+                        None => break 'fast Ok(FastLoopExit::Shutdown),
+                    },
+                    _ = crate::go::transport::sleep_until(deadline_at) => {
+                        log::error!(source = "tso"; "[pd] the deadline is reached");
+                        connection.cancel();
+                        break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancelled() => break 'fast Ok(FastLoopExit::Shutdown),
+                    _ = connection.ctx.cancelled() => break 'fast Err(connection.stream.canceled_err()),
+                    res = raw.sock().readable() => {
+                        if res.is_err() {
+                            break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                        }
+                    }
+                    req = request_rx.recv(), if can_send_more => match req {
+                        Some(req) => {
+                            if !req.request_ctx.is_cancelled() {
+                                if let Err(e) = send_one_batch(&mut raw, request_rx, &mut in_flight, &mut free_vecs, Some(req)) {
+                                    break 'fast Err(e);
+                                }
+                            }
+                        }
+                        None => break 'fast Ok(FastLoopExit::Shutdown),
+                    },
+                    _ = crate::go::transport::sleep_until(deadline_at) => {
+                        log::error!(source = "tso"; "[pd] the deadline is reached");
+                        connection.cancel();
+                        break 'fast Err(errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into());
+                    }
+                }
+            }
+        };
+
+        // Sync metrics, monotonicity floor, and fail any remaining in-flight batches.
+        local_request_duration_tso.flush();
+        local_tso_batch_size.flush();
+        if let Some((physical, logical, kg_id)) = last_ts {
+            let mut latest = self.latest_tso_info.lock().unwrap();
+            let replace = latest
+                .as_ref()
+                .is_none_or(|old| !ts_less_equal(physical, logical, old.physical, old.logical));
+            if replace {
+                *latest = Some(TsoInfo {
+                    tso_server: connection.stream.server_url_arc(),
+                    req_keyspace_group_id: kg_id,
+                    resp_keyspace_group_id: kg_id,
+                    resp_received_at: None,
+                    physical,
+                    logical,
+                    source_stream_id: Arc::clone(&connection.stream.stream_id),
+                });
+            }
+        }
+        if !in_flight.is_empty() {
+            let fail_err: Error = match &loop_res {
+                Err(e) => dup_error(e),
+                Ok(_) => Error::ContextCanceled,
+            };
+            while let Some(mut batch) = in_flight.pop_front() {
+                for mut req in batch.reqs.drain(..) {
+                    req.try_done(Err(dup_error(&fail_err)));
+                }
+            }
+        }
+        loop_res
     }
 }
 

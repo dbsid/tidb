@@ -14,7 +14,8 @@ use crate::{Error, Result};
 
 mod client;
 mod dispatcher;
-mod request;
+pub(crate) mod request;
+mod raw_h2;
 mod stream;
 
 pub(crate) use client::{get_ts_async, redispatch_tso_request, Cli};

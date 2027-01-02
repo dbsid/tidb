@@ -250,14 +250,33 @@ impl<T> Fetching<'_, T> {
                 return Ok(());
             }
             if let Some(tokens) = tokens {
-                tokio::select! {
-                    _ = ctx.cancelled() => return Err(Error::ContextCanceled),
-                    request = requests.recv() => {
-                        self.controller.push_request(received(request)?);
-                        continue;
+                if !self.controller.requests.is_empty() {
+                    if let Ok(token) = tokens.clone().try_acquire_owned() {
+                        self.token = Some(token);
+                        break;
                     }
-                    token = tokens.clone().acquire_owned() => {
-                        self.token = Some(token.map_err(|_| Error::ContextCanceled)?);
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancelled() => return Err(Error::ContextCanceled),
+                        token = tokens.clone().acquire_owned() => {
+                            self.token = Some(token.map_err(|_| Error::ContextCanceled)?);
+                        }
+                        request = requests.recv() => {
+                            self.controller.push_request(received(request)?);
+                            continue;
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancelled() => return Err(Error::ContextCanceled),
+                        request = requests.recv() => {
+                            self.controller.push_request(received(request)?);
+                            continue;
+                        }
+                        token = tokens.clone().acquire_owned() => {
+                            self.token = Some(token.map_err(|_| Error::ContextCanceled)?);
+                        }
                     }
                 }
             }
